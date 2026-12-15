@@ -6,6 +6,7 @@
 //! need a live database at build time).
 
 pub mod access;
+pub mod accounts;
 pub mod events;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
