@@ -229,7 +229,7 @@ pub fn trial_balance_ties<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
         // Every posted or reversed line, as report.trial_balance reads them.
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let lines = reports::posted_lines_as_of(cx.tx, all_time).await?;
+        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
         Ok(domain::check_trial_balance_ties(&lines)?)
     })
 }

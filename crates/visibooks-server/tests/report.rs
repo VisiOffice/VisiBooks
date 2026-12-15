@@ -913,39 +913,34 @@ async fn basis_defaults_cash_and_segment_refusals_and_input_validation() {
     );
     assert_eq!(override_ok["basis"], "accrual");
 
-    // Reset default_basis to accrual and verify segment filter refusals.
+    // Reset default_basis to accrual and verify unknown segment filters return not_found.
     TestApp::ok(
         app.run(&owner, c, "settings.update", json!({ "default_basis": "accrual" }))
             .await,
     );
-    let seg_type_err = app
-        .run(
-            &owner,
-            c,
-            "report.trial_balance",
-            json!({ "segment_type_id": Uuid::new_v4() }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(seg_type_err.code(), "not_yet_supported");
-    assert!(
-        seg_type_err.to_string().contains("#12"),
-        "expected segment_type_id refusal to reference issue #12, got: {seg_type_err}"
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "report.trial_balance",
+                json!({ "segment_type_id": Uuid::new_v4() }),
+            )
+            .await
+        ),
+        "not_found"
     );
-
-    let seg_err = app
-        .run(
-            &owner,
-            c,
-            "report.trial_balance",
-            json!({ "segment_id": Uuid::new_v4() }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(seg_err.code(), "not_yet_supported");
-    assert!(
-        seg_err.to_string().contains("#12"),
-        "expected segment_id refusal to reference issue #12, got: {seg_err}"
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "report.trial_balance",
+                json!({ "segment_id": Uuid::new_v4() }),
+            )
+            .await
+        ),
+        "not_found"
     );
 
     // Unknown fields and malformed inputs are refused as invalid_input.
@@ -1091,6 +1086,1235 @@ async fn permissions_rest_mcp_and_zero_events() {
     assert_eq!(called["result"]["structuredContent"]["in_balance"], true);
 
     // Read command must emit zero events.
+    let events_after = TestApp::ok(app.run(&owner, c, "event.list", empty()).await)["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(events_after, events_before);
+}
+
+// ── Issue #30: Balance sheet, agent snapshot, and segment filtering ───────────
+
+fn assert_balance_sheet_equation(report: &Value) {
+    let assets = report["asset_total"].as_i64().unwrap();
+    let liabilities = report["liability_total"].as_i64().unwrap();
+    let equity = report["equity_total"].as_i64().unwrap();
+    let earnings = report["current_earnings"].as_i64().unwrap();
+    let eq_plus = report["equity_plus_earnings"].as_i64().unwrap();
+    let liab_plus_eq = report["liabilities_plus_equity"].as_i64().unwrap();
+
+    assert_eq!(eq_plus, equity + earnings);
+    assert_eq!(liab_plus_eq, liabilities + eq_plus);
+    assert_eq!(assets, liab_plus_eq);
+    assert_eq!(report["in_balance"], true);
+}
+
+fn find_section_row<'a>(report: &'a Value, section: &str, account_number: &str) -> Option<&'a Value> {
+    report[section]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["account_number"] == account_number)
+}
+
+/// Ported from Rails `spec/services/books/reports/balance_sheet_equation_spec.rb`:
+/// A = L + E + current_earnings, asset+equity only, net loss, draft exclusion,
+/// and reversal semantics (both same-day and cross-date void-reversal).
+#[tokio::test]
+async fn balance_sheet_equation_profit_loss_drafts_and_reversals() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+
+    // Case 1: Full accounting equation A = L + E + current_earnings.
+    let c1 = app.company(&owner).await;
+    app.open_books(&owner, c1, "2000-01-01").await;
+    let cash = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let ap = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "number": "2010", "name": "Accounts Payable", "account_type": "liability", "sub_type": "accounts_payable" }),
+    )
+    .await;
+    let eq = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "number": "3010", "name": "Owner's Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "number": "4010", "name": "Revenue", "account_type": "revenue", "sub_type": "income" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "number": "5010", "name": "Expense", "account_type": "expense", "sub_type": "cogs" }),
+    )
+    .await;
+
+    // 1) Owner funds business: Dr Cash 1,000 / Cr Equity 1,000
+    post_entry(
+        &app,
+        &owner,
+        c1,
+        "2026-01-01",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 100_000 },
+            { "account_id": eq, "side": "credit", "amount": 100_000 },
+        ]),
+    )
+    .await;
+    // 2) Earn revenue: Dr Cash 500 / Cr Revenue 500
+    post_entry(
+        &app,
+        &owner,
+        c1,
+        "2026-01-10",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 50_000 },
+            { "account_id": rev, "side": "credit", "amount": 50_000 },
+        ]),
+    )
+    .await;
+    // 3) Record expense on credit: Dr Expense 200 / Cr AP 200
+    post_entry(
+        &app,
+        &owner,
+        c1,
+        "2026-01-12",
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 20_000 },
+            { "account_id": ap, "side": "credit", "amount": 20_000 },
+        ]),
+    )
+    .await;
+
+    let r1 = TestApp::ok(
+        app.run(&owner, c1, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&r1);
+    assert_eq!(r1["as_of"], "2026-01-31");
+    assert_eq!(r1["basis"], "accrual");
+    assert_eq!(r1["asset_total"], 150_000);
+    assert_eq!(r1["liability_total"], 20_000);
+    assert_eq!(r1["equity_total"], 100_000);
+    assert_eq!(r1["current_earnings"], 30_000);
+    assert_eq!(r1["equity_plus_earnings"], 130_000);
+    assert_eq!(r1["liabilities_plus_equity"], 150_000);
+    assert_eq!(find_section_row(&r1, "assets", "1010").unwrap()["balance"], 150_000);
+    assert_eq!(find_section_row(&r1, "liabilities", "2010").unwrap()["balance"], 20_000);
+    assert_eq!(find_section_row(&r1, "equity", "3010").unwrap()["balance"], 100_000);
+
+    // Case 2: Only asset and equity (no liabilities, no earnings).
+    let c2 = app.company(&owner).await;
+    app.open_books(&owner, c2, "2000-01-01").await;
+    let cash2 = create_account(
+        &app,
+        &owner,
+        c2,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let eq2 = create_account(
+        &app,
+        &owner,
+        c2,
+        json!({ "number": "3010", "name": "Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c2,
+        "2026-01-01",
+        json!([
+            { "account_id": cash2, "side": "debit", "amount": 500_000 },
+            { "account_id": eq2, "side": "credit", "amount": 500_000 },
+        ]),
+    )
+    .await;
+    let r2 = TestApp::ok(
+        app.run(&owner, c2, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&r2);
+    assert_eq!(r2["asset_total"], 500_000);
+    assert_eq!(r2["liability_total"], 0);
+    assert_eq!(r2["equity_total"], 500_000);
+    assert_eq!(r2["current_earnings"], 0);
+
+    // Case 3: Net loss (expenses > revenue) still balances.
+    let c3 = app.company(&owner).await;
+    app.open_books(&owner, c3, "2000-01-01").await;
+    let cash3 = create_account(
+        &app,
+        &owner,
+        c3,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let eq3 = create_account(
+        &app,
+        &owner,
+        c3,
+        json!({ "number": "3010", "name": "Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    let rev3 = create_account(
+        &app,
+        &owner,
+        c3,
+        json!({ "number": "4010", "name": "Revenue", "account_type": "revenue", "sub_type": "income" }),
+    )
+    .await;
+    let exp3 = create_account(
+        &app,
+        &owner,
+        c3,
+        json!({ "number": "5010", "name": "Expense", "account_type": "expense", "sub_type": "cogs" }),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c3,
+        "2026-01-01",
+        json!([
+            { "account_id": cash3, "side": "debit", "amount": 100_000 },
+            { "account_id": eq3, "side": "credit", "amount": 100_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c3,
+        "2026-01-05",
+        json!([
+            { "account_id": cash3, "side": "debit", "amount": 10_000 },
+            { "account_id": rev3, "side": "credit", "amount": 10_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c3,
+        "2026-01-10",
+        json!([
+            { "account_id": exp3, "side": "debit", "amount": 40_000 },
+            { "account_id": cash3, "side": "credit", "amount": 40_000 },
+        ]),
+    )
+    .await;
+    let r3 = TestApp::ok(
+        app.run(&owner, c3, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&r3);
+    assert_eq!(r3["current_earnings"], -30_000);
+    assert_eq!(r3["asset_total"], 70_000);
+
+    // Case 4: Drafts excluded, same-day reversals net to zero, cross-date reversals
+    // preserve historical balances before reversal date and net to zero on/after it.
+    let c4 = app.company(&owner).await;
+    app.open_books(&owner, c4, "2000-01-01").await;
+    let jan_p = create_period(&app, &owner, c4, "Jan 2026", "2026-01-01", "2026-01-31").await;
+    let cash4 = create_account(
+        &app,
+        &owner,
+        c4,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let eq4 = create_account(
+        &app,
+        &owner,
+        c4,
+        json!({ "number": "3010", "name": "Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+
+    // Posted entry on Jan 1 (will be reversed on Jan 2).
+    let orig = post_entry(
+        &app,
+        &owner,
+        c4,
+        "2026-01-01",
+        json!([
+            { "account_id": cash4, "side": "debit", "amount": 100_000 },
+            { "account_id": eq4, "side": "credit", "amount": 100_000 },
+        ]),
+    )
+    .await;
+    insert_posted_workflow_entry(
+        &app,
+        c4,
+        jan_p,
+        NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+        "reversing",
+        "Reversal of Jan 1 funding",
+        Some(orig),
+        &[(cash4, "credit", 100_000), (eq4, "debit", 100_000)],
+    )
+    .await;
+
+    // Draft entry on Jan 3 (must be excluded).
+    TestApp::ok(
+        app.run(
+            &owner,
+            c4,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-03",
+                "lines": [
+                    { "account_id": cash4, "side": "debit", "amount": 99_900 },
+                    { "account_id": eq4, "side": "credit", "amount": 99_900 },
+                ]
+            }),
+        )
+        .await,
+    );
+
+    // New funding on Jan 5.
+    post_entry(
+        &app,
+        &owner,
+        c4,
+        "2026-01-05",
+        json!([
+            { "account_id": cash4, "side": "debit", "amount": 200_000 },
+            { "account_id": eq4, "side": "credit", "amount": 200_000 },
+        ]),
+    )
+    .await;
+
+    // On Jan 1 (before Jan 2 reversal): original entry still reflected.
+    let jan1 = TestApp::ok(
+        app.run(&owner, c4, "report.balance_sheet", json!({ "as_of": "2026-01-01" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&jan1);
+    assert_eq!(jan1["asset_total"], 100_000);
+    assert_eq!(jan1["equity_total"], 100_000);
+
+    // On Jan 31: Jan 1 + Jan 2 reversal net to zero; draft excluded; only Jan 5 remains.
+    let jan31 = TestApp::ok(
+        app.run(&owner, c4, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&jan31);
+    assert_eq!(jan31["asset_total"], 200_000);
+    assert_eq!(jan31["equity_total"], 200_000);
+}
+
+/// Fixes Rails "Don't carry over" bug: inactive accounts carrying a balance are
+/// kept in the balance sheet sections (so `in_balance` stays true), and contra
+/// accounts (Accumulated Depreciation, Owner Draws) sign negatively in their
+/// sections so the balance sheet equation holds.
+#[tokio::test]
+async fn balance_sheet_keeps_inactive_accounts_with_balance_and_handles_contra_accounts() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let petty = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1020", "name": "Petty Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let accum_dep = create_account(
+        &app,
+        &owner,
+        c,
+        json!({
+            "number": "1590",
+            "name": "Accumulated Depreciation",
+            "account_type": "asset",
+            "sub_type": "contra_asset",
+            "normal_balance": "credit",
+        }),
+    )
+    .await;
+    let eq = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "3010", "name": "Owner's Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    let draws = create_account(
+        &app,
+        &owner,
+        c,
+        json!({
+            "number": "3100",
+            "name": "Owner Draws",
+            "account_type": "equity",
+            "sub_type": "draws",
+            "normal_balance": "debit",
+        }),
+    )
+    .await;
+    let dep_exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5200", "name": "Depreciation", "account_type": "expense" }),
+    )
+    .await;
+
+    // Seed cash, move 100 into petty cash on Jan 10, record depreciation & draws on Jan 12,
+    // sweep petty cash back on Jan 20, then deactivate petty cash.
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-01",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 100_000 },
+            { "account_id": eq, "side": "credit", "amount": 100_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-10",
+        json!([
+            { "account_id": petty, "side": "debit", "amount": 10_000 },
+            { "account_id": cash, "side": "credit", "amount": 10_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-12",
+        json!([
+            { "account_id": dep_exp, "side": "debit", "amount": 5_000 },
+            { "account_id": accum_dep, "side": "credit", "amount": 5_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-12",
+        json!([
+            { "account_id": draws, "side": "debit", "amount": 15_000 },
+            { "account_id": cash, "side": "credit", "amount": 15_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-20",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 10_000 },
+            { "account_id": petty, "side": "credit", "amount": 10_000 },
+        ]),
+    )
+    .await;
+    TestApp::ok(app.run(&owner, c, "account.deactivate", json!({ "id": petty })).await);
+
+    // As of Jan 15: Petty Cash is inactive but carried $100 -> MUST stay in assets!
+    let mid = TestApp::ok(
+        app.run(&owner, c, "report.balance_sheet", json!({ "as_of": "2026-01-15" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&mid);
+    let petty_row = find_section_row(&mid, "assets", "1020").expect("inactive account with balance must be kept");
+    assert_eq!(petty_row["active"], false);
+    assert_eq!(petty_row["balance"], 10_000);
+    // Contra asset & contra equity reduce their section totals.
+    assert_eq!(find_section_row(&mid, "assets", "1590").unwrap()["balance"], -5_000);
+    assert_eq!(find_section_row(&mid, "equity", "3100").unwrap()["balance"], -15_000);
+    assert_eq!(mid["asset_total"], 80_000); // 75_000 cash + 10_000 petty - 5_000 accum dep
+    assert_eq!(mid["equity_total"], 85_000); // 100_000 equity - 15_000 draws
+    assert_eq!(mid["current_earnings"], -5_000);
+    assert_eq!(mid["equity_plus_earnings"], 80_000);
+
+    // As of Jan 31: Petty Cash is inactive and zeroed -> cleanly omitted, still balanced.
+    let end = TestApp::ok(
+        app.run(&owner, c, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&end);
+    assert!(find_section_row(&end, "assets", "1020").is_none());
+    assert_eq!(end["asset_total"], 80_000);
+}
+
+/// Ported from Rails `spec/services/books/reports/date_boundary_spec.rb` and
+/// `spec/services/books/reports/closing_entry_spec.rb` for BalanceSheet and Snapshot.
+#[tokio::test]
+async fn balance_sheet_and_snapshot_date_boundaries_and_closing_entries() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    let _py_period = create_period(&app, &owner, c, "Dec 2025", "2025-12-01", "2025-12-31").await;
+    let jan_period = create_period(&app, &owner, c, "Jan 2026", "2026-01-01", "2026-01-31").await;
+    let _feb_period = create_period(&app, &owner, c, "Feb 2026", "2026-02-01", "2026-02-28").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let capital = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "3240", "name": "Partner Capital", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4010", "name": "Rent Income", "account_type": "revenue" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5010", "name": "Repairs", "account_type": "expense" }),
+    )
+    .await;
+
+    // 2025 activity: $1,000 revenue, $400 expense -> NI $600.
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2025-12-15",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 100_000 },
+            { "account_id": rev, "side": "credit", "amount": 100_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2025-12-20",
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 40_000 },
+            { "account_id": cash, "side": "credit", "amount": 40_000 },
+        ]),
+    )
+    .await;
+
+    // Year-end closing entry dated 2026-01-01: moves 2025 NI into Partner Capital.
+    insert_posted_workflow_entry(
+        &app,
+        c,
+        jan_period,
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        "closing",
+        "Close 2025 income to Partner Capital",
+        None,
+        &[
+            (rev, "debit", 100_000),
+            (exp, "credit", 40_000),
+            (capital, "credit", 60_000),
+        ],
+    )
+    .await;
+
+    // 2026-01-10 activity: $250 revenue.
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-10",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 25_000 },
+            { "account_id": rev, "side": "credit", "amount": 25_000 },
+        ]),
+    )
+    .await;
+    // 2026-01-31 boundary activity: $50 expense.
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-31",
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 5_000 },
+            { "account_id": cash, "side": "credit", "amount": 5_000 },
+        ]),
+    )
+    .await;
+    // 2026-02-01 (one day after Jan 31): $999 revenue (must be excluded when as_of=2026-01-31).
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-01",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 99_900 },
+            { "account_id": rev, "side": "credit", "amount": 99_900 },
+        ]),
+    )
+    .await;
+
+    // Balance sheet as of 2026-01-31 includes closing entry + Jan 31 boundary, excludes Feb 1.
+    let bs = TestApp::ok(
+        app.run(&owner, c, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_balance_sheet_equation(&bs);
+    assert_eq!(bs["asset_total"], 80_000); // 600 + 250 - 50
+    assert_eq!(bs["equity_total"], 60_000);
+    assert_eq!(find_section_row(&bs, "equity", "3240").unwrap()["balance"], 60_000);
+    assert_eq!(bs["current_earnings"], 20_000); // 250 - 50 (2025 already closed)
+
+    // Snapshot for 2026-01-31: default `from` is 2026-01-01; P&L excludes closing entry!
+    let snap_2026 = TestApp::ok(
+        app.run(&owner, c, "report.snapshot", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(snap_2026["as_of"], "2026-01-31");
+    assert_eq!(snap_2026["period"], json!({ "from": "2026-01-01", "to": "2026-01-31" }));
+    assert_eq!(snap_2026["balance_sheet"]["assets"], 80_000);
+    assert_eq!(snap_2026["balance_sheet"]["equity"], 60_000);
+    assert_eq!(snap_2026["balance_sheet"]["current_earnings"], 20_000);
+    assert_eq!(snap_2026["balance_sheet"]["in_balance"], true);
+    assert_eq!(snap_2026["profit_loss"]["revenue"], 25_000);
+    assert_eq!(snap_2026["profit_loss"]["expenses"], 5_000);
+    assert_eq!(snap_2026["profit_loss"]["net_income"], 20_000);
+
+    // Snapshot for closed year 2025-12-31 while clock is in 2026:
+    // default `from` must be 2025-01-01 (as_of's year, not cx.now's year), and 2025 P&L is unchanged.
+    app.set_now(Utc.with_ymd_and_hms(2026, 2, 15, 9, 0, 0).unwrap());
+    let snap_2025 = TestApp::ok(
+        app.run(&owner, c, "report.snapshot", json!({ "as_of": "2025-12-31" }))
+            .await,
+    );
+    assert_eq!(snap_2025["period"], json!({ "from": "2025-01-01", "to": "2025-12-31" }));
+    assert_eq!(snap_2025["balance_sheet"]["assets"], 60_000);
+    assert_eq!(snap_2025["balance_sheet"]["equity"], 0);
+    assert_eq!(snap_2025["balance_sheet"]["current_earnings"], 60_000);
+    assert_eq!(snap_2025["profit_loss"]["revenue"], 100_000);
+    assert_eq!(snap_2025["profit_loss"]["expenses"], 40_000);
+    assert_eq!(snap_2025["profit_loss"]["net_income"], 60_000);
+
+    // Explicit `from` boundary inclusive on both ends: 2026-01-11..=2026-01-31 excludes Jan 10 rev.
+    let snap_sub = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.snapshot",
+            json!({ "from": "2026-01-11", "as_of": "2026-01-31" }),
+        )
+        .await,
+    );
+    assert_eq!(snap_sub["profit_loss"]["revenue"], 0);
+    assert_eq!(snap_sub["profit_loss"]["expenses"], 5_000);
+    assert_eq!(snap_sub["profit_loss"]["net_income"], -5_000);
+
+    // Omitting as_of defaults to cx.now's date (2026-02-15 -> includes Feb 1 revenue).
+    let bs_default = TestApp::ok(app.run(&owner, c, "report.balance_sheet", empty()).await);
+    assert_eq!(bs_default["as_of"], "2026-02-15");
+    assert_eq!(bs_default["asset_total"], 179_900);
+    assert_eq!(bs_default["meta"]["generated_at"], "2026-02-15T09:00:00Z");
+}
+
+/// Segment filtering works uniformly in BOTH `report.trial_balance` and
+/// `report.balance_sheet`, without double-counting multi-segment lines, and
+/// validates unknown / cross-company / mismatched segments.
+#[tokio::test]
+async fn segment_filter_works_for_trial_balance_and_balance_sheet() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let other_c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "segmentation_enabled": true }))
+            .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            other_c,
+            "settings.update",
+            json!({ "segmentation_enabled": true }),
+        )
+        .await,
+    );
+
+    let prop_type = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Property", "code": "property", "position": 0 }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dept_type = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Department", "code": "department", "position": 1 }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other_type = TestApp::ok(
+        app.run(
+            &owner,
+            other_c,
+            "segment_type.create",
+            json!({ "name": "Other", "code": "other" }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let oak = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": prop_type, "name": "Oak", "code": "oak" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let elm = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": prop_type, "name": "Elm", "code": "elm" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ops = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": dept_type, "name": "Ops", "code": "ops" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other_seg = TestApp::ok(
+        app.run(
+            &owner,
+            other_c,
+            "segment.create",
+            json!({ "segment_type_id": other_type, "name": "Foreign", "code": "for" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4010", "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5010", "name": "Expense", "account_type": "expense" }),
+    )
+    .await;
+
+    // Entry 1: Oak + Ops (both lines tagged with TWO segment types: verify no double-counting!).
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-10",
+        json!([
+            {
+                "account_id": cash, "side": "debit", "amount": 50_000,
+                "segments": [
+                    { "segment_type_id": prop_type, "segment_id": oak },
+                    { "segment_type_id": dept_type, "segment_id": ops },
+                ]
+            },
+            {
+                "account_id": rev, "side": "credit", "amount": 50_000,
+                "segments": [
+                    { "segment_type_id": prop_type, "segment_id": oak },
+                    { "segment_type_id": dept_type, "segment_id": ops },
+                ]
+            },
+        ]),
+    )
+    .await;
+
+    // Entry 2: Elm only ($200 expense).
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-12",
+        json!([
+            {
+                "account_id": exp, "side": "debit", "amount": 20_000,
+                "segments": [{ "segment_type_id": prop_type, "segment_id": elm }]
+            },
+            {
+                "account_id": cash, "side": "credit", "amount": 20_000,
+                "segments": [{ "segment_type_id": prop_type, "segment_id": elm }]
+            },
+        ]),
+    )
+    .await;
+
+    // Entry 3: Unsegmented ($100 revenue).
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-15",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 10_000 },
+            { "account_id": rev, "side": "credit", "amount": 10_000 },
+        ]),
+    )
+    .await;
+
+    // Filter by segment_id = Oak (only Entry 1: $500).
+    let tb_oak = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.trial_balance",
+            json!({ "as_of": "2026-01-31", "segment_id": oak }),
+        )
+        .await,
+    );
+    assert_eq!(tb_oak["in_balance"], true);
+    assert_eq!(tb_oak["total_debits"], 50_000);
+    assert_eq!(tb_oak["total_credits"], 50_000);
+    assert_eq!(tb_oak["meta"]["params"]["segment_id"], oak);
+
+    let bs_oak = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.balance_sheet",
+            json!({ "as_of": "2026-01-31", "segment_id": oak }),
+        )
+        .await,
+    );
+    assert_balance_sheet_equation(&bs_oak);
+    assert_eq!(bs_oak["asset_total"], 50_000);
+    assert_eq!(bs_oak["current_earnings"], 50_000);
+    assert_eq!(bs_oak["meta"]["params"]["segment_id"], oak);
+
+    // Filter by segment_type_id = Property (Oak + Elm = $500 + $200, excludes unsegmented $100).
+    let tb_prop = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.trial_balance",
+            json!({ "as_of": "2026-01-31", "segment_type_id": prop_type }),
+        )
+        .await,
+    );
+    assert_eq!(tb_prop["in_balance"], true);
+    assert_eq!(tb_prop["total_debits"], 70_000);
+    assert_eq!(tb_prop["meta"]["params"]["segment_type_id"], prop_type);
+
+    let bs_prop = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.balance_sheet",
+            json!({ "as_of": "2026-01-31", "segment_type_id": prop_type }),
+        )
+        .await,
+    );
+    assert_balance_sheet_equation(&bs_prop);
+    assert_eq!(bs_prop["asset_total"], 30_000); // 50_000 - 20_000
+    assert_eq!(bs_prop["current_earnings"], 30_000); // 50_000 rev - 20_000 exp
+
+    // Filter by BOTH matching segment_type_id + segment_id.
+    let bs_both = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.balance_sheet",
+            json!({ "as_of": "2026-01-31", "segment_type_id": prop_type, "segment_id": elm }),
+        )
+        .await,
+    );
+    assert_balance_sheet_equation(&bs_both);
+    assert_eq!(bs_both["asset_total"], -20_000);
+    assert_eq!(bs_both["current_earnings"], -20_000);
+    assert_eq!(bs_both["meta"]["params"]["segment_type_id"], prop_type);
+    assert_eq!(bs_both["meta"]["params"]["segment_id"], elm);
+
+    // Mismatched segment_type_id + segment_id refused with segment_wrong_type.
+    for cmd in ["report.trial_balance", "report.balance_sheet"] {
+        assert_eq!(
+            code(
+                app.run(
+                    &owner,
+                    c,
+                    cmd,
+                    json!({ "segment_type_id": dept_type, "segment_id": oak }),
+                )
+                .await
+            ),
+            "segment_wrong_type",
+            "expected segment_wrong_type for {cmd}"
+        );
+        // Cross-company segment_type_id / segment_id must return not_found (RLS).
+        assert_eq!(
+            code(app.run(&owner, c, cmd, json!({ "segment_type_id": other_type })).await),
+            "not_found"
+        );
+        assert_eq!(
+            code(app.run(&owner, c, cmd, json!({ "segment_id": other_seg })).await),
+            "not_found"
+        );
+    }
+}
+
+/// Ported from Rails `spec/requests/api/v1/books/agent_reports_spec.rb`:
+/// snapshot workload (real draft count, honest `not_yet_available` for issue #50),
+/// basis defaults & cash refusal, input validation, permissions, REST, MCP,
+/// company isolation, and zero events.
+#[tokio::test]
+async fn snapshot_and_balance_sheet_workload_validation_permissions_rest_mcp_and_isolation() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let viewer = app.person("Viewer").await;
+    let stranger = app.person("Stranger").await;
+    let c = app.company(&owner).await;
+    let other_c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+    app.open_books(&owner, other_c, "2000-01-01").await;
+    app.grant(c, &viewer, Role::Viewer).await;
+
+    let (read_agent, read_key) = app.agent(c, &owner, &[Permission::Read]).await;
+    let (prepare_only_agent, _) = app.agent(c, &owner, &[Permission::Prepare]).await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4010", "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-10",
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 50_000 },
+            { "account_id": rev, "side": "credit", "amount": 50_000 },
+        ]),
+    )
+    .await;
+
+    // Create 2 draft entries in company `c` and 1 draft entry in `other_c` to verify isolation.
+    for memo in ["Draft 1", "Draft 2"] {
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "journal.create",
+                json!({
+                    "entry_date": "2026-01-15",
+                    "memo": memo,
+                    "lines": [
+                        { "account_id": cash, "side": "debit", "amount": 1_000 },
+                        { "account_id": rev, "side": "credit", "amount": 1_000 },
+                    ]
+                }),
+            )
+            .await,
+        );
+    }
+    let other_cash = create_account(
+        &app,
+        &owner,
+        other_c,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset" }),
+    )
+    .await;
+    let other_rev = create_account(
+        &app,
+        &owner,
+        other_c,
+        json!({ "number": "4010", "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            other_c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Other company draft",
+                "lines": [
+                    { "account_id": other_cash, "side": "debit", "amount": 9_000 },
+                    { "account_id": other_rev, "side": "credit", "amount": 9_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+
+    // Check snapshot workload and not_yet_available (no fake zeros for pending bank transactions).
+    let snap = TestApp::ok(
+        app.run(&owner, c, "report.snapshot", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(snap["workload"], json!({ "draft_entries": 2 }));
+    assert!(snap["workload"].get("pending_transactions").is_none());
+    assert!(snap["workload"].get("pending_by_feed").is_none());
+    let unavailable = snap["not_yet_available"].as_array().unwrap();
+    assert!(
+        unavailable
+            .iter()
+            .any(|item| item["field"] == "workload.pending_transactions" && item["issue"] == 50)
+    );
+    assert!(
+        unavailable
+            .iter()
+            .any(|item| item["field"] == "workload.pending_by_feed" && item["issue"] == 50)
+    );
+
+    // Cash basis refusal (explicit and via default_basis) + accrual override.
+    for cmd in ["report.balance_sheet", "report.snapshot"] {
+        let err = app.run(&owner, c, cmd, json!({ "basis": "cash" })).await.unwrap_err();
+        assert_eq!(err.code(), "cash_basis_not_yet_supported");
+        assert!(err.to_string().contains("#39"));
+    }
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
+            .await,
+    );
+    assert_eq!(
+        code(app.run(&owner, c, "report.balance_sheet", empty()).await),
+        "cash_basis_not_yet_supported"
+    );
+    assert_eq!(
+        code(app.run(&owner, c, "report.snapshot", empty()).await),
+        "cash_basis_not_yet_supported"
+    );
+    let override_snap = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.snapshot",
+            json!({ "as_of": "2026-01-31", "basis": "accrual" }),
+        )
+        .await,
+    );
+    assert_eq!(override_snap["basis"], "accrual");
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "default_basis": "accrual" }))
+            .await,
+    );
+
+    // Input validation: unknown fields, invalid dates, from > as_of.
+    assert_eq!(
+        code(
+            app.run(&owner, c, "report.balance_sheet", json!({ "unknown": 1 }))
+                .await
+        ),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(
+            app.run(&owner, c, "report.snapshot", json!({ "from": "not-a-date" }))
+                .await
+        ),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "report.snapshot",
+                json!({ "from": "2026-02-01", "as_of": "2026-01-31" }),
+            )
+            .await
+        ),
+        "invalid_input"
+    );
+
+    // Pause agents: Read commands must still succeed for read-scoped agents.
+    TestApp::ok(app.run(&owner, c, "agents.pause", empty()).await);
+
+    let events_before = TestApp::ok(app.run(&owner, c, "event.list", empty()).await)["events"]
+        .as_array()
+        .unwrap()
+        .len();
+
+    for cmd in ["report.balance_sheet", "report.snapshot"] {
+        for actor in [&owner, &viewer, &read_agent] {
+            TestApp::ok(app.run(actor, c, cmd, json!({ "as_of": "2026-01-31" })).await);
+        }
+        assert_eq!(code(app.run(&stranger, c, cmd, empty()).await), "not_found");
+        assert_eq!(code(app.run(&prepare_only_agent, c, cmd, empty()).await), "forbidden");
+        assert_eq!(code(app.run(&read_agent, other_c, cmd, empty()).await), "forbidden");
+    }
+
+    // REST routes work.
+    for (cmd, expected_key, expected_val) in [
+        ("report.balance_sheet", "asset_total", json!(50_000)),
+        ("report.snapshot", "basis", json!("accrual")),
+    ] {
+        let req = Request::post(format!("/api/companies/{c}/commands/{cmd}"))
+            .header("authorization", format!("Bearer {read_key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "input": { "as_of": "2026-01-31" } }).to_string()))
+            .unwrap();
+        let res = visibooks_server::router(app.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body[expected_key], expected_val);
+    }
+
+    // MCP exposes report_balance_sheet and report_snapshot as readOnlyHint=true, and tools/call runs them.
+    let listed = mcp(
+        &app,
+        &read_key,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for tool_name in ["report_balance_sheet", "report_snapshot"] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap_or_else(|| panic!("{tool_name} missing from MCP tools/list"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+
+    let bs_call = mcp(
+        &app,
+        &read_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "report_balance_sheet", "arguments": { "as_of": "2026-01-31" } }
+        }),
+    )
+    .await;
+    assert_eq!(bs_call["result"]["structuredContent"]["asset_total"], 50_000);
+    assert_eq!(bs_call["result"]["structuredContent"]["in_balance"], true);
+
+    let snap_call = mcp(
+        &app,
+        &read_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "report_snapshot", "arguments": { "as_of": "2026-01-31" } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        snap_call["result"]["structuredContent"]["balance_sheet"]["assets"],
+        50_000
+    );
+    assert_eq!(
+        snap_call["result"]["structuredContent"]["profit_loss"]["net_income"],
+        50_000
+    );
+    assert_eq!(snap_call["result"]["structuredContent"]["workload"]["draft_entries"], 2);
+
+    // Read commands must emit zero events.
     let events_after = TestApp::ok(app.run(&owner, c, "event.list", empty()).await)["events"]
         .as_array()
         .unwrap()
