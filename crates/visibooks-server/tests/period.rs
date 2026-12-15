@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use common::{TestApp, code, empty};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -631,6 +631,7 @@ impl CloseCheck for StubCheck {
         _tx: &'a mut Tx,
         _company_id: Uuid,
         _period: &'a Period,
+        _now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>> {
         let blocker = self.blocker.clone();
         Box::pin(async move { Ok(blocker) })
@@ -645,8 +646,9 @@ async fn pluggable_close_checks_run_in_order_and_block_on_first_failure() {
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
 
-    // Default close checks list is empty until dependent features are built.
-    assert!(close_checks().is_empty());
+    // Default close checks register ledger invariants first, then draft entries.
+    let registered_names: Vec<&str> = close_checks().iter().map(|check| check.name()).collect();
+    assert_eq!(registered_names, vec!["ledger_invariants", "draft_entries"]);
 
     let mut tx = app.store.begin(c).await.unwrap();
     let period = periods::create(&mut tx, c, "January 2026", d(2026, 1, 1), d(2026, 1, 31), app.now())
@@ -658,7 +660,9 @@ async fn pluggable_close_checks_run_in_order_and_block_on_first_failure() {
         name: "pass",
         blocker: None,
     })];
-    run_close_checks(&passing, &mut tx, c, &period).await.unwrap();
+    run_close_checks(&passing, &mut tx, c, &period, app.now())
+        .await
+        .unwrap();
 
     // Ordered gates: reconciliation check runs before pending transactions check.
     let both_failing: Vec<Box<dyn CloseCheck>> = vec![
@@ -677,7 +681,9 @@ async fn pluggable_close_checks_run_in_order_and_block_on_first_failure() {
             }),
         }),
     ];
-    let err = run_close_checks(&both_failing, &mut tx, c, &period).await.unwrap_err();
+    let err = run_close_checks(&both_failing, &mut tx, c, &period, app.now())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), "reconciliation_incomplete");
     assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -695,7 +701,7 @@ async fn pluggable_close_checks_run_in_order_and_block_on_first_failure() {
             }),
         }),
     ];
-    let err = run_close_checks(&second_failing, &mut tx, c, &period)
+    let err = run_close_checks(&second_failing, &mut tx, c, &period, app.now())
         .await
         .unwrap_err();
     assert_eq!(err.code(), "pending_transactions");
@@ -836,4 +842,254 @@ async fn ensure_open_period_for_is_safe_under_concurrent_callers() {
         r1.created, r2.created,
         "exactly one concurrent caller creates the period"
     );
+}
+
+async fn create_account(app: &TestApp, actor: &visibooks_server::Actor, company: Uuid, input: Value) -> Uuid {
+    let v = TestApp::ok(app.run(actor, company, "account.create", input).await);
+    Uuid::parse_str(v["account"]["id"].as_str().unwrap()).unwrap()
+}
+
+async fn create_draft_entry(
+    app: &TestApp,
+    actor: &visibooks_server::Actor,
+    company: Uuid,
+    period_id: &str,
+    date: &str,
+    debit_acct: Uuid,
+    credit_acct: Uuid,
+    amount: i64,
+) -> Uuid {
+    let v = TestApp::ok(
+        app.run(
+            actor,
+            company,
+            "journal.create",
+            json!({
+                "period_id": period_id,
+                "entry_date": date,
+                "memo": "Test entry",
+                "lines": [
+                    { "account_id": debit_acct, "side": "debit", "amount": amount },
+                    { "account_id": credit_acct, "side": "credit", "amount": amount },
+                ]
+            }),
+        )
+        .await,
+    );
+    Uuid::parse_str(v["journal_entry"]["id"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn close_refuses_draft_entries_in_period_and_allows_after_clearing() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4000", "name": "Revenue", "account_type": "revenue", "sub_type": "income" }),
+    )
+    .await;
+
+    let jan_list = TestApp::ok(app.run(&owner, c, "period.list", empty()).await);
+    let jan_id = jan_list["periods"][0]["id"].as_str().unwrap().to_owned();
+    let feb = create_period(&app, &owner, c, "February 2026", "2026-02-01", "2026-02-28").await;
+    let feb_id = feb["period"]["id"].as_str().unwrap().to_owned();
+
+    // Draft in January blocks closing January, but does not block closing February.
+    let jan_draft_1 = create_draft_entry(&app, &owner, c, &jan_id, "2026-01-10", cash, rev, 1_000).await;
+    let jan_draft_2 = create_draft_entry(&app, &owner, c, &jan_id, "2026-01-20", cash, rev, 2_000).await;
+
+    let err = app
+        .run(&owner, c, "period.close", json!({ "id": jan_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "draft_entries");
+    assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // February has no drafts so it closes cleanly.
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": feb_id })).await);
+
+    // Posting one draft still leaves the other blocking January.
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": jan_draft_1 })).await);
+    assert_eq!(
+        code(app.run(&owner, c, "period.close", json!({ "id": jan_id })).await),
+        "draft_entries"
+    );
+
+    // Deleting the remaining draft clears the gate and January closes.
+    TestApp::ok(app.run(&owner, c, "journal.delete", json!({ "id": jan_draft_2 })).await);
+    let closed = TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_id })).await);
+    assert_eq!(closed["period"]["status"], "closed");
+}
+
+#[tokio::test]
+async fn close_refuses_failing_ledger_invariants_and_allows_warnings() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let bank = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let ap = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "2000", "name": "Accounts Payable", "account_type": "liability", "sub_type": "accounts_payable" }),
+    )
+    .await;
+    let cogs = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5000", "name": "COGS", "account_type": "expense", "sub_type": "cogs" }),
+    )
+    .await;
+
+    let jan_list = TestApp::ok(app.run(&owner, c, "period.list", empty()).await);
+    let jan_id = jan_list["periods"][0]["id"].as_str().unwrap().to_owned();
+
+    // Simulate an inactive account with a lingering posted balance -> critical invariant failure (`balances_visible_in_reports`).
+    let entry_id = create_draft_entry(&app, &owner, c, &jan_id, "2026-01-10", cogs, bank, 5_000).await;
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": entry_id })).await);
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        visibooks_store::accounts::set_active(&mut tx, bank, false, app.now())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // Even when a draft also exists, ledger invariants gate runs first.
+    let draft_id = create_draft_entry(&app, &owner, c, &jan_id, "2026-01-12", cogs, ap, 1_500).await;
+    let err = app
+        .run(&owner, c, "period.close", json!({ "id": jan_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "ledger_invariant_failed");
+    assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Reactivating bank clears the critical invariant; draft now blocks close.
+    TestApp::ok(app.run(&owner, c, "account.reactivate", json!({ "id": bank })).await);
+    assert_eq!(
+        code(app.run(&owner, c, "period.close", json!({ "id": jan_id })).await),
+        "draft_entries"
+    );
+
+    // Post the AP entry and switch to cash basis -> warning-only invariant (`basis_matches_the_books`) must NOT block close.
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": draft_id })).await);
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
+            .await,
+    );
+    let report = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["warning_count"], 1);
+
+    let closed = TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_id })).await);
+    assert_eq!(closed["period"]["status"], "closed");
+}
+
+#[tokio::test]
+async fn update_refuses_resize_leaving_draft_or_posted_entries_outside_range() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4000", "name": "Revenue", "account_type": "revenue", "sub_type": "income" }),
+    )
+    .await;
+
+    let mar = create_period(&app, &owner, c, "March 2026", "2026-03-01", "2026-03-31").await;
+    let mar_id = mar["period"]["id"].as_str().unwrap().to_owned();
+
+    // Draft entry on 2026-03-05 and posted entry on 2026-03-25.
+    let _draft = create_draft_entry(&app, &owner, c, &mar_id, "2026-03-05", cash, rev, 1_000).await;
+    let posted = create_draft_entry(&app, &owner, c, &mar_id, "2026-03-25", cash, rev, 2_000).await;
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": posted })).await);
+
+    // Moving start_date past the draft entry is refused.
+    let err = app
+        .run(
+            &owner,
+            c,
+            "period.update",
+            json!({ "id": mar_id, "start_date": "2026-03-06" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "period_entries_outside_range");
+    assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Moving end_date before the posted entry is refused.
+    let err = app
+        .run(
+            &owner,
+            c,
+            "period.update",
+            json!({ "id": mar_id, "end_date": "2026-03-24" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "period_entries_outside_range");
+    assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Resizing to a tighter range that still includes both entries [2026-03-05, 2026-03-25] succeeds.
+    let tightened = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "period.update",
+            json!({ "id": mar_id, "start_date": "2026-03-05", "end_date": "2026-03-25" }),
+        )
+        .await,
+    );
+    assert_eq!(tightened["period"]["start_date"], "2026-03-05");
+    assert_eq!(tightened["period"]["end_date"], "2026-03-25");
+
+    // Renaming without changing dates still succeeds.
+    let renamed = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "period.update",
+            json!({ "id": mar_id, "name": "Mar 2026 (Tight)" }),
+        )
+        .await,
+    );
+    assert_eq!(renamed["period"]["name"], "Mar 2026 (Tight)");
 }

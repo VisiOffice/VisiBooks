@@ -1,13 +1,15 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
+use visibooks_domain::invariants::Severity;
 use visibooks_domain::period::{self, PeriodStatus};
 use visibooks_store::Tx;
 use visibooks_store::periods::{self, Period, PeriodError};
+use visibooks_store::{access, journal};
 
 use super::{CommandError, Cx, parse};
 
@@ -34,15 +36,99 @@ pub trait CloseCheck: Send + Sync {
         tx: &'a mut Tx,
         company_id: Uuid,
         period: &'a Period,
+        now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>>;
+}
+
+/// Refuses period close when any critical ledger invariant fails (or errors).
+/// Warning-level invariant findings do not block close.
+struct LedgerInvariantsCheck;
+
+impl CloseCheck for LedgerInvariantsCheck {
+    fn name(&self) -> &'static str {
+        "ledger_invariants"
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        company_id: Uuid,
+        _period: &'a Period,
+        now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let entity_name = access::get_company(tx, company_id)
+                .await?
+                .map(|c| c.name)
+                .unwrap_or_default();
+            let report = crate::invariants::run_default_checks(tx, company_id, entity_name, now).await?;
+            let critical: Vec<String> = report
+                .failures
+                .iter()
+                .filter(|f| f.severity == Severity::Critical)
+                .map(|f| format!("{}: {}", f.check, f.summary))
+                .collect();
+            if !critical.is_empty() {
+                return Ok(Some(CloseBlocker {
+                    code: "ledger_invariant_failed",
+                    detail: format!("ledger invariant check(s) failed: {}", critical.join("; ")),
+                }));
+            }
+            if !report.errored.is_empty() {
+                let errored: Vec<String> = report
+                    .errored
+                    .iter()
+                    .map(|e| format!("{}: {}", e.check, e.error))
+                    .collect();
+                return Ok(Some(CloseBlocker {
+                    code: "ledger_invariant_failed",
+                    detail: format!("ledger invariant check(s) could not run: {}", errored.join("; ")),
+                }));
+            }
+            Ok(None)
+        })
+    }
+}
+
+/// Refuses period close while draft journal entries remain in the period.
+struct DraftEntriesCheck;
+
+impl CloseCheck for DraftEntriesCheck {
+    fn name(&self) -> &'static str {
+        "draft_entries"
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        _company_id: Uuid,
+        period: &'a Period,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let count = journal::count_drafts_in_period(tx, period.id, period.start_date, period.end_date).await?;
+            if count > 0 {
+                let noun = if count == 1 { "entry" } else { "entries" };
+                return Ok(Some(CloseBlocker {
+                    code: "draft_entries",
+                    detail: format!(
+                        "{count} draft journal {noun} in period '{}' must be posted or deleted before closing",
+                        period.name
+                    ),
+                }));
+            }
+            Ok(None)
+        })
+    }
 }
 
 /// Ordered list of close gates run by `period.close`.
 ///
-/// Empty until reconciliations, bank feeds, journal entries and ledger
-/// invariants are implemented; each area will register its check here in gate order.
+/// Ledger invariants run first (books correctness before chores), followed by
+/// open draft journal entries in the period. Reconciliations (#60) and pending
+/// transactions (#50) will register here as they land.
 pub fn close_checks() -> Vec<Box<dyn CloseCheck>> {
-    Vec::new()
+    vec![Box::new(LedgerInvariantsCheck), Box::new(DraftEntriesCheck)]
 }
 
 /// Runs `checks` in order and returns the first refusal, if any.
@@ -51,9 +137,10 @@ pub async fn run_close_checks(
     tx: &mut Tx,
     company_id: Uuid,
     period: &Period,
+    now: DateTime<Utc>,
 ) -> Result<(), CommandError> {
     for check in checks {
-        if let Some(blocker) = check.check(tx, company_id, period).await? {
+        if let Some(blocker) = check.check(tx, company_id, period, now).await? {
             return Err(CommandError::refused(blocker.code, blocker.detail));
         }
     }
@@ -161,6 +248,17 @@ async fn update(cx: &mut Cx<'_>, input: Update) -> Result<Value, CommandError> {
     let dates_changed = start_date != before.start_date || end_date != before.end_date;
     if dates_changed {
         period::can_update_dates(before.status).map_err(|e| CommandError::refused("period_closed", e.to_string()))?;
+        let outside = journal::count_entries_outside_range(&mut cx.tx, before.id, start_date, end_date).await?;
+        if outside > 0 {
+            let noun = if outside == 1 { "entry" } else { "entries" };
+            return Err(CommandError::refused(
+                "period_entries_outside_range",
+                format!(
+                    "cannot resize period '{}' to {}..={}: {outside} journal {noun} would fall outside the new range",
+                    before.name, start_date, end_date
+                ),
+            ));
+        }
     }
 
     if name == before.name && !dates_changed {
@@ -230,7 +328,7 @@ async fn close_with_checks(cx: &mut Cx<'_>, id: Uuid, checks: &[Box<dyn CloseChe
 
     period::can_close(before.status).map_err(|e| CommandError::Conflict(e.to_string()))?;
 
-    run_close_checks(checks, &mut cx.tx, cx.company_id, &before).await?;
+    run_close_checks(checks, &mut cx.tx, cx.company_id, &before, cx.now).await?;
 
     let closed = periods::set_status(&mut cx.tx, before.id, PeriodStatus::Closed, cx.now)
         .await?

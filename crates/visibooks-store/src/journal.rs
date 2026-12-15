@@ -722,3 +722,46 @@ pub async fn ledger_start_date(tx: &mut Tx) -> anyhow::Result<Option<NaiveDate>>
         .await?;
     Ok(date.flatten())
 }
+
+/// Counts draft journal entries belonging to `period_id` or dated within `[start_date, end_date]`.
+pub async fn count_drafts_in_period(
+    tx: &mut Tx,
+    period_id: Uuid,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM journal_entries
+         WHERE status = 'draft'
+           AND (period_id = $1 OR (entry_date >= $2 AND entry_date <= $3))",
+    )
+    .bind(period_id)
+    .bind(start_date)
+    .bind(end_date)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(n)
+}
+
+/// Counts journal entries (of any status: draft, posted, or reversed) in
+/// `period_id` whose `entry_date` falls outside `[start_date, end_date]`.
+pub async fn count_entries_outside_range(
+    tx: &mut Tx,
+    period_id: Uuid,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM journal_entries
+         WHERE period_id = $1
+           AND (entry_date < $2 OR entry_date > $3)",
+    )
+    .bind(period_id)
+    .bind(start_date)
+    .bind(end_date)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(n)
+}

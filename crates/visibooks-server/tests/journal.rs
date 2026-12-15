@@ -1118,7 +1118,12 @@ async fn duplicate_and_set_contact_work_across_statuses() {
         .clone();
     assert!(cleared["contact_id"].is_null());
 
-    // Closing period refuses duplicate into closed period.
+    // Clear the draft duplicates so the period can close, then verify duplicate into closed period is refused.
+    TestApp::ok(app.run(&owner, c, "journal.delete", json!({ "id": dup["id"] })).await);
+    TestApp::ok(
+        app.run(&owner, c, "journal.delete", json!({ "id": dup_rev["id"] }))
+            .await,
+    );
     TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": period_id })).await);
     assert_eq!(
         code(app.run(&owner, c, "journal.duplicate", json!({ "id": orig_id })).await),
