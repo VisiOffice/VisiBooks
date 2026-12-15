@@ -54,6 +54,15 @@ pub enum CommandError {
     Refused { code: &'static str, detail: String },
     #[error("{0}")]
     Conflict(String),
+    /// A concurrency or state conflict with a stable `code` and optional
+    /// structured fields (e.g. `edit_conflict` with `current_edit_version`).
+    /// Maps to HTTP 409 Conflict.
+    #[error("{detail}")]
+    ConflictWith {
+        code: &'static str,
+        detail: String,
+        extra: serde_json::Map<String, Value>,
+    },
     #[error("{0} changed nothing")]
     NoChange(&'static str),
     #[error("{0} needs confirmation: call it in preview mode, then commit with the confirm_token it returns")]
@@ -88,6 +97,7 @@ impl CommandError {
             CommandError::NotFound(_) => "not_found",
             CommandError::Refused { code, .. } => code,
             CommandError::Conflict(_) => "conflict",
+            CommandError::ConflictWith { code, .. } => code,
             CommandError::NoChange(_) => "no_change",
             CommandError::NeedsConfirmation(_) => "needs_confirmation",
             CommandError::BadToken(_) => "bad_confirm_token",
@@ -105,6 +115,7 @@ impl CommandError {
             CommandError::Unknown(_) | CommandError::NotFound(_) => StatusCode::NOT_FOUND,
             CommandError::Invalid(_) | CommandError::Refused { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             CommandError::Conflict(_)
+            | CommandError::ConflictWith { .. }
             | CommandError::NoChange(_)
             | CommandError::NeedsConfirmation(_)
             | CommandError::BadToken(_) => StatusCode::CONFLICT,
@@ -121,6 +132,25 @@ impl CommandError {
         CommandError::Refused {
             code,
             detail: detail.into(),
+        }
+    }
+
+    pub fn conflict_with(
+        code: &'static str,
+        detail: impl Into<String>,
+        extra: serde_json::Map<String, Value>,
+    ) -> Self {
+        CommandError::ConflictWith {
+            code,
+            detail: detail.into(),
+            extra,
+        }
+    }
+
+    pub fn extra(&self) -> Option<&serde_json::Map<String, Value>> {
+        match self {
+            CommandError::ConflictWith { extra, .. } if !extra.is_empty() => Some(extra),
+            _ => None,
         }
     }
 

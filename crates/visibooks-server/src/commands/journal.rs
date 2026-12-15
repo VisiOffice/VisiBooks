@@ -99,20 +99,26 @@ fn normalize_memo(raw: Option<&str>) -> Option<String> {
 /// Always checks draft status before `expected_edit_version` so concurrent
 /// posts return `entry_not_draft` to the losing caller.
 fn check_draft_and_version(entry: &JournalEntryRow, expected_edit_version: Option<&str>) -> Result<(), CommandError> {
+    let current = entry.edit_version();
     if entry.status != EntryStatus::Draft {
-        return Err(CommandError::refused(
+        let mut extra = Map::new();
+        extra.insert("current_edit_version".into(), json!(current));
+        return Err(CommandError::conflict_with(
             "entry_not_draft",
             format!("entry is not a draft (current status: {})", entry.status.as_str()),
+            extra,
         ));
     }
-    if let Some(expected) = expected_edit_version {
-        let current = entry.edit_version();
-        if expected != current {
-            return Err(CommandError::refused(
-                "edit_conflict",
-                format!("this entry changed (current_edit_version: {current}); reload before saving again"),
-            ));
-        }
+    if let Some(expected) = expected_edit_version
+        && expected != current
+    {
+        let mut extra = Map::new();
+        extra.insert("current_edit_version".into(), json!(current));
+        return Err(CommandError::conflict_with(
+            "edit_conflict",
+            format!("this entry changed (current_edit_version: {current}); reload before saving again"),
+            extra,
+        ));
     }
     Ok(())
 }
@@ -923,7 +929,11 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
 
     let posted = journal::mark_posted(&mut cx.tx, before.id, cx.now)
         .await?
-        .ok_or_else(|| CommandError::refused("entry_not_draft", "entry is no longer a draft"))?;
+        .ok_or_else(|| {
+            let mut extra = Map::new();
+            extra.insert("current_edit_version".into(), json!(before.edit_version()));
+            CommandError::conflict_with("entry_not_draft", "entry is no longer a draft", extra)
+        })?;
 
     cx.emit(
         "journal.posted",

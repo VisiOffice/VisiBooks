@@ -415,6 +415,13 @@ pub fn error_response(e: &CommandError) -> Response {
         other => other.to_string(),
     };
     let mut err = json!({ "code": e.code(), "message": message });
+    if let Some(extra) = e.extra()
+        && let Some(obj) = err.as_object_mut()
+    {
+        for (k, v) in extra {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(decision) = e.decision() {
         err["decision"] = json!(decision);
     }

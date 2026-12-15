@@ -1,7 +1,7 @@
 mod common;
 
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use chrono::{NaiveDate, TimeZone, Utc};
 use common::{TestApp, code, empty};
 use http_body_util::BodyExt;
@@ -2189,4 +2189,161 @@ async fn reversal_permissions_person_only_rls_and_concurrency() {
         .filter(|e| e["kind"] == "journal.reversed")
         .count();
     assert_eq!(rev_events, 1, "exactly one journal.reversed audit event");
+}
+
+async fn rest_command(
+    app: &TestApp,
+    person_id: Uuid,
+    company: Uuid,
+    name: &str,
+    input: Value,
+) -> (StatusCode, Value) {
+    let req = Request::post(format!("/api/companies/{company}/commands/{name}"))
+        .header("x-dev-person", person_id.to_string())
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "input": input }).to_string()))
+        .unwrap();
+    let res = visibooks_server::router(app.state.clone()).oneshot(req).await.unwrap();
+    let status = res.status();
+    let body: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn edit_conflict_and_entry_not_draft_return_409_with_current_edit_version_for_rest_and_mcp() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let owner_id = match owner {
+        visibooks_server::Actor::Person { person_id } => person_id,
+        _ => unreachable!(),
+    };
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
+    let (_, agent_key) = app.agent(c, &owner, &[Permission::Read, Permission::Prepare]).await;
+
+    let draft = create_draft(&app, &owner, c, None, "2026-01-15", "Initial", cash, rev, 10_000).await;
+    let id = draft["id"].as_str().unwrap().to_owned();
+    let v1 = draft["edit_version"].as_str().unwrap().to_owned();
+
+    // Advance revision to v2.
+    let updated = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({ "id": id, "expected_edit_version": v1, "memo": "Second" }),
+        )
+        .await,
+    )["journal_entry"]
+        .clone();
+    let v2 = updated["edit_version"].as_str().unwrap().to_owned();
+    assert_ne!(v1, v2);
+
+    // 1. REST edit_conflict on update -> HTTP 409 with structured current_edit_version.
+    let (status, body) = rest_command(
+        &app,
+        owner_id,
+        c,
+        "journal.update",
+        json!({ "id": id, "expected_edit_version": v1, "memo": "Stale" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "edit_conflict");
+    assert_eq!(body["error"]["current_edit_version"], v2);
+
+    // 2. REST edit_conflict on delete and post -> HTTP 409 with structured current_edit_version.
+    let (status, body) = rest_command(
+        &app,
+        owner_id,
+        c,
+        "journal.delete",
+        json!({ "id": id, "expected_edit_version": v1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "edit_conflict");
+    assert_eq!(body["error"]["current_edit_version"], v2);
+
+    let (status, body) = rest_command(
+        &app,
+        owner_id,
+        c,
+        "journal.post",
+        json!({ "id": id, "expected_edit_version": v1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "edit_conflict");
+    assert_eq!(body["error"]["current_edit_version"], v2);
+
+    // 3. MCP edit_conflict on journal_update -> isError with structured current_edit_version.
+    let mcp_res = mcp(
+        &app,
+        &agent_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "journal_update",
+                "arguments": { "id": id, "expected_edit_version": v1, "memo": "Stale MCP" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mcp_res["result"]["isError"], true);
+    let mcp_err: Value = serde_json::from_str(mcp_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp_err["code"], "edit_conflict");
+    assert_eq!(mcp_err["current_edit_version"], v2);
+
+    // Post the entry -> revision advances to v3 and status becomes posted.
+    let posted = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.post",
+            json!({ "id": id, "expected_edit_version": v2 }),
+        )
+        .await,
+    )["journal_entry"]
+        .clone();
+    let v3 = posted["edit_version"].as_str().unwrap().to_owned();
+    assert_ne!(v2, v3);
+
+    // 4. REST entry_not_draft on update, delete, post -> HTTP 409 with structured current_edit_version.
+    for (cmd, input) in [
+        ("journal.update", json!({ "id": id, "memo": "After post" })),
+        ("journal.delete", json!({ "id": id })),
+        ("journal.post", json!({ "id": id })),
+    ] {
+        let (status, body) = rest_command(&app, owner_id, c, cmd, input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{cmd}");
+        assert_eq!(body["error"]["code"], "entry_not_draft", "{cmd}");
+        assert_eq!(body["error"]["current_edit_version"], v3, "{cmd}");
+    }
+
+    // 5. MCP entry_not_draft on journal_delete -> isError with structured current_edit_version.
+    let mcp_res = mcp(
+        &app,
+        &agent_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "journal_delete",
+                "arguments": { "id": id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mcp_res["result"]["isError"], true);
+    let mcp_err: Value = serde_json::from_str(mcp_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp_err["code"], "entry_not_draft");
+    assert_eq!(mcp_err["current_edit_version"], v3);
 }
