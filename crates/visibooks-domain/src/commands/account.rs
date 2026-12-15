@@ -58,4 +58,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "account.bulk_import",
+        summary: "Bulk import accounts. Blank names are ignored; duplicate names, number collisions and invalid rows are reported in skipped without aborting the batch.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["accounts"],"properties":{"accounts":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"account_type":{"type":"string","enum":["asset","liability","equity","revenue","expense"]},"sub_type":{"type":["string","null"],"enum":["cash","bank","accounts_receivable","inventory","prepaid","fixed_asset","intangible","contra_asset","clearing","other_asset","accounts_payable","credit_card","payroll","tax_payable","short_term_loan","long_term_loan","other_liability","owners_equity","contributions","draws","retained_earnings","income","other_income","cogs","inventory_adjustment","rent","software","marketing","professional_fees","interest","tax","other_expense",null]},"number":{"type":["string","null"]}}}}}}"#,
+    },
 ];

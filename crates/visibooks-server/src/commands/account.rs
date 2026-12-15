@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -19,6 +21,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "account.deactivate" => set_active(cx, parse(input)?, false).await,
         "account.reactivate" => set_active(cx, parse(input)?, true).await,
         "account.delete" => delete(cx, parse(input)?).await,
+        "account.bulk_import" => bulk_import(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -423,4 +426,245 @@ async fn delete(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
     )
     .await?;
     Ok(json!({ "deleted": before, "unlinked_children": unlinked_children }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkImportInput {
+    accounts: Vec<BulkImportRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkImportRow {
+    #[serde(default)]
+    name: String,
+    account_type: Option<String>,
+    sub_type: Option<String>,
+    number: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SkippedAccount {
+    row: usize,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    number: Option<String>,
+    code: &'static str,
+    reason: String,
+}
+
+async fn bulk_import(cx: &mut Cx<'_>, input: BulkImportInput) -> Result<Value, CommandError> {
+    if !access::lock_company(&mut cx.tx, cx.company_id).await? {
+        return Err(CommandError::NotFound("company"));
+    }
+
+    let mut existing_numbers = accounts::list_numbers(&mut cx.tx).await?;
+    let mut existing_number_set: HashSet<String> = existing_numbers.iter().cloned().collect();
+    let mut existing_names: HashSet<String> = accounts::list_names_lower(&mut cx.tx).await?.into_iter().collect();
+
+    let mut created = Vec::new();
+    let mut skipped = Vec::new();
+
+    for (row_idx, row) in input.accounts.into_iter().enumerate() {
+        let name = row.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let supplied_number = row
+            .number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if name.chars().count() > 200 {
+            skipped.push(SkippedAccount {
+                row: row_idx,
+                name: name.to_owned(),
+                number: supplied_number,
+                code: "invalid_name",
+                reason: "name must be 1-200 characters".into(),
+            });
+            continue;
+        }
+
+        let name_lower = name.to_lowercase();
+        if existing_names.contains(&name_lower) {
+            skipped.push(SkippedAccount {
+                row: row_idx,
+                name: name.to_owned(),
+                number: supplied_number,
+                code: "already_exists",
+                reason: "already exists".into(),
+            });
+            continue;
+        }
+
+        let account_type = match row.account_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match AccountType::parse(raw) {
+                Some(ty) => ty,
+                None => {
+                    skipped.push(SkippedAccount {
+                        row: row_idx,
+                        name: name.to_owned(),
+                        number: supplied_number,
+                        code: "invalid_account_type",
+                        reason: format!("unknown account_type: {raw:?}"),
+                    });
+                    continue;
+                }
+            },
+            None => {
+                skipped.push(SkippedAccount {
+                    row: row_idx,
+                    name: name.to_owned(),
+                    number: supplied_number,
+                    code: "invalid_account_type",
+                    reason: "account_type is required".into(),
+                });
+                continue;
+            }
+        };
+
+        let sub_type = match row.sub_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match AccountSubType::parse(raw) {
+                Some(sub) => {
+                    if let Err(err) = account::validate_sub_type(account_type, Some(sub)) {
+                        skipped.push(SkippedAccount {
+                            row: row_idx,
+                            name: name.to_owned(),
+                            number: supplied_number,
+                            code: err.code(),
+                            reason: err.to_string(),
+                        });
+                        continue;
+                    }
+                    Some(sub)
+                }
+                None => {
+                    skipped.push(SkippedAccount {
+                        row: row_idx,
+                        name: name.to_owned(),
+                        number: supplied_number,
+                        code: "invalid_sub_type",
+                        reason: format!("unknown sub_type: {raw:?}"),
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
+
+        let number = match supplied_number {
+            Some(num) => {
+                if num.chars().count() > 50 {
+                    skipped.push(SkippedAccount {
+                        row: row_idx,
+                        name: name.to_owned(),
+                        number: Some(num),
+                        code: "invalid_number",
+                        reason: "number must be 1-50 characters".into(),
+                    });
+                    continue;
+                }
+                // Fix Rails "Don't carry over": report number collisions explicitly
+                // instead of silently assigning a different number.
+                if existing_number_set.contains(&num) {
+                    skipped.push(SkippedAccount {
+                        row: row_idx,
+                        name: name.to_owned(),
+                        number: Some(num.clone()),
+                        code: "duplicate_account_number",
+                        reason: format!("account number {num} already exists"),
+                    });
+                    continue;
+                }
+                num
+            }
+            None => match account::next_available_number(account_type, existing_numbers.iter().map(String::as_str)) {
+                Ok(num) => num,
+                Err(err) => {
+                    skipped.push(SkippedAccount {
+                        row: row_idx,
+                        name: name.to_owned(),
+                        number: None,
+                        code: err.code(),
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
+            },
+        };
+
+        let normal_balance = account_type.default_normal_balance();
+        match accounts::create_in_savepoint(
+            &mut cx.tx,
+            cx.company_id,
+            NewAccount {
+                number: &number,
+                name,
+                account_type,
+                sub_type,
+                normal_balance,
+                cash_flow_category: None,
+                is_1099_reportable: false,
+                parent_id: None,
+                counterparty_company_id: None,
+                faces_owner: false,
+            },
+            cx.now,
+        )
+        .await
+        {
+            Ok(acct) => {
+                existing_names.insert(name_lower);
+                existing_number_set.insert(acct.number.clone());
+                existing_numbers.push(acct.number.clone());
+                created.push(acct);
+            }
+            Err(WriteError::DuplicateNumber) => {
+                skipped.push(SkippedAccount {
+                    row: row_idx,
+                    name: name.to_owned(),
+                    number: Some(number.clone()),
+                    code: "duplicate_account_number",
+                    reason: format!("account number {number} already exists"),
+                });
+            }
+            Err(WriteError::DuplicateAccountsPayable) => {
+                skipped.push(SkippedAccount {
+                    row: row_idx,
+                    name: name.to_owned(),
+                    number: Some(number),
+                    code: "duplicate_accounts_payable",
+                    reason: "company already has an accounts_payable account".into(),
+                });
+            }
+            Err(WriteError::Db(err)) => return Err(CommandError::Internal(err)),
+        }
+    }
+
+    if created.is_empty() && skipped.is_empty() {
+        return Err(CommandError::NoChange("account.bulk_import"));
+    }
+
+    let created_ids: Vec<Uuid> = created.iter().map(|a| a.id).collect();
+    cx.emit(
+        "account.bulk_imported",
+        Some(cx.company_id),
+        json!({
+            "created_count": created.len(),
+            "skipped_count": skipped.len(),
+            "created_account_ids": created_ids,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "created_count": created.len(),
+        "skipped_count": skipped.len(),
+        "created": created,
+        "skipped": skipped,
+    }))
 }
