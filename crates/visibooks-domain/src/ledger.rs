@@ -1,5 +1,5 @@
 //! Double-entry ledger invariants, entry validation, reversal construction, and
-//! trial balance calculation.
+//! financial report calculations (trial balance, balance sheet, P&L totals).
 //!
 //! Pure rules with no I/O, no clock, and no database. Every entry posted to the
 //! ledger must satisfy these invariants (enforced here and again in Postgres).
@@ -974,6 +974,278 @@ pub fn trial_balance(
         total_credits,
         difference,
         in_balance,
+    })
+}
+
+/// One account line inside an asset, liability, or equity section of a
+/// [`BalanceSheet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BalanceSheetLine {
+    pub account_id: Uuid,
+    pub account_number: String,
+    pub account_name: String,
+    pub account_type: AccountType,
+    pub normal_balance: NormalBalance,
+    pub active: bool,
+    /// Balance signed in the section's natural direction (`debit - credit` for
+    /// assets, `credit - debit` for liabilities and equity), so contra accounts
+    /// (such as Accumulated Depreciation or Owner Draws) carry a negative sign
+    /// and reduce their section total.
+    pub balance: Cents,
+}
+
+impl BalanceSheetLine {
+    fn from_trial_balance_row(row: &TrialBalanceRow, balance: Cents) -> Self {
+        Self {
+            account_id: row.account_id,
+            account_number: row.account_number.clone(),
+            account_name: row.account_name.clone(),
+            account_type: row.account_type,
+            normal_balance: row.normal_balance,
+            active: row.active,
+            balance,
+        }
+    }
+}
+
+/// Balance sheet as of an inclusive cutoff date (`entry_date <= as_of`).
+///
+/// Built directly from [`TrialBalance`] output (via [`balance_sheet_from_trial_balance`]
+/// or [`balance_sheet`]) so it obeys the exact same ledger inclusion rule as
+/// [`trial_balance`] without re-summing lines a second way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BalanceSheet {
+    pub as_of: NaiveDate,
+    pub assets: Vec<BalanceSheetLine>,
+    pub asset_total: Cents,
+    pub liabilities: Vec<BalanceSheetLine>,
+    pub liability_total: Cents,
+    pub equity: Vec<BalanceSheetLine>,
+    pub equity_total: Cents,
+    /// Unclosed net earnings (`revenue - expenses`) through `as_of`, including
+    /// closing entries so closed years have already moved into equity.
+    pub current_earnings: Cents,
+    pub equity_plus_earnings: Cents,
+    pub liabilities_plus_equity: Cents,
+    /// `asset_total == liabilities_plus_equity`. Always `true` for any set of
+    /// balanced entries.
+    pub in_balance: bool,
+}
+
+impl BalanceSheet {
+    pub fn is_balanced(&self) -> bool {
+        self.in_balance
+    }
+}
+
+fn checked_section_balance(account_type: AccountType, debit: Cents, credit: Cents) -> Result<Cents, LedgerError> {
+    match account_type.default_normal_balance() {
+        NormalBalance::Debit => debit.checked_sub(credit),
+        NormalBalance::Credit => credit.checked_sub(debit),
+    }
+    .ok_or(LedgerError::AmountOverflow)
+}
+
+/// Builds a [`BalanceSheet`] from an already-computed [`TrialBalance`].
+///
+/// - Each section's line balances are signed in the section's natural direction
+///   (`debit - credit` for assets; `credit - debit` for liabilities and equity),
+///   so contra accounts reduce their section total and the accounting equation
+///   `assets = liabilities + equity + current_earnings` holds for every
+///   balanced ledger.
+/// - Inactive accounts carrying a non-zero balance are retained (fixing the
+///   Rails bug where dropping inactive accounts could make `in_balance` false).
+///   Inactive accounts whose balance has netted to zero are omitted from the
+///   section lines.
+/// - `current_earnings = revenue - expenses` over all revenue/expense rows in
+///   `tb` (which already include closing entries through `as_of`).
+/// - Section lines preserve `tb.accounts`' deterministic `(account_number, account_id)` order.
+pub fn balance_sheet_from_trial_balance(tb: &TrialBalance) -> Result<BalanceSheet, LedgerError> {
+    let mut assets = Vec::new();
+    let mut liabilities = Vec::new();
+    let mut equity = Vec::new();
+
+    let mut asset_total = Cents::ZERO;
+    let mut liability_total = Cents::ZERO;
+    let mut equity_total = Cents::ZERO;
+    let mut revenue_total = Cents::ZERO;
+    let mut expense_total = Cents::ZERO;
+
+    for row in &tb.accounts {
+        let balance = checked_section_balance(row.account_type, row.debit_total, row.credit_total)?;
+
+        match row.account_type {
+            AccountType::Asset => {
+                asset_total = asset_total.checked_add(balance).ok_or(LedgerError::AmountOverflow)?;
+                if row.active || !balance.is_zero() {
+                    assets.push(BalanceSheetLine::from_trial_balance_row(row, balance));
+                }
+            }
+            AccountType::Liability => {
+                liability_total = liability_total
+                    .checked_add(balance)
+                    .ok_or(LedgerError::AmountOverflow)?;
+                if row.active || !balance.is_zero() {
+                    liabilities.push(BalanceSheetLine::from_trial_balance_row(row, balance));
+                }
+            }
+            AccountType::Equity => {
+                equity_total = equity_total.checked_add(balance).ok_or(LedgerError::AmountOverflow)?;
+                if row.active || !balance.is_zero() {
+                    equity.push(BalanceSheetLine::from_trial_balance_row(row, balance));
+                }
+            }
+            AccountType::Revenue => {
+                revenue_total = revenue_total.checked_add(balance).ok_or(LedgerError::AmountOverflow)?;
+            }
+            AccountType::Expense => {
+                expense_total = expense_total.checked_add(balance).ok_or(LedgerError::AmountOverflow)?;
+            }
+        }
+    }
+
+    let current_earnings = revenue_total
+        .checked_sub(expense_total)
+        .ok_or(LedgerError::AmountOverflow)?;
+    let equity_plus_earnings = equity_total
+        .checked_add(current_earnings)
+        .ok_or(LedgerError::AmountOverflow)?;
+    let liabilities_plus_equity = liability_total
+        .checked_add(equity_plus_earnings)
+        .ok_or(LedgerError::AmountOverflow)?;
+    let in_balance = asset_total == liabilities_plus_equity;
+
+    Ok(BalanceSheet {
+        as_of: tb.as_of,
+        assets,
+        asset_total,
+        liabilities,
+        liability_total,
+        equity,
+        equity_total,
+        current_earnings,
+        equity_plus_earnings,
+        liabilities_plus_equity,
+        in_balance,
+    })
+}
+
+/// Computes the accrual balance sheet as of `as_of` (inclusive) by delegating
+/// line aggregation to [`trial_balance`] and structuring the sections via
+/// [`balance_sheet_from_trial_balance`].
+pub fn balance_sheet(
+    lines: &[PostedLine],
+    accounts: &[TrialBalanceAccount],
+    as_of: NaiveDate,
+) -> Result<BalanceSheet, LedgerError> {
+    let tb = trial_balance(lines, accounts, as_of)?;
+    balance_sheet_from_trial_balance(&tb)
+}
+
+/// Period-bounded Profit & Loss totals (`from <= entry_date <= to`, inclusive).
+///
+/// Computed by [`profit_loss_totals`] from the same [`PostedLine`] rows used by
+/// [`trial_balance`] and [`balance_sheet`]. Shared by `report.snapshot`
+/// (issue #30) and the full Profit & Loss report (issue #29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfitLossTotals {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub revenue: Cents,
+    pub expenses: Cents,
+    pub net_income: Cents,
+}
+
+/// Computes accrual Profit & Loss totals over `from..=to` (inclusive on both
+/// ends) from [`PostedLine`] rows.
+///
+/// Inclusion rules:
+/// - Lines dated before `from` or after `to` are excluded.
+/// - Draft lines (`EntryStatus::Draft`) are excluded.
+/// - Closing entries (`EntryType::Closing`) are excluded so closing a prior
+///   year into equity never appears as negative P&L activity in the new year.
+/// - Posted and reversed entries (`EntryStatus::Posted | EntryStatus::Reversed`)
+///   and reversing entries (`EntryType::Reversing`) are counted on their own
+///   date, matching VisiBooks' single ledger-wide reversal rule.
+/// - Inactive revenue/expense accounts with activity in `from..=to` are
+///   included so historical P&L totals stay accurate.
+/// - Revenue is signed `credit - debit` and expenses `debit - credit` (so
+///   contra-revenue reduces revenue and contra-expense reduces expenses).
+pub fn profit_loss_totals(
+    lines: &[PostedLine],
+    accounts: &[TrialBalanceAccount],
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<ProfitLossTotals, LedgerError> {
+    if to < from {
+        return Err(LedgerError::InvalidPeriodRange {
+            start_date: from,
+            end_date: to,
+        });
+    }
+
+    let account_by_id: HashMap<Uuid, &TrialBalanceAccount> = accounts.iter().map(|a| (a.id, a)).collect();
+
+    let mut rev_debits = Cents::ZERO;
+    let mut rev_credits = Cents::ZERO;
+    let mut exp_debits = Cents::ZERO;
+    let mut exp_credits = Cents::ZERO;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line.date < from || line.date > to {
+            continue;
+        }
+        if line.status == EntryStatus::Draft || line.entry_type == EntryType::Closing {
+            continue;
+        }
+        if line.amount.is_zero() {
+            return Err(LedgerError::ZeroAmount { line: line_idx });
+        }
+        if line.amount.is_negative() {
+            return Err(LedgerError::NegativeAmount {
+                line: line_idx,
+                amount: line.amount,
+            });
+        }
+        let acct = account_by_id.get(&line.account_id).ok_or(LedgerError::UnknownAccount {
+            account_id: line.account_id,
+        })?;
+
+        match acct.account_type {
+            AccountType::Revenue => match line.side {
+                Side::Debit => {
+                    rev_debits = rev_debits.checked_add(line.amount).ok_or(LedgerError::AmountOverflow)?;
+                }
+                Side::Credit => {
+                    rev_credits = rev_credits
+                        .checked_add(line.amount)
+                        .ok_or(LedgerError::AmountOverflow)?;
+                }
+            },
+            AccountType::Expense => match line.side {
+                Side::Debit => {
+                    exp_debits = exp_debits.checked_add(line.amount).ok_or(LedgerError::AmountOverflow)?;
+                }
+                Side::Credit => {
+                    exp_credits = exp_credits
+                        .checked_add(line.amount)
+                        .ok_or(LedgerError::AmountOverflow)?;
+                }
+            },
+            AccountType::Asset | AccountType::Liability | AccountType::Equity => {}
+        }
+    }
+
+    let revenue = rev_credits.checked_sub(rev_debits).ok_or(LedgerError::AmountOverflow)?;
+    let expenses = exp_debits.checked_sub(exp_credits).ok_or(LedgerError::AmountOverflow)?;
+    let net_income = revenue.checked_sub(expenses).ok_or(LedgerError::AmountOverflow)?;
+
+    Ok(ProfitLossTotals {
+        from,
+        to,
+        revenue,
+        expenses,
+        net_income,
     })
 }
 
@@ -2373,5 +2645,316 @@ mod tests {
                 })
             );
         }
+
+        #[test]
+        fn balance_sheet_always_balances_for_generated_balanced_entries(
+            entries in prop::collection::vec((arb_balanced_entry(), arb_entry_status(), arb_entry_type()), 0..=25),
+            as_of in arb_date(),
+        ) {
+            let accounts = prop_accounts();
+            let mut posted = Vec::new();
+            for (entry, status, entry_type) in &entries {
+                posted.extend(entry.to_posted_lines_with(*status, *entry_type).unwrap());
+            }
+
+            let tb = trial_balance(&posted, &accounts, as_of).unwrap();
+            let bs = balance_sheet(&posted, &accounts, as_of).unwrap();
+            prop_assert_eq!(&bs, &balance_sheet_from_trial_balance(&tb).unwrap());
+
+            prop_assert!(bs.in_balance);
+            prop_assert!(bs.is_balanced());
+            prop_assert_eq!(bs.as_of, as_of);
+            prop_assert_eq!(bs.equity_plus_earnings, bs.equity_total + bs.current_earnings);
+            prop_assert_eq!(bs.liabilities_plus_equity, bs.liability_total + bs.equity_plus_earnings);
+            prop_assert_eq!(bs.asset_total, bs.liabilities_plus_equity);
+
+            let asset_sum: Cents = bs.assets.iter().map(|l| l.balance).sum();
+            let liab_sum: Cents = bs.liabilities.iter().map(|l| l.balance).sum();
+            let eq_sum: Cents = bs.equity.iter().map(|l| l.balance).sum();
+            prop_assert_eq!(asset_sum, bs.asset_total);
+            prop_assert_eq!(liab_sum, bs.liability_total);
+            prop_assert_eq!(eq_sum, bs.equity_total);
+
+            for section in [&bs.assets, &bs.liabilities, &bs.equity] {
+                for pair in section.windows(2) {
+                    prop_assert!(
+                        (pair[0].account_number.as_str(), pair[0].account_id)
+                            < (pair[1].account_number.as_str(), pair[1].account_id)
+                    );
+                }
+            }
+
+            // Order of input lines and accounts does not affect the balance sheet.
+            let mut rev_posted = posted;
+            rev_posted.reverse();
+            let mut rev_accounts = accounts;
+            rev_accounts.reverse();
+            let bs_rev = balance_sheet(&rev_posted, &rev_accounts, as_of).unwrap();
+            prop_assert_eq!(bs, bs_rev);
+        }
+
+        #[test]
+        fn balance_sheet_detects_imbalance_when_a_line_is_perturbed(
+            entry in arb_balanced_entry(),
+            idx_seed in any::<usize>(),
+            delta in 1i64..=100_000i64,
+        ) {
+            let accounts = prop_accounts();
+            let mut posted = entry.to_posted_lines().unwrap();
+            let idx = idx_seed % posted.len();
+            let side = posted[idx].side;
+            posted[idx].amount += Cents(delta);
+
+            let bs = balance_sheet(&posted, &accounts, entry.date).unwrap();
+            prop_assert!(!bs.in_balance);
+            let expected_diff = match side {
+                Side::Debit => Cents(delta),
+                Side::Credit => Cents(-delta),
+            };
+            prop_assert_eq!(bs.asset_total - bs.liabilities_plus_equity, expected_diff);
+        }
+
+        #[test]
+        fn profit_loss_totals_matches_unclosed_current_earnings_and_excludes_closing(
+            entries in prop::collection::vec((arb_balanced_entry(), arb_entry_status()), 0..=20),
+            as_of in arb_date(),
+        ) {
+            let accounts = prop_accounts();
+            let mut posted = Vec::new();
+            for (entry, status) in &entries {
+                posted.extend(entry.to_posted_lines_with(*status, EntryType::Standard).unwrap());
+            }
+
+            let bs = balance_sheet(&posted, &accounts, as_of).unwrap();
+            let pl = profit_loss_totals(&posted, &accounts, d(2025, 1, 1), as_of).unwrap();
+            prop_assert_eq!(pl.net_income, pl.revenue - pl.expenses);
+            prop_assert_eq!(pl.net_income, bs.current_earnings);
+
+            // Appending a closing entry on or before as_of must not alter P&L totals.
+            let mut with_closing = posted;
+            with_closing.push(PostedLine {
+                account_id: acc(6),
+                side: Side::Debit,
+                amount: Cents(12_345),
+                date: as_of,
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Closing,
+            });
+            with_closing.push(PostedLine {
+                account_id: acc(4),
+                side: Side::Credit,
+                amount: Cents(12_345),
+                date: as_of,
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Closing,
+            });
+            let pl_after = profit_loss_totals(&with_closing, &accounts, d(2025, 1, 1), as_of).unwrap();
+            prop_assert_eq!(pl_after, pl);
+        }
+    }
+
+    // ── Balance sheet & P&L totals unit tests ─────────────────────────────────
+
+    #[test]
+    fn balance_sheet_equation_profit_loss_contra_and_inactive_accounts() {
+        let cash = acc(1010);
+        let petty = acc(1020);
+        let accum_dep = acc(1590);
+        let ap = acc(2010);
+        let eq = acc(3010);
+        let draws = acc(3100);
+        let rev = acc(4010);
+        let exp = acc(5010);
+
+        let accounts = vec![
+            tb_acct(cash, "1010", "Cash", AccountType::Asset, NormalBalance::Debit, true),
+            tb_acct(
+                petty,
+                "1020",
+                "Petty Cash",
+                AccountType::Asset,
+                NormalBalance::Debit,
+                false, // inactive!
+            ),
+            tb_acct(
+                accum_dep,
+                "1590",
+                "Accumulated Depreciation",
+                AccountType::Asset,
+                NormalBalance::Credit, // contra asset
+                true,
+            ),
+            tb_acct(ap, "2010", "AP", AccountType::Liability, NormalBalance::Credit, true),
+            tb_acct(eq, "3010", "Equity", AccountType::Equity, NormalBalance::Credit, true),
+            tb_acct(
+                draws,
+                "3100",
+                "Owner Draws",
+                AccountType::Equity,
+                NormalBalance::Debit, // contra equity
+                true,
+            ),
+            tb_acct(
+                rev,
+                "4010",
+                "Revenue",
+                AccountType::Revenue,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(exp, "5010", "Expense", AccountType::Expense, NormalBalance::Debit, true),
+        ];
+
+        // Empty ledger balances at zero.
+        let empty = balance_sheet(&[], &accounts, d(2026, 1, 31)).unwrap();
+        assert!(empty.in_balance);
+        assert_eq!(empty.asset_total, Cents::ZERO);
+        assert_eq!(empty.liabilities_plus_equity, Cents::ZERO);
+
+        let lines = vec![
+            // Owner funds 1000
+            posted_line(cash, Side::Debit, Cents(100_000), d(2026, 1, 1)),
+            posted_line(eq, Side::Credit, Cents(100_000), d(2026, 1, 1)),
+            // Transfer 100 into now-inactive petty cash on Jan 10, sweep back on Jan 20
+            posted_line(petty, Side::Debit, Cents(10_000), d(2026, 1, 10)),
+            posted_line(cash, Side::Credit, Cents(10_000), d(2026, 1, 10)),
+            posted_line(cash, Side::Debit, Cents(10_000), d(2026, 1, 20)),
+            posted_line(petty, Side::Credit, Cents(10_000), d(2026, 1, 20)),
+            // Contra asset: depreciation 150
+            posted_line(exp, Side::Debit, Cents(15_000), d(2026, 1, 12)),
+            posted_line(accum_dep, Side::Credit, Cents(15_000), d(2026, 1, 12)),
+            // Contra equity: owner draws 200
+            posted_line(draws, Side::Debit, Cents(20_000), d(2026, 1, 12)),
+            posted_line(cash, Side::Credit, Cents(20_000), d(2026, 1, 12)),
+            // Revenue 500, AP expense 50
+            posted_line(cash, Side::Debit, Cents(50_000), d(2026, 1, 12)),
+            posted_line(rev, Side::Credit, Cents(50_000), d(2026, 1, 12)),
+            posted_line(exp, Side::Debit, Cents(5_000), d(2026, 1, 12)),
+            posted_line(ap, Side::Credit, Cents(5_000), d(2026, 1, 12)),
+        ];
+
+        // As of Jan 15: inactive Petty Cash carries 100 -> MUST be kept!
+        let mid = balance_sheet(&lines, &accounts, d(2026, 1, 15)).unwrap();
+        assert!(mid.in_balance);
+        assert_eq!(mid.assets.len(), 3);
+        let petty_line = mid.assets.iter().find(|l| l.account_id == petty).unwrap();
+        assert!(!petty_line.active);
+        assert_eq!(petty_line.balance, Cents(10_000));
+        // Contra asset has negative section balance (-150), contra equity has negative (-200).
+        let dep_line = mid.assets.iter().find(|l| l.account_id == accum_dep).unwrap();
+        assert_eq!(dep_line.balance, Cents(-15_000));
+        let draws_line = mid.equity.iter().find(|l| l.account_id == draws).unwrap();
+        assert_eq!(draws_line.balance, Cents(-20_000));
+        // Cash = 1000 - 100 - 200 + 500 = 1200; Petty = 100; AccumDep = -150 -> Assets = 1150
+        assert_eq!(mid.asset_total, Cents(115_000));
+        assert_eq!(mid.liability_total, Cents(5_000));
+        // Equity = 1000 - 200 = 800; Current earnings = 500 - 200 = 300 -> L+E = 1150
+        assert_eq!(mid.equity_total, Cents(80_000));
+        assert_eq!(mid.current_earnings, Cents(30_000));
+        assert_eq!(mid.equity_plus_earnings, Cents(110_000));
+        assert_eq!(mid.liabilities_plus_equity, Cents(115_000));
+
+        // As of Jan 31: inactive Petty Cash is swept to zero -> omitted cleanly, still in balance.
+        let end = balance_sheet(&lines, &accounts, d(2026, 1, 31)).unwrap();
+        assert!(end.in_balance);
+        assert!(end.assets.iter().all(|l| l.account_id != petty));
+        assert_eq!(end.asset_total, Cents(115_000));
+    }
+
+    #[test]
+    fn profit_loss_totals_boundaries_closing_exclusion_and_errors() {
+        let cash = acc(1010);
+        let eq = acc(3010);
+        let rev = acc(4010);
+        let exp = acc(5010);
+        let accounts = vec![
+            tb_acct(cash, "1010", "Cash", AccountType::Asset, NormalBalance::Debit, true),
+            tb_acct(eq, "3010", "Equity", AccountType::Equity, NormalBalance::Credit, true),
+            tb_acct(
+                rev,
+                "4010",
+                "Revenue",
+                AccountType::Revenue,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(exp, "5010", "Expense", AccountType::Expense, NormalBalance::Debit, true),
+        ];
+
+        let lines = vec![
+            // Prior year: 1000 rev, 400 exp
+            posted_line(cash, Side::Debit, Cents(100_000), d(2025, 12, 15)),
+            posted_line(rev, Side::Credit, Cents(100_000), d(2025, 12, 15)),
+            posted_line(exp, Side::Debit, Cents(40_000), d(2025, 12, 20)),
+            posted_line(cash, Side::Credit, Cents(40_000), d(2025, 12, 20)),
+            // Closing entry on 2026-01-01
+            PostedLine {
+                account_id: rev,
+                side: Side::Debit,
+                amount: Cents(100_000),
+                date: d(2026, 1, 1),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Closing,
+            },
+            PostedLine {
+                account_id: exp,
+                side: Side::Credit,
+                amount: Cents(40_000),
+                date: d(2026, 1, 1),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Closing,
+            },
+            PostedLine {
+                account_id: eq,
+                side: Side::Credit,
+                amount: Cents(60_000),
+                date: d(2026, 1, 1),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Closing,
+            },
+            // New year activity on boundaries
+            posted_line(cash, Side::Debit, Cents(20_000), d(2026, 1, 1)),
+            posted_line(rev, Side::Credit, Cents(20_000), d(2026, 1, 1)),
+            posted_line(exp, Side::Debit, Cents(5_000), d(2026, 1, 31)),
+            posted_line(cash, Side::Credit, Cents(5_000), d(2026, 1, 31)),
+            // Draft in window (must be excluded)
+            PostedLine {
+                account_id: rev,
+                side: Side::Credit,
+                amount: Cents(99_900),
+                date: d(2026, 1, 15),
+                status: EntryStatus::Draft,
+                entry_type: EntryType::Standard,
+            },
+            // After window (must be excluded)
+            posted_line(rev, Side::Credit, Cents(88_800), d(2026, 2, 1)),
+        ];
+
+        // 2026 Jan P&L excludes closing entry, draft, 2025, and Feb 1.
+        let jan_pl = profit_loss_totals(&lines, &accounts, d(2026, 1, 1), d(2026, 1, 31)).unwrap();
+        assert_eq!(jan_pl.revenue, Cents(20_000));
+        assert_eq!(jan_pl.expenses, Cents(5_000));
+        assert_eq!(jan_pl.net_income, Cents(15_000));
+
+        // 2025 Dec P&L unchanged.
+        let dec_pl = profit_loss_totals(&lines, &accounts, d(2025, 12, 1), d(2025, 12, 31)).unwrap();
+        assert_eq!(dec_pl.revenue, Cents(100_000));
+        assert_eq!(dec_pl.expenses, Cents(40_000));
+        assert_eq!(dec_pl.net_income, Cents(60_000));
+
+        // Balance sheet as of 2026-01-31 includes closing entry: 600 in equity, 150 in current earnings.
+        let bs = balance_sheet(&lines, &accounts, d(2026, 1, 31)).unwrap();
+        assert!(bs.in_balance);
+        assert_eq!(bs.equity_total, Cents(60_000));
+        assert_eq!(bs.current_earnings, Cents(15_000));
+
+        // Invalid range (to < from) refused.
+        assert_eq!(
+            profit_loss_totals(&lines, &accounts, d(2026, 2, 1), d(2026, 1, 31)),
+            Err(LedgerError::InvalidPeriodRange {
+                start_date: d(2026, 2, 1),
+                end_date: d(2026, 1, 31),
+            })
+        );
     }
 }

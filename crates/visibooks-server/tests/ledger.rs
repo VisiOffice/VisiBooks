@@ -684,7 +684,9 @@ async fn random_balanced_ledger_passes_and_double_entry_integrity_holds() {
     // The lines the trial balance reads tie, with positive volume.
     {
         let mut tx = app.store.begin(co).await.unwrap();
-        let lines = reports::posted_lines_as_of(&mut tx, d(2026, 6, 30)).await.unwrap();
+        let lines = reports::posted_lines_as_of(&mut tx, d(2026, 6, 30), None)
+            .await
+            .unwrap();
         assert_eq!(lines.len(), 200);
         assert_eq!(
             visibooks_domain::invariants::check_trial_balance_ties(&lines).unwrap(),
@@ -913,7 +915,9 @@ async fn reversed_and_reversing_entries_are_excluded_from_trial_balance_and_net_
     // The trial balance reads the ordinary entry, the reversed original and its reversal.
     {
         let mut tx = app.store.begin(co).await.unwrap();
-        let lines = reports::posted_lines_as_of(&mut tx, d(9999, 12, 31)).await.unwrap();
+        let lines = reports::posted_lines_as_of(&mut tx, d(9999, 12, 31), None)
+            .await
+            .unwrap();
         assert_eq!(lines.len(), 6);
     }
 
