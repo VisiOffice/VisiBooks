@@ -1,0 +1,61 @@
+//! Postgres storage. Every query about a company's books runs inside a
+//! transaction from [`Store::begin`], which row-level security scopes to that
+//! company. Feature areas add their own module here (`store/src/<area>.rs`).
+//!
+//! Queries are runtime `sqlx::query` calls, never the `query!` macros (they
+//! need a live database at build time).
+
+pub mod access;
+pub mod events;
+
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+pub type Tx = Transaction<'static, Postgres>;
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    /// Connects and runs pending migrations.
+    pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new().max_connections(10).connect(database_url).await?;
+        MIGRATOR.run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// A transaction scoped to one company by row-level security.
+    pub async fn begin(&self, company_id: Uuid) -> anyhow::Result<Tx> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    /// A transaction with no company scope: only the access tables (people,
+    /// companies, grants, agent keys) are visible. Company tables return no rows.
+    pub async fn begin_unscoped(&self) -> anyhow::Result<Tx> {
+        Ok(self.pool.begin().await?)
+    }
+
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+/// New ids are UUIDv7: time-ordered, so indexes stay compact.
+pub fn new_id() -> Uuid {
+    Uuid::now_v7()
+}

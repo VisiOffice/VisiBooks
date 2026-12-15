@@ -1,0 +1,49 @@
+# Runs against the docker compose Postgres, whose `visibooks` role is not a
+# superuser and cannot bypass row-level security, so RLS is really enforced.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start Postgres
+        run: |
+          docker compose up -d --wait
+          docker compose exec -T postgres psql -U postgres -tAc \
+            "select rolsuper, rolbypassrls from pg_roles where rolname = 'visibooks'"
+      - name: Load .env.example
+        run: grep -E '^[A-Z0-9_]+=' .env.example >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Database tests pass silently without TEST_DATABASE_URL; fail if any skipped.
+      - name: cargo test
+        run: |
+          set -o pipefail
+          cargo test --workspace -- --nocapture 2>&1 | tee test.log
+          if grep -n 'skipping:' test.log; then
+            echo '::error::some tests skipped: TEST_DATABASE_URL is not configured'
+            exit 1
+          fi

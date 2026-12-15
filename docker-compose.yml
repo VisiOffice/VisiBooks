@@ -1,0 +1,17 @@
+# Local development and CI. The app connects as `visibooks`, which is not a
+# superuser and cannot bypass row-level security, so RLS is really enforced.
+# It may create databases: each test process makes its own.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "127.0.0.1:5447:5432"
+    volumes:
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30

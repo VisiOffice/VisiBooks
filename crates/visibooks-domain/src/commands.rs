@@ -1,0 +1,92 @@
+//! The command registry. Every action in VisiBooks is one of these commands;
+//! the web app, REST API and MCP server are all callers of it. Nothing is
+//! UI-only, and nothing writes around it.
+//!
+//! Each feature area keeps its own list in `commands/<area>.rs` and adds one
+//! line to [`AREAS`]. Command names are `<area>.<verb>`, e.g. `period.close`.
+
+use crate::permissions::Permission;
+use serde::Serialize;
+
+mod company;
+
+/// How much ceremony a command needs before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskTier {
+    /// Runs freely and changes nothing.
+    Read,
+    /// Runs and is logged.
+    Routine,
+    /// Irreversible or high-stakes: `preview` returns the exact effect and a
+    /// single-use token bound to the input; `commit` must quote that token.
+    Confirmed,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub tier: RiskTier,
+    /// Only a person may run it: agents prepare, people sign off.
+    pub person_only: bool,
+    pub permission: Permission,
+    /// JSON Schema for the input, served as-is to MCP clients.
+    pub input_schema: &'static str,
+}
+
+/// Every area's commands. Add one line per area.
+pub const AREAS: &[&[CommandSpec]] = &[company::COMMANDS];
+
+pub fn all() -> impl Iterator<Item = &'static CommandSpec> {
+    AREAS.iter().flat_map(|a| a.iter())
+}
+
+pub fn find(name: &str) -> Option<&'static CommandSpec> {
+    all().find(|c| c.name == name)
+}
+
+/// A schema for commands that take no input.
+pub const NO_INPUT: &str = r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn names_are_unique_and_well_formed() {
+        let mut seen = HashSet::new();
+        for c in all() {
+            assert!(seen.insert(c.name), "duplicate command {}", c.name);
+            let (area, verb) = c
+                .name
+                .split_once('.')
+                .unwrap_or_else(|| panic!("{} is not area.verb", c.name));
+            assert!(!area.is_empty() && !verb.is_empty(), "{}", c.name);
+            assert!(
+                c.name
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch == '_' || ch == '.'),
+                "{} must be lowercase snake_case",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn schemas_are_json_objects() {
+        for c in all() {
+            let v: serde_json::Value =
+                serde_json::from_str(c.input_schema).unwrap_or_else(|e| panic!("{}: bad schema: {e}", c.name));
+            assert_eq!(v["type"], "object", "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn reads_are_never_confirmed_or_person_only() {
+        for c in all().filter(|c| c.tier == RiskTier::Read) {
+            assert!(!c.person_only, "{}", c.name);
+        }
+    }
+}

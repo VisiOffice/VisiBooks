@@ -1,0 +1,8 @@
+//! VisiBooks domain: pure rules with no I/O and no clock. Everything here is
+//! deterministic and tested without a database.
+
+pub mod commands;
+pub mod money;
+pub mod permissions;
+
+pub use money::Cents;
