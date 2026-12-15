@@ -4,13 +4,14 @@
 //! Pure rules with no I/O, no clock, and no database. Every entry posted to the
 //! ledger must satisfy these invariants (enforced here and again in Postgres).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Cents;
+use crate::account::{AccountType, NormalBalance};
 
 /// Which side of a double-entry ledger a line posts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -350,9 +351,26 @@ impl JournalEntry {
         validate_entry(self)
     }
 
-    /// Projects this entry's lines into [`PostedLine`]s carrying `self.date`.
-    /// Validates the entry first so an invalid entry cannot be projected.
+    /// Projects this entry's lines into [`PostedLine`]s carrying `self.date`,
+    /// `EntryStatus::Posted`, and `EntryType::Reversing` (when `reversal_of` is
+    /// set) or `EntryType::Standard`. Validates the entry first so an invalid
+    /// entry cannot be projected.
     pub fn to_posted_lines(&self) -> Result<Vec<PostedLine>, LedgerError> {
+        let entry_type = if self.reversal_of.is_some() {
+            EntryType::Reversing
+        } else {
+            EntryType::Standard
+        };
+        self.to_posted_lines_with(EntryStatus::Posted, entry_type)
+    }
+
+    /// Projects this entry's lines into [`PostedLine`]s with explicit `status`
+    /// and `entry_type`. Validates the entry first.
+    pub fn to_posted_lines_with(
+        &self,
+        status: EntryStatus,
+        entry_type: EntryType,
+    ) -> Result<Vec<PostedLine>, LedgerError> {
         self.validate()?;
         Ok(self
             .lines
@@ -362,6 +380,8 @@ impl JournalEntry {
                 side: l.side,
                 amount: l.amount,
                 date: self.date,
+                status,
+                entry_type,
             })
             .collect())
     }
@@ -468,6 +488,9 @@ pub enum LedgerError {
         entry_date: NaiveDate,
         ledger_start_date: NaiveDate,
     },
+
+    #[error("journal line references unknown account {account_id}")]
+    UnknownAccount { account_id: Uuid },
 }
 
 impl LedgerError {
@@ -492,6 +515,7 @@ impl LedgerError {
             LedgerError::LedgerStartDateMissing => "ledger_start_date_missing",
             LedgerError::DateBeforeLedgerStart { .. } => "date_before_ledger_start",
             LedgerError::OpeningDateMismatch { .. } => "opening_date_mismatch",
+            LedgerError::UnknownAccount { .. } => "unknown_account",
         }
     }
 }
@@ -732,16 +756,29 @@ pub fn void_reverse_entry(
     Ok(rev)
 }
 
-/// A posted journal line projected for trial balance and report calculations.
+/// A journal line projected for trial balance and report calculations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedLine {
     pub account_id: Uuid,
     pub side: Side,
     pub amount: Cents,
     pub date: NaiveDate,
+    pub status: EntryStatus,
+    pub entry_type: EntryType,
 }
 
-/// Per-account debit and credit totals in a [`TrialBalance`].
+/// Account metadata needed to compute a [`TrialBalance`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialBalanceAccount {
+    pub id: Uuid,
+    pub number: String,
+    pub name: String,
+    pub account_type: AccountType,
+    pub normal_balance: NormalBalance,
+    pub active: bool,
+}
+
+/// Per-account debit and credit totals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountTotals {
     pub account_id: Uuid,
@@ -771,48 +808,101 @@ impl AccountTotals {
     }
 }
 
+/// One account's totals and normal-side balance in a [`TrialBalance`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialBalanceRow {
+    pub account_id: Uuid,
+    pub account_number: String,
+    pub account_name: String,
+    pub account_type: AccountType,
+    pub normal_balance: NormalBalance,
+    pub active: bool,
+    pub debit_total: Cents,
+    pub credit_total: Cents,
+    /// Balance signed in the account's normal direction (`debit_total - credit_total`
+    /// for debit-normal accounts, `credit_total - debit_total` for credit-normal
+    /// accounts).
+    pub balance: Cents,
+}
+
 /// Trial balance as of an inclusive cutoff date (`entry_date <= as_of`).
 ///
-/// [`trial_balance`] guarantees `total_debits == total_credits` before
-/// returning `Ok`.
+/// Produced by the single domain function [`trial_balance`] used by the server,
+/// export checks, cutover verification, native app, and WASM.
+///
+/// Totals tie (`in_balance == true`, `difference == Cents::ZERO`) for any set
+/// of balanced entries. If the input lines do not balance, the report still
+/// returns the per-account breakdown and reports `in_balance == false` with
+/// `difference = total_debits - total_credits`. Callers that require a balanced
+/// ledger can call [`TrialBalance::ensure_balanced`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialBalance {
     pub as_of: NaiveDate,
-    /// Per-account totals sorted by `account_id`, containing every account with
-    /// at least one line on or before `as_of`.
-    pub accounts: Vec<AccountTotals>,
+    /// Per-account rows sorted by `(account_number, account_id)`, containing
+    /// every account (active or inactive) with at least one eligible line on or
+    /// before `as_of`.
+    pub accounts: Vec<TrialBalanceRow>,
     pub total_debits: Cents,
     pub total_credits: Cents,
+    /// Signed imbalance (`total_debits - total_credits`); zero when balanced.
+    pub difference: Cents,
+    pub in_balance: bool,
 }
 
 impl TrialBalance {
-    /// Looks up one account's totals, if it had activity on or before `as_of`.
-    pub fn account(&self, account_id: Uuid) -> Option<&AccountTotals> {
-        self.accounts
-            .binary_search_by_key(&account_id, |a| a.account_id)
-            .ok()
-            .map(|idx| &self.accounts[idx])
+    /// Looks up one account's row, if it had activity on or before `as_of`.
+    pub fn account(&self, account_id: Uuid) -> Option<&TrialBalanceRow> {
+        self.accounts.iter().find(|a| a.account_id == account_id)
     }
 
     pub fn is_balanced(&self) -> bool {
-        self.total_debits == self.total_credits
+        self.in_balance
+    }
+
+    /// Returns `Ok(())` when `total_debits == total_credits`, or
+    /// [`LedgerError::Unbalanced`] with the exact signed difference otherwise.
+    pub fn ensure_balanced(&self) -> Result<(), LedgerError> {
+        if self.in_balance {
+            Ok(())
+        } else {
+            Err(LedgerError::Unbalanced {
+                debits: self.total_debits,
+                credits: self.total_credits,
+                difference: self.difference,
+            })
+        }
     }
 }
 
-/// Computes the trial balance as of `as_of` (inclusive: `line.date <= as_of`)
-/// from posted lines.
+/// Computes the accrual trial balance as of `as_of` (inclusive: `line.date <= as_of`).
 ///
-/// Returns per-account debit and credit totals sorted deterministically by
-/// `account_id`, and verifies that `total_debits == total_credits` (returning
-/// [`LedgerError::Unbalanced`] with the exact difference if the posted lines do
-/// not balance).
-pub fn trial_balance(lines: &[PostedLine], as_of: NaiveDate) -> Result<TrialBalance, LedgerError> {
+/// Inclusion rules (single ledger-wide rule):
+/// - Draft lines (`EntryStatus::Draft`) and lines dated after `as_of` are excluded.
+/// - Posted and reversed originals (`EntryStatus::Posted | EntryStatus::Reversed`)
+///   and all entry types (`Standard`, `Adjusting`, `Closing`, `Reversing`) are
+///   counted on their own `date`: closing entries zero prior-year P&L into equity,
+///   same-date reversals cancel to zero, and later-date void-reversals preserve
+///   closed-period historical balances.
+/// - Inactive accounts with eligible lines on or before `as_of` are included
+///   (never silently dropped), so the trial balance stays faithful to the ledger.
+/// - Accounts with no eligible lines on or before `as_of` are omitted.
+///
+/// Rows are sorted deterministically by `(account_number, account_id)`.
+/// Returns `Err` only for malformed line data (non-positive amount, `i64`
+/// overflow, or a line referencing an account missing from `accounts`).
+pub fn trial_balance(
+    lines: &[PostedLine],
+    accounts: &[TrialBalanceAccount],
+    as_of: NaiveDate,
+) -> Result<TrialBalance, LedgerError> {
+    let account_by_id: HashMap<Uuid, &TrialBalanceAccount> = accounts.iter().map(|a| (a.id, a)).collect();
+
     let mut by_account: BTreeMap<Uuid, (Cents, Cents)> = BTreeMap::new();
     let mut total_debits = Cents::ZERO;
     let mut total_credits = Cents::ZERO;
 
     for (line_idx, line) in lines.iter().enumerate() {
-        if line.date > as_of {
+        if line.date > as_of || line.status == EntryStatus::Draft {
             continue;
         }
         if line.amount.is_zero() {
@@ -822,6 +912,11 @@ pub fn trial_balance(lines: &[PostedLine], as_of: NaiveDate) -> Result<TrialBala
             return Err(LedgerError::NegativeAmount {
                 line: line_idx,
                 amount: line.amount,
+            });
+        }
+        if !account_by_id.contains_key(&line.account_id) {
+            return Err(LedgerError::UnknownAccount {
+                account_id: line.account_id,
             });
         }
 
@@ -842,30 +937,43 @@ pub fn trial_balance(lines: &[PostedLine], as_of: NaiveDate) -> Result<TrialBala
         }
     }
 
-    if total_debits != total_credits {
-        return Err(LedgerError::Unbalanced {
-            debits: total_debits,
-            credits: total_credits,
-            difference: total_debits - total_credits,
-        });
-    }
+    // Both total_debits and total_credits are in 0..=i64::MAX, so their
+    // difference always fits in i64 without overflow.
+    let difference = total_debits - total_credits;
+    let in_balance = total_debits == total_credits;
 
-    let accounts = by_account
+    let mut rows: Vec<TrialBalanceRow> = by_account
         .into_iter()
-        .map(|(account_id, (debit, credit))| AccountTotals {
-            account_id,
-            debit,
-            credit,
+        .map(|(account_id, (debit_total, credit_total))| {
+            let acct = account_by_id[&account_id];
+            let balance = acct.normal_balance.signed_balance(debit_total, credit_total);
+            TrialBalanceRow {
+                account_id,
+                account_number: acct.number.clone(),
+                account_name: acct.name.clone(),
+                account_type: acct.account_type,
+                normal_balance: acct.normal_balance,
+                active: acct.active,
+                debit_total,
+                credit_total,
+                balance,
+            }
         })
         .collect();
 
-    debug_assert_eq!(total_debits, total_credits);
+    rows.sort_by(|a, b| {
+        a.account_number
+            .cmp(&b.account_number)
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
 
     Ok(TrialBalance {
         as_of,
-        accounts,
+        accounts: rows,
         total_debits,
         total_credits,
+        difference,
+        in_balance,
     })
 }
 
@@ -899,6 +1007,25 @@ mod tests {
                 JournalLine::credit(acc(4000), Cents(50_000), Some("Service revenue".into())),
             ],
         )
+    }
+
+    #[test]
+    fn void_reverse_entry_uses_void_date_and_prefix() {
+        let orig_id = acc(77);
+        let orig = simple_entry();
+        let rev = void_reverse_entry(orig_id, &orig, d(2026, 3, 2)).unwrap();
+
+        assert_eq!(rev.date, d(2026, 3, 2));
+        assert_eq!(rev.memo.as_deref(), Some("Void reversal of: Client payment"));
+        assert_eq!(rev.reversal_of, Some(orig_id));
+        assert_eq!(rev.lines.len(), 2);
+        assert_eq!(rev.lines[0].side, Side::Credit);
+        assert_eq!(rev.lines[1].side, Side::Debit);
+
+        let mut blank = orig.clone();
+        blank.memo = Some("   ".into());
+        let blank_rev = void_reverse_entry(orig_id, &blank, d(2026, 3, 2)).unwrap();
+        assert_eq!(blank_rev.memo.as_deref(), Some("Void reversal"));
     }
 
     // ── Line construction & validation ────────────────────────────────────────
@@ -1300,41 +1427,6 @@ mod tests {
     }
 
     #[test]
-    fn void_reverse_entry_uses_void_date_and_prefix() {
-        let orig_id = acc(77);
-        let orig = simple_entry();
-        let rev = void_reverse_entry(orig_id, &orig, d(2026, 3, 2)).unwrap();
-
-        assert_eq!(rev.date, d(2026, 3, 2));
-        assert_eq!(rev.memo.as_deref(), Some("Void reversal of: Client payment"));
-        assert_eq!(rev.reversal_of, Some(orig_id));
-        assert_eq!(rev.lines.len(), 2);
-        assert_eq!(rev.lines[0].side, Side::Credit);
-        assert_eq!(rev.lines[1].side, Side::Debit);
-
-        let mut blank = orig.clone();
-        blank.memo = Some("   ".into());
-        let blank_rev = void_reverse_entry(orig_id, &blank, d(2026, 3, 2)).unwrap();
-        assert_eq!(blank_rev.memo.as_deref(), Some("Void reversal"));
-
-        // Closed-period reporting invariance: as of Jan 31 (before void_date),
-        // the original entry still appears unchanged; as of Mar 2, it nets to zero.
-        let orig_lines = orig.to_posted_lines().unwrap();
-        let mut all_lines = orig_lines.clone();
-        all_lines.extend(rev.to_posted_lines().unwrap());
-
-        let before_void = trial_balance(&orig_lines, d(2026, 1, 31)).unwrap();
-        let after_void_as_of_jan = trial_balance(&all_lines, d(2026, 1, 31)).unwrap();
-        assert_eq!(after_void_as_of_jan, before_void);
-
-        let as_of_void = trial_balance(&all_lines, d(2026, 3, 2)).unwrap();
-        assert!(as_of_void.is_balanced());
-        for acct in &as_of_void.accounts {
-            assert_eq!(acct.net_debit(), Cents::ZERO);
-        }
-    }
-
-    #[test]
     fn validate_can_reverse_enforces_rails_rules() {
         let open = jan_2026(PeriodStatus::Open);
         let closed = jan_2026(PeriodStatus::Closed);
@@ -1377,76 +1469,110 @@ mod tests {
 
     // ── Trial balance ─────────────────────────────────────────────────────────
 
+    fn tb_acct(
+        id: Uuid,
+        number: &str,
+        name: &str,
+        account_type: AccountType,
+        normal_balance: NormalBalance,
+        active: bool,
+    ) -> TrialBalanceAccount {
+        TrialBalanceAccount {
+            id,
+            number: number.to_owned(),
+            name: name.to_owned(),
+            account_type,
+            normal_balance,
+            active,
+        }
+    }
+
+    fn posted_line(account_id: Uuid, side: Side, amount: Cents, date: NaiveDate) -> PostedLine {
+        PostedLine {
+            account_id,
+            side,
+            amount,
+            date,
+            status: EntryStatus::Posted,
+            entry_type: EntryType::Standard,
+        }
+    }
+
     #[test]
     fn trial_balance_respects_inclusive_as_of_date_boundary() {
         let cash = acc(1010);
         let equity = acc(3010);
+        let accounts = vec![
+            tb_acct(cash, "1010", "Cash", AccountType::Asset, NormalBalance::Debit, true),
+            tb_acct(
+                equity,
+                "3010",
+                "Equity",
+                AccountType::Equity,
+                NormalBalance::Credit,
+                true,
+            ),
+        ];
 
         let lines = vec![
-            PostedLine {
-                account_id: cash,
-                side: Side::Debit,
-                amount: Cents(10_000),
-                date: d(2026, 1, 31),
-            },
-            PostedLine {
-                account_id: equity,
-                side: Side::Credit,
-                amount: Cents(10_000),
-                date: d(2026, 1, 31),
-            },
-            PostedLine {
-                account_id: cash,
-                side: Side::Debit,
-                amount: Cents(99_900),
-                date: d(2026, 2, 1),
-            },
-            PostedLine {
-                account_id: equity,
-                side: Side::Credit,
-                amount: Cents(99_900),
-                date: d(2026, 2, 1),
-            },
+            posted_line(cash, Side::Debit, Cents(10_000), d(2026, 1, 31)),
+            posted_line(equity, Side::Credit, Cents(10_000), d(2026, 1, 31)),
+            posted_line(cash, Side::Debit, Cents(99_900), d(2026, 2, 1)),
+            posted_line(equity, Side::Credit, Cents(99_900), d(2026, 2, 1)),
         ];
 
         // Before any entry: empty and balanced.
-        let before = trial_balance(&lines, d(2026, 1, 30)).unwrap();
+        let before = trial_balance(&lines, &accounts, d(2026, 1, 30)).unwrap();
         assert!(before.accounts.is_empty());
         assert_eq!(before.total_debits, Cents::ZERO);
         assert_eq!(before.total_credits, Cents::ZERO);
+        assert_eq!(before.difference, Cents::ZERO);
         assert!(before.is_balanced());
+        assert!(before.ensure_balanced().is_ok());
 
         // On boundary: includes Jan 31, excludes Feb 1.
-        let on_cutoff = trial_balance(&lines, d(2026, 1, 31)).unwrap();
+        let on_cutoff = trial_balance(&lines, &accounts, d(2026, 1, 31)).unwrap();
         assert_eq!(on_cutoff.total_debits, Cents(10_000));
         assert_eq!(on_cutoff.total_credits, Cents(10_000));
-        assert_eq!(on_cutoff.account(cash).unwrap().balance(Side::Debit), Cents(10_000));
-        assert_eq!(on_cutoff.account(equity).unwrap().balance(Side::Credit), Cents(10_000));
+        assert_eq!(on_cutoff.difference, Cents::ZERO);
+        assert!(on_cutoff.in_balance);
+        assert_eq!(on_cutoff.account(cash).unwrap().balance, Cents(10_000));
+        assert_eq!(on_cutoff.account(equity).unwrap().balance, Cents(10_000));
 
         // After Feb 1: includes both.
-        let after = trial_balance(&lines, d(2026, 2, 1)).unwrap();
+        let after = trial_balance(&lines, &accounts, d(2026, 2, 1)).unwrap();
         assert_eq!(after.total_debits, Cents(109_900));
         assert_eq!(after.total_credits, Cents(109_900));
+        assert!(after.in_balance);
     }
 
     #[test]
-    fn trial_balance_rejects_unbalanced_or_invalid_posted_lines() {
-        let unbalanced = vec![
-            PostedLine {
-                account_id: acc(1),
-                side: Side::Debit,
-                amount: Cents(500),
-                date: d(2026, 1, 10),
-            },
-            PostedLine {
-                account_id: acc(2),
-                side: Side::Credit,
-                amount: Cents(450),
-                date: d(2026, 1, 10),
-            },
+    fn trial_balance_reports_imbalance_and_rejects_malformed_lines() {
+        let accounts = vec![
+            tb_acct(acc(1), "1010", "Cash", AccountType::Asset, NormalBalance::Debit, true),
+            tb_acct(
+                acc(2),
+                "4010",
+                "Revenue",
+                AccountType::Revenue,
+                NormalBalance::Credit,
+                true,
+            ),
         ];
+
+        // Unbalanced lines produce a report stating in_balance = false and the exact difference.
+        let unbalanced = vec![
+            posted_line(acc(1), Side::Debit, Cents(500), d(2026, 1, 10)),
+            posted_line(acc(2), Side::Credit, Cents(450), d(2026, 1, 10)),
+        ];
+        let tb = trial_balance(&unbalanced, &accounts, d(2026, 1, 31)).unwrap();
+        assert!(!tb.in_balance);
+        assert!(!tb.is_balanced());
+        assert_eq!(tb.total_debits, Cents(500));
+        assert_eq!(tb.total_credits, Cents(450));
+        assert_eq!(tb.difference, Cents(50));
         assert_eq!(
-            trial_balance(&unbalanced, d(2026, 1, 31)),
+            tb.ensure_balanced(),
             Err(LedgerError::Unbalanced {
                 debits: Cents(500),
                 credits: Cents(450),
@@ -1454,39 +1580,219 @@ mod tests {
             })
         );
 
-        let negative = vec![PostedLine {
-            account_id: acc(1),
-            side: Side::Debit,
-            amount: Cents(-10),
-            date: d(2026, 1, 10),
-        }];
+        // Credit-heavy imbalance yields negative difference.
+        let credit_heavy = vec![
+            posted_line(acc(1), Side::Debit, Cents(300), d(2026, 1, 10)),
+            posted_line(acc(2), Side::Credit, Cents(450), d(2026, 1, 10)),
+        ];
+        let tb_cr = trial_balance(&credit_heavy, &accounts, d(2026, 1, 31)).unwrap();
+        assert!(!tb_cr.in_balance);
+        assert_eq!(tb_cr.difference, Cents(-150));
+
+        // Zero, negative, overflow, and unknown account lines are rejected.
+        let zero = vec![posted_line(acc(1), Side::Debit, Cents::ZERO, d(2026, 1, 10))];
         assert_eq!(
-            trial_balance(&negative, d(2026, 1, 31)),
+            trial_balance(&zero, &accounts, d(2026, 1, 31)),
+            Err(LedgerError::ZeroAmount { line: 0 })
+        );
+
+        let negative = vec![posted_line(acc(1), Side::Debit, Cents(-10), d(2026, 1, 10))];
+        assert_eq!(
+            trial_balance(&negative, &accounts, d(2026, 1, 31)),
             Err(LedgerError::NegativeAmount {
                 line: 0,
                 amount: Cents(-10),
             })
         );
 
+        let unknown = vec![posted_line(acc(999), Side::Debit, Cents(100), d(2026, 1, 10))];
+        let err = trial_balance(&unknown, &accounts, d(2026, 1, 31)).unwrap_err();
+        assert_eq!(err, LedgerError::UnknownAccount { account_id: acc(999) });
+        assert_eq!(err.code(), "unknown_account");
+
         let huge = Cents(i64::MAX / 2 + 1);
         let overflow = vec![
-            PostedLine {
-                account_id: acc(1),
-                side: Side::Debit,
-                amount: huge,
-                date: d(2026, 1, 10),
-            },
-            PostedLine {
-                account_id: acc(1),
-                side: Side::Debit,
-                amount: huge,
-                date: d(2026, 1, 10),
-            },
+            posted_line(acc(1), Side::Debit, huge, d(2026, 1, 10)),
+            posted_line(acc(1), Side::Debit, huge, d(2026, 1, 10)),
         ];
         assert_eq!(
-            trial_balance(&overflow, d(2026, 1, 31)),
+            trial_balance(&overflow, &accounts, d(2026, 1, 31)),
             Err(LedgerError::AmountOverflow)
         );
+    }
+
+    #[test]
+    fn trial_balance_rules_drafts_closing_reversals_inactive_and_sorting() {
+        let cash = acc(1);
+        let accum_dep = acc(2); // contra asset: credit-normal
+        let capital = acc(3);
+        let revenue = acc(4);
+        let expense = acc(5);
+        let inactive_bank = acc(6);
+
+        let accounts = vec![
+            // Deliberately unsorted input order.
+            tb_acct(
+                expense,
+                "5010",
+                "Repairs",
+                AccountType::Expense,
+                NormalBalance::Debit,
+                true,
+            ),
+            tb_acct(
+                inactive_bank,
+                "1050",
+                "Closed Bank",
+                AccountType::Asset,
+                NormalBalance::Debit,
+                false,
+            ),
+            tb_acct(
+                accum_dep,
+                "1590",
+                "Accumulated Depreciation",
+                AccountType::Asset,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(
+                revenue,
+                "4010",
+                "Rent Income",
+                AccountType::Revenue,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(
+                capital,
+                "3240",
+                "Partner Capital",
+                AccountType::Equity,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(cash, "1010", "Cash", AccountType::Asset, NormalBalance::Debit, true),
+        ];
+
+        let mut lines = Vec::new();
+
+        // Prior-year posted entries (Dec 2025): $1,000 revenue, $400 expense, $100 depreciation.
+        lines.extend(
+            JournalEntry::new(
+                d(2025, 12, 15),
+                None,
+                vec![
+                    JournalLine::debit(cash, Cents(100_000), None),
+                    JournalLine::credit(revenue, Cents(100_000), None),
+                ],
+            )
+            .to_posted_lines()
+            .unwrap(),
+        );
+        lines.extend(
+            JournalEntry::new(
+                d(2025, 12, 20),
+                None,
+                vec![
+                    JournalLine::debit(expense, Cents(40_000), None),
+                    JournalLine::credit(inactive_bank, Cents(40_000), None),
+                ],
+            )
+            .to_posted_lines()
+            .unwrap(),
+        );
+        lines.extend(
+            JournalEntry::new(
+                d(2025, 12, 25),
+                None,
+                vec![
+                    JournalLine::debit(expense, Cents(10_000), None),
+                    JournalLine::credit(accum_dep, Cents(10_000), None),
+                ],
+            )
+            .to_posted_lines()
+            .unwrap(),
+        );
+
+        // Closing entry on 2026-01-01: zeroes Revenue ($1,000) and Expense ($500) into Capital ($500).
+        lines.extend(
+            JournalEntry::new(
+                d(2026, 1, 1),
+                None,
+                vec![
+                    JournalLine::debit(revenue, Cents(100_000), None),
+                    JournalLine::credit(expense, Cents(50_000), None),
+                    JournalLine::credit(capital, Cents(50_000), None),
+                ],
+            )
+            .to_posted_lines_with(EntryStatus::Posted, EntryType::Closing)
+            .unwrap(),
+        );
+
+        // Void-reversed entry: original on 2026-01-03 (status = Reversed),
+        // reversal on 2026-02-01 (status = Posted, entry_type = Reversing).
+        let voided_orig = JournalEntry::new(
+            d(2026, 1, 3),
+            Some("Wrong charge".into()),
+            vec![
+                JournalLine::debit(cash, Cents(25_000), None),
+                JournalLine::credit(revenue, Cents(25_000), None),
+            ],
+        );
+        let void_rev = reverse_entry_on(acc(9999), &voided_orig, d(2026, 2, 1)).unwrap();
+        lines.extend(
+            voided_orig
+                .to_posted_lines_with(EntryStatus::Reversed, EntryType::Standard)
+                .unwrap(),
+        );
+        lines.extend(void_rev.to_posted_lines().unwrap());
+
+        // Draft entry on 2026-01-04: must be ignored completely.
+        lines.extend(
+            JournalEntry::new(
+                d(2026, 1, 4),
+                None,
+                vec![
+                    JournalLine::debit(cash, Cents(999_999), None),
+                    JournalLine::credit(revenue, Cents(999_999), None),
+                ],
+            )
+            .to_posted_lines_with(EntryStatus::Draft, EntryType::Standard)
+            .unwrap(),
+        );
+
+        // As of 2026-01-05: closing included, inactive account included, draft excluded,
+        // voided original on 2026-01-03 included (reversal on 2026-02-01 is after cutoff).
+        let jan = trial_balance(&lines, &accounts, d(2026, 1, 5)).unwrap();
+        assert!(jan.in_balance);
+        assert_eq!(jan.difference, Cents::ZERO);
+
+        // Sorted lexicographically by account_number.
+        let numbers: Vec<&str> = jan.accounts.iter().map(|r| r.account_number.as_str()).collect();
+        assert_eq!(numbers, vec!["1010", "1050", "1590", "3240", "4010", "5010"]);
+
+        // Inactive account is preserved with active: false, keeping totals balanced.
+        let inactive_row = jan.account(inactive_bank).unwrap();
+        assert!(!inactive_row.active);
+        assert_eq!(inactive_row.balance, Cents(-40_000));
+
+        // Contra asset (credit-normal) has positive credit balance.
+        let dep_row = jan.account(accum_dep).unwrap();
+        assert_eq!(dep_row.account_type, AccountType::Asset);
+        assert_eq!(dep_row.normal_balance, NormalBalance::Credit);
+        assert_eq!(dep_row.balance, Cents(10_000));
+
+        // Closing entry zeroed prior-year revenue/expense; only Jan 3 entry remains on revenue.
+        assert_eq!(jan.account(revenue).unwrap().balance, Cents(25_000));
+        assert_eq!(jan.account(expense).unwrap().balance, Cents::ZERO);
+        assert_eq!(jan.account(capital).unwrap().balance, Cents(50_000));
+
+        // As of 2026-02-05: void reversal on Feb 1 cancels the Jan 3 entry on revenue & cash.
+        let feb = trial_balance(&lines, &accounts, d(2026, 2, 5)).unwrap();
+        assert!(feb.in_balance);
+        assert_eq!(feb.account(revenue).unwrap().balance, Cents::ZERO);
+        assert_eq!(feb.account(cash).unwrap().balance, Cents(100_000));
     }
 
     #[test]
@@ -1790,6 +2096,85 @@ mod tests {
         })
     }
 
+    fn prop_accounts() -> Vec<TrialBalanceAccount> {
+        vec![
+            tb_acct(acc(1), "1010", "Cash", AccountType::Asset, NormalBalance::Debit, true),
+            tb_acct(
+                acc(2),
+                "1590",
+                "Accum Depr",
+                AccountType::Asset,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(
+                acc(3),
+                "2010",
+                "Accounts Payable",
+                AccountType::Liability,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(
+                acc(4),
+                "3010",
+                "Owners Equity",
+                AccountType::Equity,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(
+                acc(5),
+                "3100",
+                "Owner Draws",
+                AccountType::Equity,
+                NormalBalance::Debit,
+                false,
+            ),
+            tb_acct(
+                acc(6),
+                "4010",
+                "Revenue",
+                AccountType::Revenue,
+                NormalBalance::Credit,
+                true,
+            ),
+            tb_acct(
+                acc(7),
+                "5010",
+                "Expense",
+                AccountType::Expense,
+                NormalBalance::Debit,
+                true,
+            ),
+            tb_acct(
+                acc(8),
+                "5990",
+                "Legacy Expense",
+                AccountType::Expense,
+                NormalBalance::Debit,
+                false,
+            ),
+        ]
+    }
+
+    fn arb_entry_status() -> impl Strategy<Value = EntryStatus> {
+        prop_oneof![
+            Just(EntryStatus::Draft),
+            Just(EntryStatus::Posted),
+            Just(EntryStatus::Reversed),
+        ]
+    }
+
+    fn arb_entry_type() -> impl Strategy<Value = EntryType> {
+        prop_oneof![
+            Just(EntryType::Standard),
+            Just(EntryType::Adjusting),
+            Just(EntryType::Closing),
+            Just(EntryType::Reversing),
+        ]
+    }
+
     proptest! {
         #[test]
         fn any_validated_entry_balances(entry in arb_any_entry()) {
@@ -1861,18 +2246,20 @@ mod tests {
             entry in arb_balanced_entry(),
             orig_id in any::<u128>().prop_map(Uuid::from_u128),
         ) {
+            let accounts = prop_accounts();
             let rev = reverse_entry(orig_id, &entry).unwrap();
-            let mut posted = entry.to_posted_lines().unwrap();
+            let mut posted = entry
+                .to_posted_lines_with(EntryStatus::Reversed, EntryType::Standard)
+                .unwrap();
             posted.extend(rev.to_posted_lines().unwrap());
 
-            let tb = trial_balance(&posted, entry.date).unwrap();
+            let tb = trial_balance(&posted, &accounts, entry.date).unwrap();
             prop_assert!(tb.is_balanced());
-            for acct in &tb.accounts {
-                prop_assert_eq!(acct.debit, acct.credit);
-                prop_assert_eq!(acct.net_debit(), Cents::ZERO);
-                prop_assert_eq!(acct.net_credit(), Cents::ZERO);
-                prop_assert_eq!(acct.balance(Side::Debit), Cents::ZERO);
-                prop_assert_eq!(acct.balance(Side::Credit), Cents::ZERO);
+            prop_assert_eq!(tb.difference, Cents::ZERO);
+            prop_assert!(tb.ensure_balanced().is_ok());
+            for row in &tb.accounts {
+                prop_assert_eq!(row.debit_total, row.credit_total);
+                prop_assert_eq!(row.balance, Cents::ZERO);
             }
         }
 
@@ -1882,6 +2269,7 @@ mod tests {
             orig_id in any::<u128>().prop_map(Uuid::from_u128),
             days_later in 1i64..=90i64,
         ) {
+            let accounts = prop_accounts();
             let void_date = entry.date + chrono::Duration::days(days_later);
             let rev = void_reverse_entry(orig_id, &entry, void_date).unwrap();
             prop_assert_eq!(rev.date, void_date);
@@ -1891,55 +2279,99 @@ mod tests {
             let mut combined = orig_posted.clone();
             combined.extend(rev.to_posted_lines().unwrap());
 
-            // Any as-of date before void_date (including the closed period end) is unchanged.
-            let before = trial_balance(&orig_posted, void_date - chrono::Duration::days(1)).unwrap();
-            let after_before_void = trial_balance(&combined, void_date - chrono::Duration::days(1)).unwrap();
-            prop_assert_eq!(after_before_void, before);
+            // Any as-of date before void_date (including a closed period's end) is unchanged.
+            let day_before = void_date - chrono::Duration::days(1);
+            let before = trial_balance(&orig_posted, &accounts, day_before).unwrap();
+            let after = trial_balance(&combined, &accounts, day_before).unwrap();
+            prop_assert_eq!(after, before);
 
-            // On/after void_date, every account nets to zero while staying balanced.
-            let on_void = trial_balance(&combined, void_date).unwrap();
-            prop_assert!(on_void.is_balanced());
-            for acct in &on_void.accounts {
-                prop_assert_eq!(acct.net_debit(), Cents::ZERO);
+            // On the void date every account nets to zero while staying balanced.
+            let on_void = trial_balance(&combined, &accounts, void_date).unwrap();
+            prop_assert!(on_void.in_balance);
+            for row in &on_void.accounts {
+                prop_assert_eq!(row.balance, Cents::ZERO);
             }
         }
 
         #[test]
         fn trial_balance_always_balances_for_generated_balanced_entries(
-            entries in prop::collection::vec(arb_balanced_entry(), 0..=25),
+            entries in prop::collection::vec((arb_balanced_entry(), arb_entry_status(), arb_entry_type()), 0..=25),
             as_of in arb_date(),
         ) {
+            let accounts = prop_accounts();
             let mut posted = Vec::new();
             let mut expected_total = Cents::ZERO;
 
-            for entry in &entries {
+            for (entry, status, entry_type) in &entries {
                 let totals = validate_entry(entry).unwrap();
-                if entry.date <= as_of {
+                if entry.date <= as_of && *status != EntryStatus::Draft {
                     expected_total += totals.total();
                 }
-                posted.extend(entry.to_posted_lines().unwrap());
+                posted.extend(entry.to_posted_lines_with(*status, *entry_type).unwrap());
             }
 
-            let tb = trial_balance(&posted, as_of).unwrap();
+            let tb = trial_balance(&posted, &accounts, as_of).unwrap();
+            prop_assert!(tb.in_balance);
             prop_assert!(tb.is_balanced());
+            prop_assert_eq!(tb.difference, Cents::ZERO);
+            prop_assert!(tb.ensure_balanced().is_ok());
             prop_assert_eq!(tb.total_debits, expected_total);
             prop_assert_eq!(tb.total_credits, expected_total);
 
-            let sum_debits: Cents = tb.accounts.iter().map(|a| a.debit).sum();
-            let sum_credits: Cents = tb.accounts.iter().map(|a| a.credit).sum();
+            let sum_debits: Cents = tb.accounts.iter().map(|a| a.debit_total).sum();
+            let sum_credits: Cents = tb.accounts.iter().map(|a| a.credit_total).sum();
             prop_assert_eq!(sum_debits, tb.total_debits);
             prop_assert_eq!(sum_credits, tb.total_credits);
 
-            // Accounts are strictly sorted and unique.
-            for pair in tb.accounts.windows(2) {
-                prop_assert!(pair[0].account_id < pair[1].account_id);
+            // Every row's balance matches its normal_balance direction.
+            for row in &tb.accounts {
+                prop_assert_eq!(row.balance, row.normal_balance.signed_balance(row.debit_total, row.credit_total));
             }
 
-            // Order of input posted lines does not affect the trial balance.
+            // Accounts are strictly sorted by (account_number, account_id) and unique.
+            for pair in tb.accounts.windows(2) {
+                prop_assert!(
+                    (pair[0].account_number.as_str(), pair[0].account_id)
+                        < (pair[1].account_number.as_str(), pair[1].account_id)
+                );
+            }
+
+            // Order of input lines and accounts does not affect the trial balance.
             let mut reversed_posted = posted;
             reversed_posted.reverse();
-            let tb_rev = trial_balance(&reversed_posted, as_of).unwrap();
+            let mut reversed_accounts = accounts;
+            reversed_accounts.reverse();
+            let tb_rev = trial_balance(&reversed_posted, &reversed_accounts, as_of).unwrap();
             prop_assert_eq!(tb, tb_rev);
+        }
+
+        #[test]
+        fn trial_balance_reports_exact_imbalance_when_a_line_is_perturbed(
+            entry in arb_balanced_entry(),
+            idx_seed in any::<usize>(),
+            delta in 1i64..=100_000i64,
+        ) {
+            let accounts = prop_accounts();
+            let mut posted = entry.to_posted_lines().unwrap();
+            let idx = idx_seed % posted.len();
+            let side = posted[idx].side;
+            posted[idx].amount += Cents(delta);
+
+            let tb = trial_balance(&posted, &accounts, entry.date).unwrap();
+            prop_assert!(!tb.in_balance);
+            let expected_diff = match side {
+                Side::Debit => Cents(delta),
+                Side::Credit => Cents(-delta),
+            };
+            prop_assert_eq!(tb.difference, expected_diff);
+            prop_assert_eq!(
+                tb.ensure_balanced(),
+                Err(LedgerError::Unbalanced {
+                    debits: tb.total_debits,
+                    credits: tb.total_credits,
+                    difference: expected_diff,
+                })
+            );
         }
     }
 }
