@@ -20,7 +20,11 @@ async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
         .await?
         .ok_or(CommandError::NotFound("company"))?;
     let access = match cx.actor {
-        Actor::Person { .. } => json!({ "kind": "person", "role": cx.role.map(|r| r.as_str()) }),
+        Actor::Person { .. } => json!({
+            "kind": "person",
+            "role": cx.role.map(|r| r.as_str()),
+            "permissions": cx.role.map(visibooks_domain::permissions::permissions_for_role),
+        }),
         Actor::Agent { scopes, .. } => {
             json!({ "kind": "agent", "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>() })
         }

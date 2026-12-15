@@ -9,16 +9,18 @@ pub mod mcp;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use visibooks_domain::permissions::Permission;
-use visibooks_store::Store;
+use visibooks_domain::permissions::{Permission, Role, RolePermissions, permissions_for_role};
+use visibooks_store::events::{self, ActorKind, NewEvent};
+use visibooks_store::{Store, access};
 
 use crate::commands::{CommandError, Mode};
 
@@ -65,6 +67,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
+        .route("/api/companies", get(list_companies).post(create_company))
         .route("/api/companies/{company_id}/commands/{name}", post(run_command))
         .route("/mcp", post(mcp::handle))
         .with_state(state)
@@ -79,6 +82,162 @@ async fn health(State(state): State<AppState>) -> Response {
 
 async fn list_commands() -> Json<Value> {
     Json(json!({ "commands": visibooks_domain::commands::all().collect::<Vec<_>>() }))
+}
+
+#[derive(Serialize)]
+struct CompanySummary {
+    id: Uuid,
+    name: String,
+    base_currency: String,
+    fiscal_year_start_month: i16,
+    role: Role,
+    permissions: RolePermissions,
+}
+
+async fn list_companies(State(state): State<AppState>, actor: auth::Authenticated) -> Response {
+    let Actor::Person { person_id } = actor.0 else {
+        return error_response(&CommandError::Forbidden("only a person can list companies".into()));
+    };
+    let mut tx = match state.store.begin_unscoped().await {
+        Ok(tx) => tx,
+        Err(e) => return error_response(&e.into()),
+    };
+    let rows = match access::companies_for(&mut tx, person_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tx.rollback().await.ok();
+            return error_response(&e.into());
+        }
+    };
+    tx.rollback().await.ok();
+    let companies: Vec<CompanySummary> = rows
+        .into_iter()
+        .map(|(c, role)| CompanySummary {
+            id: c.id,
+            name: c.name,
+            base_currency: c.base_currency,
+            fiscal_year_start_month: c.fiscal_year_start_month,
+            role,
+            permissions: permissions_for_role(role),
+        })
+        .collect();
+    let revision = hex::encode(Sha256::digest(
+        serde_json::to_vec(&companies).expect("serialize company list"),
+    ));
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "revision": revision, "companies": companies })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCompanyRequest {
+    pub name: String,
+    pub base_currency: Option<String>,
+    pub fiscal_year_start_month: Option<i16>,
+}
+
+async fn create_company(
+    State(state): State<AppState>,
+    actor: auth::Authenticated,
+    Json(req): Json<CreateCompanyRequest>,
+) -> Response {
+    let Actor::Person { person_id } = actor.0 else {
+        return error_response(&CommandError::Forbidden("only a person can create a company".into()));
+    };
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 200 {
+        return error_response(&CommandError::Invalid("name must be 1-200 characters".into()));
+    }
+    let currency = match req.base_currency.as_deref() {
+        Some(c) => {
+            let trimmed = c.trim();
+            if trimmed.len() != 3 || !trimmed.bytes().all(|b| b.is_ascii_uppercase()) {
+                return error_response(&CommandError::Invalid(
+                    "base_currency must be a 3-letter uppercase ISO code (e.g. USD)".into(),
+                ));
+            }
+            trimmed
+        }
+        None => "USD",
+    };
+    let fiscal_month = req.fiscal_year_start_month.unwrap_or(1);
+    if !(1..=12).contains(&fiscal_month) {
+        return error_response(&CommandError::Invalid(
+            "fiscal_year_start_month must be between 1 and 12".into(),
+        ));
+    }
+
+    let now = (state.clock)();
+    let mut tx = match state.store.begin_unscoped().await {
+        Ok(tx) => tx,
+        Err(e) => return error_response(&e.into()),
+    };
+    match access::get_person(&mut tx, person_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            tx.rollback().await.ok();
+            return error_response(&CommandError::Forbidden("person not found".into()));
+        }
+        Err(e) => {
+            tx.rollback().await.ok();
+            return error_response(&e.into());
+        }
+    }
+    let company = match access::create_company_with_options(&mut tx, name, currency, fiscal_month, person_id, now).await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tx.rollback().await.ok();
+            return error_response(&e.into());
+        }
+    };
+    if let Err(e) = sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+        .bind(company.id.to_string())
+        .execute(&mut *tx)
+        .await
+    {
+        tx.rollback().await.ok();
+        return error_response(&CommandError::from(e));
+    }
+    let payload = json!({
+        "name": company.name,
+        "base_currency": company.base_currency,
+        "fiscal_year_start_month": company.fiscal_year_start_month,
+    });
+    if let Err(e) = events::append(
+        &mut tx,
+        NewEvent {
+            company_id: company.id,
+            kind: "company.created",
+            entity_id: Some(company.id),
+            actor_kind: ActorKind::Person,
+            actor_id: Some(person_id),
+            command: None,
+            payload: &payload,
+            at: now,
+        },
+    )
+    .await
+    {
+        tx.rollback().await.ok();
+        return error_response(&e.into());
+    }
+    if let Err(e) = tx.commit().await {
+        return error_response(&CommandError::from(e));
+    }
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "company": company,
+            "role": Role::Owner,
+            "permissions": permissions_for_role(Role::Owner),
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
