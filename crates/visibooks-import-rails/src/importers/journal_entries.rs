@@ -23,6 +23,7 @@ use visibooks_store::import::UpsertOutcome;
 use visibooks_store::new_id;
 
 use crate::ImportContext;
+use crate::importers::csv_uploads::RAILS_TABLE_CSV_UPLOADS;
 use crate::importers::people::RAILS_TABLE_USERS;
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
@@ -87,6 +88,7 @@ struct PreparedEntry {
     source: EntrySource,
     kind: EntryKind,
     contact_id: Option<Uuid>,
+    csv_upload_id: Option<Uuid>,
     created_by: Option<Uuid>,
     posted_at: Option<DateTime<Utc>>,
     rails_reversal_of_id: Option<i64>,
@@ -168,8 +170,37 @@ impl TableImporter for JournalEntriesImporter {
             let account_map = cx.load_id_map(RAILS_TABLE_ACCOUNTS).await?;
             let user_map = cx.load_id_map(RAILS_TABLE_USERS).await?;
             let contact_map = cx.load_id_map(RAILS_TABLE_CONTACTS).await?;
+            let csv_upload_map = cx.load_id_map(RAILS_TABLE_CSV_UPLOADS).await?;
             let existing_entry_map = cx.load_id_map(RAILS_TABLE_JOURNAL_ENTRIES).await?;
             let existing_line_map = cx.load_id_map(RAILS_TABLE_JOURNAL_LINES).await?;
+
+            // Load optional csv_upload_id links only if the column exists on the
+            // Rails schema (keeps older minimal test schemas working).
+            let has_csv_upload_col: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_attribute
+                     WHERE attrelid = to_regclass('books_journal_entries')
+                       AND attname = 'csv_upload_id'
+                       AND NOT attisdropped
+                 )",
+            )
+            .fetch_one(&mut *cx.rails_tx)
+            .await?;
+            let mut rails_csv_upload_by_entry: HashMap<i64, i64> = HashMap::new();
+            if has_csv_upload_col {
+                let link_rows = sqlx::query(
+                    "SELECT id, csv_upload_id
+                     FROM books_journal_entries
+                     WHERE owner_type = $1 AND owner_id = $2 AND csv_upload_id IS NOT NULL",
+                )
+                .bind(cx.rails_owner_type)
+                .bind(cx.rails_company_id)
+                .fetch_all(&mut *cx.rails_tx)
+                .await?;
+                for lr in link_rows {
+                    rails_csv_upload_by_entry.insert(lr.get("id"), lr.get("csv_upload_id"));
+                }
+            }
 
             let mut prepared: Vec<PreparedEntry> = Vec::with_capacity(entry_rows.len());
 
@@ -270,6 +301,24 @@ impl TableImporter for JournalEntriesImporter {
                                 format!(
                                     "Rails journal entry {rails_id} references contact {cid} \
                                      which is not mapped in import_id_map; contact_id set to null"
+                                ),
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+
+                let csv_upload_id = match rails_csv_upload_by_entry.get(&rails_id).copied() {
+                    Some(uid) => match csv_upload_map.get(&uid).copied() {
+                        Some(mapped) => Some(mapped),
+                        None => {
+                            outcome.flag(
+                                rails_id,
+                                "missing_csv_upload",
+                                format!(
+                                    "Rails journal entry {rails_id} references csv_upload {uid} \
+                                     which was not found in imported csv_uploads; csv_upload_id set to null"
                                 ),
                             );
                             None
@@ -391,6 +440,7 @@ impl TableImporter for JournalEntriesImporter {
                     source,
                     kind,
                     contact_id,
+                    csv_upload_id,
                     created_by,
                     posted_at,
                     rails_reversal_of_id,
@@ -414,7 +464,7 @@ impl TableImporter for JournalEntriesImporter {
                 let mut sp = cx.target_tx.begin().await?;
                 let existing = sqlx::query(
                     "SELECT status, period_id, entry_date, memo, entry_type, source, kind,
-                            contact_id, created_by
+                            contact_id, csv_upload_id, created_by
                      FROM journal_entries WHERE id = $1",
                 )
                 .bind(entry.uuid)
@@ -432,6 +482,7 @@ impl TableImporter for JournalEntriesImporter {
                     let cur_source: String = ex.get("source");
                     let cur_kind: String = ex.get("kind");
                     let cur_contact: Option<Uuid> = ex.get("contact_id");
+                    let cur_csv_upload: Option<Uuid> = ex.get("csv_upload_id");
                     let cur_creator: Option<Uuid> = ex.get("created_by");
 
                     match cur_status {
@@ -455,6 +506,7 @@ impl TableImporter for JournalEntriesImporter {
                                 || cur_source != entry.source.as_str()
                                 || cur_kind != entry.kind.as_str()
                                 || cur_contact != entry.contact_id
+                                || cur_csv_upload != entry.csv_upload_id
                                 || cur_creator != entry.created_by;
                             let lines_changed = existing_lines != desired_lines;
 
@@ -485,7 +537,8 @@ impl TableImporter for JournalEntriesImporter {
                                 || cur_memo != entry.memo
                                 || cur_type != entry.entry_type.as_str()
                                 || cur_source != entry.source.as_str()
-                                || cur_kind != entry.kind.as_str();
+                                || cur_kind != entry.kind.as_str()
+                                || cur_csv_upload != entry.csv_upload_id;
                             if core_diverged {
                                 outcome.flag(
                                     entry.rails_id,
@@ -820,9 +873,9 @@ async fn insert_draft_entry(
     sqlx::query(
         "INSERT INTO journal_entries (
              id, company_id, period_id, entry_date, memo,
-             status, entry_type, source, kind, contact_id, created_by,
+             status, entry_type, source, kind, contact_id, csv_upload_id, created_by,
              edit_revision, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, 0, $11, $12)",
+         ) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, $11, 0, $12, $13)",
     )
     .bind(entry.uuid)
     .bind(company_id)
@@ -833,6 +886,7 @@ async fn insert_draft_entry(
     .bind(entry.source.as_str())
     .bind(entry.kind.as_str())
     .bind(entry.contact_id)
+    .bind(entry.csv_upload_id)
     .bind(entry.created_by)
     .bind(entry.created_at)
     .bind(entry.updated_at)
@@ -861,7 +915,8 @@ async fn update_draft_entry(
     sqlx::query(
         "UPDATE journal_entries
          SET period_id = $2, entry_date = $3, memo = $4, entry_type = $5,
-             source = $6, kind = $7, contact_id = $8, created_by = $9, updated_at = $10
+             source = $6, kind = $7, contact_id = $8, csv_upload_id = $9,
+             created_by = $10, updated_at = $11
          WHERE id = $1 AND status = 'draft'",
     )
     .bind(entry.uuid)
@@ -872,6 +927,7 @@ async fn update_draft_entry(
     .bind(entry.source.as_str())
     .bind(entry.kind.as_str())
     .bind(entry.contact_id)
+    .bind(entry.csv_upload_id)
     .bind(entry.created_by)
     .bind(entry.updated_at)
     .execute(&mut *conn)

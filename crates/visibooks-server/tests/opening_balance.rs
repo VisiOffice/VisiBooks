@@ -496,6 +496,7 @@ async fn captures_legacy_baseline_version_before_first_versioned_edit() {
                 kind: EntryKind::Opening,
                 contact_id: None,
                 created_by: None,
+                csv_upload_id: None,
             },
             &[
                 NewJournalLine {

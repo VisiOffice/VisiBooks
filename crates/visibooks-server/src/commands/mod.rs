@@ -10,6 +10,7 @@ mod access_control;
 mod account;
 mod chart;
 mod company;
+mod csv_import;
 mod journal;
 mod ledger;
 mod opening_balance;
@@ -427,6 +428,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "account" => account::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
+        "csv_import" => csv_import::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,

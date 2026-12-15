@@ -566,6 +566,7 @@ async fn save_under_lock(
                     kind: EntryKind::Opening,
                     contact_id: None,
                     created_by: actor_id,
+                    csv_upload_id: None,
                 },
                 &store_lines,
                 cx.now,
