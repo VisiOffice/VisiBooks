@@ -6,15 +6,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use sqlx::{PgPool, Row};
-use visibooks_domain::account::{AccountType, NormalBalance};
+use sqlx::PgPool;
 use visibooks_domain::segment::SegmentStatus;
-use visibooks_import_rails::{
-    BoxFuture, DEFAULT_ISSUER, ImportContext, ImportOptions, TableImporter, TableOutcome, default_importers,
-    run_import_on_pools,
-};
-use visibooks_store::accounts::{self, NewAccount};
-use visibooks_store::periods;
+use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
 use visibooks_store::{Store, import, segments};
 
 static DB_URL: OnceLock<Option<String>> = OnceLock::new();
@@ -111,6 +105,15 @@ async fn create_fake_rails_schema(pool: &PgPool) {
             owner_id bigint NOT NULL,
             number varchar NOT NULL,
             name varchar NOT NULL,
+            account_type integer NOT NULL DEFAULT 4,
+            sub_type varchar,
+            normal_balance integer NOT NULL DEFAULT 0,
+            active boolean NOT NULL DEFAULT true,
+            cash_flow_category varchar,
+            is_1099_reportable boolean NOT NULL DEFAULT false,
+            parent_id bigint,
+            counterparty_entity_id bigint,
+            faces_owner boolean NOT NULL DEFAULT false,
             created_at timestamp NOT NULL,
             updated_at timestamp NOT NULL
         )",
@@ -150,6 +153,7 @@ async fn create_fake_rails_schema(pool: &PgPool) {
             name varchar NOT NULL,
             start_date date NOT NULL,
             end_date date NOT NULL,
+            status integer NOT NULL DEFAULT 0,
             created_at timestamp NOT NULL,
             updated_at timestamp NOT NULL
         )",
@@ -198,122 +202,6 @@ async fn create_fake_rails_schema(pool: &PgPool) {
     for stmt in ddl {
         sqlx::query(stmt).execute(pool).await.expect("create fake rails schema");
     }
-}
-
-/// Minimal test importer for `books_accounts` so requirement tests can resolve
-/// imported account UUIDs via `import_id_map`.
-struct TestAccountsImporter;
-
-impl TableImporter for TestAccountsImporter {
-    fn table_name(&self) -> &'static str {
-        "books_accounts"
-    }
-
-    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
-        Box::pin(async move {
-            let mut outcome = TableOutcome::new("books_accounts");
-            let rows = sqlx::query(
-                "SELECT id, number, name, created_at::timestamptz AS created_at
-                 FROM books_accounts
-                 WHERE owner_type = $1 AND owner_id = $2
-                 ORDER BY id",
-            )
-            .bind(cx.rails_owner_type)
-            .bind(cx.rails_company_id)
-            .fetch_all(&mut *cx.rails_tx)
-            .await?;
-
-            for row in rows {
-                let rails_id: i64 = row.get("id");
-                if cx.lookup_id("books_accounts", rails_id).await?.is_some() {
-                    outcome.record_skipped();
-                    continue;
-                }
-                let number: String = row.get("number");
-                let name: String = row.get("name");
-                let created_at: DateTime<Utc> = row.get("created_at");
-                let acct = accounts::create(
-                    &mut cx.target_tx,
-                    cx.company_id,
-                    NewAccount {
-                        number: &number,
-                        name: &name,
-                        account_type: AccountType::Expense,
-                        sub_type: None,
-                        normal_balance: NormalBalance::Debit,
-                        cash_flow_category: None,
-                        is_1099_reportable: false,
-                        parent_id: None,
-                        counterparty_company_id: None,
-                        faces_owner: false,
-                    },
-                    created_at,
-                )
-                .await
-                .unwrap();
-                cx.record_id("books_accounts", rails_id, acct.id).await?;
-                outcome.record_imported();
-            }
-            Ok(outcome)
-        })
-    }
-}
-
-/// Minimal test importer for `books_periods` so journal entry & line segment
-/// tests can resolve imported period UUIDs via `import_id_map`.
-struct TestPeriodsImporter;
-
-impl TableImporter for TestPeriodsImporter {
-    fn table_name(&self) -> &'static str {
-        "books_periods"
-    }
-
-    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
-        Box::pin(async move {
-            let mut outcome = TableOutcome::new("books_periods");
-            let rows = sqlx::query(
-                "SELECT id, name, start_date, end_date, created_at::timestamptz AS created_at
-                 FROM books_periods
-                 WHERE owner_type = $1 AND owner_id = $2
-                 ORDER BY id",
-            )
-            .bind(cx.rails_owner_type)
-            .bind(cx.rails_company_id)
-            .fetch_all(&mut *cx.rails_tx)
-            .await?;
-
-            for row in rows {
-                let rails_id: i64 = row.get("id");
-                if cx.lookup_id("books_periods", rails_id).await?.is_some() {
-                    outcome.record_skipped();
-                    continue;
-                }
-                let name: String = row.get("name");
-                let start_date: NaiveDate = row.get("start_date");
-                let end_date: NaiveDate = row.get("end_date");
-                let created_at: DateTime<Utc> = row.get("created_at");
-                let p = periods::create(
-                    &mut cx.target_tx,
-                    cx.company_id,
-                    &name,
-                    start_date,
-                    end_date,
-                    created_at,
-                )
-                .await
-                .unwrap();
-                cx.record_id("books_periods", rails_id, p.id).await?;
-                outcome.record_imported();
-            }
-            Ok(outcome)
-        })
-    }
-}
-
-fn importers_with_test_accounts() -> Vec<Box<dyn TableImporter>> {
-    let mut list: Vec<Box<dyn TableImporter>> = vec![Box::new(TestAccountsImporter), Box::new(TestPeriodsImporter)];
-    list.extend(default_importers());
-    list
 }
 
 fn opts(db: &TestDb, rails_company_id: i64) -> ImportOptions {
@@ -571,7 +459,7 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
     insert_line_segment(&db.pool, ls_prop_id, line_debit_id, type_prop, child_id).await;
     insert_line_segment(&db.pool, ls_job_id, line_debit_id, type_job, closed_job_id).await;
 
-    let first = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
+    let first = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), default_importers())
         .await
         .unwrap();
 
@@ -634,7 +522,7 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
     tx.rollback().await.unwrap();
 
     // Second run with no changes is completely idempotent.
-    let second = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
+    let second = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), default_importers())
         .await
         .unwrap();
     assert_eq!(second.table("books_segment_types").unwrap().imported, 0);
@@ -667,7 +555,7 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
         .await
         .unwrap();
 
-    let third = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
+    let third = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), default_importers())
         .await
         .unwrap();
     assert_eq!(third.table("books_segment_types").unwrap().updated, 1);
@@ -807,7 +695,7 @@ async fn flags_bad_segment_rows_without_aborting_import() {
     insert_line_segment(&db.pool, next_rails_id(), good_l2, sixth_type, orphan_seg).await;
     insert_line_segment(&db.pool, next_rails_id(), skipped_line, valid_types[0], root_t0).await;
 
-    let report = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
+    let report = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), default_importers())
         .await
         .unwrap();
 

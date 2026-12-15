@@ -7,6 +7,7 @@ use sqlx::{Acquire, Row};
 use uuid::Uuid;
 use visibooks_domain::period::{PeriodStatus, calendar_month_for};
 
+use crate::import::UpsertOutcome;
 use crate::{Tx, new_id};
 
 const PG_EXCLUSION_VIOLATION: &str = "23P01";
@@ -299,6 +300,106 @@ pub async fn ensure_open_period_for(
             } else {
                 Err(PeriodError::Overlap)
             }
+        }
+        Err(err) => {
+            sp.rollback().await?;
+            Err(PeriodError::Db(err))
+        }
+    }
+}
+
+// ── Rails import upserts ──────────────────────────────────────────────────────
+
+/// Inserts or updates a period for Rails import inside a savepoint so an
+/// overlap violation rolls back only this row without poisoning the outer
+/// transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_for_import(
+    tx: &mut Tx,
+    company_id: Uuid,
+    existing_id: Option<Uuid>,
+    name: &str,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    status: PeriodStatus,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+) -> Result<(Period, UpsertOutcome), PeriodError> {
+    let mut sp = tx.begin().await?;
+
+    if let Some(id) = existing_id {
+        let existing = sqlx::query(
+            "SELECT id, name, start_date, end_date, status, created_at, updated_at
+             FROM periods WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *sp)
+        .await?;
+
+        if let Some(row) = existing {
+            let cur = period_from_row(&row)?;
+            if cur.name == name && cur.start_date == start_date && cur.end_date == end_date && cur.status == status {
+                sp.commit().await?;
+                return Ok((cur, UpsertOutcome::Unchanged));
+            }
+
+            let res = sqlx::query(
+                "UPDATE periods
+                 SET name = $2, start_date = $3, end_date = $4, status = $5, updated_at = $6
+                 WHERE id = $1
+                 RETURNING id, name, start_date, end_date, status, created_at, updated_at",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(start_date)
+            .bind(end_date)
+            .bind(status.as_str())
+            .bind(updated_at)
+            .fetch_one(&mut *sp)
+            .await;
+
+            return match res {
+                Ok(updated) => {
+                    sp.commit().await?;
+                    Ok((period_from_row(&updated)?, UpsertOutcome::Updated))
+                }
+                Err(err) if is_pg_code(&err, PG_EXCLUSION_VIOLATION) => {
+                    sp.rollback().await?;
+                    Err(PeriodError::Overlap)
+                }
+                Err(err) => {
+                    sp.rollback().await?;
+                    Err(PeriodError::Db(err))
+                }
+            };
+        }
+    }
+
+    let id = existing_id.unwrap_or_else(new_id);
+    let res = sqlx::query(
+        "INSERT INTO periods (id, company_id, name, start_date, end_date, status, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id, name, start_date, end_date, status, created_at, updated_at",
+    )
+    .bind(id)
+    .bind(company_id)
+    .bind(name)
+    .bind(start_date)
+    .bind(end_date)
+    .bind(status.as_str())
+    .bind(created_at)
+    .bind(updated_at)
+    .fetch_one(&mut *sp)
+    .await;
+
+    match res {
+        Ok(row) => {
+            sp.commit().await?;
+            Ok((period_from_row(&row)?, UpsertOutcome::Inserted))
+        }
+        Err(err) if is_pg_code(&err, PG_EXCLUSION_VIOLATION) => {
+            sp.rollback().await?;
+            Err(PeriodError::Overlap)
         }
         Err(err) => {
             sp.rollback().await?;
