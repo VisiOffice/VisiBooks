@@ -10,6 +10,7 @@ use serde::Serialize;
 
 mod access;
 mod account;
+mod attachment;
 mod chart;
 mod company;
 mod csv_import;
@@ -53,6 +54,7 @@ pub struct CommandSpec {
 pub const AREAS: &[&[CommandSpec]] = &[
     access::COMMANDS,
     account::COMMANDS,
+    attachment::COMMANDS,
     chart::COMMANDS,
     company::COMMANDS,
     csv_import::COMMANDS,

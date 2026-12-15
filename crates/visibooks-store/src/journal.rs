@@ -9,6 +9,7 @@ use serde::Serialize;
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::attachment::RecordType;
 use visibooks_domain::ledger::{
     AccountTotals, EntryKind, EntrySource, EntryStatus, EntryType, Side, format_edit_version,
 };
@@ -77,6 +78,7 @@ pub struct JournalEntryListItem {
     pub total_debits: Cents,
     pub total_credits: Cents,
     pub account_summaries: Vec<AccountSummary>,
+    pub attachment_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -276,6 +278,8 @@ async fn hydrate_list_items(tx: &mut Tx, entries: Vec<JournalEntryRow>) -> anyho
         }
     }
 
+    let attachment_counts = crate::attachments::counts_for_records(tx, RecordType::JournalEntry, &entry_ids).await?;
+
     Ok(entries
         .into_iter()
         .map(|entry| {
@@ -284,11 +288,13 @@ async fn hydrate_list_items(tx: &mut Tx, entries: Vec<JournalEntryRow>) -> anyho
                 .copied()
                 .unwrap_or((Cents::ZERO, Cents::ZERO));
             let account_summaries = accounts_by_entry.remove(&entry.id).unwrap_or_default();
+            let attachment_count = attachment_counts.get(&entry.id).copied().unwrap_or(0);
             JournalEntryListItem {
                 entry,
                 total_debits,
                 total_credits,
                 account_summaries,
+                attachment_count,
             }
         })
         .collect())

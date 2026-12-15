@@ -5,12 +5,14 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::attachment::RecordType;
 use visibooks_domain::ledger::{
     self, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError, ManualEntryType,
     PeriodWindow, PostingContext, Side,
 };
 use visibooks_domain::segment::{self as domain_segment, LineSegmentAssignment, SegmentCheckLine, SegmentError};
 use visibooks_store::accounts::{self, Account};
+use visibooks_store::attachments;
 use visibooks_store::csv_uploads;
 use visibooks_store::journal::{
     self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewJournalEntry,
@@ -308,6 +310,7 @@ fn serialize_summary(item: JournalEntryListItem) -> Value {
         "total_debits": item.total_debits,
         "total_credits": item.total_credits,
         "account_summaries": item.account_summaries,
+        "attachment_count": item.attachment_count,
         "created_at": e.created_at,
         "updated_at": e.updated_at,
     })
@@ -317,6 +320,7 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
     let lines = journal::list_lines(&mut cx.tx, e.id).await?;
     let adjustment_ids = journal::list_adjustment_ids(&mut cx.tx, e.id).await?;
     let events = journal::list_related_events(&mut cx.tx, e.id, MAX_RELATED_EVENTS).await?;
+    let attachment_count = attachments::count_for_record(&mut cx.tx, RecordType::JournalEntry, e.id).await?;
     let created_by_name = match e.created_by {
         Some(pid) => journal::person_name(&mut cx.tx, pid).await?,
         None => None,
@@ -393,6 +397,7 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
         "total_debits": total_debits,
         "total_credits": total_credits,
         "account_summaries": account_summaries,
+        "attachment_count": attachment_count,
         "lines": serialized_lines,
         "provenance": provenance,
         "events": events,

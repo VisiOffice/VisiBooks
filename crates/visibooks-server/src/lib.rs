@@ -7,11 +7,12 @@ pub mod confirm;
 pub mod entitlement;
 pub mod invariants;
 pub mod mcp;
+pub mod storage;
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use visibooks_domain::attachment::sanitize_content_disposition_filename;
 use visibooks_domain::permissions::{Permission, Role, RolePermissions, permissions_for_role};
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::{Store, access};
@@ -44,10 +46,15 @@ pub struct AppState {
     pub entitlement: Arc<dyn entitlement::Entitlement>,
     /// Domain used to build receipt inbox email addresses (`receipts+<token>@<domain>`).
     pub inbox_domain: String,
+    /// Object storage for attachments and other binary blobs.
+    pub blobs: Arc<dyn storage::BlobStore>,
 }
 
 impl AppState {
     pub fn new(store: Store, confirm: confirm::ConfirmKey) -> Self {
+        let download_key =
+            storage::DownloadSigningKey::from_subkey(confirm.derive_subkey(b"visibooks-blob-download-v1"));
+        let default_blob_dir = std::env::temp_dir().join(format!("visibooks-blobs-{}", std::process::id()));
         Self {
             store,
             clock: Arc::new(Utc::now),
@@ -56,6 +63,7 @@ impl AppState {
             webauth: None,
             entitlement: Arc::new(entitlement::AlwaysEntitled),
             inbox_domain: visibooks_domain::settings::DEFAULT_INBOX_DOMAIN.to_owned(),
+            blobs: Arc::new(storage::LocalBlobStore::new(default_blob_dir, download_key)),
         }
     }
 }
@@ -75,14 +83,25 @@ pub enum Actor {
     System,
 }
 
+/// Maximum HTTP body size for command and MCP endpoints (32 MiB: accommodates
+/// a 20 MiB attachment encoded as base64 plus JSON envelope overhead).
+const MAX_COMMAND_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     let webauth_router = state.webauth.as_ref().map(webauth::Auth::router);
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
         .route("/api/companies", get(list_companies).post(create_company))
-        .route("/api/companies/{company_id}/commands/{name}", post(run_command))
-        .route("/mcp", post(mcp::handle))
+        .route(
+            "/api/companies/{company_id}/commands/{name}",
+            post(run_command).layer(DefaultBodyLimit::max(MAX_COMMAND_BODY_BYTES)),
+        )
+        .route("/api/blobs/download", get(download_blob))
+        .route(
+            "/mcp",
+            post(mcp::handle).layer(DefaultBodyLimit::max(MAX_COMMAND_BODY_BYTES)),
+        )
         .with_state(state);
     if let Some(auth_routes) = webauth_router {
         app = app.merge(auth_routes);
@@ -330,6 +349,74 @@ async fn check_entitlement(state: &AppState, query: &entitlement::EntitlementQue
                 .into_response())
         }
     }
+}
+
+#[derive(Deserialize)]
+struct DownloadQuery {
+    token: Option<String>,
+}
+
+async fn download_blob(State(state): State<AppState>, Query(q): Query<DownloadQuery>) -> Response {
+    let Some(token) = q.token.as_deref().filter(|t| !t.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "code": "missing_download_token", "message": "download token is required" } })),
+        )
+            .into_response();
+    };
+    let now = (state.clock)();
+    let verified = match state.blobs.verify_download_token(token, now) {
+        Ok(v) => v,
+        Err(storage::DownloadTokenError::Unsupported) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "code": "not_found", "message": "local blob downloads are not enabled" } })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": { "code": e.code(), "message": e.to_string() } })),
+            )
+                .into_response();
+        }
+    };
+    let bytes = match state.blobs.get(&verified.key).await {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": { "code": "not_found", "message": "blob not found" } })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to read blob for download");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": { "code": "internal", "message": "internal error" } })),
+            )
+                .into_response();
+        }
+    };
+    let safe_name = sanitize_content_disposition_filename(&verified.filename);
+    let disposition = format!("attachment; filename=\"{safe_name}\"");
+    let content_type = HeaderValue::from_str(&verified.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let content_disposition =
+        HeaderValue::from_str(&disposition).unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, content_disposition),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 pub fn error_response(e: &CommandError) -> Response {

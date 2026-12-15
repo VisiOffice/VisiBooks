@@ -18,7 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
-base64 = "0.22"
 chrono.workspace = true
 uuid.workspace = true
 tokio.workspace = true
@@ -28,11 +27,16 @@ clap.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 hex.workspace = true
+base64.workspace = true
+url.workspace = true
+jiff.workspace = true
+rusty-s3.workspace = true
 getrandom.workspace = true
 subtle.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

@@ -27,6 +27,13 @@ impl ConfirmKey {
         Self(k)
     }
 
+    /// Derives a 32-byte domain-separated subkey using HMAC-SHA256.
+    pub fn derive_subkey(&self, purpose: &[u8]) -> [u8; 32] {
+        let mut m = HmacSha256::new_from_slice(&self.0).expect("hmac key");
+        m.update(purpose);
+        m.finalize().into_bytes().into()
+    }
+
     fn mac(&self, company: Uuid, command: &str, input: &serde_json::Value, expires: i64) -> String {
         let mut m = HmacSha256::new_from_slice(&self.0).expect("hmac key");
         m.update(company.as_bytes());

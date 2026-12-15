@@ -51,6 +51,7 @@ pub struct TestApp {
     pub state: AppState,
     pub store: Store,
     now: Arc<Mutex<DateTime<Utc>>>,
+    _blob_dir: tempfile::TempDir,
 }
 
 impl TestApp {
@@ -63,10 +64,24 @@ impl TestApp {
         let store = Store::connect(&url).await.expect("connect test database");
         let now = Arc::new(Mutex::new(Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap()));
         let clock_now = now.clone();
-        let mut state = AppState::new(store.clone(), ConfirmKey::new(&[7u8; 32]));
+        let confirm = ConfirmKey::new(&[7u8; 32]);
+        let blob_dir = tempfile::tempdir().expect("create temp blob dir");
+        let download_key = visibooks_server::storage::DownloadSigningKey::from_subkey(
+            confirm.derive_subkey(b"visibooks-blob-download-v1"),
+        );
+        let mut state = AppState::new(store.clone(), confirm);
+        state.blobs = Arc::new(visibooks_server::storage::LocalBlobStore::new(
+            blob_dir.path(),
+            download_key,
+        ));
         state.clock = Arc::new(move || *clock_now.lock().unwrap());
         state.dev_auth = true;
-        Some(TestApp { state, store, now })
+        Some(TestApp {
+            state,
+            store,
+            now,
+            _blob_dir: blob_dir,
+        })
     }
 
     pub fn now(&self) -> DateTime<Utc> {
