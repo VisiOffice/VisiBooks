@@ -2,6 +2,7 @@
 //! deterministic and tested without a database.
 
 pub mod commands;
+pub mod ledger;
 pub mod money;
 pub mod permissions;
 

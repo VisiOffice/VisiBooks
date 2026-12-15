@@ -20,6 +20,14 @@ impl Cents {
         self.0 == 0
     }
 
+    pub fn is_positive(self) -> bool {
+        self.0 > 0
+    }
+
+    pub fn is_negative(self) -> bool {
+        self.0 < 0
+    }
+
     pub fn abs(self) -> Cents {
         Cents(self.0.checked_abs().expect("cents overflow"))
     }
