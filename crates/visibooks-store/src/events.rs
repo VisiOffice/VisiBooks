@@ -56,50 +56,115 @@ pub async fn append(tx: &mut Tx, e: NewEvent<'_>) -> anyhow::Result<i64> {
     Ok(row.get("id"))
 }
 
-#[derive(Debug, Serialize)]
+pub const DEFAULT_LIMIT: i64 = 50;
+pub const MAX_LIMIT: i64 = 200;
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub id: i64,
     pub kind: String,
     pub entity_id: Option<Uuid>,
     pub actor_kind: String,
     pub actor_id: Option<Uuid>,
+    pub actor_name: Option<String>,
+    pub actor_email: Option<String>,
     pub command: Option<String>,
     pub mutation_decision_id: Option<Uuid>,
     pub payload: serde_json::Value,
     pub at: DateTime<Utc>,
 }
 
-/// Newest first. `before_id` pages backwards.
-pub async fn list(
-    tx: &mut Tx,
-    before_id: Option<i64>,
-    entity_id: Option<Uuid>,
-    limit: i64,
-) -> anyhow::Result<Vec<Event>> {
+pub(crate) fn event_from_row(r: &sqlx::postgres::PgRow) -> Event {
+    Event {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        entity_id: r.get("entity_id"),
+        actor_kind: r.get("actor_kind"),
+        actor_id: r.get("actor_id"),
+        actor_name: r.get("actor_name"),
+        actor_email: r.get("actor_email"),
+        command: r.get("command"),
+        mutation_decision_id: r.get("mutation_decision_id"),
+        payload: r.get("payload"),
+        at: r.get("created_at"),
+    }
+}
+
+/// Filter and pagination options for [`list`].
+#[derive(Debug, Default, Clone)]
+pub struct ListEventsFilter<'a> {
+    pub kind: Option<&'a str>,
+    pub since: Option<DateTime<Utc>>,
+    pub before: Option<i64>,
+    pub entity_id: Option<Uuid>,
+    pub limit: Option<i64>,
+}
+
+/// One page of events returned by [`list`].
+#[derive(Debug, Clone, Serialize)]
+pub struct EventPage {
+    pub events: Vec<Event>,
+    pub has_more: bool,
+    pub next_before: Option<i64>,
+}
+
+/// Newest first. `before` pages backwards by event id (`id < before`),
+/// `kind` filters exact event kind, `since` filters `created_at >= since`,
+/// and `entity_id` filters by subject. `limit` is clamped to `1..=200`
+/// (default `50`).
+pub async fn list(tx: &mut Tx, filter: ListEventsFilter<'_>) -> anyhow::Result<EventPage> {
+    let limit = filter.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let rows = sqlx::query(
-        "SELECT id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at FROM events
-         WHERE ($1::bigint IS NULL OR id < $1) AND ($2::uuid IS NULL OR entity_id = $2)
-         ORDER BY id DESC LIMIT $3",
+        "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
+                p.name AS actor_name, p.email AS actor_email,
+                e.command, e.mutation_decision_id, e.payload, e.created_at
+         FROM events e
+         LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
+         WHERE ($1::bigint IS NULL OR e.id < $1)
+           AND ($2::uuid IS NULL OR e.entity_id = $2)
+           AND ($3::text IS NULL OR e.kind = $3)
+           AND ($4::timestamptz IS NULL OR e.created_at >= $4)
+         ORDER BY e.id DESC
+         LIMIT $5",
     )
-    .bind(before_id)
+    .bind(filter.before)
+    .bind(filter.entity_id)
+    .bind(filter.kind)
+    .bind(filter.since)
+    .bind(limit + 1)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let has_more = rows.len() > limit as usize;
+    let events: Vec<Event> = rows.iter().take(limit as usize).map(event_from_row).collect();
+    let next_before = has_more.then(|| events.last().map(|e| e.id)).flatten();
+
+    Ok(EventPage {
+        events,
+        has_more,
+        next_before,
+    })
+}
+
+/// Events for one entity (for detail pages), newest first. `limit` is clamped
+/// to `1..=200`.
+pub async fn events_for_entity(tx: &mut Tx, entity_id: Uuid, limit: i64) -> anyhow::Result<Vec<Event>> {
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let rows = sqlx::query(
+        "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
+                p.name AS actor_name, p.email AS actor_email,
+                e.command, e.mutation_decision_id, e.payload, e.created_at
+         FROM events e
+         LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
+         WHERE e.entity_id = $1
+         ORDER BY e.id DESC
+         LIMIT $2",
+    )
     .bind(entity_id)
     .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
-    Ok(rows
-        .iter()
-        .map(|r| Event {
-            id: r.get("id"),
-            kind: r.get("kind"),
-            entity_id: r.get("entity_id"),
-            actor_kind: r.get("actor_kind"),
-            actor_id: r.get("actor_id"),
-            command: r.get("command"),
-            mutation_decision_id: r.get("mutation_decision_id"),
-            payload: r.get("payload"),
-            at: r.get("created_at"),
-        })
-        .collect())
+    Ok(rows.iter().map(event_from_row).collect())
 }
 
 /// Records a confirm token as used. False if it was used before.

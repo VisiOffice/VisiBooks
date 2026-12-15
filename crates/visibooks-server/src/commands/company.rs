@@ -1,7 +1,9 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use visibooks_store::{access, events};
+use visibooks_store::access;
+use visibooks_store::events::{self, ListEventsFilter};
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -62,16 +64,43 @@ async fn rename(cx: &mut Cx<'_>, input: Rename) -> Result<Value, CommandError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListEvents {
-    before_id: Option<i64>,
-    limit: Option<i64>,
+    kind: Option<String>,
+    since: Option<DateTime<Utc>>,
+    before: Option<i64>,
     entity_id: Option<Uuid>,
+    limit: Option<i64>,
 }
 
 async fn list_events(cx: &mut Cx<'_>, input: ListEvents) -> Result<Value, CommandError> {
-    let limit = input.limit.unwrap_or(50).clamp(1, 200);
-    let list = events::list(&mut cx.tx, input.before_id, input.entity_id, limit).await?;
-    let next = (list.len() as i64 == limit)
-        .then(|| list.last().map(|e| e.id))
-        .flatten();
-    Ok(json!({ "events": list, "next_before_id": next }))
+    let kind = match input.kind.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CommandError::Invalid("kind must not be empty".into()));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    if let Some(before) = input.before
+        && before < 1
+    {
+        return Err(CommandError::Invalid("before must be >= 1".into()));
+    }
+    let page = events::list(
+        &mut cx.tx,
+        ListEventsFilter {
+            kind,
+            since: input.since,
+            before: input.before,
+            entity_id: input.entity_id,
+            limit: input.limit,
+        },
+    )
+    .await?;
+    Ok(json!({
+        "events": page.events,
+        "has_more": page.has_more,
+        "next_before": page.next_before,
+    }))
 }
