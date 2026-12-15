@@ -4,6 +4,7 @@
 pub mod account;
 pub mod chart;
 pub mod commands;
+pub mod invariants;
 pub mod ledger;
 pub mod money;
 pub mod mutation_policy;
