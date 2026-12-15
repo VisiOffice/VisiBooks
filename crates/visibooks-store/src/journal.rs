@@ -322,12 +322,15 @@ pub async fn list_adjustment_ids(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<
 pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> anyhow::Result<Vec<Event>> {
     let id_text = entry_id.to_string();
     let rows = sqlx::query(
-        "SELECT id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at
-         FROM events
-         WHERE entity_id = $1
-            OR payload->>'journal_entry_id' = $2
-            OR payload->>'reversal_id' = $2
-         ORDER BY id DESC
+        "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
+                p.name AS actor_name, p.email AS actor_email,
+                e.command, e.mutation_decision_id, e.payload, e.created_at
+         FROM events e
+         LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
+         WHERE e.entity_id = $1
+            OR e.payload->>'journal_entry_id' = $2
+            OR e.payload->>'reversal_id' = $2
+         ORDER BY e.id DESC
          LIMIT $3",
     )
     .bind(entry_id)
@@ -336,20 +339,7 @@ pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> any
     .fetch_all(&mut **tx)
     .await?;
 
-    Ok(rows
-        .iter()
-        .map(|r| Event {
-            id: r.get("id"),
-            kind: r.get("kind"),
-            entity_id: r.get("entity_id"),
-            actor_kind: r.get("actor_kind"),
-            actor_id: r.get("actor_id"),
-            command: r.get("command"),
-            mutation_decision_id: r.get("mutation_decision_id"),
-            payload: r.get("payload"),
-            at: r.get("created_at"),
-        })
-        .collect())
+    Ok(rows.iter().map(crate::events::event_from_row).collect())
 }
 
 pub async fn person_name(tx: &mut Tx, person_id: Uuid) -> anyhow::Result<Option<String>> {

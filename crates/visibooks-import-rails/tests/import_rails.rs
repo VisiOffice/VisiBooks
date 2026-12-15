@@ -279,7 +279,16 @@ async fn imports_company_people_and_grants_and_enforces_rls() {
         Some(Role::Viewer)
     );
 
-    let evs = events::list(&mut tx, None, None, 10).await.unwrap();
+    let page = events::list(
+        &mut tx,
+        events::ListEventsFilter {
+            limit: Some(10),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let evs = page.events;
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].kind, "import.rails_completed");
     assert_eq!(evs[0].actor_kind, "system");
@@ -343,7 +352,20 @@ async fn rerun_is_idempotent_and_updates_when_rails_data_changes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(events::list(&mut tx, None, None, 10).await.unwrap().len(), 1);
+    assert_eq!(
+        events::list(
+            &mut tx,
+            events::ListEventsFilter {
+                limit: Some(10),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .events
+        .len(),
+        1
+    );
     tx.rollback().await.unwrap();
 
     // Mutate Rails data and rerun: updates in place with same UUIDs.
