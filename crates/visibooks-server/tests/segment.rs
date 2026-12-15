@@ -1390,6 +1390,7 @@ async fn journal_post_enforces_required_and_closed_segments_when_enabled() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     enable_segmentation(&app, &owner, c).await;
 
     let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
@@ -1574,6 +1575,7 @@ async fn line_segment_batch_assign_posted_and_draft_with_audit_events_and_permis
     let accountant = app.person("Accountant").await;
     let viewer = app.person("Viewer").await;
     let c1 = app.company(&owner).await;
+    app.open_books(&owner, c1, "2000-01-01").await;
     let c2 = app.company(&owner).await;
     enable_segmentation(&app, &owner, c1).await;
     enable_segmentation(&app, &owner, c2).await;
@@ -1836,6 +1838,7 @@ async fn report_missing_segments_and_unassigned_lines() {
     let owner = app.person("Owner").await;
     let viewer = app.person("Viewer").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     app.grant(c, &viewer, Role::Viewer).await;
     app.set_now(Utc.with_ymd_and_hms(2026, 2, 20, 12, 0, 0).unwrap());
 
@@ -2199,6 +2202,7 @@ async fn reversal_copies_line_segments_by_position() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     enable_segmentation(&app, &owner, c).await;
     let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
     let repairs = create_account(&app, &owner, c, json!({ "name": "Repairs", "account_type": "expense" })).await;

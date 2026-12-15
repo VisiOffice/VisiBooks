@@ -872,9 +872,10 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
             kind: before.kind,
             period: period_window(&period),
             ledger_start_date: company_settings.ledger_start_date,
-            // A start date that is set is enforced now. Requiring one before any
-            // posting waits for opening balances (#19), the only way to set it.
-            require_ledger_start_date: false,
+            // Opening balances (`opening_balance.save`, or "start fresh" with no
+            // lines) are the only way to set a start date, so this means books
+            // must be opened before anything posts into them.
+            require_ledger_start_date: true,
         },
     )
     .map_err(ledger_err)?;

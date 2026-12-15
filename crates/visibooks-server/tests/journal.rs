@@ -85,6 +85,7 @@ async fn create_get_list_filters_auto_period_and_rls() {
     };
     let alice = app.person("Alice").await;
     let co_a = app.company(&alice).await;
+    app.open_books(&alice, co_a, "2000-01-01").await;
     let co_b = app.company(&alice).await;
 
     let cash_a = create_account(
@@ -680,6 +681,7 @@ async fn post_immutability_and_database_balance_triggers() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     let t_post = Utc.with_ymd_and_hms(2026, 1, 20, 14, 30, 0).unwrap();
 
     let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
@@ -908,6 +910,7 @@ async fn concurrent_saves_and_posts_porting_journal_concurrency_spec() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
     let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
 
@@ -984,6 +987,7 @@ async fn duplicate_and_set_contact_work_across_statuses() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
     let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
 
@@ -1129,6 +1133,7 @@ async fn account_balances_account_guards_and_period_delete_guard() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     let cash = create_account(
         &app,
@@ -1262,6 +1267,7 @@ async fn permissions_preview_and_mcp_agent_boundaries() {
     let viewer = app.person("Viewer").await;
     let accountant = app.person("Accountant").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     app.grant(c, &viewer, Role::Viewer).await;
     app.grant(c, &accountant, Role::Accountant).await;
 
@@ -1403,12 +1409,36 @@ async fn posting_respects_the_ledger_start_date_in_settings() {
 }
 
 #[tokio::test]
+async fn posting_is_refused_until_the_books_are_opened() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
+    let entry = create_draft(&app, &owner, c, None, "2026-02-03", "First sale", cash, rev, 2_500).await;
+
+    // Drafts can be prepared, but nothing posts until opening balances exist.
+    assert_eq!(
+        code(app.run(&owner, c, "journal.post", json!({ "id": entry["id"] })).await),
+        "ledger_start_date_missing"
+    );
+
+    // "Start fresh": an opening balance of zero opens the books.
+    app.open_books(&owner, c, "2026-01-01").await;
+    let posted = TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": entry["id"] })).await);
+    assert_eq!(posted["journal_entry"]["status"], "posted");
+}
+
+#[tokio::test]
 async fn reverse_posts_swapped_reversing_entry_links_original_and_emits_event() {
     let Some(app) = TestApp::new().await else {
         return;
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     let t_post = Utc.with_ymd_and_hms(2026, 1, 15, 9, 0, 0).unwrap();
     let t_rev = Utc.with_ymd_and_hms(2026, 1, 20, 15, 45, 0).unwrap();
 
@@ -1648,6 +1678,7 @@ async fn reverse_refuses_draft_already_reversed_reversing_entry_and_closed_perio
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     let jan = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
     let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
     let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
@@ -1719,6 +1750,7 @@ async fn void_reverse_in_open_period_preserves_closed_period_balances_porting_pe
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     // Matches spec/services/books/period_lock_void_spec.rb:
     // January period (will be closed) and March period (current open period).
@@ -2009,6 +2041,7 @@ async fn reversal_permissions_person_only_rls_and_concurrency() {
     let viewer = app.person("Viewer").await;
     let accountant = app.person("Accountant").await;
     let c1 = app.company(&owner).await;
+    app.open_books(&owner, c1, "2000-01-01").await;
     let c2 = app.company(&owner).await;
     app.grant(c1, &viewer, Role::Viewer).await;
     app.grant(c1, &accountant, Role::Accountant).await;

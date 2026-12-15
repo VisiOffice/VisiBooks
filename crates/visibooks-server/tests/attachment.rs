@@ -108,6 +108,7 @@ async fn upload_all_allowed_types_list_download_expiry_and_journal_counts() {
     };
     let alice = app.person("Alice").await;
     let company = app.company(&alice).await;
+    app.open_books(&alice, company, "2000-01-01").await;
     let entry_id = setup_entry(&app, &alice, company).await;
 
     // Before attaching anything, journal.list and journal.get report attachment_count = 0.

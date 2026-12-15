@@ -44,7 +44,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "journal.post",
-        summary: "Post a balanced draft journal entry to the ledger. Person sign-off required; supports expected_edit_version.",
+        summary: "Post a balanced draft journal entry to the ledger. Person sign-off required. Refused until opening balances are saved (opening_balance.save; no lines means start fresh). Supports expected_edit_version.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Post,

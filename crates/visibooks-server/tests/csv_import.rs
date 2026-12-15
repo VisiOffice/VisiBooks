@@ -38,6 +38,7 @@ async fn create_account(
 async fn setup_company_with_accounts(app: &TestApp) -> (visibooks_server::Actor, Uuid, Uuid, Uuid, Uuid) {
     let owner = app.person("Owner").await;
     let company = app.company(&owner).await;
+    app.open_books(&owner, company, "2000-01-01").await;
     let cash = create_account(app, &owner, company, "1000", "Cash", "asset").await;
     let rev = create_account(app, &owner, company, "4000", "Revenue", "revenue").await;
     let exp = create_account(app, &owner, company, "5000", "Office Supplies", "expense").await;

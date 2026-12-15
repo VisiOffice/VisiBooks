@@ -122,6 +122,22 @@ impl TestApp {
         c.id
     }
 
+    /// Opens a company's books with no opening balances ("start fresh") from
+    /// `ledger_start_date`, as a person does before posting. Posting refuses
+    /// with `ledger_start_date_missing` until this (or a real opening balance)
+    /// is saved. Also creates the start month's period.
+    pub async fn open_books(&self, actor: &Actor, company: Uuid, ledger_start_date: &str) {
+        Self::ok(
+            self.confirm(
+                actor,
+                company,
+                "opening_balance.save",
+                serde_json::json!({ "ledger_start_date": ledger_start_date, "lines": [] }),
+            )
+            .await,
+        );
+    }
+
     pub async fn grant(&self, company: Uuid, person: &Actor, role: Role) {
         let Actor::Person { person_id } = person else {
             panic!("must be a person")
