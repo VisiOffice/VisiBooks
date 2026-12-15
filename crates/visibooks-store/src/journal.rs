@@ -322,7 +322,7 @@ pub async fn list_adjustment_ids(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<
 pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> anyhow::Result<Vec<Event>> {
     let id_text = entry_id.to_string();
     let rows = sqlx::query(
-        "SELECT id, kind, entity_id, actor_kind, actor_id, command, payload, created_at
+        "SELECT id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at
          FROM events
          WHERE entity_id = $1
             OR payload->>'journal_entry_id' = $2
@@ -345,6 +345,7 @@ pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> any
             actor_kind: r.get("actor_kind"),
             actor_id: r.get("actor_id"),
             command: r.get("command"),
+            mutation_decision_id: r.get("mutation_decision_id"),
             payload: r.get("payload"),
             at: r.get("created_at"),
         })
