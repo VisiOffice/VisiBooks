@@ -1,0 +1,34 @@
+//! Per-table importers. Later issues add one [`TableImporter`] per Rails table
+//! and register it in [`default_importers`] in dependency order.
+
+pub mod grants;
+pub mod people;
+
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::ImportContext;
+use crate::report::TableOutcome;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Imports one Rails table for a single company.
+///
+/// Implementations read exclusively from `cx.rails_tx` (which is opened with
+/// `SET TRANSACTION READ ONLY`) and write into VisiBooks through `cx.target_tx`
+/// (which is RLS-scoped to `cx.company_id`).
+pub trait TableImporter: Send + Sync {
+    /// Rails source table name (e.g. `"users"`, `"memberships"`, `"books_accounts"`).
+    fn table_name(&self) -> &'static str;
+
+    /// Runs the idempotent import for this table within the company's transaction.
+    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>>;
+}
+
+/// Ordered list of table importers run after the company row itself is imported.
+///
+/// Add new importers here in foreign-key dependency order as later issues add
+/// ledger tables (accounts, segments, periods, journal entries, etc.).
+pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
+    vec![Box::new(people::PeopleImporter), Box::new(grants::GrantsImporter)]
+}
