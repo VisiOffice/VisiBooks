@@ -540,7 +540,7 @@ async fn permissions_person_only_and_mcp_visibility() {
             )
             .await
         ),
-        "forbidden"
+        "mutation_not_authorized"
     );
 
     // Accountant confirms reopen.

@@ -32,14 +32,15 @@ pub struct NewEvent<'a> {
     pub actor_kind: ActorKind,
     pub actor_id: Option<Uuid>,
     pub command: Option<&'a str>,
+    pub mutation_decision_id: Option<Uuid>,
     pub payload: &'a serde_json::Value,
     pub at: DateTime<Utc>,
 }
 
 pub async fn append(tx: &mut Tx, e: NewEvent<'_>) -> anyhow::Result<i64> {
     let row = sqlx::query(
-        "INSERT INTO events (company_id, kind, entity_id, actor_kind, actor_id, command, payload, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        "INSERT INTO events (company_id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
     )
     .bind(e.company_id)
     .bind(e.kind)
@@ -47,6 +48,7 @@ pub async fn append(tx: &mut Tx, e: NewEvent<'_>) -> anyhow::Result<i64> {
     .bind(e.actor_kind.as_str())
     .bind(e.actor_id)
     .bind(e.command)
+    .bind(e.mutation_decision_id)
     .bind(e.payload)
     .bind(e.at)
     .fetch_one(&mut **tx)
@@ -62,6 +64,7 @@ pub struct Event {
     pub actor_kind: String,
     pub actor_id: Option<Uuid>,
     pub command: Option<String>,
+    pub mutation_decision_id: Option<Uuid>,
     pub payload: serde_json::Value,
     pub at: DateTime<Utc>,
 }
@@ -74,7 +77,7 @@ pub async fn list(
     limit: i64,
 ) -> anyhow::Result<Vec<Event>> {
     let rows = sqlx::query(
-        "SELECT id, kind, entity_id, actor_kind, actor_id, command, payload, created_at FROM events
+        "SELECT id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at FROM events
          WHERE ($1::bigint IS NULL OR id < $1) AND ($2::uuid IS NULL OR entity_id = $2)
          ORDER BY id DESC LIMIT $3",
     )
@@ -92,6 +95,7 @@ pub async fn list(
             actor_kind: r.get("actor_kind"),
             actor_id: r.get("actor_id"),
             command: r.get("command"),
+            mutation_decision_id: r.get("mutation_decision_id"),
             payload: r.get("payload"),
             at: r.get("created_at"),
         })

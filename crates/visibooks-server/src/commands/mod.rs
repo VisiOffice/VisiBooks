@@ -11,14 +11,20 @@ mod account;
 mod company;
 pub mod period;
 
+use std::future::Future;
+use std::pin::Pin;
+
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::commands::{self, CommandSpec, RiskTier};
+use visibooks_domain::mutation_policy::{self, Decision};
 use visibooks_domain::permissions::{self, Role};
 use visibooks_store::events::{self, ActorKind, NewEvent};
+use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::{Tx, access};
 
 use crate::{Actor, AppState};
@@ -44,6 +50,8 @@ pub enum CommandError {
     BadToken(String),
     #[error("only a person can run {0}; an agent can prepare it, and a person signs off")]
     PersonOnly(&'static str),
+    #[error("mutation not authorized ({}): {}", decision.policy_id, decision.reason)]
+    MutationNotAuthorized { decision: Box<Decision> },
     #[error("{0}")]
     Forbidden(String),
     #[error(transparent)]
@@ -68,6 +76,7 @@ impl CommandError {
             CommandError::NeedsConfirmation(_) => "needs_confirmation",
             CommandError::BadToken(_) => "bad_confirm_token",
             CommandError::PersonOnly(_) => "person_only",
+            CommandError::MutationNotAuthorized { .. } => "mutation_not_authorized",
             CommandError::Forbidden(_) => "forbidden",
             CommandError::Internal(_) => "internal",
         }
@@ -81,7 +90,9 @@ impl CommandError {
             | CommandError::NoChange(_)
             | CommandError::NeedsConfirmation(_)
             | CommandError::BadToken(_) => StatusCode::CONFLICT,
-            CommandError::PersonOnly(_) | CommandError::Forbidden(_) => StatusCode::FORBIDDEN,
+            CommandError::PersonOnly(_) | CommandError::MutationNotAuthorized { .. } | CommandError::Forbidden(_) => {
+                StatusCode::FORBIDDEN
+            }
             CommandError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -90,6 +101,13 @@ impl CommandError {
         CommandError::Refused {
             code,
             detail: detail.into(),
+        }
+    }
+
+    pub fn decision(&self) -> Option<&Decision> {
+        match self {
+            CommandError::MutationNotAuthorized { decision } => Some(decision),
+            _ => None,
         }
     }
 }
@@ -114,6 +132,9 @@ pub struct Cx<'a> {
     /// The clock, read once per command. Never call `Utc::now()` in handlers.
     pub now: DateTime<Utc>,
     pub preview: bool,
+    /// The persisted mutation decision authorizing this command, when run by
+    /// an agent in commit mode. Attached to every event emitted by [`Cx::emit`].
+    pub mutation_decision_id: Option<Uuid>,
     events: Vec<i64>,
 }
 
@@ -135,6 +156,7 @@ impl Cx<'_> {
                 actor_kind,
                 actor_id,
                 command: Some(self.spec.name),
+                mutation_decision_id: self.mutation_decision_id,
                 payload: &payload,
                 at: self.now,
             },
@@ -172,6 +194,27 @@ pub async fn run(
     mode: Mode,
 ) -> Result<Value, CommandError> {
     let spec = commands::find(name).ok_or_else(|| CommandError::Unknown(name.to_owned()))?;
+    run_spec(state, actor, company_id, spec, input, mode, |cx, input| {
+        Box::pin(execute(cx, spec.name, input))
+    })
+    .await
+}
+
+/// Runs a resolved [`CommandSpec`] through the full dispatcher pipeline
+/// (access, agent mutation policy, confirm tokens, events, rollback/commit)
+/// with a caller-supplied handler.
+pub async fn run_spec<F>(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    spec: &'static CommandSpec,
+    input: Value,
+    mode: Mode,
+    handler: F,
+) -> Result<Value, CommandError>
+where
+    F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
+{
     if spec.person_only && !matches!(actor, Actor::Person { .. }) {
         return Err(CommandError::PersonOnly(spec.name));
     }
@@ -186,6 +229,7 @@ pub async fn run(
         ));
     }
     let now = (state.clock)();
+    let preview = matches!(mode, Mode::Preview);
     let mut tx = state.store.begin(company_id).await?;
     let role = match actor {
         Actor::Person { person_id } => {
@@ -198,15 +242,54 @@ pub async fn run(
         }
         _ => None,
     };
-    if !allowed(actor, role, spec) {
-        return Err(CommandError::Forbidden(format!(
-            "{} needs the {} permission",
-            spec.name,
-            spec.permission.as_str()
-        )));
-    }
 
-    let preview = matches!(mode, Mode::Preview);
+    let pending_agent_decision = match actor {
+        Actor::Agent { key_id, scopes, .. } if spec.tier != RiskTier::Read => {
+            let decision = mutation_policy::evaluate_agent_command_spec(spec.name, Some(spec), scopes, preview);
+            let evidence = build_agent_evidence(&decision, *key_id, &input)?;
+            if !decision.is_auto_execute() {
+                if !preview {
+                    let source = format!("agent.{}", spec.name);
+                    mutation_decisions::record(
+                        &mut tx,
+                        NewMutationDecision {
+                            company_id,
+                            policy_name: decision.policy_name,
+                            policy_version: decision.policy_version,
+                            action: &decision.action,
+                            outcome: decision.outcome,
+                            reason: decision.reason,
+                            source: &source,
+                            evidence: &evidence,
+                            initiator_kind: ActorKind::Agent,
+                            initiator_id: Some(*key_id),
+                            subject_id: Some(company_id),
+                            at: now,
+                        },
+                    )
+                    .await?;
+                    tx.commit().await?;
+                } else {
+                    tx.rollback().await?;
+                }
+                return Err(CommandError::MutationNotAuthorized {
+                    decision: Box::new(decision),
+                });
+            }
+            (!preview).then_some((*key_id, decision, evidence))
+        }
+        _ => {
+            if !allowed(actor, role, spec) {
+                return Err(CommandError::Forbidden(format!(
+                    "{} needs the {} permission",
+                    spec.name,
+                    spec.permission.as_str()
+                )));
+            }
+            None
+        }
+    };
+
     if spec.tier == RiskTier::Confirmed
         && let Mode::Commit { confirm_token } = &mode
     {
@@ -225,6 +308,31 @@ pub async fn run(
     }
     let token_input = (preview && spec.tier == RiskTier::Confirmed).then(|| input.clone());
 
+    let mutation_decision_id = if let Some((key_id, decision, evidence)) = pending_agent_decision {
+        let source = format!("agent.{}", spec.name);
+        let recorded = mutation_decisions::record(
+            &mut tx,
+            NewMutationDecision {
+                company_id,
+                policy_name: decision.policy_name,
+                policy_version: decision.policy_version,
+                action: &decision.action,
+                outcome: decision.outcome,
+                reason: decision.reason,
+                source: &source,
+                evidence: &evidence,
+                initiator_kind: ActorKind::Agent,
+                initiator_id: Some(key_id),
+                subject_id: Some(company_id),
+                at: now,
+            },
+        )
+        .await?;
+        Some(recorded.id)
+    } else {
+        None
+    };
+
     let mut cx = Cx {
         tx,
         company_id,
@@ -233,9 +341,10 @@ pub async fn run(
         spec,
         now,
         preview,
+        mutation_decision_id,
         events: Vec::new(),
     };
-    let result = execute(&mut cx, spec.name, input).await;
+    let result = handler(&mut cx, input).await;
     let Cx { tx, events, .. } = cx;
     let mut value = match result {
         Ok(v) => v,
@@ -264,6 +373,11 @@ pub async fn run(
         if !events.is_empty() && !preview {
             map.insert("event_ids".into(), json!(events));
         }
+        if let Some(decision_id) = mutation_decision_id
+            && !preview
+        {
+            map.insert("mutation_decision_id".into(), json!(decision_id));
+        }
         if let Some(input) = token_input {
             map.insert(
                 "confirm_token".into(),
@@ -275,6 +389,16 @@ pub async fn run(
         }
     }
     Ok(value)
+}
+
+fn build_agent_evidence(decision: &Decision, key_id: Uuid, input: &Value) -> Result<Value, CommandError> {
+    let mut evidence = serde_json::to_value(&decision.evidence).map_err(|e| CommandError::Internal(e.into()))?;
+    if let Some(obj) = evidence.as_object_mut() {
+        let input_bytes = serde_json::to_vec(input).map_err(|e| CommandError::Internal(e.into()))?;
+        obj.insert("agent_key_id".into(), json!(key_id));
+        obj.insert("input_sha256".into(), json!(hex::encode(Sha256::digest(&input_bytes))));
+    }
+    Ok(evidence)
 }
 
 /// Routes a command to its area's handler. Add one line per area.

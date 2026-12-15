@@ -242,6 +242,7 @@ async fn create_company(
             actor_kind: ActorKind::Person,
             actor_id: Some(person_id),
             command: None,
+            mutation_decision_id: None,
             payload: &payload,
             at: now,
         },
@@ -335,9 +336,9 @@ pub fn error_response(e: &CommandError) -> Response {
         CommandError::Internal(_) => "internal error".to_owned(),
         other => other.to_string(),
     };
-    (
-        e.status(),
-        Json(json!({ "error": { "code": e.code(), "message": message } })),
-    )
-        .into_response()
+    let mut err = json!({ "code": e.code(), "message": message });
+    if let Some(decision) = e.decision() {
+        err["decision"] = json!(decision);
+    }
+    (e.status(), Json(json!({ "error": err }))).into_response()
 }
