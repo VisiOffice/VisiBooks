@@ -2,6 +2,7 @@
 //! and register it in [`default_importers`] in dependency order.
 
 pub mod grants;
+pub mod journal_entries;
 pub mod people;
 
 use std::future::Future;
@@ -30,5 +31,9 @@ pub trait TableImporter: Send + Sync {
 /// Add new importers here in foreign-key dependency order as later issues add
 /// ledger tables (accounts, segments, periods, journal entries, etc.).
 pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
-    vec![Box::new(people::PeopleImporter), Box::new(grants::GrantsImporter)]
+    vec![
+        Box::new(people::PeopleImporter),
+        Box::new(grants::GrantsImporter),
+        Box::new(journal_entries::JournalEntriesImporter),
+    ]
 }

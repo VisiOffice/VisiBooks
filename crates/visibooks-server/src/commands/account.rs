@@ -1,9 +1,11 @@
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::Cents;
 use visibooks_domain::account::{self, AccountRuleError, AccountSubType, AccountType, CashFlowCategory, NormalBalance};
 use visibooks_store::access;
 use visibooks_store::accounts::{self, NewAccount, UpdateAccount, WriteError};
+use visibooks_store::journal;
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -71,6 +73,13 @@ async fn ensure_counterparty_accessible(cx: &mut Cx<'_>, counterparty_id: Uuid) 
     Ok(())
 }
 
+#[derive(Serialize)]
+struct AccountWithBalance {
+    #[serde(flatten)]
+    account: accounts::Account,
+    balance: Cents,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListInput {
@@ -80,9 +89,18 @@ struct ListInput {
 
 async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> {
     let items = accounts::list(&mut cx.tx, input.active, input.account_type).await?;
-    // Seam for issue #16: once `journal_lines` exists, join/aggregate posted
-    // line totals here and attach live balances without a balance cache table.
-    Ok(json!({ "accounts": items }))
+    let balances = journal::account_balances(&mut cx.tx, None).await?;
+    let accounts: Vec<AccountWithBalance> = items
+        .into_iter()
+        .map(|account| {
+            let balance = balances
+                .get(&account.id)
+                .map(|t| account.normal_balance.signed_balance(t.debit, t.credit))
+                .unwrap_or(Cents::ZERO);
+            AccountWithBalance { account, balance }
+        })
+        .collect();
+    Ok(json!({ "accounts": accounts }))
 }
 
 #[derive(Deserialize)]
@@ -102,9 +120,13 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
         _ => return Err(CommandError::Invalid("provide either id or number".into())),
     }
     .ok_or(CommandError::NotFound("account"))?;
-    // Seam for issue #16: once `journal_lines` exists, add posted balance and
-    // recent posted lines (signed via `NormalBalance::from_debit_minus_credit`).
-    Ok(json!({ "account": acct }))
+    let raw_balance = accounts::posted_balance(&mut cx.tx, acct.id).await?;
+    let balance = acct.normal_balance.from_debit_minus_credit(raw_balance);
+    let recent_lines = journal::recent_posted_lines_for_account(&mut cx.tx, acct.id, 50).await?;
+    Ok(json!({
+        "account": AccountWithBalance { account: acct, balance },
+        "recent_lines": recent_lines,
+    }))
 }
 
 #[derive(Deserialize)]

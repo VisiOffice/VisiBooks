@@ -1,0 +1,601 @@
+//! Journal entries and lines storage. Every query runs inside a company-scoped
+//! transaction from [`crate::Store::begin`], where forced RLS isolates by
+//! `company_id`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::Serialize;
+use sqlx::Row;
+use uuid::Uuid;
+use visibooks_domain::Cents;
+use visibooks_domain::ledger::{
+    AccountTotals, EntryKind, EntrySource, EntryStatus, EntryType, Side, format_edit_version,
+};
+
+use crate::events::Event;
+use crate::{Tx, new_id};
+
+const ENTRY_COLS: &str = "id, period_id, entry_date, memo, status, entry_type, source, kind, \
+    contact_id, created_by, posted_at, reversal_of_id, reversed_by_id, \
+    adjusts_entry_id, adjustment_reason, edit_revision, created_at, updated_at";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JournalEntryRow {
+    pub id: Uuid,
+    pub period_id: Uuid,
+    pub entry_date: NaiveDate,
+    pub memo: Option<String>,
+    pub status: EntryStatus,
+    pub entry_type: EntryType,
+    pub source: EntrySource,
+    pub kind: EntryKind,
+    pub contact_id: Option<Uuid>,
+    pub created_by: Option<Uuid>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub reversal_of_id: Option<Uuid>,
+    pub reversed_by_id: Option<Uuid>,
+    pub adjusts_entry_id: Option<Uuid>,
+    pub adjustment_reason: Option<String>,
+    pub edit_revision: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl JournalEntryRow {
+    pub fn edit_version(&self) -> String {
+        format_edit_version(self.id, self.edit_revision)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JournalLineRow {
+    pub id: Uuid,
+    pub journal_entry_id: Uuid,
+    pub account_id: Uuid,
+    pub account_number: String,
+    pub account_name: String,
+    pub side: Side,
+    pub amount: Cents,
+    pub memo: Option<String>,
+    pub position: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AccountSummary {
+    pub id: Uuid,
+    pub number: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntryListItem {
+    pub entry: JournalEntryRow,
+    pub total_debits: Cents,
+    pub total_credits: Cents,
+    pub account_summaries: Vec<AccountSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecentAccountLine {
+    pub id: Uuid,
+    pub journal_entry_id: Uuid,
+    pub entry_date: NaiveDate,
+    pub entry_memo: Option<String>,
+    pub line_memo: Option<String>,
+    pub side: Side,
+    pub amount: Cents,
+    pub status: EntryStatus,
+    pub posted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ListFilter {
+    pub status: Option<EntryStatus>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub account_id: Option<Uuid>,
+}
+
+pub struct NewJournalEntry<'a> {
+    pub period_id: Uuid,
+    pub entry_date: NaiveDate,
+    pub memo: Option<&'a str>,
+    pub entry_type: EntryType,
+    pub source: EntrySource,
+    pub kind: EntryKind,
+    pub contact_id: Option<Uuid>,
+    pub created_by: Option<Uuid>,
+}
+
+pub struct NewJournalLine<'a> {
+    pub account_id: Uuid,
+    pub side: Side,
+    pub amount: Cents,
+    pub memo: Option<&'a str>,
+    pub position: i32,
+}
+
+pub struct UpdateJournalEntry<'a> {
+    pub period_id: Uuid,
+    pub entry_date: NaiveDate,
+    pub memo: Option<&'a str>,
+    pub entry_type: EntryType,
+}
+
+fn entry_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalEntryRow> {
+    let raw_status: &str = r.get("status");
+    let status = EntryStatus::parse(raw_status)
+        .ok_or_else(|| anyhow::anyhow!("invalid journal entry status in db: {raw_status}"))?;
+    let raw_type: &str = r.get("entry_type");
+    let entry_type =
+        EntryType::parse(raw_type).ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+    let raw_source: &str = r.get("source");
+    let source =
+        EntrySource::parse(raw_source).ok_or_else(|| anyhow::anyhow!("invalid journal source in db: {raw_source}"))?;
+    let raw_kind: &str = r.get("kind");
+    let kind = EntryKind::parse(raw_kind).ok_or_else(|| anyhow::anyhow!("invalid journal kind in db: {raw_kind}"))?;
+
+    Ok(JournalEntryRow {
+        id: r.get("id"),
+        period_id: r.get("period_id"),
+        entry_date: r.get("entry_date"),
+        memo: r.get("memo"),
+        status,
+        entry_type,
+        source,
+        kind,
+        contact_id: r.get("contact_id"),
+        created_by: r.get("created_by"),
+        posted_at: r.get("posted_at"),
+        reversal_of_id: r.get("reversal_of_id"),
+        reversed_by_id: r.get("reversed_by_id"),
+        adjusts_entry_id: r.get("adjusts_entry_id"),
+        adjustment_reason: r.get("adjustment_reason"),
+        edit_revision: r.get("edit_revision"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn line_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalLineRow> {
+    let raw_side: &str = r.get("side");
+    let side = Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+    Ok(JournalLineRow {
+        id: r.get("id"),
+        journal_entry_id: r.get("journal_entry_id"),
+        account_id: r.get("account_id"),
+        account_number: r.get("account_number"),
+        account_name: r.get("account_name"),
+        side,
+        amount: Cents(r.get("amount_cents")),
+        memo: r.get("memo"),
+        position: r.get("position"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+/// Lists journal entries newest first, with per-entry totals and unique account summaries.
+pub async fn list(tx: &mut Tx, filter: ListFilter) -> anyhow::Result<Vec<JournalEntryListItem>> {
+    let sql = format!(
+        "SELECT {ENTRY_COLS}
+         FROM journal_entries je
+         WHERE ($1::text IS NULL OR je.status = $1)
+           AND ($2::date IS NULL OR je.entry_date >= $2)
+           AND ($3::date IS NULL OR je.entry_date <= $3)
+           AND ($4::uuid IS NULL OR EXISTS (
+               SELECT 1 FROM journal_lines jl
+               WHERE jl.journal_entry_id = je.id AND jl.account_id = $4
+           ))
+         ORDER BY je.entry_date DESC, je.created_at DESC, je.id DESC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.status.map(EntryStatus::as_str))
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(filter.account_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    let entries: Vec<JournalEntryRow> = rows.iter().map(entry_from_row).collect::<anyhow::Result<_>>()?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let entry_ids: Vec<Uuid> = entries.iter().map(|e| e.id).collect();
+    let line_rows = sqlx::query(
+        "SELECT jl.journal_entry_id, jl.account_id, jl.side, jl.amount_cents,
+                a.number AS account_number, a.name AS account_name
+         FROM journal_lines jl
+         JOIN accounts a ON a.id = jl.account_id
+         WHERE jl.journal_entry_id = ANY($1)
+         ORDER BY jl.position ASC, jl.id ASC",
+    )
+    .bind(&entry_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut totals_by_entry: HashMap<Uuid, (Cents, Cents)> = HashMap::new();
+    let mut accounts_by_entry: HashMap<Uuid, Vec<AccountSummary>> = HashMap::new();
+
+    for r in line_rows {
+        let entry_id: Uuid = r.get("journal_entry_id");
+        let account_id: Uuid = r.get("account_id");
+        let raw_side: &str = r.get("side");
+        let side = Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid side in db: {raw_side}"))?;
+        let amount = Cents(r.get("amount_cents"));
+
+        let totals = totals_by_entry.entry(entry_id).or_insert((Cents::ZERO, Cents::ZERO));
+        match side {
+            Side::Debit => totals.0 += amount,
+            Side::Credit => totals.1 += amount,
+        }
+
+        let summaries = accounts_by_entry.entry(entry_id).or_default();
+        if !summaries.iter().any(|s| s.id == account_id) {
+            summaries.push(AccountSummary {
+                id: account_id,
+                number: r.get("account_number"),
+                name: r.get("account_name"),
+            });
+        }
+    }
+
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let (total_debits, total_credits) = totals_by_entry
+                .get(&entry.id)
+                .copied()
+                .unwrap_or((Cents::ZERO, Cents::ZERO));
+            let account_summaries = accounts_by_entry.remove(&entry.id).unwrap_or_default();
+            JournalEntryListItem {
+                entry,
+                total_debits,
+                total_credits,
+                account_summaries,
+            }
+        })
+        .collect())
+}
+
+pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<JournalEntryRow>> {
+    let sql = format!("SELECT {ENTRY_COLS} FROM journal_entries WHERE id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(entry_from_row).transpose()
+}
+
+pub async fn get_for_update(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<JournalEntryRow>> {
+    let sql = format!("SELECT {ENTRY_COLS} FROM journal_entries WHERE id = $1 FOR UPDATE");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(entry_from_row).transpose()
+}
+
+/// Acquires a `FOR UPDATE` row lock on `id`, returning `true` if the row exists.
+pub async fn lock_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
+    let row = sqlx::query("SELECT id FROM journal_entries WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.is_some())
+}
+
+pub async fn list_lines(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<Vec<JournalLineRow>> {
+    let rows = sqlx::query(
+        "SELECT jl.id, jl.journal_entry_id, jl.account_id,
+                a.number AS account_number, a.name AS account_name,
+                jl.side, jl.amount_cents, jl.memo, jl.position,
+                jl.created_at, jl.updated_at
+         FROM journal_lines jl
+         JOIN accounts a ON a.id = jl.account_id
+         WHERE jl.journal_entry_id = $1
+         ORDER BY jl.position ASC, jl.id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(line_from_row).collect()
+}
+
+pub async fn list_adjustment_ids(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM journal_entries
+         WHERE adjusts_entry_id = $1
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(ids)
+}
+
+/// Up to `limit` most recent audit events related to this journal entry.
+pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> anyhow::Result<Vec<Event>> {
+    let id_text = entry_id.to_string();
+    let rows = sqlx::query(
+        "SELECT id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at
+         FROM events
+         WHERE entity_id = $1
+            OR payload->>'journal_entry_id' = $2
+            OR payload->>'reversal_id' = $2
+         ORDER BY id DESC
+         LIMIT $3",
+    )
+    .bind(entry_id)
+    .bind(id_text)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .iter()
+        .map(|r| Event {
+            id: r.get("id"),
+            kind: r.get("kind"),
+            entity_id: r.get("entity_id"),
+            actor_kind: r.get("actor_kind"),
+            actor_id: r.get("actor_id"),
+            command: r.get("command"),
+            mutation_decision_id: r.get("mutation_decision_id"),
+            payload: r.get("payload"),
+            at: r.get("created_at"),
+        })
+        .collect())
+}
+
+pub async fn person_name(tx: &mut Tx, person_id: Uuid) -> anyhow::Result<Option<String>> {
+    let name: Option<String> = sqlx::query_scalar("SELECT name FROM people WHERE id = $1")
+        .bind(person_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(name.filter(|s| !s.is_empty()))
+}
+
+pub async fn create(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewJournalEntry<'_>,
+    lines: &[NewJournalLine<'_>],
+    now: DateTime<Utc>,
+) -> anyhow::Result<JournalEntryRow> {
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO journal_entries (
+             id, company_id, period_id, entry_date, memo,
+             status, entry_type, source, kind, contact_id, created_by,
+             edit_revision, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, 0, $11, $11)",
+    )
+    .bind(id)
+    .bind(company_id)
+    .bind(new.period_id)
+    .bind(new.entry_date)
+    .bind(new.memo)
+    .bind(new.entry_type.as_str())
+    .bind(new.source.as_str())
+    .bind(new.kind.as_str())
+    .bind(new.contact_id)
+    .bind(new.created_by)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    insert_lines(tx, company_id, id, lines, now).await?;
+
+    // Re-read after line inserts so edit_revision reflects the post-trigger value.
+    get(tx, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("newly created journal entry {id} vanished"))
+}
+
+pub async fn update(
+    tx: &mut Tx,
+    company_id: Uuid,
+    id: Uuid,
+    patch: UpdateJournalEntry<'_>,
+    replace_lines: Option<&[NewJournalLine<'_>]>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<JournalEntryRow>> {
+    let updated = sqlx::query(
+        "UPDATE journal_entries
+         SET period_id = $2, entry_date = $3, memo = $4, entry_type = $5, updated_at = $6
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(patch.period_id)
+    .bind(patch.entry_date)
+    .bind(patch.memo)
+    .bind(patch.entry_type.as_str())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        return Ok(None);
+    }
+
+    if let Some(lines) = replace_lines {
+        sqlx::query("DELETE FROM journal_lines WHERE journal_entry_id = $1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        insert_lines(tx, company_id, id, lines, now).await?;
+    }
+
+    get(tx, id).await
+}
+
+async fn insert_lines(
+    tx: &mut Tx,
+    company_id: Uuid,
+    entry_id: Uuid,
+    lines: &[NewJournalLine<'_>],
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    for line in lines {
+        let line_id = new_id();
+        sqlx::query(
+            "INSERT INTO journal_lines (
+                 id, company_id, journal_entry_id, account_id,
+                 side, amount_cents, memo, position, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+        )
+        .bind(line_id)
+        .bind(company_id)
+        .bind(entry_id)
+        .bind(line.account_id)
+        .bind(line.side.as_str())
+        .bind(line.amount.0)
+        .bind(line.memo)
+        .bind(line.position)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn delete(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM journal_entries WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+pub async fn mark_posted(tx: &mut Tx, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<Option<JournalEntryRow>> {
+    let sql = format!(
+        "UPDATE journal_entries
+         SET status = 'posted', posted_at = $2, updated_at = $2
+         WHERE id = $1 AND status = 'draft'
+         RETURNING {ENTRY_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(entry_from_row).transpose()
+}
+
+pub async fn set_contact(
+    tx: &mut Tx,
+    id: Uuid,
+    contact_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<JournalEntryRow>> {
+    let sql = format!(
+        "UPDATE journal_entries
+         SET contact_id = $2, updated_at = $3
+         WHERE id = $1
+         RETURNING {ENTRY_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(contact_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(entry_from_row).transpose()
+}
+
+/// Sum of posted (and reversed) journal lines per account, optionally up to
+/// `as_of` (inclusive: `entry_date <= as_of`).
+///
+/// Follows VisiBooks' single inclusion rule: `status IN ('posted', 'reversed')`
+/// so same-date reversals cancel to zero and later-date void reversals preserve
+/// closed-period historical balances.
+pub async fn account_balances(tx: &mut Tx, as_of: Option<NaiveDate>) -> anyhow::Result<BTreeMap<Uuid, AccountTotals>> {
+    let rows = sqlx::query(
+        "SELECT
+             jl.account_id,
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS debit_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS credit_cents
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE je.status IN ('posted', 'reversed')
+           AND ($1::date IS NULL OR je.entry_date <= $1)
+         GROUP BY jl.account_id
+         ORDER BY jl.account_id",
+    )
+    .bind(as_of)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let account_id: Uuid = r.get("account_id");
+        let debit = Cents(r.get("debit_cents"));
+        let credit = Cents(r.get("credit_cents"));
+        out.insert(
+            account_id,
+            AccountTotals {
+                account_id,
+                debit,
+                credit,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Most recent posted (or reversed) lines for one account, newest first.
+pub async fn recent_posted_lines_for_account(
+    tx: &mut Tx,
+    account_id: Uuid,
+    limit: i64,
+) -> anyhow::Result<Vec<RecentAccountLine>> {
+    let rows = sqlx::query(
+        "SELECT
+             jl.id, jl.journal_entry_id, je.entry_date,
+             je.memo AS entry_memo, jl.memo AS line_memo,
+             jl.side, jl.amount_cents, je.status, je.posted_at
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE jl.account_id = $1
+           AND je.status IN ('posted', 'reversed')
+         ORDER BY je.entry_date DESC, je.created_at DESC, jl.id DESC
+         LIMIT $2",
+    )
+    .bind(account_id)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side = Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid side in db: {raw_side}"))?;
+            let raw_status: &str = r.get("status");
+            let status =
+                EntryStatus::parse(raw_status).ok_or_else(|| anyhow::anyhow!("invalid status in db: {raw_status}"))?;
+            Ok(RecentAccountLine {
+                id: r.get("id"),
+                journal_entry_id: r.get("journal_entry_id"),
+                entry_date: r.get("entry_date"),
+                entry_memo: r.get("entry_memo"),
+                line_memo: r.get("line_memo"),
+                side,
+                amount: Cents(r.get("amount_cents")),
+                status,
+                posted_at: r.get("posted_at"),
+            })
+        })
+        .collect()
+}
+
+/// Returns the company's configured ledger start date.
+///
+/// // #25: read from `company_settings.ledger_start_date` once issue #25 merges.
+pub async fn ledger_start_date(_tx: &mut Tx) -> anyhow::Result<Option<NaiveDate>> {
+    Ok(None)
+}

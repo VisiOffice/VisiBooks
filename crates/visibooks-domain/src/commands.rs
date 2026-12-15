@@ -11,6 +11,7 @@ use serde::Serialize;
 mod access;
 mod account;
 mod company;
+mod journal;
 mod period;
 
 /// How much ceremony a command needs before it runs.
@@ -45,6 +46,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     access::COMMANDS,
     account::COMMANDS,
     company::COMMANDS,
+    journal::COMMANDS,
     period::COMMANDS,
 ];
 

@@ -9,6 +9,7 @@
 mod access_control;
 mod account;
 mod company;
+mod journal;
 pub mod period;
 
 use std::future::Future;
@@ -407,6 +408,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
     match area {
         "account" => account::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
+        "journal" => journal::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
