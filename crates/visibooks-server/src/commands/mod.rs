@@ -15,6 +15,7 @@ mod settings;
 
 use std::future::Future;
 use std::pin::Pin;
+mod segment;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -422,6 +423,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "company" | "event" => company::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
+        "segment" | "segment_type" | "segment_requirement" => segment::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),

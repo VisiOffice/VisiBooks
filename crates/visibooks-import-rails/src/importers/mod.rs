@@ -5,6 +5,7 @@ pub mod events;
 pub mod grants;
 pub mod journal_entries;
 pub mod people;
+pub mod segments;
 pub mod settings;
 
 use std::future::Future;
@@ -39,5 +40,8 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(journal_entries::JournalEntriesImporter),
         Box::new(settings::SettingsImporter),
         Box::new(events::EventsImporter),
+        Box::new(segments::SegmentTypesImporter),
+        Box::new(segments::SegmentsImporter),
+        Box::new(segments::AccountSegmentRequirementsImporter),
     ]
 }

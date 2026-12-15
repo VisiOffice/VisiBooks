@@ -13,6 +13,7 @@ mod account;
 mod company;
 mod journal;
 mod period;
+mod segment;
 mod settings;
 
 /// How much ceremony a command needs before it runs.
@@ -49,6 +50,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     company::COMMANDS,
     journal::COMMANDS,
     period::COMMANDS,
+    segment::COMMANDS,
     settings::COMMANDS,
 ];
 
