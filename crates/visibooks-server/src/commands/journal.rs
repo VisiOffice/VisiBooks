@@ -338,6 +338,7 @@ struct SerializedLine {
     side: Side,
     amount: Cents,
     memo: Option<String>,
+    contact_id: Option<Uuid>,
     position: i32,
     segments: Vec<SerializedLineSegment>,
 }
@@ -351,6 +352,7 @@ fn serialize_line(l: JournalLineRow, line_segments: Vec<LineSegmentRow>) -> Seri
         side: l.side,
         amount: l.amount,
         memo: l.memo,
+        contact_id: l.contact_id,
         position: l.position,
         segments: line_segments
             .into_iter()
@@ -398,7 +400,7 @@ fn serialize_summary(item: JournalEntryListItem) -> Value {
     })
 }
 
-async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, CommandError> {
+pub(crate) async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, CommandError> {
     let lines = journal::list_lines(&mut cx.tx, e.id).await?;
     let adjustment_ids = journal::list_adjustment_ids(&mut cx.tx, e.id).await?;
     let events = journal::list_related_events(&mut cx.tx, e.id, MAX_RELATED_EVENTS).await?;
@@ -557,6 +559,7 @@ struct LineInput {
     side: Side,
     amount: Cents,
     memo: Option<String>,
+    contact_id: Option<Uuid>,
     position: Option<i32>,
     #[serde(default)]
     segments: Vec<LineSegmentInput>,
@@ -567,6 +570,7 @@ struct PreparedLine {
     side: Side,
     amount: Cents,
     memo: Option<String>,
+    contact_id: Option<Uuid>,
     position: i32,
     segments: Vec<LineSegmentAssignment>,
 }
@@ -596,6 +600,7 @@ fn prepare_lines(inputs: &[LineInput]) -> (Vec<JournalLine>, Vec<PreparedLine>) 
             side: l.side,
             amount: l.amount,
             memo,
+            contact_id: l.contact_id,
             position,
             segments,
         });
@@ -658,6 +663,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             side: l.side,
             amount: l.amount,
             memo: l.memo.as_deref(),
+            contact_id: l.contact_id,
             position: l.position,
         })
         .collect();
@@ -781,6 +787,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
                         || ex.side != l.side
                         || ex.amount != l.amount
                         || ex.memo != l.memo
+                        || ex.contact_id != l.contact_id
                         || ex.position != l.position
                     {
                         return false;
@@ -833,6 +840,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
                 side: l.side,
                 amount: l.amount,
                 memo: l.memo.clone(),
+                contact_id: l.contact_id,
                 position: l.position,
                 segments: existing_segs_by_line
                     .get(&l.id)
@@ -879,6 +887,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
                     side: l.side,
                     amount: l.amount,
                     memo: l.memo.as_deref(),
+                    contact_id: l.contact_id,
                     position: l.position,
                 })
                 .collect()
@@ -977,34 +986,20 @@ async fn delete(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Com
     Ok(json!({ "deleted": true, "id": before.id }))
 }
 
-async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, CommandError> {
-    let before = journal::get_for_update(&mut cx.tx, input.id)
-        .await?
-        .ok_or(CommandError::NotFound("journal_entry"))?;
-    check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
-
+/// Shared ledger posting validation and commit path used by both `journal.post`
+/// and `recurring.post_scheduled` / `recurring.post_due`.
+///
+/// Validates active line accounts, opening-balance gate (`require_ledger_start_date`),
+/// period openness and date containment, double-entry balance, and required/open
+/// line segments (when segmentation is enabled), then transitions the draft to
+/// `posted`. Does not emit events so callers can run inside a savepoint and
+/// emit their own events once committed.
+pub(crate) async fn validate_and_post_draft(
+    cx: &mut Cx<'_>,
+    before: &JournalEntryRow,
+    period: &Period,
+) -> Result<(JournalEntryRow, EntryTotals), CommandError> {
     let is_linked_adjustment = before.adjusts_entry_id.is_some();
-    if let Some(adjusts_id) = before.adjusts_entry_id {
-        if before.source != EntrySource::Manual
-            || before.entry_type != EntryType::Adjusting
-            || before.kind != EntryKind::Normal
-        {
-            return Err(CommandError::refused(
-                "invalid_adjustment_entry",
-                "linked adjustment must be a manual adjusting normal entry",
-            ));
-        }
-        let source = journal::get_for_update(&mut cx.tx, adjusts_id)
-            .await?
-            .ok_or(CommandError::NotFound("journal_entry"))?;
-        check_source_entry_eligibility(cx, &source)
-            .await?
-            .map_err(ineligible_err)?;
-    }
-
-    let period = periods::get_for_update(&mut cx.tx, before.period_id)
-        .await?
-        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
 
     let lines = journal::list_lines(&mut cx.tx, before.id).await?;
     let domain_lines: Vec<JournalLine> = lines
@@ -1029,7 +1024,7 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
         PostingContext {
             status: before.status,
             kind: before.kind,
-            period: period_window(&period),
+            period: period_window(period),
             ledger_start_date: company_settings.ledger_start_date,
             // Opening balances (`opening_balance.save`, or "start fresh" with no
             // lines) are the only way to set a start date, so this means books
@@ -1092,6 +1087,39 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
             CommandError::conflict_with("entry_not_draft", "entry is no longer a draft", extra)
         })?;
 
+    Ok((posted, totals))
+}
+
+async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, CommandError> {
+    let before = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
+
+    if let Some(adjusts_id) = before.adjusts_entry_id {
+        if before.source != EntrySource::Manual
+            || before.entry_type != EntryType::Adjusting
+            || before.kind != EntryKind::Normal
+        {
+            return Err(CommandError::refused(
+                "invalid_adjustment_entry",
+                "linked adjustment must be a manual adjusting normal entry",
+            ));
+        }
+        let source = journal::get_for_update(&mut cx.tx, adjusts_id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+        check_source_entry_eligibility(cx, &source)
+            .await?
+            .map_err(ineligible_err)?;
+    }
+
+    let period = periods::get_for_update(&mut cx.tx, before.period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+
+    let (posted, totals) = validate_and_post_draft(cx, &before, &period).await?;
+
     cx.emit(
         "journal.posted",
         Some(posted.id),
@@ -1143,6 +1171,7 @@ async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandErr
             side: l.side,
             amount: l.amount,
             memo: l.memo.as_deref(),
+            contact_id: l.contact_id,
             position: l.position,
         })
         .collect();
@@ -1384,6 +1413,7 @@ async fn execute_reversal(
             side: rev_line.side,
             amount: rev_line.amount,
             memo: rev_line.memo.as_deref(),
+            contact_id: orig_line.contact_id,
             position: orig_line.position,
         })
         .collect();

@@ -61,6 +61,7 @@ pub struct JournalLineRow {
     pub side: Side,
     pub amount: Cents,
     pub memo: Option<String>,
+    pub contact_id: Option<Uuid>,
     pub position: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -120,6 +121,7 @@ pub struct NewJournalLine<'a> {
     pub side: Side,
     pub amount: Cents,
     pub memo: Option<&'a str>,
+    pub contact_id: Option<Uuid>,
     pub position: i32,
 }
 
@@ -206,6 +208,7 @@ fn line_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalLineRow> {
         side,
         amount: Cents(r.get("amount_cents")),
         memo: r.get("memo"),
+        contact_id: r.get("contact_id"),
         position: r.get("position"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -351,7 +354,7 @@ pub async fn list_lines(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<Vec<Journ
     let rows = sqlx::query(
         "SELECT jl.id, jl.journal_entry_id, jl.account_id,
                 a.number AS account_number, a.name AS account_name,
-                jl.side, jl.amount_cents, jl.memo, jl.position,
+                jl.side, jl.amount_cents, jl.memo, jl.contact_id, jl.position,
                 jl.created_at, jl.updated_at
          FROM journal_lines jl
          JOIN accounts a ON a.id = jl.account_id
@@ -655,8 +658,8 @@ async fn insert_lines(
         sqlx::query(
             "INSERT INTO journal_lines (
                  id, company_id, journal_entry_id, account_id,
-                 side, amount_cents, memo, position, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+                 side, amount_cents, memo, contact_id, position, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)",
         )
         .bind(line_id)
         .bind(company_id)
@@ -665,6 +668,7 @@ async fn insert_lines(
         .bind(line.side.as_str())
         .bind(line.amount.0)
         .bind(line.memo)
+        .bind(line.contact_id)
         .bind(line.position)
         .bind(now)
         .execute(&mut **tx)

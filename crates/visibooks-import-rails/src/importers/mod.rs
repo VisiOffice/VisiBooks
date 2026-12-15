@@ -11,6 +11,7 @@ pub mod journal_entries;
 pub mod opening_balance_versions;
 pub mod people;
 pub mod periods;
+pub mod recurring;
 pub mod segments;
 pub mod settings;
 
@@ -56,5 +57,8 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(segments::SegmentsImporter),
         Box::new(segments::AccountSegmentRequirementsImporter),
         Box::new(segments::LineSegmentsImporter),
+        Box::new(recurring::RecurringEntriesImporter),
+        Box::new(recurring::RuleVersionsImporter),
+        Box::new(recurring::ScheduledEntriesImporter),
     ]
 }
