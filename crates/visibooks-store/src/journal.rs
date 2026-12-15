@@ -125,6 +125,15 @@ pub struct UpdateJournalEntry<'a> {
     pub entry_type: EntryType,
 }
 
+pub struct NewReversalEntry<'a> {
+    pub period_id: Uuid,
+    pub entry_date: NaiveDate,
+    pub memo: Option<&'a str>,
+    pub source: EntrySource,
+    pub created_by: Option<Uuid>,
+    pub reversal_of_id: Uuid,
+}
+
 fn entry_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalEntryRow> {
     let raw_status: &str = r.get("status");
     let status = EntryStatus::parse(raw_status)
@@ -475,6 +484,64 @@ pub async fn mark_posted(tx: &mut Tx, id: Uuid, now: DateTime<Utc>) -> anyhow::R
         .fetch_optional(&mut **tx)
         .await?;
     row.as_ref().map(entry_from_row).transpose()
+}
+
+/// Atomically creates a posted `reversing` journal entry (inserted as draft ->
+/// lines -> posted so immutability triggers remain satisfied) and transitions
+/// the original entry from `posted` to `reversed` with `reversed_by_id` set.
+///
+/// Returns `(updated_original, posted_reversal)` or `None` if the original
+/// entry was no longer `posted` with `reversed_by_id IS NULL`.
+pub async fn create_reversal(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewReversalEntry<'_>,
+    lines: &[NewJournalLine<'_>],
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<(JournalEntryRow, JournalEntryRow)>> {
+    let reversal_id = new_id();
+    sqlx::query(
+        "INSERT INTO journal_entries (
+             id, company_id, period_id, entry_date, memo,
+             status, entry_type, source, kind, contact_id, created_by,
+             reversal_of_id, edit_revision, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 'draft', 'reversing', $6, 'normal', NULL, $7, $8, 0, $9, $9)",
+    )
+    .bind(reversal_id)
+    .bind(company_id)
+    .bind(new.period_id)
+    .bind(new.entry_date)
+    .bind(new.memo)
+    .bind(new.source.as_str())
+    .bind(new.created_by)
+    .bind(new.reversal_of_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    insert_lines(tx, company_id, reversal_id, lines, now).await?;
+
+    let reversal = mark_posted(tx, reversal_id, now)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("newly created reversal entry {reversal_id} could not be marked posted"))?;
+
+    let sql = format!(
+        "UPDATE journal_entries
+         SET status = 'reversed', reversed_by_id = $2, updated_at = $3
+         WHERE id = $1 AND status = 'posted' AND reversed_by_id IS NULL
+         RETURNING {ENTRY_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(new.reversal_of_id)
+        .bind(reversal.id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(updated_original) = row.as_ref().map(entry_from_row).transpose()? else {
+        return Ok(None);
+    };
+
+    Ok(Some((updated_original, reversal)))
 }
 
 pub async fn set_contact(
