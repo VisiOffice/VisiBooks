@@ -10,6 +10,7 @@ use serde::Serialize;
 
 mod account;
 mod company;
+mod period;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,7 +38,11 @@ pub struct CommandSpec {
 }
 
 /// Every area's commands. Add one line per area.
-pub const AREAS: &[&[CommandSpec]] = &[account::COMMANDS, company::COMMANDS];
+pub const AREAS: &[&[CommandSpec]] = &[
+    account::COMMANDS,
+    company::COMMANDS,
+    period::COMMANDS,
+];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {
     AREAS.iter().flat_map(|a| a.iter())
