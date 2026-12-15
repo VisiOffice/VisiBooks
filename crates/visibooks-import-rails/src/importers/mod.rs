@@ -1,6 +1,7 @@
 //! Per-table importers. Later issues add one [`TableImporter`] per Rails table
 //! and register it in [`default_importers`] in dependency order.
 
+pub mod accounts;
 pub mod attachments;
 pub mod csv_uploads;
 pub mod events;
@@ -8,6 +9,7 @@ pub mod grants;
 pub mod journal_entries;
 pub mod opening_balance_versions;
 pub mod people;
+pub mod periods;
 pub mod segments;
 pub mod settings;
 
@@ -40,6 +42,8 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
     vec![
         Box::new(people::PeopleImporter),
         Box::new(grants::GrantsImporter),
+        Box::new(accounts::AccountsImporter),
+        Box::new(periods::PeriodsImporter),
         Box::new(csv_uploads::CsvUploadsImporter),
         Box::new(journal_entries::JournalEntriesImporter),
         Box::new(attachments::AttachmentsImporter::new()),

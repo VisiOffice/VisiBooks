@@ -28,10 +28,11 @@ use crate::importers::people::RAILS_TABLE_USERS;
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
 
+pub use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
+pub use crate::importers::periods::RAILS_TABLE_PERIODS;
+
 pub const RAILS_TABLE_JOURNAL_ENTRIES: &str = "books_journal_entries";
 pub const RAILS_TABLE_JOURNAL_LINES: &str = "books_journal_lines";
-pub const RAILS_TABLE_PERIODS: &str = "books_periods";
-pub const RAILS_TABLE_ACCOUNTS: &str = "books_accounts";
 pub const RAILS_TABLE_CONTACTS: &str = "books_contacts";
 
 fn translate_status(raw: i32) -> Option<EntryStatus> {

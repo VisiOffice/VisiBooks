@@ -17,7 +17,7 @@ use crate::importers::journal_entries::{RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
 
-pub const RAILS_TABLE_ACCOUNTS: &str = "books_accounts";
+pub use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
 pub const RAILS_TABLE_SEGMENT_TYPES: &str = "books_segment_types";
 pub const RAILS_TABLE_SEGMENTS: &str = "books_segments";
 pub const RAILS_TABLE_ACCOUNT_SEGMENT_REQUIREMENTS: &str = "books_account_segment_requirements";

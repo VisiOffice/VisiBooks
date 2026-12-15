@@ -65,6 +65,19 @@ pub async fn find_company_by_rails_id(tx: &mut Tx, rails_table: &str, rails_id: 
     Ok(None)
 }
 
+/// Looks up another imported company's VisiBooks UUID by `(rails_table, rails_id)`
+/// and restores `visibooks.company_id` to `current_company_id` before returning.
+pub async fn lookup_other_company_by_rails_id(
+    tx: &mut Tx,
+    current_company_id: Uuid,
+    rails_table: &str,
+    rails_id: i64,
+) -> anyhow::Result<Option<Uuid>> {
+    let res = find_company_by_rails_id(tx, rails_table, rails_id).await;
+    set_company_scope(tx, current_company_id).await?;
+    res
+}
+
 /// Looks up the VisiBooks UUID previously recorded for `(rails_table, rails_id)`
 /// within the company-scoped transaction.
 pub async fn lookup_id(

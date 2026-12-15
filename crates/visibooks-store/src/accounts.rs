@@ -10,6 +10,7 @@ use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType, CashFlowCategory, NormalBalance};
 
+use crate::import::UpsertOutcome;
 use crate::{Tx, new_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -380,4 +381,174 @@ pub async fn posted_balance(tx: &mut Tx, account_id: Uuid) -> anyhow::Result<Cen
     .fetch_one(&mut **tx)
     .await?;
     Ok(Cents(row.get("balance_cents")))
+}
+
+// ── Rails import upserts ──────────────────────────────────────────────────────
+
+/// Input fields for importing a Rails `books_accounts` row.
+///
+/// `parent_id` is applied in a second pass via [`set_parent_for_import`] so
+/// child accounts may appear before their parents in Rails order.
+pub struct ImportAccount<'a> {
+    pub number: &'a str,
+    pub name: &'a str,
+    pub account_type: AccountType,
+    pub sub_type: Option<AccountSubType>,
+    pub normal_balance: NormalBalance,
+    pub active: bool,
+    pub cash_flow_category: Option<CashFlowCategory>,
+    pub is_1099_reportable: bool,
+    pub counterparty_company_id: Option<Uuid>,
+    pub faces_owner: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Inserts or updates an imported account's non-parent fields inside a
+/// savepoint so unique constraint violations roll back only this row.
+pub async fn upsert_for_import(
+    tx: &mut Tx,
+    company_id: Uuid,
+    existing_id: Option<Uuid>,
+    acct: &ImportAccount<'_>,
+) -> Result<(Account, UpsertOutcome), WriteError> {
+    let mut sp = tx.begin().await.map_err(|e| WriteError::Db(e.into()))?;
+
+    if let Some(id) = existing_id {
+        let sel = format!("SELECT {SELECT_COLS} FROM accounts WHERE id = $1");
+        let existing = sqlx::query(sqlx::AssertSqlSafe(sel))
+            .bind(id)
+            .fetch_optional(&mut *sp)
+            .await
+            .map_err(|e| WriteError::Db(e.into()))?;
+
+        if let Some(row) = existing {
+            let cur = from_row(&row).map_err(WriteError::Db)?;
+            if cur.number == acct.number
+                && cur.name == acct.name
+                && cur.account_type == acct.account_type
+                && cur.sub_type == acct.sub_type
+                && cur.normal_balance == acct.normal_balance
+                && cur.active == acct.active
+                && cur.cash_flow_category == acct.cash_flow_category
+                && cur.is_1099_reportable == acct.is_1099_reportable
+                && cur.counterparty_company_id == acct.counterparty_company_id
+                && cur.faces_owner == acct.faces_owner
+            {
+                sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
+                return Ok((cur, UpsertOutcome::Unchanged));
+            }
+
+            let upd = format!(
+                "UPDATE accounts SET \
+                     number = $2, name = $3, account_type = $4, sub_type = $5, \
+                     normal_balance = $6, active = $7, cash_flow_category = $8, \
+                     is_1099_reportable = $9, counterparty_company_id = $10, \
+                     faces_owner = $11, updated_at = $12 \
+                 WHERE id = $1 \
+                 RETURNING {SELECT_COLS}"
+            );
+            let res = sqlx::query(sqlx::AssertSqlSafe(upd))
+                .bind(id)
+                .bind(acct.number)
+                .bind(acct.name)
+                .bind(acct.account_type.as_str())
+                .bind(acct.sub_type.map(AccountSubType::as_str))
+                .bind(acct.normal_balance.as_str())
+                .bind(acct.active)
+                .bind(acct.cash_flow_category.map(CashFlowCategory::as_str))
+                .bind(acct.is_1099_reportable)
+                .bind(acct.counterparty_company_id)
+                .bind(acct.faces_owner)
+                .bind(acct.updated_at)
+                .fetch_one(&mut *sp)
+                .await;
+
+            return match res {
+                Ok(updated) => {
+                    sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
+                    Ok((from_row(&updated).map_err(WriteError::Db)?, UpsertOutcome::Updated))
+                }
+                Err(e) => {
+                    if let Err(rb_err) = sp.rollback().await {
+                        return Err(WriteError::Db(rb_err.into()));
+                    }
+                    Err(map_sqlx_err(e))
+                }
+            };
+        }
+    }
+
+    let id = existing_id.unwrap_or_else(new_id);
+    let ins = format!(
+        "INSERT INTO accounts ( \
+             id, company_id, number, name, account_type, sub_type, normal_balance, \
+             active, cash_flow_category, is_1099_reportable, parent_id, \
+             counterparty_company_id, faces_owner, created_at, updated_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, $13, $14) \
+         RETURNING {SELECT_COLS}"
+    );
+    let res = sqlx::query(sqlx::AssertSqlSafe(ins))
+        .bind(id)
+        .bind(company_id)
+        .bind(acct.number)
+        .bind(acct.name)
+        .bind(acct.account_type.as_str())
+        .bind(acct.sub_type.map(AccountSubType::as_str))
+        .bind(acct.normal_balance.as_str())
+        .bind(acct.active)
+        .bind(acct.cash_flow_category.map(CashFlowCategory::as_str))
+        .bind(acct.is_1099_reportable)
+        .bind(acct.counterparty_company_id)
+        .bind(acct.faces_owner)
+        .bind(acct.created_at)
+        .bind(acct.updated_at)
+        .fetch_one(&mut *sp)
+        .await;
+
+    match res {
+        Ok(row) => {
+            sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
+            Ok((from_row(&row).map_err(WriteError::Db)?, UpsertOutcome::Inserted))
+        }
+        Err(e) => {
+            if let Err(rb_err) = sp.rollback().await {
+                return Err(WriteError::Db(rb_err.into()));
+            }
+            Err(map_sqlx_err(e))
+        }
+    }
+}
+
+/// Sets `parent_id` for an imported account inside a savepoint.
+pub async fn set_parent_for_import(
+    tx: &mut Tx,
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    updated_at: DateTime<Utc>,
+) -> Result<Option<Account>, WriteError> {
+    let mut sp = tx.begin().await.map_err(|e| WriteError::Db(e.into()))?;
+    let sql = format!(
+        "UPDATE accounts SET parent_id = $2, updated_at = $3 \
+         WHERE id = $1 \
+         RETURNING {SELECT_COLS}"
+    );
+    let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(parent_id)
+        .bind(updated_at)
+        .fetch_optional(&mut *sp)
+        .await;
+    match res {
+        Ok(row) => {
+            sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
+            row.as_ref().map(from_row).transpose().map_err(WriteError::Db)
+        }
+        Err(e) => {
+            if let Err(rb_err) = sp.rollback().await {
+                return Err(WriteError::Db(rb_err.into()));
+            }
+            Err(map_sqlx_err(e))
+        }
+    }
 }
