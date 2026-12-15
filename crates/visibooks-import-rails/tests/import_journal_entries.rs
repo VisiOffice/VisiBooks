@@ -894,3 +894,254 @@ async fn flags_bad_rows_without_aborting_import() {
     let dang = journal::get(&mut tx, dang_uuid).await.unwrap().unwrap();
     assert_eq!(dang.status, EntryStatus::Posted);
 }
+
+#[tokio::test]
+async fn imports_void_reversal_chains_incremental_reversals_and_flags_dangling_reversal_of() {
+    let Some(db) = setup_db().await else {
+        return;
+    };
+    let (team_id, user_id) = seed_team_and_user(&db.pool).await;
+    let (company_id, r_jan, r_cash, r_rev, cash_id, rev_id) =
+        bootstrap_company_with_period_and_accounts(&db, team_id).await;
+
+    // Close January and add an open March period for void reversals.
+    let r_mar = next_id();
+    let (jan_uuid, mar_uuid) = {
+        let mut tx = db.store.begin(company_id).await.unwrap();
+        let jan_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_PERIODS, r_jan)
+            .await
+            .unwrap()
+            .unwrap();
+        periods::set_status(
+            &mut tx,
+            jan_uuid,
+            visibooks_domain::period::PeriodStatus::Closed,
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+        let mar = periods::create(
+            &mut tx,
+            company_id,
+            "March 2026",
+            d(2026, 3, 1),
+            d(2026, 3, 31),
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+        import::record_id(&mut tx, company_id, RAILS_TABLE_PERIODS, r_mar, mar.id, fixed_now())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        (jan_uuid, mar.id)
+    };
+
+    let post_ts = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+    let void_ts = Utc.with_ymd_and_hms(2026, 3, 2, 12, 0, 0).unwrap();
+
+    // 1. Void-reversal pair: original in closed Jan, void reversal in open Mar (with reversal ID < original ID to verify order independence).
+    let void_rev_id = next_id();
+    let closed_orig_id = next_id();
+    insert_rails_entry(
+        &db.pool,
+        void_rev_id,
+        team_id,
+        r_mar,
+        d(2026, 3, 2),
+        Some("Void reversal of: Jan bill"),
+        1,
+        3,
+        0,
+        "normal",
+        None,
+        Some(user_id),
+        Some(void_ts),
+        Some(closed_orig_id),
+        None,
+        None,
+        None,
+    )
+    .await;
+    insert_rails_line(&db.pool, next_id(), void_rev_id, r_cash, 0, 40_000, None, Some(1)).await;
+    insert_rails_line(&db.pool, next_id(), void_rev_id, r_rev, 40_000, 0, None, Some(2)).await;
+
+    insert_rails_entry(
+        &db.pool,
+        closed_orig_id,
+        team_id,
+        r_jan,
+        d(2026, 1, 15),
+        Some("Jan bill"),
+        2,
+        0,
+        0,
+        "normal",
+        None,
+        Some(user_id),
+        Some(post_ts),
+        None,
+        Some(void_rev_id),
+        None,
+        None,
+    )
+    .await;
+    insert_rails_line(&db.pool, next_id(), closed_orig_id, r_cash, 40_000, 0, None, Some(1)).await;
+    insert_rails_line(&db.pool, next_id(), closed_orig_id, r_rev, 0, 40_000, None, Some(2)).await;
+
+    // 2. Entry initially posted; will be reversed in Rails before the second import run.
+    let later_reversed_id = next_id();
+    insert_rails_entry(
+        &db.pool,
+        later_reversed_id,
+        team_id,
+        r_mar,
+        d(2026, 3, 10),
+        Some("Later reversed"),
+        1,
+        0,
+        0,
+        "normal",
+        None,
+        Some(user_id),
+        Some(void_ts),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    insert_rails_line(&db.pool, next_id(), later_reversed_id, r_cash, 15_000, 0, None, Some(1)).await;
+    insert_rails_line(&db.pool, next_id(), later_reversed_id, r_rev, 0, 15_000, None, Some(2)).await;
+
+    // 3. Reversing entry whose reversal_of_id does not exist -> imported with reversal_of_id = NULL + missing_reversal_of flag.
+    let orphan_rev_id = next_id();
+    insert_rails_entry(
+        &db.pool,
+        orphan_rev_id,
+        team_id,
+        r_mar,
+        d(2026, 3, 12),
+        Some("Reversal of: Missing"),
+        1,
+        3,
+        0,
+        "normal",
+        None,
+        Some(user_id),
+        Some(void_ts),
+        Some(666_666),
+        None,
+        None,
+        None,
+    )
+    .await;
+    insert_rails_line(&db.pool, next_id(), orphan_rev_id, r_cash, 0, 1_000, None, Some(1)).await;
+    insert_rails_line(&db.pool, next_id(), orphan_rev_id, r_rev, 1_000, 0, None, Some(2)).await;
+
+    let r1 = run_import_on_pools(&db.pool, &db.store, &opts_for(&db, team_id, false), default_importers())
+        .await
+        .unwrap();
+    let t1 = r1.table(RAILS_TABLE_JOURNAL_ENTRIES).unwrap();
+    assert_eq!(t1.imported, 4);
+    assert!(
+        r1.flagged
+            .iter()
+            .any(|f| f.table == RAILS_TABLE_JOURNAL_ENTRIES && f.code == "missing_reversal_of")
+    );
+
+    {
+        let mut tx = db.store.begin(company_id).await.unwrap();
+        let orig_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_JOURNAL_ENTRIES, closed_orig_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let void_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_JOURNAL_ENTRIES, void_rev_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let orphan_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_JOURNAL_ENTRIES, orphan_rev_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let orig = journal::get(&mut tx, orig_uuid).await.unwrap().unwrap();
+        assert_eq!(orig.status, EntryStatus::Reversed);
+        assert_eq!(orig.period_id, jan_uuid);
+        assert_eq!(orig.reversed_by_id, Some(void_uuid));
+
+        let void_e = journal::get(&mut tx, void_uuid).await.unwrap().unwrap();
+        assert_eq!(void_e.status, EntryStatus::Posted);
+        assert_eq!(void_e.entry_type, EntryType::Reversing);
+        assert_eq!(void_e.period_id, mar_uuid);
+        assert_eq!(void_e.reversal_of_id, Some(orig_uuid));
+
+        let orphan = journal::get(&mut tx, orphan_uuid).await.unwrap().unwrap();
+        assert_eq!(orphan.status, EntryStatus::Posted);
+        assert_eq!(orphan.reversal_of_id, None);
+
+        // Closed Jan 31 balance still shows the Jan bill ($400); Mar 2 nets the void pair to zero.
+        let jan_bal = journal::account_balances(&mut tx, Some(d(2026, 1, 31))).await.unwrap();
+        assert_eq!(jan_bal[&cash_id].net_debit(), Cents(40_000));
+        assert_eq!(jan_bal[&rev_id].net_credit(), Cents(40_000));
+
+        let mar2_bal = journal::account_balances(&mut tx, Some(d(2026, 3, 2))).await.unwrap();
+        assert_eq!(mar2_bal[&cash_id].net_debit(), Cents::ZERO);
+        assert_eq!(mar2_bal[&rev_id].net_credit(), Cents::ZERO);
+    }
+
+    // Now reverse `later_reversed_id` in Rails and re-run import: incremental transition posted -> reversed.
+    let later_rev_id = next_id();
+    insert_rails_entry(
+        &db.pool,
+        later_rev_id,
+        team_id,
+        r_mar,
+        d(2026, 3, 10),
+        Some("Reversal of: Later reversed"),
+        1,
+        3,
+        0,
+        "normal",
+        None,
+        Some(user_id),
+        Some(void_ts),
+        Some(later_reversed_id),
+        None,
+        None,
+        None,
+    )
+    .await;
+    insert_rails_line(&db.pool, next_id(), later_rev_id, r_cash, 0, 15_000, None, Some(1)).await;
+    insert_rails_line(&db.pool, next_id(), later_rev_id, r_rev, 15_000, 0, None, Some(2)).await;
+    sqlx::query("UPDATE rails.books_journal_entries SET status = 2, reversed_by_id = $2 WHERE id = $1")
+        .bind(later_reversed_id)
+        .bind(later_rev_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let r2 = run_import_on_pools(&db.pool, &db.store, &opts_for(&db, team_id, false), default_importers())
+        .await
+        .unwrap();
+    let t2 = r2.table(RAILS_TABLE_JOURNAL_ENTRIES).unwrap();
+    assert_eq!(t2.imported, 1);
+    assert_eq!(t2.updated, 1);
+    assert_eq!(t2.skipped, 3);
+
+    let mut tx = db.store.begin(company_id).await.unwrap();
+    let orig2_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_JOURNAL_ENTRIES, later_reversed_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let rev2_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_JOURNAL_ENTRIES, later_rev_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let orig2 = journal::get(&mut tx, orig2_uuid).await.unwrap().unwrap();
+    let rev2 = journal::get(&mut tx, rev2_uuid).await.unwrap().unwrap();
+    assert_eq!(orig2.status, EntryStatus::Reversed);
+    assert_eq!(orig2.reversed_by_id, Some(rev2_uuid));
+    assert_eq!(rev2.status, EntryStatus::Posted);
+    assert_eq!(rev2.reversal_of_id, Some(orig2_uuid));
+}

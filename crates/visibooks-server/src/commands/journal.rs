@@ -12,7 +12,7 @@ use visibooks_domain::ledger::{
 use visibooks_store::accounts;
 use visibooks_store::journal::{
     self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewJournalEntry,
-    NewJournalLine, UpdateJournalEntry,
+    NewJournalLine, NewReversalEntry, UpdateJournalEntry,
 };
 use visibooks_store::periods::{self, Period, PeriodError};
 
@@ -31,6 +31,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "journal.post" => post(cx, parse(input)?).await,
         "journal.duplicate" => duplicate(cx, parse(input)?).await,
         "journal.set_contact" => set_contact(cx, parse(input)?).await,
+        "journal.reverse" => reverse(cx, parse(input)?).await,
+        "journal.void_reverse" => void_reverse(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -811,4 +813,210 @@ async fn set_contact(cx: &mut Cx<'_>, input: SetContactInput) -> Result<Value, C
 
     let detail = serialize_detail(cx, updated).await?;
     Ok(json!({ "journal_entry": detail }))
+}
+
+async fn reverse(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
+    let orig = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    let period = periods::get_for_update(&mut cx.tx, orig.period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+
+    execute_reversal(cx, orig, period, None).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoidReverseInput {
+    id: Uuid,
+    void_date: NaiveDate,
+    period_id: Option<Uuid>,
+}
+
+async fn void_reverse(cx: &mut Cx<'_>, input: VoidReverseInput) -> Result<Value, CommandError> {
+    let orig = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    // Check entry-level eligibility before auto-creating a calendar-month period
+    // when period_id is omitted, keeping refusal codes single-sourced in the domain.
+    if input.period_id.is_none()
+        && (orig.status != EntryStatus::Posted
+            || orig.reversed_by_id.is_some()
+            || orig.entry_type == EntryType::Reversing)
+    {
+        let open_window = PeriodWindow {
+            start_date: input.void_date,
+            end_date: input.void_date,
+            status: ledger::PeriodStatus::Open,
+        };
+        ledger::validate_can_reverse(
+            orig.status,
+            orig.entry_type,
+            orig.reversed_by_id.is_some(),
+            open_window,
+            input.void_date,
+        )
+        .map_err(ledger_err)?;
+    }
+
+    let period = match input.period_id {
+        Some(pid) => periods::get_for_update(&mut cx.tx, pid)
+            .await?
+            .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?,
+        None => {
+            let ensured = periods::ensure_open_period_for(&mut cx.tx, cx.company_id, input.void_date, cx.now)
+                .await
+                .map_err(map_period_err)?;
+            if ensured.created {
+                cx.emit(
+                    "period.created",
+                    Some(ensured.period.id),
+                    json!({
+                        "name": ensured.period.name,
+                        "start_date": ensured.period.start_date,
+                        "end_date": ensured.period.end_date,
+                        "auto_created": true,
+                    }),
+                )
+                .await?;
+            }
+            periods::get_for_update(&mut cx.tx, ensured.period.id)
+                .await?
+                .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?
+        }
+    };
+
+    execute_reversal(cx, orig, period, Some(input.void_date)).await
+}
+
+async fn execute_reversal(
+    cx: &mut Cx<'_>,
+    orig: JournalEntryRow,
+    target_period: Period,
+    void_date: Option<NaiveDate>,
+) -> Result<Value, CommandError> {
+    let is_void = void_date.is_some();
+    let reversal_date = void_date.unwrap_or(orig.entry_date);
+
+    ledger::validate_can_reverse(
+        orig.status,
+        orig.entry_type,
+        orig.reversed_by_id.is_some(),
+        period_window(&target_period),
+        reversal_date,
+    )
+    .map_err(ledger_err)?;
+
+    if is_void
+        && let Some(start) = journal::ledger_start_date(&mut cx.tx).await?
+        && reversal_date < start
+    {
+        return Err(ledger_err(LedgerError::DateBeforeLedgerStart {
+            entry_date: reversal_date,
+            ledger_start_date: start,
+        }));
+    }
+
+    let orig_lines = journal::list_lines(&mut cx.tx, orig.id).await?;
+    let domain_lines: Vec<JournalLine> = orig_lines
+        .iter()
+        .map(|l| JournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.clone(),
+        })
+        .collect();
+    let orig_domain = JournalEntry::new(orig.entry_date, orig.memo.clone(), domain_lines);
+
+    let rev_domain = match void_date {
+        Some(vd) => ledger::void_reverse_entry(orig.id, &orig_domain, vd).map_err(ledger_err)?,
+        None => ledger::reverse_entry(orig.id, &orig_domain).map_err(ledger_err)?,
+    };
+
+    let store_lines: Vec<NewJournalLine<'_>> = rev_domain
+        .lines
+        .iter()
+        .zip(orig_lines.iter())
+        .map(|(rev_line, orig_line)| NewJournalLine {
+            account_id: rev_line.account_id,
+            side: rev_line.side,
+            amount: rev_line.amount,
+            memo: rev_line.memo.as_deref(),
+            position: orig_line.position,
+        })
+        .collect();
+
+    let (updated_orig, reversal) = journal::create_reversal(
+        &mut cx.tx,
+        cx.company_id,
+        NewReversalEntry {
+            period_id: target_period.id,
+            entry_date: rev_domain.date,
+            memo: rev_domain.memo.as_deref(),
+            source: orig.source,
+            created_by: actor_person_id(cx.actor),
+            reversal_of_id: orig.id,
+        },
+        &store_lines,
+        cx.now,
+    )
+    .await?
+    .ok_or_else(|| ledger_err(LedgerError::EntryAlreadyReversed))?;
+
+    // Seam for issue #12 (segments): copy line_segments by position from `orig` to `reversal`.
+
+    let lineage_end_reason = if is_void {
+        "journal_entry_void_reversed"
+    } else {
+        "journal_entry_reversed"
+    };
+    apply_reversal_side_effects(cx, &updated_orig, &reversal, lineage_end_reason).await?;
+
+    let mut payload = json!({
+        "journal_entry_id": updated_orig.id,
+        "reversal_id": reversal.id,
+        "period_id": reversal.period_id,
+        "entry_date": reversal.entry_date,
+        "memo": reversal.memo,
+    });
+    if is_void {
+        payload["void_reversal"] = json!(true);
+    }
+
+    cx.emit("journal.reversed", Some(updated_orig.id), payload).await?;
+
+    let orig_detail = serialize_detail(cx, updated_orig).await?;
+    let rev_detail = serialize_detail(cx, reversal).await?;
+    Ok(json!({
+        "journal_entry": orig_detail,
+        "reversal": rev_detail,
+    }))
+}
+
+/// Side-effect seam run inside the reversal transaction after the reversing
+/// entry is posted and the original entry is marked `reversed`.
+///
+/// Later issues wire their undo hooks here so normal reversals and void
+/// reversals stay consistent:
+/// - Bank/feed transactions and durable posting links (#50, #51, #56): return
+///   linked `categorized`/`matched` imported transactions to `pending`,
+///   clearing `journal_entry_id` and recording `lineage_end_reason`
+///   (`"journal_entry_reversed"` or `"journal_entry_void_reversed"`).
+/// - Confirmed transfer matches (#57): unlink a confirmed transfer pair (mark
+///   rejected and return both source transactions to `pending`) when reversing
+///   its transfer entry.
+/// - Inventory movements (#119, #120): reverse stock movements made by the
+///   entry or by the document behind it (e.g., bills #87, debit notes #90)
+///   with `occurred_on = reversal.entry_date`.
+async fn apply_reversal_side_effects(
+    _cx: &mut Cx<'_>,
+    _original: &JournalEntryRow,
+    _reversal: &JournalEntryRow,
+    _lineage_end_reason: &'static str,
+) -> Result<(), CommandError> {
+    Ok(())
 }

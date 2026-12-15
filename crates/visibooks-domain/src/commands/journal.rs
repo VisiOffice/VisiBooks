@@ -66,4 +66,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","contact_id"],"properties":{"id":{"type":"string","format":"uuid"},"contact_id":{"type":["string","null"],"format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "journal.reverse",
+        summary: "Reverse a posted journal entry in its open period by posting an equal-and-opposite reversing entry. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "journal.void_reverse",
+        summary: "Void-reverse a posted journal entry (including from a closed period) by posting a reversing entry in a chosen open period on void_date. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","void_date"],"properties":{"id":{"type":"string","format":"uuid"},"void_date":{"type":"string","format":"date"},"period_id":{"type":"string","format":"uuid"}}}"#,
+    },
 ];

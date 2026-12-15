@@ -1401,3 +1401,754 @@ async fn posting_respects_the_ledger_start_date_in_settings() {
     );
     TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": late["id"] })).await);
 }
+
+#[tokio::test]
+async fn reverse_posts_swapped_reversing_entry_links_original_and_emits_event() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let t_post = Utc.with_ymd_and_hms(2026, 1, 15, 9, 0, 0).unwrap();
+    let t_rev = Utc.with_ymd_and_hms(2026, 1, 20, 15, 45, 0).unwrap();
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cash", "number": "1000", "account_type": "asset" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
+    )
+    .await;
+    let fee = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Fees", "number": "5200", "account_type": "expense" }),
+    )
+    .await;
+
+    // Multi-line posted entry with custom positions and line memos.
+    app.set_now(t_post);
+    let draft = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Client invoice settlement",
+                "lines": [
+                    { "account_id": cash, "side": "debit", "amount": 9_700, "memo": "Net deposit", "position": 10 },
+                    { "account_id": fee, "side": "debit", "amount": 300, "memo": "Processing fee", "position": 20 },
+                    { "account_id": rev, "side": "credit", "amount": 10_000, "memo": "Gross sale", "position": 30 }
+                ]
+            }),
+        )
+        .await,
+    )["journal_entry"]
+        .clone();
+    let orig_id = Uuid::parse_str(draft["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": orig_id })).await);
+
+    // Unconfirmed commit is refused (Confirmed tier).
+    assert_eq!(
+        code(app.run(&owner, c, "journal.reverse", json!({ "id": orig_id })).await),
+        "needs_confirmation"
+    );
+
+    // Preview shows the exact reversing entry that would be posted, and rolls back cleanly.
+    app.set_now(t_rev);
+    let preview = TestApp::ok(
+        app.preview(&owner, c, "journal.reverse", json!({ "id": orig_id }))
+            .await,
+    );
+    assert_eq!(preview["preview"], true);
+    let token = preview["confirm_token"]
+        .as_str()
+        .expect("preview returns confirm_token")
+        .to_owned();
+    assert_eq!(preview["journal_entry"]["status"], "reversed");
+    assert_eq!(preview["journal_entry"]["reversed_by_id"], preview["reversal"]["id"]);
+    assert_eq!(preview["reversal"]["status"], "posted");
+    assert_eq!(preview["reversal"]["entry_type"], "reversing");
+    assert_eq!(preview["reversal"]["memo"], "Reversal of: Client invoice settlement");
+    assert_eq!(preview["reversal"]["entry_date"], "2026-01-15");
+    assert_eq!(preview["reversal"]["reversal_of_id"], orig_id.to_string());
+    assert_eq!(preview["reversal"]["lines"][0]["side"], "credit");
+    assert_eq!(preview["reversal"]["lines"][0]["amount"], 9_700);
+    assert_eq!(preview["reversal"]["lines"][0]["position"], 10);
+
+    // After preview, DB is untouched: original is still posted, only 1 entry exists, balances intact.
+    let still_posted =
+        TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": orig_id })).await)["journal_entry"].clone();
+    assert_eq!(still_posted["status"], "posted");
+    assert!(still_posted["reversed_by_id"].is_null());
+    assert_eq!(
+        TestApp::ok(app.run(&owner, c, "journal.list", empty()).await)["journal_entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Commit with the confirm_token (ports journal_entries_spec.rb POST reverse).
+    let committed = TestApp::ok(
+        visibooks_server::commands::run(
+            &app.state,
+            &owner,
+            c,
+            "journal.reverse",
+            json!({ "id": orig_id }),
+            visibooks_server::commands::Mode::Commit {
+                confirm_token: Some(token.clone()),
+            },
+        )
+        .await,
+    );
+    let orig_after = &committed["journal_entry"];
+    let reversal = &committed["reversal"];
+    let reversal_id = Uuid::parse_str(reversal["id"].as_str().unwrap()).unwrap();
+
+    assert_eq!(orig_after["status"], "reversed");
+    assert_eq!(orig_after["reversed_by_id"], reversal_id.to_string());
+
+    assert_eq!(reversal["status"], "posted");
+    assert_eq!(reversal["entry_type"], "reversing");
+    assert_eq!(reversal["source"], "manual");
+    assert_eq!(reversal["kind"], "normal");
+    assert_eq!(reversal["period_id"], orig_after["period_id"]);
+    assert_eq!(reversal["entry_date"], "2026-01-15");
+    assert_eq!(reversal["memo"], "Reversal of: Client invoice settlement");
+    assert_eq!(reversal["reversal_of_id"], orig_id.to_string());
+    assert!(reversal["reversed_by_id"].is_null());
+    assert_eq!(reversal["posted_at"], json!(t_rev));
+    assert_eq!(reversal["total_debits"], 10_000);
+    assert_eq!(reversal["total_credits"], 10_000);
+
+    // Lines are swapped in exact same positions with original memos preserved.
+    let rev_lines = reversal["lines"].as_array().unwrap();
+    assert_eq!(rev_lines.len(), 3);
+    assert_eq!(rev_lines[0]["account_id"], cash.to_string());
+    assert_eq!(rev_lines[0]["side"], "credit");
+    assert_eq!(rev_lines[0]["amount"], 9_700);
+    assert_eq!(rev_lines[0]["memo"], "Net deposit");
+    assert_eq!(rev_lines[0]["position"], 10);
+
+    assert_eq!(rev_lines[1]["account_id"], fee.to_string());
+    assert_eq!(rev_lines[1]["side"], "credit");
+    assert_eq!(rev_lines[1]["amount"], 300);
+    assert_eq!(rev_lines[1]["memo"], "Processing fee");
+    assert_eq!(rev_lines[1]["position"], 20);
+
+    assert_eq!(rev_lines[2]["account_id"], rev.to_string());
+    assert_eq!(rev_lines[2]["side"], "debit");
+    assert_eq!(rev_lines[2]["amount"], 10_000);
+    assert_eq!(rev_lines[2]["memo"], "Gross sale");
+    assert_eq!(rev_lines[2]["position"], 30);
+
+    // Audit event journal.reversed with journal_entry_id and reversal_id appears on both entries.
+    assert_eq!(committed["event_ids"].as_array().unwrap().len(), 1);
+    let orig_events = orig_after["events"].as_array().unwrap();
+    assert_eq!(orig_events[0]["kind"], "journal.reversed");
+    assert_eq!(orig_events[0]["payload"]["journal_entry_id"], orig_id.to_string());
+    assert_eq!(orig_events[0]["payload"]["reversal_id"], reversal_id.to_string());
+    assert!(orig_events[0]["payload"].get("void_reversal").is_none());
+
+    let rev_events = reversal["events"].as_array().unwrap();
+    assert_eq!(rev_events.len(), 1);
+    assert_eq!(rev_events[0]["kind"], "journal.reversed");
+    assert_eq!(rev_events[0]["payload"]["reversal_id"], reversal_id.to_string());
+
+    // Same-date reversal nets every affected account balance to zero.
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        let bals = journal::account_balances(&mut tx, Some(d(2026, 1, 15))).await.unwrap();
+        assert_eq!(bals[&cash].net_debit(), Cents::ZERO);
+        assert_eq!(bals[&fee].net_debit(), Cents::ZERO);
+        assert_eq!(bals[&rev].net_credit(), Cents::ZERO);
+    }
+
+    // Reusing confirm_token is refused.
+    assert_eq!(
+        code(
+            visibooks_server::commands::run(
+                &app.state,
+                &owner,
+                c,
+                "journal.reverse",
+                json!({ "id": orig_id }),
+                visibooks_server::commands::Mode::Commit {
+                    confirm_token: Some(token),
+                },
+            )
+            .await
+        ),
+        "bad_confirm_token"
+    );
+
+    // Preserves non-manual source and handles blank memo as "Reversal".
+    let period_id = Uuid::parse_str(orig_after["period_id"].as_str().unwrap()).unwrap();
+    let imported_id = visibooks_store::new_id();
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        sqlx::query(
+            "INSERT INTO journal_entries (id, company_id, period_id, entry_date, memo, status, entry_type, source, kind, edit_revision, created_at, updated_at)
+             VALUES ($1, $2, $3, '2026-01-18', NULL, 'draft', 'standard', 'import', 'normal', 0, $4, $4)",
+        )
+        .bind(imported_id)
+        .bind(c)
+        .bind(period_id)
+        .bind(t_post)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO journal_lines (id, company_id, journal_entry_id, account_id, side, amount_cents, position, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, 'debit', 2500, 1, $6, $6),
+                    ($5, $2, $3, $7, 'credit', 2500, 2, $6, $6)",
+        )
+        .bind(visibooks_store::new_id())
+        .bind(c)
+        .bind(imported_id)
+        .bind(cash)
+        .bind(visibooks_store::new_id())
+        .bind(t_post)
+        .bind(rev)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE journal_entries SET status = 'posted', posted_at = $2 WHERE id = $1")
+            .bind(imported_id)
+            .bind(t_post)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let imp_rev = TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": imported_id }))
+            .await,
+    )["reversal"]
+        .clone();
+    assert_eq!(imp_rev["source"], "import");
+    assert_eq!(imp_rev["memo"], "Reversal");
+}
+
+#[tokio::test]
+async fn reverse_refuses_draft_already_reversed_reversing_entry_and_closed_period() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let jan = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
+
+    // 1. Draft entry refused with entry_not_posted.
+    let draft = create_draft(&app, &owner, c, Some(jan), "2026-01-10", "Draft", cash, rev, 5_000).await;
+    assert_eq!(
+        code(
+            app.preview(&owner, c, "journal.reverse", json!({ "id": draft["id"] }))
+                .await
+        ),
+        "entry_not_posted"
+    );
+
+    // 2. Post and reverse once -> reversing again refused with entry_already_reversed.
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": draft["id"] })).await);
+    let rev_res = TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": draft["id"] }))
+            .await,
+    );
+    let reversal_id = rev_res["reversal"]["id"].as_str().unwrap();
+
+    assert_eq!(
+        code(
+            app.preview(&owner, c, "journal.reverse", json!({ "id": draft["id"] }))
+                .await
+        ),
+        "entry_already_reversed"
+    );
+
+    // 3. Cannot reverse a reversing entry.
+    assert_eq!(
+        code(
+            app.preview(&owner, c, "journal.reverse", json!({ "id": reversal_id }))
+                .await
+        ),
+        "cannot_reverse_reversal"
+    );
+
+    // 4. Closed period refuses normal reverse with period_not_open.
+    let e2 = create_draft(
+        &app,
+        &owner,
+        c,
+        Some(jan),
+        "2026-01-20",
+        "Before close",
+        cash,
+        rev,
+        8_000,
+    )
+    .await;
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": e2["id"] })).await);
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan })).await);
+
+    assert_eq!(
+        code(
+            app.preview(&owner, c, "journal.reverse", json!({ "id": e2["id"] }))
+                .await
+        ),
+        "period_not_open"
+    );
+}
+
+#[tokio::test]
+async fn void_reverse_in_open_period_preserves_closed_period_balances_porting_period_lock_void_spec() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    // Matches spec/services/books/period_lock_void_spec.rb:
+    // January period (will be closed) and March period (current open period).
+    let jan = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+    let mar = create_period(&app, &owner, c, "March 2026", "2026-03-01", "2026-03-31").await;
+
+    let expense = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Office Supplies", "number": "5100", "account_type": "expense" }),
+    )
+    .await;
+    let ap = create_account(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Accounts Payable",
+            "number": "2000",
+            "account_type": "liability",
+            "sub_type": "accounts_payable"
+        }),
+    )
+    .await;
+
+    // 1. Post bill-like entry in January (Dr Expense $1,000, Cr AP $1,000).
+    let bill_je = create_draft(
+        &app,
+        &owner,
+        c,
+        Some(jan),
+        "2026-01-15",
+        "Bill #1001 - Vendor",
+        expense,
+        ap,
+        100_000,
+    )
+    .await;
+    let bill_je_id = Uuid::parse_str(bill_je["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": bill_je_id })).await);
+
+    // 2. Close January period.
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan })).await);
+
+    // Normal reverse is refused because January is closed.
+    assert_eq!(
+        code(
+            app.preview(&owner, c, "journal.reverse", json!({ "id": bill_je_id }))
+                .await
+        ),
+        "period_not_open"
+    );
+
+    // 3. Void-reverse on March 2 in March open period (explicit period_id).
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 2, 11, 0, 0).unwrap());
+    let void_input = json!({
+        "id": bill_je_id,
+        "void_date": "2026-03-02",
+        "period_id": mar
+    });
+
+    // Unconfirmed commit refused.
+    assert_eq!(
+        code(app.run(&owner, c, "journal.void_reverse", void_input.clone()).await),
+        "needs_confirmation"
+    );
+
+    // Preview shows the void reversal in March without modifying the DB.
+    let preview = TestApp::ok(app.preview(&owner, c, "journal.void_reverse", void_input.clone()).await);
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["reversal"]["period_id"], mar.to_string());
+    assert_eq!(preview["reversal"]["entry_date"], "2026-03-02");
+    assert_eq!(preview["reversal"]["memo"], "Void reversal of: Bill #1001 - Vendor");
+
+    // Commit void reversal.
+    let res = TestApp::ok(app.confirm(&owner, c, "journal.void_reverse", void_input).await);
+    let orig_after = &res["journal_entry"];
+    let reversal = &res["reversal"];
+    let reversal_id = Uuid::parse_str(reversal["id"].as_str().unwrap()).unwrap();
+
+    // 4. Original JE is marked reversed, linked to reversal, and stays dated in closed January.
+    assert_eq!(orig_after["status"], "reversed");
+    assert_eq!(orig_after["period_id"], jan.to_string());
+    assert_eq!(orig_after["entry_date"], "2026-01-15");
+    assert_eq!(orig_after["reversed_by_id"], reversal_id.to_string());
+
+    // 5. Reversal JE is posted in March period, dated March 2, type reversing, lines swapped.
+    assert_eq!(reversal["status"], "posted");
+    assert_eq!(reversal["entry_type"], "reversing");
+    assert_eq!(reversal["period_id"], mar.to_string());
+    assert_eq!(reversal["entry_date"], "2026-03-02");
+    assert_eq!(reversal["memo"], "Void reversal of: Bill #1001 - Vendor");
+    assert_eq!(reversal["reversal_of_id"], bill_je_id.to_string());
+    assert_eq!(reversal["lines"][0]["account_id"], expense.to_string());
+    assert_eq!(reversal["lines"][0]["side"], "credit");
+    assert_eq!(reversal["lines"][0]["amount"], 100_000);
+    assert_eq!(reversal["lines"][1]["account_id"], ap.to_string());
+    assert_eq!(reversal["lines"][1]["side"], "debit");
+    assert_eq!(reversal["lines"][1]["amount"], 100_000);
+
+    // Event payload flags void_reversal: true.
+    let ev = &orig_after["events"][0];
+    assert_eq!(ev["kind"], "journal.reversed");
+    assert_eq!(ev["payload"]["journal_entry_id"], bill_je_id.to_string());
+    assert_eq!(ev["payload"]["reversal_id"], reversal_id.to_string());
+    assert_eq!(ev["payload"]["void_reversal"], true);
+
+    // 6. As-of Jan 31 (closed period end): AP & Expense STILL reflect the bill ($1,000)!
+    // 7. As-of March 2 (void date): AP & Expense net to zero!
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        let jan_bals = journal::account_balances(&mut tx, Some(d(2026, 1, 31))).await.unwrap();
+        assert_eq!(jan_bals[&ap].net_credit(), Cents(100_000));
+        assert_eq!(jan_bals[&expense].net_debit(), Cents(100_000));
+
+        let mar_bals = journal::account_balances(&mut tx, Some(d(2026, 3, 2))).await.unwrap();
+        assert_eq!(mar_bals[&ap].net_credit(), Cents::ZERO);
+        assert_eq!(mar_bals[&expense].net_debit(), Cents::ZERO);
+    }
+
+    // Cannot void-reverse again or void-reverse the reversing entry.
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": bill_je_id, "void_date": "2026-03-03", "period_id": mar })
+            )
+            .await
+        ),
+        "entry_already_reversed"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": reversal_id, "void_date": "2026-03-03", "period_id": mar })
+            )
+            .await
+        ),
+        "cannot_reverse_reversal"
+    );
+}
+
+#[tokio::test]
+async fn void_reverse_validation_auto_period_ledger_start_and_closed_target() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let jan = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+    let feb = create_period(&app, &owner, c, "February 2026", "2026-02-01", "2026-02-28").await;
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
+
+    let mut tx = app.store.begin(c).await.unwrap();
+    visibooks_store::settings::set_ledger_start_date(&mut tx, c, Some(d(2026, 1, 1)), app.now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let e1 = create_draft(
+        &app,
+        &owner,
+        c,
+        Some(jan),
+        "2026-01-20",
+        "Debit note",
+        cash,
+        rev,
+        30_000,
+    )
+    .await;
+    let e1_id = Uuid::parse_str(e1["id"].as_str().unwrap()).unwrap();
+    // Draft refused even when period_id is omitted (and does not auto-create April period).
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-04-05" })
+            )
+            .await
+        ),
+        "entry_not_posted"
+    );
+    assert_eq!(
+        TestApp::ok(app.run(&owner, c, "period.list", empty()).await)["periods"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": e1_id })).await);
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan })).await);
+
+    // Closed target period refused (explicit and omitted).
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-01-25", "period_id": jan })
+            )
+            .await
+        ),
+        "period_not_open"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-01-25" })
+            )
+            .await
+        ),
+        "period_not_open"
+    );
+
+    // void_date outside chosen period refused.
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-03-05", "period_id": feb })
+            )
+            .await
+        ),
+        "date_outside_period"
+    );
+
+    // void_date before ledger_start_date refused.
+    let dec = create_period(&app, &owner, c, "December 2025", "2025-12-01", "2025-12-31").await;
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2025-12-15", "period_id": dec })
+            )
+            .await
+        ),
+        "date_before_ledger_start"
+    );
+
+    // Omitting period_id auto-creates the open calendar-month period ("March 2026").
+    let res = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "journal.void_reverse",
+            json!({ "id": e1_id, "void_date": "2026-03-05" }),
+        )
+        .await,
+    );
+    assert_eq!(res["reversal"]["entry_date"], "2026-03-05");
+    assert_eq!(res["reversal"]["memo"], "Void reversal of: Debit note");
+    let periods = TestApp::ok(app.run(&owner, c, "period.list", empty()).await);
+    assert!(
+        periods["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "March 2026")
+    );
+}
+
+#[tokio::test]
+async fn reversal_permissions_person_only_rls_and_concurrency() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let viewer = app.person("Viewer").await;
+    let accountant = app.person("Accountant").await;
+    let c1 = app.company(&owner).await;
+    let c2 = app.company(&owner).await;
+    app.grant(c1, &viewer, Role::Viewer).await;
+    app.grant(c1, &accountant, Role::Accountant).await;
+
+    let cash = create_account(&app, &owner, c1, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    let foreign_period = create_period(&app, &owner, c2, "March 2026", "2026-03-01", "2026-03-31").await;
+
+    let e1 = create_draft(&app, &owner, c1, None, "2026-01-15", "Entry 1", cash, rev, 15_000).await;
+    let e1_id = Uuid::parse_str(e1["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c1, "journal.post", json!({ "id": e1_id })).await);
+
+    // Agent with Read + Prepare + Post does NOT see journal_reverse or journal_void_reverse in MCP,
+    // and direct calls are refused with person_only.
+    let (agent, key) = app
+        .agent(c1, &owner, &[Permission::Read, Permission::Prepare, Permission::Post])
+        .await;
+    let tools = mcp(&app, &key, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!names.contains(&"journal_reverse"), "journal.reverse is person_only");
+    assert!(
+        !names.contains(&"journal_void_reverse"),
+        "journal.void_reverse is person_only"
+    );
+
+    assert_eq!(
+        code(app.preview(&agent, c1, "journal.reverse", json!({ "id": e1_id })).await),
+        "person_only"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &agent,
+                c1,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-03-01" })
+            )
+            .await
+        ),
+        "person_only"
+    );
+
+    // Viewer lacks Post permission -> forbidden.
+    assert_eq!(
+        code(
+            app.preview(&viewer, c1, "journal.reverse", json!({ "id": e1_id }))
+                .await
+        ),
+        "forbidden"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &viewer,
+                c1,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-03-01" })
+            )
+            .await
+        ),
+        "forbidden"
+    );
+
+    // RLS isolation: cannot reverse c1 entry from c2, cannot void-reverse into c2's period.
+    assert_eq!(
+        code(app.preview(&owner, c2, "journal.reverse", json!({ "id": e1_id })).await),
+        "not_found"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &owner,
+                c1,
+                "journal.void_reverse",
+                json!({ "id": e1_id, "void_date": "2026-03-10", "period_id": foreign_period })
+            )
+            .await
+        ),
+        "period_not_found"
+    );
+
+    // Accountant (has Post) can preview and commit a reversal.
+    // Two concurrent commits with distinct confirm tokens: exactly one wins, loser gets entry_already_reversed.
+    let p1 = TestApp::ok(
+        app.preview(&accountant, c1, "journal.reverse", json!({ "id": e1_id }))
+            .await,
+    );
+    let t1 = p1["confirm_token"].as_str().unwrap().to_owned();
+    // Advance clock by 1s so second confirm_token has a distinct signature/hash.
+    app.set_now(app.now() + chrono::Duration::seconds(1));
+    let p2 = TestApp::ok(app.preview(&owner, c1, "journal.reverse", json!({ "id": e1_id })).await);
+    let t2 = p2["confirm_token"].as_str().unwrap().to_owned();
+    assert_ne!(t1, t2);
+
+    let (r1, r2) = tokio::join!(
+        visibooks_server::commands::run(
+            &app.state,
+            &accountant,
+            c1,
+            "journal.reverse",
+            json!({ "id": e1_id }),
+            visibooks_server::commands::Mode::Commit {
+                confirm_token: Some(t1),
+            },
+        ),
+        visibooks_server::commands::run(
+            &app.state,
+            &owner,
+            c1,
+            "journal.reverse",
+            json!({ "id": e1_id }),
+            visibooks_server::commands::Mode::Commit {
+                confirm_token: Some(t2),
+            },
+        ),
+    );
+    let loser = match (r1, r2) {
+        (Ok(_), Err(l)) | (Err(l), Ok(_)) => l,
+        (Ok(_), Ok(_)) => panic!("both concurrent reversals succeeded"),
+        (Err(a), Err(b)) => panic!("both concurrent reversals failed: {a} / {b}"),
+    };
+    assert_eq!(loser.code(), "entry_already_reversed");
+
+    let evs = TestApp::ok(app.run(&owner, c1, "event.list", json!({ "entity_id": e1_id })).await);
+    let rev_events = evs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "journal.reversed")
+        .count();
+    assert_eq!(rev_events, 1, "exactly one journal.reversed audit event");
+}

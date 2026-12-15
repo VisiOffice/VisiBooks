@@ -712,6 +712,26 @@ pub fn reverse_entry_on(
     })
 }
 
+/// Builds the void reversal of a journal entry posted on `void_date` into a
+/// chosen open period (used when voiding an entry whose original period is
+/// closed).
+///
+/// Delegates validation and line flipping to [`reverse_entry_on`] and formats
+/// the memo as `"Void reversal of: <memo>"` (or `"Void reversal"` when the
+/// original entry has no memo).
+pub fn void_reverse_entry(
+    original_id: Uuid,
+    entry: &JournalEntry,
+    void_date: NaiveDate,
+) -> Result<JournalEntry, LedgerError> {
+    let mut rev = reverse_entry_on(original_id, entry, void_date)?;
+    rev.memo = match entry.memo.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() => Some(format!("Void reversal of: {m}")),
+        _ => Some("Void reversal".to_owned()),
+    };
+    Ok(rev)
+}
+
 /// A posted journal line projected for trial balance and report calculations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedLine {
@@ -1280,6 +1300,41 @@ mod tests {
     }
 
     #[test]
+    fn void_reverse_entry_uses_void_date_and_prefix() {
+        let orig_id = acc(77);
+        let orig = simple_entry();
+        let rev = void_reverse_entry(orig_id, &orig, d(2026, 3, 2)).unwrap();
+
+        assert_eq!(rev.date, d(2026, 3, 2));
+        assert_eq!(rev.memo.as_deref(), Some("Void reversal of: Client payment"));
+        assert_eq!(rev.reversal_of, Some(orig_id));
+        assert_eq!(rev.lines.len(), 2);
+        assert_eq!(rev.lines[0].side, Side::Credit);
+        assert_eq!(rev.lines[1].side, Side::Debit);
+
+        let mut blank = orig.clone();
+        blank.memo = Some("   ".into());
+        let blank_rev = void_reverse_entry(orig_id, &blank, d(2026, 3, 2)).unwrap();
+        assert_eq!(blank_rev.memo.as_deref(), Some("Void reversal"));
+
+        // Closed-period reporting invariance: as of Jan 31 (before void_date),
+        // the original entry still appears unchanged; as of Mar 2, it nets to zero.
+        let orig_lines = orig.to_posted_lines().unwrap();
+        let mut all_lines = orig_lines.clone();
+        all_lines.extend(rev.to_posted_lines().unwrap());
+
+        let before_void = trial_balance(&orig_lines, d(2026, 1, 31)).unwrap();
+        let after_void_as_of_jan = trial_balance(&all_lines, d(2026, 1, 31)).unwrap();
+        assert_eq!(after_void_as_of_jan, before_void);
+
+        let as_of_void = trial_balance(&all_lines, d(2026, 3, 2)).unwrap();
+        assert!(as_of_void.is_balanced());
+        for acct in &as_of_void.accounts {
+            assert_eq!(acct.net_debit(), Cents::ZERO);
+        }
+    }
+
+    #[test]
     fn validate_can_reverse_enforces_rails_rules() {
         let open = jan_2026(PeriodStatus::Open);
         let closed = jan_2026(PeriodStatus::Closed);
@@ -1818,6 +1873,34 @@ mod tests {
                 prop_assert_eq!(acct.net_credit(), Cents::ZERO);
                 prop_assert_eq!(acct.balance(Side::Debit), Cents::ZERO);
                 prop_assert_eq!(acct.balance(Side::Credit), Cents::ZERO);
+            }
+        }
+
+        #[test]
+        fn void_reversal_in_later_period_preserves_prior_as_of_and_nets_to_zero_on_void_date(
+            entry in arb_balanced_entry(),
+            orig_id in any::<u128>().prop_map(Uuid::from_u128),
+            days_later in 1i64..=90i64,
+        ) {
+            let void_date = entry.date + chrono::Duration::days(days_later);
+            let rev = void_reverse_entry(orig_id, &entry, void_date).unwrap();
+            prop_assert_eq!(rev.date, void_date);
+            prop_assert_eq!(rev.reversal_of, Some(orig_id));
+
+            let orig_posted = entry.to_posted_lines().unwrap();
+            let mut combined = orig_posted.clone();
+            combined.extend(rev.to_posted_lines().unwrap());
+
+            // Any as-of date before void_date (including the closed period end) is unchanged.
+            let before = trial_balance(&orig_posted, void_date - chrono::Duration::days(1)).unwrap();
+            let after_before_void = trial_balance(&combined, void_date - chrono::Duration::days(1)).unwrap();
+            prop_assert_eq!(after_before_void, before);
+
+            // On/after void_date, every account nets to zero while staying balanced.
+            let on_void = trial_balance(&combined, void_date).unwrap();
+            prop_assert!(on_void.is_balanced());
+            for acct in &on_void.accounts {
+                prop_assert_eq!(acct.net_debit(), Cents::ZERO);
             }
         }
 
