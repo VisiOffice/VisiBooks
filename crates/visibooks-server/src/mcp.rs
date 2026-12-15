@@ -94,7 +94,11 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
                         crate::commands::CommandError::Internal(_) => "internal error".to_owned(),
                         other => other.to_string(),
                     };
-                    json!({ "isError": true, "content": [{ "type": "text", "text": json!({ "code": e.code(), "message": msg }).to_string() }] })
+                    let mut err = json!({ "code": e.code(), "message": msg });
+                    if let Some(decision) = e.decision() {
+                        err["decision"] = json!(decision);
+                    }
+                    json!({ "isError": true, "content": [{ "type": "text", "text": err.to_string() }] })
                 }
             }
         }

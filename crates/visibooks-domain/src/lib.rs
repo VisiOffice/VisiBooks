@@ -5,6 +5,7 @@ pub mod account;
 pub mod commands;
 pub mod ledger;
 pub mod money;
+pub mod mutation_policy;
 pub mod period;
 pub mod permissions;
 
