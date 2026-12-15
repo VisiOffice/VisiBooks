@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -9,12 +9,15 @@ use visibooks_domain::ledger::{
     self, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError, ManualEntryType,
     PeriodWindow, PostingContext, Side,
 };
-use visibooks_store::accounts;
+use visibooks_domain::segment::{self as domain_segment, LineSegmentAssignment, SegmentCheckLine, SegmentError};
+use visibooks_store::accounts::{self, Account};
 use visibooks_store::journal::{
     self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewJournalEntry,
     NewJournalLine, NewReversalEntry, UpdateJournalEntry,
 };
 use visibooks_store::periods::{self, Period, PeriodError};
+use visibooks_store::segments::{self, LineSegmentRow};
+use visibooks_store::settings;
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -112,7 +115,10 @@ fn check_draft_and_version(entry: &JournalEntryRow, expected_edit_version: Optio
 }
 
 /// Verifies every referenced `account_id` exists in the company and is active.
-async fn validate_line_accounts(cx: &mut Cx<'_>, lines: &[JournalLine]) -> Result<(), CommandError> {
+async fn validate_line_accounts(
+    cx: &mut Cx<'_>,
+    lines: &[JournalLine],
+) -> Result<HashMap<Uuid, Account>, CommandError> {
     let ids: Vec<Uuid> = lines
         .iter()
         .map(|l| l.account_id)
@@ -120,7 +126,7 @@ async fn validate_line_accounts(cx: &mut Cx<'_>, lines: &[JournalLine]) -> Resul
         .into_iter()
         .collect();
     let found = accounts::get_many_by_ids(&mut cx.tx, &ids).await?;
-    let by_id: HashMap<Uuid, _> = found.into_iter().map(|a| (a.id, a)).collect();
+    let by_id: HashMap<Uuid, Account> = found.into_iter().map(|a| (a.id, a)).collect();
 
     for line in lines {
         let Some(acct) = by_id.get(&line.account_id) else {
@@ -139,7 +145,103 @@ async fn validate_line_accounts(cx: &mut Cx<'_>, lines: &[JournalLine]) -> Resul
             ));
         }
     }
+    Ok(by_id)
+}
+
+fn segment_err(e: SegmentError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+fn map_segment_write_err(e: segments::WriteError) -> CommandError {
+    match e {
+        segments::WriteError::DuplicateLineSegmentType => CommandError::refused(
+            "duplicate_line_segment_type",
+            "journal line already has a segment for this segment type",
+        ),
+        segments::WriteError::SegmentWrongType => {
+            CommandError::refused("segment_wrong_type", "segment must belong to the declared segment type")
+        }
+        other => CommandError::Internal(anyhow::anyhow!("{other}")),
+    }
+}
+
+/// Validates structural invariants on draft line segments: each segment exists
+/// in this company, belongs to its declared segment type, and each line has at
+/// most one segment per segment type.
+///
+/// Closed segments and account-required segments are enforced at post time
+/// (when `company_settings.segmentation_enabled` is on) via `check_line_segments`.
+async fn validate_draft_line_segments(
+    cx: &mut Cx<'_>,
+    lines: &[PreparedLine],
+    accounts_by_id: &HashMap<Uuid, Account>,
+) -> Result<(), CommandError> {
+    let seg_ids: Vec<Uuid> = lines
+        .iter()
+        .flat_map(|l| l.segments.iter().map(|s| s.segment_id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    if seg_ids.is_empty() {
+        return Ok(());
+    }
+
+    let segment_info = segments::get_segments_info_by_ids(&mut cx.tx, &seg_ids).await?;
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let acct_name = accounts_by_id
+            .get(&line.account_id)
+            .map(|a| Box::<str>::from(a.name.as_str()));
+        let mut seen_types = BTreeSet::new();
+
+        for assignment in &line.segments {
+            let Some(info) = segment_info.get(&assignment.segment_id) else {
+                return Err(segment_err(SegmentError::UnknownSegment {
+                    line: line_idx,
+                    account_id: line.account_id,
+                    account_name: acct_name,
+                    segment_type_id: assignment.segment_type_id,
+                    segment_id: assignment.segment_id,
+                }));
+            };
+
+            if info.segment_type_id != assignment.segment_type_id {
+                return Err(segment_err(SegmentError::SegmentWrongType {
+                    line: line_idx,
+                    account_id: line.account_id,
+                    account_name: acct_name,
+                    segment_id: assignment.segment_id,
+                    segment_name: info.name.as_deref().map(Box::from),
+                    declared_segment_type_id: assignment.segment_type_id,
+                    actual_segment_type_id: info.segment_type_id,
+                }));
+            }
+
+            if !seen_types.insert(assignment.segment_type_id) {
+                return Err(segment_err(SegmentError::DuplicateSegmentType {
+                    line: line_idx,
+                    account_id: line.account_id,
+                    account_name: acct_name,
+                    segment_type_id: assignment.segment_type_id,
+                    segment_type_name: info.segment_type_name.as_deref().map(Box::from),
+                }));
+            }
+        }
+    }
+
     Ok(())
+}
+
+#[derive(Serialize)]
+struct SerializedLineSegment {
+    id: Uuid,
+    segment_type_id: Uuid,
+    segment_type_name: String,
+    segment_type_code: String,
+    segment_id: Uuid,
+    segment_name: String,
+    segment_code: String,
 }
 
 #[derive(Serialize)]
@@ -152,11 +254,10 @@ struct SerializedLine {
     amount: Cents,
     memo: Option<String>,
     position: i32,
-    /// Seam for issue #12 (line segments): empty until segments are added.
-    segments: Vec<Value>,
+    segments: Vec<SerializedLineSegment>,
 }
 
-fn serialize_line(l: JournalLineRow) -> SerializedLine {
+fn serialize_line(l: JournalLineRow, line_segments: Vec<LineSegmentRow>) -> SerializedLine {
     SerializedLine {
         id: l.id,
         account_id: l.account_id,
@@ -166,7 +267,18 @@ fn serialize_line(l: JournalLineRow) -> SerializedLine {
         amount: l.amount,
         memo: l.memo,
         position: l.position,
-        segments: Vec::new(),
+        segments: line_segments
+            .into_iter()
+            .map(|ls| SerializedLineSegment {
+                id: ls.id,
+                segment_type_id: ls.segment_type_id,
+                segment_type_name: ls.segment_type_name,
+                segment_type_code: ls.segment_type_code,
+                segment_id: ls.segment_id,
+                segment_name: ls.segment_name,
+                segment_code: ls.segment_code,
+            })
+            .collect(),
     }
 }
 
@@ -225,8 +337,16 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
         }
     }
 
+    let line_ids: Vec<Uuid> = lines.iter().map(|l| l.id).collect();
+    let mut segments_by_line = segments::list_line_segments_for_lines(&mut cx.tx, &line_ids).await?;
     let edit_version = e.edit_version();
-    let serialized_lines: Vec<SerializedLine> = lines.into_iter().map(serialize_line).collect();
+    let serialized_lines: Vec<SerializedLine> = lines
+        .into_iter()
+        .map(|l| {
+            let segs = segments_by_line.remove(&l.id).unwrap_or_default();
+            serialize_line(l, segs)
+        })
+        .collect();
 
     // Seam for bank feed / CSV upload provenance: attach imported_transaction,
     // settlement batch, and csv_upload metadata once those tables exist.
@@ -313,12 +433,21 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LineSegmentInput {
+    segment_type_id: Uuid,
+    segment_id: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LineInput {
     account_id: Uuid,
     side: Side,
     amount: Cents,
     memo: Option<String>,
     position: Option<i32>,
+    #[serde(default)]
+    segments: Vec<LineSegmentInput>,
 }
 
 struct PreparedLine {
@@ -327,6 +456,7 @@ struct PreparedLine {
     amount: Cents,
     memo: Option<String>,
     position: i32,
+    segments: Vec<LineSegmentAssignment>,
 }
 
 fn prepare_lines(inputs: &[LineInput]) -> (Vec<JournalLine>, Vec<PreparedLine>) {
@@ -335,6 +465,14 @@ fn prepare_lines(inputs: &[LineInput]) -> (Vec<JournalLine>, Vec<PreparedLine>) 
     for (idx, l) in inputs.iter().enumerate() {
         let memo = normalize_memo(l.memo.as_deref());
         let position = l.position.unwrap_or((idx as i32) + 1);
+        let segments: Vec<LineSegmentAssignment> = l
+            .segments
+            .iter()
+            .map(|s| LineSegmentAssignment {
+                segment_type_id: s.segment_type_id,
+                segment_id: s.segment_id,
+            })
+            .collect();
         domain_lines.push(JournalLine {
             account_id: l.account_id,
             side: l.side,
@@ -347,6 +485,7 @@ fn prepare_lines(inputs: &[LineInput]) -> (Vec<JournalLine>, Vec<PreparedLine>) 
             amount: l.amount,
             memo,
             position,
+            segments,
         });
     }
     (domain_lines, store_lines)
@@ -397,7 +536,8 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 
     let domain_entry = JournalEntry::new(input.entry_date, memo.clone(), domain_lines);
     let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
-    validate_line_accounts(cx, &domain_entry.lines).await?;
+    let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
+    validate_draft_line_segments(cx, &prepared_lines, &accounts_by_id).await?;
 
     let store_lines: Vec<NewJournalLine<'_>> = prepared_lines
         .iter()
@@ -410,7 +550,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         })
         .collect();
 
-    let created = journal::create(
+    let (mut created, line_ids) = journal::create_returning_line_ids(
         &mut cx.tx,
         cx.company_id,
         NewJournalEntry {
@@ -427,6 +567,21 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         cx.now,
     )
     .await?;
+
+    let mut inserted_any_segments = false;
+    for (line_id, prepared) in line_ids.iter().zip(prepared_lines.iter()) {
+        if !prepared.segments.is_empty() {
+            segments::insert_line_segments(&mut cx.tx, cx.company_id, *line_id, &prepared.segments, cx.now)
+                .await
+                .map_err(map_segment_write_err)?;
+            inserted_any_segments = true;
+        }
+    }
+    if inserted_any_segments {
+        created = journal::get(&mut cx.tx, created.id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+    }
 
     cx.emit(
         "journal.created",
@@ -478,6 +633,8 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
 
     let existing_lines = journal::list_lines(&mut cx.tx, before.id).await?;
+    let existing_line_ids: Vec<Uuid> = existing_lines.iter().map(|l| l.id).collect();
+    let existing_segs_by_line = segments::list_line_segments_for_lines(&mut cx.tx, &existing_line_ids).await?;
 
     let entry_date = input.entry_date.unwrap_or(before.entry_date);
     let memo = match input.memo {
@@ -494,11 +651,21 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             let (d_lines, prepared) = prepare_lines(raw_lines);
             let same = existing_lines.len() == prepared.len()
                 && existing_lines.iter().zip(prepared.iter()).all(|(ex, l)| {
-                    ex.account_id == l.account_id
-                        && ex.side == l.side
-                        && ex.amount == l.amount
-                        && ex.memo == l.memo
-                        && ex.position == l.position
+                    if ex.account_id != l.account_id
+                        || ex.side != l.side
+                        || ex.amount != l.amount
+                        || ex.memo != l.memo
+                        || ex.position != l.position
+                    {
+                        return false;
+                    }
+                    let existing_map: BTreeMap<Uuid, Uuid> = existing_segs_by_line
+                        .get(&ex.id)
+                        .map(|v| v.iter().map(|s| (s.segment_type_id, s.segment_id)).collect())
+                        .unwrap_or_default();
+                    let next_map: BTreeMap<Uuid, Uuid> =
+                        l.segments.iter().map(|s| (s.segment_type_id, s.segment_id)).collect();
+                    existing_map.len() == l.segments.len() && existing_map == next_map
                 });
             (d_lines, Some(prepared), !same)
         }
@@ -518,7 +685,10 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
 
     let domain_entry = JournalEntry::new(entry_date, memo.clone(), domain_lines);
     let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
-    validate_line_accounts(cx, &domain_entry.lines).await?;
+    let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
+    if let Some(ref prepared) = prepared_new_lines {
+        validate_draft_line_segments(cx, prepared, &accounts_by_id).await?;
+    }
 
     let mut changes = Map::new();
     record_change(&mut changes, "period_id", &before.period_id, &period_id);
@@ -557,7 +727,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         None
     };
 
-    let updated = journal::update(
+    let (mut updated, new_line_ids) = journal::update_returning_line_ids(
         &mut cx.tx,
         cx.company_id,
         before.id,
@@ -572,6 +742,23 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     )
     .await?
     .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    if let (Some(line_ids), Some(prepared)) = (new_line_ids, prepared_new_lines.as_ref()) {
+        let mut inserted_any_segments = false;
+        for (line_id, p) in line_ids.iter().zip(prepared.iter()) {
+            if !p.segments.is_empty() {
+                segments::insert_line_segments(&mut cx.tx, cx.company_id, *line_id, &p.segments, cx.now)
+                    .await
+                    .map_err(map_segment_write_err)?;
+                inserted_any_segments = true;
+            }
+        }
+        if inserted_any_segments {
+            updated = journal::get(&mut cx.tx, updated.id)
+                .await?
+                .ok_or(CommandError::NotFound("journal_entry"))?;
+        }
+    }
 
     cx.emit(
         "journal.updated",
@@ -658,14 +845,14 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
 
     validate_line_accounts(cx, &domain_entry.lines).await?;
 
-    let ledger_start_date = journal::ledger_start_date(&mut cx.tx).await?;
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
     let totals = ledger::validate_for_posting(
         &domain_entry,
         PostingContext {
             status: before.status,
             kind: before.kind,
             period: period_window(&period),
-            ledger_start_date,
+            ledger_start_date: company_settings.ledger_start_date,
             // A start date that is set is enforced now. Requiring one before any
             // posting waits for opening balances (#19), the only way to set it.
             require_ledger_start_date: false,
@@ -673,8 +860,46 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
     )
     .map_err(ledger_err)?;
 
-    // Seam for issue #12 (segments): validate required account segments and
-    // reject closed segments when segmentation is enabled on the company.
+    if company_settings.segmentation_enabled {
+        let line_ids: Vec<Uuid> = lines.iter().map(|l| l.id).collect();
+        let account_ids: Vec<Uuid> = lines
+            .iter()
+            .map(|l| l.account_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let segs_by_line = segments::list_line_segments_for_lines(&mut cx.tx, &line_ids).await?;
+        let segment_ids: Vec<Uuid> = segs_by_line
+            .values()
+            .flat_map(|v| v.iter().map(|s| s.segment_id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let requirements = segments::list_required_types_for_accounts(&mut cx.tx, &account_ids).await?;
+        let segment_statuses = segments::get_segments_info_by_ids(&mut cx.tx, &segment_ids).await?;
+
+        let check_lines: Vec<SegmentCheckLine> = lines
+            .iter()
+            .map(|l| SegmentCheckLine {
+                account_id: l.account_id,
+                account_name: Some(l.account_name.clone()),
+                segments: segs_by_line
+                    .get(&l.id)
+                    .map(|v| {
+                        v.iter()
+                            .map(|s| LineSegmentAssignment {
+                                segment_type_id: s.segment_type_id,
+                                segment_id: s.segment_id,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+
+        domain_segment::check_line_segments(&check_lines, &requirements, &segment_statuses).map_err(segment_err)?;
+    }
 
     let posted = journal::mark_posted(&mut cx.tx, before.id, cx.now)
         .await?
@@ -708,6 +933,9 @@ async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandErr
         .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
 
     let orig_lines = journal::list_lines(&mut cx.tx, orig.id).await?;
+    let orig_line_ids: Vec<Uuid> = orig_lines.iter().map(|l| l.id).collect();
+    let orig_segs_by_line = segments::list_line_segments_for_lines(&mut cx.tx, &orig_line_ids).await?;
+
     let domain_lines: Vec<JournalLine> = orig_lines
         .iter()
         .map(|l| JournalLine {
@@ -732,7 +960,7 @@ async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandErr
         })
         .collect();
 
-    let dup = journal::create(
+    let (mut dup, new_line_ids) = journal::create_returning_line_ids(
         &mut cx.tx,
         cx.company_id,
         NewJournalEntry {
@@ -750,7 +978,29 @@ async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandErr
     )
     .await?;
 
-    // Seam for issue #12 (segments): copy line_segments by position from `orig` to `dup`.
+    let mut copied_any_segments = false;
+    for (orig_line, new_line_id) in orig_lines.iter().zip(new_line_ids.iter()) {
+        if let Some(orig_segs) = orig_segs_by_line.get(&orig_line.id)
+            && !orig_segs.is_empty()
+        {
+            let assignments: Vec<LineSegmentAssignment> = orig_segs
+                .iter()
+                .map(|s| LineSegmentAssignment {
+                    segment_type_id: s.segment_type_id,
+                    segment_id: s.segment_id,
+                })
+                .collect();
+            segments::insert_line_segments(&mut cx.tx, cx.company_id, *new_line_id, &assignments, cx.now)
+                .await
+                .map_err(map_segment_write_err)?;
+            copied_any_segments = true;
+        }
+    }
+    if copied_any_segments {
+        dup = journal::get(&mut cx.tx, dup.id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+    }
 
     cx.emit(
         "journal.duplicated",

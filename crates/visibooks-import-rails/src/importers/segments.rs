@@ -1,8 +1,6 @@
-//! Imports Rails `books_segment_types`, `books_segments`, and
-//! `books_account_segment_requirements` into VisiBooks.
-//!
-//! `books_line_segments` will be added once issue #16 (journal entries & lines)
-//! lands.
+//! Imports Rails `books_segment_types`, `books_segments`,
+//! `books_account_segment_requirements`, and `books_line_segments` into
+//! VisiBooks.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,6 +13,7 @@ use visibooks_domain::segment::{
 use visibooks_store::segments;
 
 use crate::ImportContext;
+use crate::importers::journal_entries::{RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES};
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
 
@@ -22,6 +21,7 @@ pub const RAILS_TABLE_ACCOUNTS: &str = "books_accounts";
 pub const RAILS_TABLE_SEGMENT_TYPES: &str = "books_segment_types";
 pub const RAILS_TABLE_SEGMENTS: &str = "books_segments";
 pub const RAILS_TABLE_ACCOUNT_SEGMENT_REQUIREMENTS: &str = "books_account_segment_requirements";
+pub const RAILS_TABLE_LINE_SEGMENTS: &str = "books_line_segments";
 
 pub struct SegmentTypesImporter;
 
@@ -460,6 +460,139 @@ impl TableImporter for AccountSegmentRequirementsImporter {
 
                 cx.record_id(RAILS_TABLE_ACCOUNT_SEGMENT_REQUIREMENTS, rails_id, req.id)
                     .await?;
+                outcome.record_upsert(upsert);
+            }
+
+            Ok(outcome)
+        })
+    }
+}
+
+pub struct LineSegmentsImporter;
+
+impl TableImporter for LineSegmentsImporter {
+    fn table_name(&self) -> &'static str {
+        RAILS_TABLE_LINE_SEGMENTS
+    }
+
+    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
+        Box::pin(async move {
+            let mut outcome = TableOutcome::new(RAILS_TABLE_LINE_SEGMENTS);
+            if !cx.rails_table_exists(RAILS_TABLE_LINE_SEGMENTS).await?
+                || !cx.rails_table_exists(RAILS_TABLE_JOURNAL_LINES).await?
+                || !cx.rails_table_exists(RAILS_TABLE_JOURNAL_ENTRIES).await?
+            {
+                return Ok(outcome);
+            }
+
+            let rows = sqlx::query(
+                "SELECT ls.id, ls.journal_line_id, ls.segment_type_id, ls.segment_id,
+                        ls.created_at::timestamptz AS created_at,
+                        ls.updated_at::timestamptz AS updated_at
+                 FROM books_line_segments ls
+                 JOIN books_journal_lines jl ON jl.id = ls.journal_line_id
+                 JOIN books_journal_entries je ON je.id = jl.journal_entry_id
+                 WHERE je.owner_type = $1 AND je.owner_id = $2
+                 ORDER BY ls.id",
+            )
+            .bind(cx.rails_owner_type)
+            .bind(cx.rails_company_id)
+            .fetch_all(&mut *cx.rails_tx)
+            .await?;
+
+            if rows.is_empty() {
+                return Ok(outcome);
+            }
+
+            let line_map = cx.load_id_map(RAILS_TABLE_JOURNAL_LINES).await?;
+            let type_map = cx.load_id_map(RAILS_TABLE_SEGMENT_TYPES).await?;
+            let seg_map = cx.load_id_map(RAILS_TABLE_SEGMENTS).await?;
+            let seg_types_by_seg = segments::list_segment_types_by_segment_id(&mut cx.target_tx).await?;
+
+            let mut seen_line_types: HashSet<(Uuid, Uuid)> = HashSet::new();
+
+            for row in rows {
+                let rails_id: i64 = row.get("id");
+                let rails_line_id: i64 = row.get("journal_line_id");
+                let rails_type_id: i64 = row.get("segment_type_id");
+                let rails_seg_id: i64 = row.get("segment_id");
+                let created_at: DateTime<Utc> = row.get("created_at");
+                let updated_at: DateTime<Utc> = row.get("updated_at");
+
+                let Some(&journal_line_id) = line_map.get(&rails_line_id) else {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "missing_journal_line",
+                        format!(
+                            "Rails line segment {rails_id} references journal line {rails_line_id} which was not imported; skipped"
+                        ),
+                    );
+                    continue;
+                };
+
+                let Some(&segment_type_id) = type_map.get(&rails_type_id) else {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "missing_segment_type",
+                        format!(
+                            "Rails line segment {rails_id} references segment type {rails_type_id} which was not imported; skipped"
+                        ),
+                    );
+                    continue;
+                };
+
+                let Some(&segment_id) = seg_map.get(&rails_seg_id) else {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "missing_segment",
+                        format!(
+                            "Rails line segment {rails_id} references segment {rails_seg_id} which was not imported; skipped"
+                        ),
+                    );
+                    continue;
+                };
+
+                if seg_types_by_seg.get(&segment_id).copied() != Some(segment_type_id) {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "segment_wrong_type",
+                        format!(
+                            "Rails line segment {rails_id} assigns segment {rails_seg_id} to wrong segment type {rails_type_id}; skipped"
+                        ),
+                    );
+                    continue;
+                }
+
+                if !seen_line_types.insert((journal_line_id, segment_type_id)) {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "duplicate_line_segment_type",
+                        format!(
+                            "Rails line segment {rails_id} duplicates segment type {rails_type_id} on journal line {rails_line_id}; skipped"
+                        ),
+                    );
+                    continue;
+                }
+
+                let existing_id = cx.lookup_id(RAILS_TABLE_LINE_SEGMENTS, rails_id).await?;
+                let (ls_id, upsert) = segments::upsert_line_segment_for_import(
+                    &mut cx.target_tx,
+                    cx.company_id,
+                    existing_id,
+                    journal_line_id,
+                    segment_type_id,
+                    segment_id,
+                    created_at,
+                    updated_at,
+                )
+                .await?;
+
+                cx.record_id(RAILS_TABLE_LINE_SEGMENTS, rails_id, ls_id).await?;
                 outcome.record_upsert(upsert);
             }
 

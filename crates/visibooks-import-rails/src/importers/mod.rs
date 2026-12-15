@@ -45,5 +45,6 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(segments::SegmentTypesImporter),
         Box::new(segments::SegmentsImporter),
         Box::new(segments::AccountSegmentRequirementsImporter),
+        Box::new(segments::LineSegmentsImporter),
     ]
 }
