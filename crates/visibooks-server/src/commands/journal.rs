@@ -3,20 +3,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::attachment::RecordType;
 use visibooks_domain::ledger::{
-    self, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError, ManualEntryType,
-    PeriodWindow, PostingContext, Side,
+    self, AdjustmentEligibilityInput, AdjustmentIneligibleReason, EntryKind, EntrySource, EntryStatus, EntryTotals,
+    EntryType, JournalEntry, JournalLine, LedgerError, ManualEntryType, PeriodWindow, PostingContext, Side,
 };
+use visibooks_domain::permissions::{self, Permission, Role};
 use visibooks_domain::segment::{self as domain_segment, LineSegmentAssignment, SegmentCheckLine, SegmentError};
 use visibooks_store::accounts::{self, Account};
 use visibooks_store::attachments;
 use visibooks_store::csv_uploads;
 use visibooks_store::journal::{
-    self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewJournalEntry,
-    NewJournalLine, NewReversalEntry, UpdateJournalEntry,
+    self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewAdjustmentDraft,
+    NewJournalEntry, NewJournalLine, NewReversalEntry, UpdateJournalEntry,
 };
 use visibooks_store::periods::{self, Period, PeriodError};
 use visibooks_store::segments::{self, LineSegmentRow};
@@ -39,6 +41,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "journal.set_contact" => set_contact(cx, parse(input)?).await,
         "journal.reverse" => reverse(cx, parse(input)?).await,
         "journal.void_reverse" => void_reverse(cx, parse(input)?).await,
+        "journal.create_adjustment" => create_adjustment(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -87,6 +90,63 @@ fn actor_person_id(actor: &Actor) -> Option<Uuid> {
         Actor::Person { person_id } => Some(*person_id),
         Actor::Agent { .. } | Actor::System => None,
     }
+}
+
+fn actor_digest_tag(actor: &Actor) -> String {
+    match actor {
+        Actor::Person { person_id } => format!("person:{person_id}"),
+        Actor::Agent { key_id, .. } => format!("agent:{key_id}"),
+        Actor::System => "system".to_owned(),
+    }
+}
+
+fn actor_can_prepare(actor: &Actor, role: Option<Role>) -> bool {
+    match actor {
+        Actor::Person { .. } => role.is_some_and(|r| permissions::role_allows(r, Permission::Prepare)),
+        Actor::Agent { scopes, .. } => permissions::scopes_allow(scopes, Permission::Prepare),
+        Actor::System => true,
+    }
+}
+
+fn ineligible_err(reason: AdjustmentIneligibleReason) -> CommandError {
+    CommandError::refused(reason.code(), reason.to_string())
+}
+
+async fn check_source_entry_eligibility(
+    cx: &mut Cx<'_>,
+    source: &JournalEntryRow,
+) -> Result<Result<(), AdjustmentIneligibleReason>, CommandError> {
+    let line_accounts = journal::list_line_account_info(&mut cx.tx, source.id).await?;
+    Ok(ledger::check_adjustment_eligibility(&AdjustmentEligibilityInput {
+        status: source.status,
+        reversed_by_id: source.reversed_by_id,
+        source: source.source,
+        kind: source.kind,
+        entry_type: source.entry_type,
+        reversal_of_id: source.reversal_of_id,
+        csv_upload_id: source.csv_upload_id,
+        line_accounts: &line_accounts,
+    }))
+}
+
+fn validate_adjustment_line_accounts(
+    lines: &[JournalLine],
+    accounts_by_id: &HashMap<Uuid, Account>,
+) -> Result<(), CommandError> {
+    for line in lines {
+        if let Some(acct) = accounts_by_id.get(&line.account_id)
+            && ledger::is_adjustment_restricted_account(acct.active, acct.sub_type)
+        {
+            return Err(CommandError::refused(
+                "restricted_account",
+                format!(
+                    "account {} ({}) is a control or inactive account and cannot be used in a linked journal adjustment",
+                    acct.number, acct.name
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_memo(raw: Option<&str>) -> Option<String> {
@@ -178,12 +238,16 @@ fn map_segment_write_err(e: segments::WriteError) -> CommandError {
 /// in this company, belongs to its declared segment type, and each line has at
 /// most one segment per segment type.
 ///
-/// Closed segments and account-required segments are enforced at post time
-/// (when `company_settings.segmentation_enabled` is on) via `check_line_segments`.
+/// For ordinary drafts, closed segments and account-required segments are
+/// enforced at post time (when `company_settings.segmentation_enabled` is on)
+/// via `check_line_segments`. For linked adjustment drafts
+/// (`require_open_segments == true`), closed segments are refused on draft
+/// edits as well.
 async fn validate_draft_line_segments(
     cx: &mut Cx<'_>,
     lines: &[PreparedLine],
     accounts_by_id: &HashMap<Uuid, Account>,
+    require_open_segments: bool,
 ) -> Result<(), CommandError> {
     let seg_ids: Vec<Uuid> = lines
         .iter()
@@ -234,6 +298,18 @@ async fn validate_draft_line_segments(
                     account_name: acct_name,
                     segment_type_id: assignment.segment_type_id,
                     segment_type_name: info.segment_type_name.as_deref().map(Box::from),
+                }));
+            }
+
+            if require_open_segments && !info.status.accepts_postings() {
+                return Err(segment_err(SegmentError::ClosedSegment {
+                    line: line_idx,
+                    account_id: line.account_id,
+                    account_name: acct_name,
+                    segment_type_id: assignment.segment_type_id,
+                    segment_type_name: info.segment_type_name.as_deref().map(Box::from),
+                    segment_id: assignment.segment_id,
+                    segment_name: info.name.as_deref().map(Box::from),
                 }));
             }
         }
@@ -379,6 +455,16 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
     }
     let provenance = Value::Object(provenance_map);
 
+    let adjustment_unavailable_reason: Option<&'static str> = if !actor_can_prepare(cx.actor, cx.role) {
+        Some("insufficient_permission")
+    } else {
+        match check_source_entry_eligibility(cx, &e).await? {
+            Ok(()) => None,
+            Err(reason) => Some(reason.code()),
+        }
+    };
+    let can_create_adjustment = adjustment_unavailable_reason.is_none();
+
     Ok(json!({
         "id": e.id,
         "edit_version": edit_version,
@@ -400,6 +486,8 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
         "adjusts_entry_id": e.adjusts_entry_id,
         "adjustment_reason": e.adjustment_reason,
         "adjustment_ids": adjustment_ids,
+        "can_create_adjustment": can_create_adjustment,
+        "adjustment_unavailable_reason": adjustment_unavailable_reason,
         "total_debits": total_debits,
         "total_credits": total_credits,
         "account_summaries": account_summaries,
@@ -561,7 +649,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     let domain_entry = JournalEntry::new(input.entry_date, memo.clone(), domain_lines);
     let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
     let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
-    validate_draft_line_segments(cx, &prepared_lines, &accounts_by_id).await?;
+    validate_draft_line_segments(cx, &prepared_lines, &accounts_by_id, false).await?;
 
     let store_lines: Vec<NewJournalLine<'_>> = prepared_lines
         .iter()
@@ -649,7 +737,12 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
 
     if let Some(adjusts_id) = before.adjusts_entry_id {
-        journal::lock_id(&mut cx.tx, adjusts_id).await?;
+        let source = journal::get_for_update(&mut cx.tx, adjusts_id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+        check_source_entry_eligibility(cx, &source)
+            .await?
+            .map_err(ineligible_err)?;
     }
 
     let period_id = input.period_id.unwrap_or(before.period_id);
@@ -670,6 +763,14 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         Some(et) => EntryType::from(et),
         None => before.entry_type,
     };
+
+    let is_linked_adjustment = before.adjusts_entry_id.is_some();
+    if is_linked_adjustment && entry_type != EntryType::Adjusting {
+        return Err(CommandError::refused(
+            "adjustment_entry_type_immutable",
+            "linked adjustment must remain an adjusting entry",
+        ));
+    }
 
     let (domain_lines, prepared_new_lines, lines_changed) = match &input.lines {
         Some(raw_lines) => {
@@ -709,10 +810,44 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     };
 
     let domain_entry = JournalEntry::new(entry_date, memo.clone(), domain_lines);
-    let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
+    let totals = if is_linked_adjustment && input.lines.is_none() && existing_lines.is_empty() {
+        ledger::validate_adjustment_target_period(entry_date, period_window(&period)).map_err(ledger_err)?;
+        EntryTotals {
+            debits: Cents::ZERO,
+            credits: Cents::ZERO,
+        }
+    } else {
+        ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?
+    };
     let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
+    if is_linked_adjustment {
+        validate_adjustment_line_accounts(&domain_entry.lines, &accounts_by_id)?;
+    }
     if let Some(ref prepared) = prepared_new_lines {
-        validate_draft_line_segments(cx, prepared, &accounts_by_id).await?;
+        validate_draft_line_segments(cx, prepared, &accounts_by_id, is_linked_adjustment).await?;
+    } else if is_linked_adjustment && !existing_lines.is_empty() {
+        let existing_prepared: Vec<PreparedLine> = existing_lines
+            .iter()
+            .map(|l| PreparedLine {
+                account_id: l.account_id,
+                side: l.side,
+                amount: l.amount,
+                memo: l.memo.clone(),
+                position: l.position,
+                segments: existing_segs_by_line
+                    .get(&l.id)
+                    .map(|v| {
+                        v.iter()
+                            .map(|s| LineSegmentAssignment {
+                                segment_type_id: s.segment_type_id,
+                                segment_id: s.segment_id,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        validate_draft_line_segments(cx, &existing_prepared, &accounts_by_id, true).await?;
     }
 
     let mut changes = Map::new();
@@ -848,8 +983,23 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
         .ok_or(CommandError::NotFound("journal_entry"))?;
     check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
 
+    let is_linked_adjustment = before.adjusts_entry_id.is_some();
     if let Some(adjusts_id) = before.adjusts_entry_id {
-        journal::lock_id(&mut cx.tx, adjusts_id).await?;
+        if before.source != EntrySource::Manual
+            || before.entry_type != EntryType::Adjusting
+            || before.kind != EntryKind::Normal
+        {
+            return Err(CommandError::refused(
+                "invalid_adjustment_entry",
+                "linked adjustment must be a manual adjusting normal entry",
+            ));
+        }
+        let source = journal::get_for_update(&mut cx.tx, adjusts_id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+        check_source_entry_eligibility(cx, &source)
+            .await?
+            .map_err(ineligible_err)?;
     }
 
     let period = periods::get_for_update(&mut cx.tx, before.period_id)
@@ -868,7 +1018,10 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
         .collect();
     let domain_entry = JournalEntry::new(before.entry_date, before.memo.clone(), domain_lines);
 
-    validate_line_accounts(cx, &domain_entry.lines).await?;
+    let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
+    if is_linked_adjustment {
+        validate_adjustment_line_accounts(&domain_entry.lines, &accounts_by_id)?;
+    }
 
     let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
     let totals = ledger::validate_for_posting(
@@ -886,7 +1039,7 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
     )
     .map_err(ledger_err)?;
 
-    if company_settings.segmentation_enabled {
+    if company_settings.segmentation_enabled || is_linked_adjustment {
         let line_ids: Vec<Uuid> = lines.iter().map(|l| l.id).collect();
         let account_ids: Vec<Uuid> = lines
             .iter()
@@ -902,7 +1055,11 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
             .into_iter()
             .collect();
 
-        let requirements = segments::list_required_types_for_accounts(&mut cx.tx, &account_ids).await?;
+        let requirements = if company_settings.segmentation_enabled {
+            segments::list_required_types_for_accounts(&mut cx.tx, &account_ids).await?
+        } else {
+            BTreeMap::new()
+        };
         let segment_statuses = segments::get_segments_info_by_ids(&mut cx.tx, &segment_ids).await?;
 
         let check_lines: Vec<SegmentCheckLine> = lines
@@ -1334,4 +1491,121 @@ async fn apply_reversal_side_effects(
     _lineage_end_reason: &'static str,
 ) -> Result<(), CommandError> {
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAdjustmentInput {
+    id: Uuid,
+    period_id: Uuid,
+    entry_date: NaiveDate,
+    reason: String,
+    idempotency_key: String,
+}
+
+async fn create_adjustment(cx: &mut Cx<'_>, input: CreateAdjustmentInput) -> Result<Value, CommandError> {
+    let key = ledger::validate_adjustment_idempotency_key(&input.idempotency_key)
+        .map_err(|e| CommandError::Invalid(e.to_string()))?;
+    let trimmed_reason =
+        ledger::validate_adjustment_reason(&input.reason).map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    // Verify source exists in this company before touching idempotency keys so
+    // foreign company IDs always return 404 without leaking key existence.
+    let _ = journal::get(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    let actor_tag = actor_digest_tag(cx.actor);
+    let canonical = ledger::canonical_adjustment_request_payload(
+        input.id,
+        &actor_tag,
+        input.period_id,
+        input.entry_date,
+        trimmed_reason,
+    );
+    let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+
+    // Serialize this company/key even if concurrent requests target different
+    // source entries; the unique index is a second line of defense.
+    journal::acquire_adjustment_lock(&mut cx.tx, cx.company_id, key).await?;
+
+    if let Some(previous) = journal::find_adjustment_request(&mut cx.tx, key).await? {
+        if previous.request_digest != digest {
+            return Err(CommandError::refused(
+                "idempotency_conflict",
+                "this idempotency_key was already used for different input",
+            ));
+        }
+        let Some(existing_id) = previous.journal_entry_id else {
+            return Err(CommandError::refused(
+                "idempotency_conflict",
+                "the original adjustment draft was deleted; start a new adjustment explicitly",
+            ));
+        };
+        let Some(existing) = journal::get(&mut cx.tx, existing_id).await? else {
+            return Err(CommandError::refused(
+                "idempotency_conflict",
+                "the original adjustment draft was deleted; start a new adjustment explicitly",
+            ));
+        };
+        cx.emit(
+            "journal.adjustment_replayed",
+            Some(existing.id),
+            json!({
+                "journal_entry_id": existing.id,
+                "adjusts_entry_id": input.id,
+                "idempotency_key": key,
+            }),
+        )
+        .await?;
+        let detail = serialize_detail(cx, existing).await?;
+        return Ok(json!({ "journal_entry": detail, "replayed": true }));
+    }
+
+    let source = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    check_source_entry_eligibility(cx, &source)
+        .await?
+        .map_err(ineligible_err)?;
+
+    let period = periods::get_for_update(&mut cx.tx, input.period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+    ledger::validate_adjustment_target_period(input.entry_date, period_window(&period)).map_err(ledger_err)?;
+
+    let memo = ledger::format_adjustment_memo(source.id, trimmed_reason);
+    let draft = journal::create_adjustment_draft(
+        &mut cx.tx,
+        cx.company_id,
+        NewAdjustmentDraft {
+            period_id: period.id,
+            entry_date: input.entry_date,
+            memo: &memo,
+            adjusts_entry_id: source.id,
+            adjustment_reason: trimmed_reason,
+            created_by: actor_person_id(cx.actor),
+        },
+        cx.now,
+    )
+    .await?;
+
+    journal::insert_adjustment_request(&mut cx.tx, cx.company_id, key, &digest, draft.id, cx.now).await?;
+
+    cx.emit(
+        "journal.adjustment_created",
+        Some(draft.id),
+        json!({
+            "journal_entry_id": draft.id,
+            "adjusts_entry_id": source.id,
+            "period_id": draft.period_id,
+            "entry_date": draft.entry_date,
+            "reason": trimmed_reason,
+            "idempotency_key": key,
+        }),
+    )
+    .await?;
+
+    let detail = serialize_detail(cx, draft).await?;
+    Ok(json!({ "journal_entry": detail, "replayed": false }))
 }

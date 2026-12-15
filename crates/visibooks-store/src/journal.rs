@@ -9,9 +9,10 @@ use serde::Serialize;
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::account::AccountSubType;
 use visibooks_domain::attachment::RecordType;
 use visibooks_domain::ledger::{
-    AccountTotals, EntryKind, EntrySource, EntryStatus, EntryType, Side, format_edit_version,
+    AccountTotals, AdjustmentLineAccount, EntryKind, EntrySource, EntryStatus, EntryType, Side, format_edit_version,
 };
 
 use crate::events::Event;
@@ -136,6 +137,25 @@ pub struct NewReversalEntry<'a> {
     pub source: EntrySource,
     pub created_by: Option<Uuid>,
     pub reversal_of_id: Uuid,
+}
+
+pub struct NewAdjustmentDraft<'a> {
+    pub period_id: Uuid,
+    pub entry_date: NaiveDate,
+    pub memo: &'a str,
+    pub adjusts_entry_id: Uuid,
+    pub adjustment_reason: &'a str,
+    pub created_by: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdjustmentRequestRow {
+    pub id: Uuid,
+    pub key: String,
+    pub request_digest: String,
+    pub journal_entry_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 fn entry_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalEntryRow> {
@@ -356,6 +376,133 @@ pub async fn list_adjustment_ids(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<
     Ok(ids)
 }
 
+/// Returns active/sub_type attributes for every line's account on `entry_id`,
+/// used to evaluate linked adjustment eligibility and restricted-account rules.
+pub async fn list_line_account_info(tx: &mut Tx, entry_id: Uuid) -> anyhow::Result<Vec<AdjustmentLineAccount>> {
+    let rows = sqlx::query(
+        "SELECT a.active, a.sub_type
+         FROM journal_lines jl
+         JOIN accounts a ON a.id = jl.account_id
+         WHERE jl.journal_entry_id = $1
+         ORDER BY jl.position ASC, jl.id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    rows.iter()
+        .map(|r| {
+            let active: bool = r.get("active");
+            let raw_sub: Option<&str> = r.get("sub_type");
+            let sub_type = raw_sub
+                .map(|s| AccountSubType::parse(s).ok_or_else(|| anyhow::anyhow!("invalid sub_type in db: {s}")))
+                .transpose()?;
+            Ok(AdjustmentLineAccount { active, sub_type })
+        })
+        .collect()
+}
+
+/// Acquires a transaction-scoped advisory lock for `(company_id, key)` so
+/// concurrent idempotent adjustment requests serialize cleanly even when they
+/// target different source entries.
+pub async fn acquire_adjustment_lock(tx: &mut Tx, company_id: Uuid, key: &str) -> anyhow::Result<()> {
+    let lock_key = format!("visibooks-adjustment:{company_id}:{key}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Looks up an existing idempotency request record for `key` within the
+/// transaction's company scope.
+pub async fn find_adjustment_request(tx: &mut Tx, key: &str) -> anyhow::Result<Option<AdjustmentRequestRow>> {
+    let row = sqlx::query(
+        "SELECT id, key, request_digest, journal_entry_id, created_at, updated_at
+         FROM adjustment_requests
+         WHERE key = $1",
+    )
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    Ok(row.map(|r| AdjustmentRequestRow {
+        id: r.get("id"),
+        key: r.get("key"),
+        request_digest: r.get("request_digest"),
+        journal_entry_id: r.get("journal_entry_id"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }))
+}
+
+/// Inserts a durable idempotency request record linked to `journal_entry_id`.
+pub async fn insert_adjustment_request(
+    tx: &mut Tx,
+    company_id: Uuid,
+    key: &str,
+    request_digest: &str,
+    journal_entry_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<AdjustmentRequestRow> {
+    let id = new_id();
+    let r = sqlx::query(
+        "INSERT INTO adjustment_requests (
+             id, company_id, key, request_digest, journal_entry_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $6)
+         RETURNING id, key, request_digest, journal_entry_id, created_at, updated_at",
+    )
+    .bind(id)
+    .bind(company_id)
+    .bind(key)
+    .bind(request_digest)
+    .bind(journal_entry_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(AdjustmentRequestRow {
+        id: r.get("id"),
+        key: r.get("key"),
+        request_digest: r.get("request_digest"),
+        journal_entry_id: r.get("journal_entry_id"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+/// Creates an empty manual `adjusting` draft linked to `new.adjusts_entry_id`.
+pub async fn create_adjustment_draft(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewAdjustmentDraft<'_>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<JournalEntryRow> {
+    let id = new_id();
+    let sql = format!(
+        "INSERT INTO journal_entries (
+             id, company_id, period_id, entry_date, memo,
+             status, entry_type, source, kind, created_by,
+             adjusts_entry_id, adjustment_reason,
+             edit_revision, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 'draft', 'adjusting', 'manual', 'normal', $6, $7, $8, 0, $9, $9)
+         RETURNING {ENTRY_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(new.period_id)
+        .bind(new.entry_date)
+        .bind(new.memo)
+        .bind(new.created_by)
+        .bind(new.adjusts_entry_id)
+        .bind(new.adjustment_reason)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+    entry_from_row(&row)
+}
+
 /// Up to `limit` most recent audit events related to this journal entry.
 pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> anyhow::Result<Vec<Event>> {
     let id_text = entry_id.to_string();
@@ -368,6 +515,7 @@ pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> any
          WHERE e.entity_id = $1
             OR e.payload->>'journal_entry_id' = $2
             OR e.payload->>'reversal_id' = $2
+            OR e.payload->>'adjusts_entry_id' = $2
          ORDER BY e.id DESC
          LIMIT $3",
     )

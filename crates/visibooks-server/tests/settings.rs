@@ -409,8 +409,8 @@ async fn capabilities_get_returns_current_protocol_flags() {
         assert_eq!(
             res["capabilities"],
             json!({
-                "linked_adjustment_drafts": false,
-                "conditional_journal_edits": false,
+                "linked_adjustment_drafts": true,
+                "conditional_journal_edits": true,
             })
         );
     }
@@ -702,8 +702,8 @@ async fn mcp_exposes_read_settings_commands_and_hides_person_only_writes() {
     assert_eq!(
         cap["result"]["structuredContent"]["capabilities"],
         json!({
-            "linked_adjustment_drafts": false,
-            "conditional_journal_edits": false,
+            "linked_adjustment_drafts": true,
+            "conditional_journal_edits": true,
         })
     );
 }

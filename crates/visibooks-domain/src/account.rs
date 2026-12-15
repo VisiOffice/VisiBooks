@@ -333,6 +333,20 @@ impl AccountSubType {
     pub fn is_unique_per_company(self) -> bool {
         matches!(self, AccountSubType::AccountsPayable)
     }
+
+    /// True for subledger control sub-types that cannot be posted to via linked
+    /// manual journal adjustments (must go through their subledger workflow).
+    pub fn is_control_sub_type(self) -> bool {
+        matches!(
+            self,
+            AccountSubType::AccountsReceivable
+                | AccountSubType::AccountsPayable
+                | AccountSubType::Inventory
+                | AccountSubType::InventoryAdjustment
+                | AccountSubType::Payroll
+                | AccountSubType::FixedAsset
+        )
+    }
 }
 
 impl fmt::Display for AccountSubType {

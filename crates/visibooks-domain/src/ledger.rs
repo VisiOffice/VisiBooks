@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Cents;
-use crate::account::{AccountType, NormalBalance};
+use crate::account::{AccountSubType, AccountType, NormalBalance};
 
 /// Which side of a double-entry ledger a line posts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1247,6 +1247,197 @@ pub fn profit_loss_totals(
         expenses,
         net_income,
     })
+}
+
+/// Maximum character length of a trimmed linked-adjustment reason.
+pub const ADJUSTMENT_REASON_MAX_LEN: usize = 2000;
+
+/// Maximum ASCII character length of an adjustment idempotency key.
+pub const ADJUSTMENT_IDEMPOTENCY_KEY_MAX_LEN: usize = 128;
+
+/// Minimal account attributes needed to decide whether a journal line's account
+/// is restricted for linked manual journal adjustments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdjustmentLineAccount {
+    pub active: bool,
+    pub sub_type: Option<AccountSubType>,
+}
+
+/// True when an account is restricted from linked manual journal adjustments:
+/// inactive accounts and subledger control sub-types (`accounts_receivable`,
+/// `accounts_payable`, `inventory`, `inventory_adjustment`, `payroll`,
+/// `fixed_asset`).
+///
+/// Seam: configured payroll-clearing and payment-clearing accounts in company
+/// settings do not exist yet; when those settings columns land, check them here.
+pub fn is_adjustment_restricted_account(active: bool, sub_type: Option<AccountSubType>) -> bool {
+    !active || sub_type.is_some_and(AccountSubType::is_control_sub_type)
+}
+
+/// Entry attributes needed to decide whether a journal entry may be the source
+/// of a linked manual adjustment draft.
+///
+/// Source-document provenance is derived from the entry's own fields rather
+/// than probing a hard-coded list of document tables. Seam: when subledger
+/// documents add an explicit origin link on `journal_entries`, include it here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdjustmentEligibilityInput<'a> {
+    pub status: EntryStatus,
+    pub reversed_by_id: Option<Uuid>,
+    pub source: EntrySource,
+    pub kind: EntryKind,
+    pub entry_type: EntryType,
+    pub reversal_of_id: Option<Uuid>,
+    pub csv_upload_id: Option<Uuid>,
+    pub line_accounts: &'a [AdjustmentLineAccount],
+}
+
+/// Stable reason why a journal entry cannot be adjusted with a linked manual
+/// adjusting draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AdjustmentIneligibleReason {
+    #[error("only a posted journal can be adjusted")]
+    EntryNotPosted,
+    #[error("a reversed journal entry cannot be adjusted")]
+    EntryReversed,
+    #[error("use the original source workflow to correct this entry")]
+    SourceWorkflowEntry,
+    #[error("this entry has no journal lines")]
+    NoLines,
+    #[error("use the subledger workflow for control or inactive accounts")]
+    RestrictedAccount,
+}
+
+impl AdjustmentIneligibleReason {
+    /// Stable machine-readable reason code surfaced in command refusals and on
+    /// `journal.get` as `adjustment_unavailable_reason`.
+    pub fn code(self) -> &'static str {
+        match self {
+            AdjustmentIneligibleReason::EntryNotPosted => "entry_not_posted",
+            AdjustmentIneligibleReason::EntryReversed => "entry_reversed",
+            AdjustmentIneligibleReason::SourceWorkflowEntry => "source_workflow_entry",
+            AdjustmentIneligibleReason::NoLines => "no_lines",
+            AdjustmentIneligibleReason::RestrictedAccount => "restricted_account",
+        }
+    }
+}
+
+/// Evaluates whether a journal entry is eligible as the source of a linked
+/// adjustment draft.
+///
+/// Rules (matching Rails `AdjustmentEligibility`, with provenance derived from
+/// the entry's own fields):
+/// 1. Posted and not reversed (`status == Posted && reversed_by_id.is_none()`).
+/// 2. Manual source, normal kind, standard or adjusting type, not a reversal,
+///    not from a CSV upload.
+/// 3. Has at least one journal line.
+/// 4. No line hits a restricted account (inactive or control sub-type).
+pub fn check_adjustment_eligibility(input: &AdjustmentEligibilityInput<'_>) -> Result<(), AdjustmentIneligibleReason> {
+    match input.status {
+        EntryStatus::Draft => return Err(AdjustmentIneligibleReason::EntryNotPosted),
+        EntryStatus::Reversed => return Err(AdjustmentIneligibleReason::EntryReversed),
+        EntryStatus::Posted => {
+            if input.reversed_by_id.is_some() {
+                return Err(AdjustmentIneligibleReason::EntryReversed);
+            }
+        }
+    }
+
+    let is_manual_normal = input.source == EntrySource::Manual
+        && input.kind == EntryKind::Normal
+        && matches!(input.entry_type, EntryType::Standard | EntryType::Adjusting)
+        && input.reversal_of_id.is_none()
+        && input.csv_upload_id.is_none();
+    if !is_manual_normal {
+        return Err(AdjustmentIneligibleReason::SourceWorkflowEntry);
+    }
+
+    if input.line_accounts.is_empty() {
+        return Err(AdjustmentIneligibleReason::NoLines);
+    }
+
+    if input
+        .line_accounts
+        .iter()
+        .any(|a| is_adjustment_restricted_account(a.active, a.sub_type))
+    {
+        return Err(AdjustmentIneligibleReason::RestrictedAccount);
+    }
+
+    Ok(())
+}
+
+/// Input validation errors for `journal.create_adjustment`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AdjustmentInputError {
+    #[error("idempotency_key must be 1-128 characters matching [A-Za-z0-9_-]")]
+    InvalidIdempotencyKey,
+    #[error("reason must be 1-2000 non-blank characters")]
+    InvalidReason,
+}
+
+/// Validates a linked-adjustment idempotency key: 1..=128 ASCII characters from
+/// `[A-Za-z0-9_-]` (not trimmed, matching Rails).
+pub fn validate_adjustment_idempotency_key(key: &str) -> Result<&str, AdjustmentInputError> {
+    if key.is_empty()
+        || key.len() > ADJUSTMENT_IDEMPOTENCY_KEY_MAX_LEN
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(AdjustmentInputError::InvalidIdempotencyKey);
+    }
+    Ok(key)
+}
+
+/// Trims and validates a linked-adjustment reason: 1..=2000 Unicode characters.
+pub fn validate_adjustment_reason(reason: &str) -> Result<&str, AdjustmentInputError> {
+    let trimmed = reason.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > ADJUSTMENT_REASON_MAX_LEN {
+        return Err(AdjustmentInputError::InvalidReason);
+    }
+    Ok(trimmed)
+}
+
+/// Validates the target accounting period and date for a linked adjustment draft
+/// (without requiring lines, since linked adjustments start empty).
+pub fn validate_adjustment_target_period(entry_date: NaiveDate, period: PeriodWindow) -> Result<(), LedgerError> {
+    period.validate()?;
+    if !period.accepts_postings() {
+        return Err(LedgerError::PeriodNotOpen { status: period.status });
+    }
+    if !period.contains(entry_date) {
+        return Err(LedgerError::DateOutsidePeriod {
+            entry_date,
+            start_date: period.start_date,
+            end_date: period.end_date,
+        });
+    }
+    Ok(())
+}
+
+/// Formats the default memo for a linked adjustment draft:
+/// `Adjustment of #<source_id>: <trimmed_reason>`.
+pub fn format_adjustment_memo(source_id: Uuid, trimmed_reason: &str) -> String {
+    format!("Adjustment of #{source_id}: {trimmed_reason}")
+}
+
+/// Builds the canonical JSON payload hashed with SHA-256 to form an adjustment
+/// request's idempotency digest: `[source_id, actor_tag, period_id, entry_date, reason]`.
+pub fn canonical_adjustment_request_payload(
+    source_id: Uuid,
+    actor_tag: &str,
+    period_id: Uuid,
+    entry_date: NaiveDate,
+    trimmed_reason: &str,
+) -> String {
+    serde_json::to_string(&(
+        source_id.to_string(),
+        actor_tag,
+        period_id.to_string(),
+        entry_date.to_string(),
+        trimmed_reason,
+    ))
+    .expect("serialize adjustment request payload")
 }
 
 #[cfg(test)]
@@ -2956,5 +3147,212 @@ mod tests {
                 end_date: d(2026, 1, 31),
             })
         );
+    }
+
+    proptest! {
+
+        #[test]
+        fn valid_adjustment_idempotency_keys_round_trip(key in "[A-Za-z0-9_-]{1,128}") {
+            prop_assert_eq!(validate_adjustment_idempotency_key(&key), Ok(key.as_str()));
+        }
+
+        #[test]
+        fn valid_adjustment_reasons_trim_and_bound_length(
+            prefix in "[ \t\n]{0,4}",
+            body in "[A-Za-z0-9]{1,50}",
+            suffix in "[ \t\n]{0,4}",
+        ) {
+            let raw = format!("{prefix}{body}{suffix}");
+            prop_assert_eq!(validate_adjustment_reason(&raw), Ok(body.as_str()));
+        }
+    }
+
+    fn eligible_input(lines: &[AdjustmentLineAccount]) -> AdjustmentEligibilityInput<'_> {
+        AdjustmentEligibilityInput {
+            status: EntryStatus::Posted,
+            reversed_by_id: None,
+            source: EntrySource::Manual,
+            kind: EntryKind::Normal,
+            entry_type: EntryType::Standard,
+            reversal_of_id: None,
+            csv_upload_id: None,
+            line_accounts: lines,
+        }
+    }
+
+    #[test]
+    fn adjustment_eligibility_accepts_posted_manual_standard_and_adjusting() {
+        let lines = [
+            AdjustmentLineAccount {
+                active: true,
+                sub_type: Some(AccountSubType::Cash),
+            },
+            AdjustmentLineAccount {
+                active: true,
+                sub_type: Some(AccountSubType::Income),
+            },
+        ];
+        assert_eq!(check_adjustment_eligibility(&eligible_input(&lines)), Ok(()));
+
+        let mut adj = eligible_input(&lines);
+        adj.entry_type = EntryType::Adjusting;
+        assert_eq!(check_adjustment_eligibility(&adj), Ok(()));
+    }
+
+    #[test]
+    fn adjustment_eligibility_refuses_every_ineligible_condition_with_stable_codes() {
+        let ok_lines = [
+            AdjustmentLineAccount {
+                active: true,
+                sub_type: None,
+            },
+            AdjustmentLineAccount {
+                active: true,
+                sub_type: Some(AccountSubType::Bank),
+            },
+        ];
+
+        // Draft and reversed entries.
+        let mut draft = eligible_input(&ok_lines);
+        draft.status = EntryStatus::Draft;
+        assert_eq!(
+            check_adjustment_eligibility(&draft).unwrap_err().code(),
+            "entry_not_posted"
+        );
+
+        let mut reversed = eligible_input(&ok_lines);
+        reversed.status = EntryStatus::Reversed;
+        assert_eq!(
+            check_adjustment_eligibility(&reversed).unwrap_err().code(),
+            "entry_reversed"
+        );
+
+        let mut posted_with_rev = eligible_input(&ok_lines);
+        posted_with_rev.reversed_by_id = Some(acc(99));
+        assert_eq!(
+            check_adjustment_eligibility(&posted_with_rev).unwrap_err().code(),
+            "entry_reversed"
+        );
+
+        // Workflow / non-manual origins.
+        for src in [EntrySource::Import, EntrySource::Rule, EntrySource::OwnerAllocation] {
+            let mut e = eligible_input(&ok_lines);
+            e.source = src;
+            assert_eq!(
+                check_adjustment_eligibility(&e).unwrap_err().code(),
+                "source_workflow_entry"
+            );
+        }
+
+        let mut opening = eligible_input(&ok_lines);
+        opening.kind = EntryKind::Opening;
+        assert_eq!(
+            check_adjustment_eligibility(&opening).unwrap_err().code(),
+            "source_workflow_entry"
+        );
+
+        for et in [EntryType::Closing, EntryType::Reversing] {
+            let mut e = eligible_input(&ok_lines);
+            e.entry_type = et;
+            assert_eq!(
+                check_adjustment_eligibility(&e).unwrap_err().code(),
+                "source_workflow_entry"
+            );
+        }
+
+        let mut rev_of = eligible_input(&ok_lines);
+        rev_of.reversal_of_id = Some(acc(100));
+        assert_eq!(
+            check_adjustment_eligibility(&rev_of).unwrap_err().code(),
+            "source_workflow_entry"
+        );
+
+        let mut csv = eligible_input(&ok_lines);
+        csv.csv_upload_id = Some(acc(101));
+        assert_eq!(
+            check_adjustment_eligibility(&csv).unwrap_err().code(),
+            "source_workflow_entry"
+        );
+
+        // No lines.
+        assert_eq!(
+            check_adjustment_eligibility(&eligible_input(&[])).unwrap_err().code(),
+            "no_lines"
+        );
+
+        // Inactive account.
+        let inactive_lines = [
+            AdjustmentLineAccount {
+                active: false,
+                sub_type: Some(AccountSubType::Cash),
+            },
+            AdjustmentLineAccount {
+                active: true,
+                sub_type: Some(AccountSubType::Income),
+            },
+        ];
+        assert_eq!(
+            check_adjustment_eligibility(&eligible_input(&inactive_lines))
+                .unwrap_err()
+                .code(),
+            "restricted_account"
+        );
+
+        // Every control sub-type is restricted.
+        for sub in [
+            AccountSubType::AccountsReceivable,
+            AccountSubType::AccountsPayable,
+            AccountSubType::Inventory,
+            AccountSubType::InventoryAdjustment,
+            AccountSubType::Payroll,
+            AccountSubType::FixedAsset,
+        ] {
+            assert!(sub.is_control_sub_type());
+            let ctrl_lines = [
+                AdjustmentLineAccount {
+                    active: true,
+                    sub_type: Some(sub),
+                },
+                AdjustmentLineAccount {
+                    active: true,
+                    sub_type: Some(AccountSubType::Cash),
+                },
+            ];
+            assert_eq!(
+                check_adjustment_eligibility(&eligible_input(&ctrl_lines))
+                    .unwrap_err()
+                    .code(),
+                "restricted_account"
+            );
+        }
+    }
+
+    #[test]
+    fn adjustment_input_validation_and_formatting() {
+        assert_eq!(validate_adjustment_idempotency_key("abc_123-XYZ"), Ok("abc_123-XYZ"));
+        assert!(validate_adjustment_idempotency_key("").is_err());
+        assert!(validate_adjustment_idempotency_key("has space").is_err());
+        assert!(validate_adjustment_idempotency_key("bad!key").is_err());
+        assert!(validate_adjustment_idempotency_key(&"a".repeat(129)).is_err());
+        assert!(validate_adjustment_idempotency_key(&"a".repeat(128)).is_ok());
+
+        assert_eq!(validate_adjustment_reason("  Reclass expense  "), Ok("Reclass expense"));
+        assert!(validate_adjustment_reason("   ").is_err());
+        assert!(validate_adjustment_reason(&"x".repeat(2001)).is_err());
+        assert!(validate_adjustment_reason(&"x".repeat(2000)).is_ok());
+
+        let id = acc(42);
+        assert_eq!(
+            format_adjustment_memo(id, "Reclass expense"),
+            format!("Adjustment of #{id}: Reclass expense")
+        );
+
+        let p1 = canonical_adjustment_request_payload(id, "person:1", acc(2), d(2026, 1, 20), "Reclass");
+        let p2 = canonical_adjustment_request_payload(id, "person:1", acc(2), d(2026, 1, 20), "Reclass");
+        let p3 = canonical_adjustment_request_payload(id, "person:1", acc(2), d(2026, 1, 20), "Different");
+        let p4 = canonical_adjustment_request_payload(id, "person:2", acc(2), d(2026, 1, 20), "Reclass");
+        assert_eq!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p1, p4);
     }
 }

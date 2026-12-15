@@ -44,8 +44,8 @@ pub struct Capabilities {
 /// Capabilities implemented by this version of the server.
 pub fn current_capabilities() -> Capabilities {
     Capabilities {
-        linked_adjustment_drafts: false,
-        conditional_journal_edits: false,
+        linked_adjustment_drafts: true,
+        conditional_journal_edits: true,
     }
 }
 
@@ -95,12 +95,12 @@ mod tests {
     }
 
     #[test]
-    fn current_capabilities_are_false_until_features_land() {
+    fn current_capabilities_advertise_implemented_features() {
         assert_eq!(
             current_capabilities(),
             Capabilities {
-                linked_adjustment_drafts: false,
-                conditional_journal_edits: false,
+                linked_adjustment_drafts: true,
+                conditional_journal_edits: true,
             }
         );
     }
