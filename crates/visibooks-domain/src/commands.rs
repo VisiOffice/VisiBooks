@@ -8,6 +8,7 @@
 use crate::permissions::Permission;
 use serde::Serialize;
 
+mod access;
 mod account;
 mod company;
 mod period;
@@ -41,6 +42,7 @@ pub struct CommandSpec {
 /// line each, so parallel branches merge without conflicts).
 #[rustfmt::skip]
 pub const AREAS: &[&[CommandSpec]] = &[
+    access::COMMANDS,
     account::COMMANDS,
     company::COMMANDS,
     period::COMMANDS,

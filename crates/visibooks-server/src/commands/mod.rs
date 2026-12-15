@@ -6,6 +6,7 @@
 //! and one line in [`execute`]. The registry entry lives in
 //! `visibooks_domain::commands::<area>`.
 
+mod access_control;
 mod account;
 mod company;
 pub mod period;
@@ -283,6 +284,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "account" => account::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
+        "grant" | "agent_key" => access_control::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }

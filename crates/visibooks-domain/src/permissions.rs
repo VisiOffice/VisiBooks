@@ -35,7 +35,7 @@ impl Role {
 }
 
 /// What a command needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
     /// See the books.
@@ -89,17 +89,158 @@ pub fn scopes_allow(scopes: &[Permission], permission: Permission) -> bool {
     !matches!(permission, Permission::Admin | Permission::Control) && scopes.contains(&permission)
 }
 
+/// Capabilities a role carries on a company.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RolePermissions {
+    pub read: bool,
+    pub prepare: bool,
+    pub post: bool,
+    pub control: bool,
+    pub admin: bool,
+}
+
+pub fn permissions_for_role(role: Role) -> RolePermissions {
+    RolePermissions {
+        read: role_allows(role, Permission::Read),
+        prepare: role_allows(role, Permission::Prepare),
+        post: role_allows(role, Permission::Post),
+        control: role_allows(role, Permission::Control),
+        admin: role_allows(role, Permission::Admin),
+    }
+}
+
+/// Scopes that an agent key may hold.
+pub const AGENT_SCOPES: &[Permission] = &[Permission::Read, Permission::Prepare, Permission::Post];
+
+pub fn is_agent_scope(permission: Permission) -> bool {
+    matches!(permission, Permission::Read | Permission::Prepare | Permission::Post)
+}
+
+/// Validates and deduplicates requested agent key scopes into canonical order
+/// (`read`, `prepare`, `post`). Refuses empty lists, unknown scopes, and
+/// person-only scopes (`control`, `admin`).
+pub fn parse_agent_scopes(raw: &[String]) -> Result<Vec<Permission>, String> {
+    if raw.is_empty() {
+        return Err("scopes must contain at least one of: read, prepare, post".into());
+    }
+    let mut seen = [false; 3];
+    for s in raw {
+        match Permission::parse(s) {
+            Some(Permission::Read) => seen[0] = true,
+            Some(Permission::Prepare) => seen[1] = true,
+            Some(Permission::Post) => seen[2] = true,
+            Some(Permission::Control) | Some(Permission::Admin) => {
+                return Err(format!("agent keys cannot be granted the '{s}' scope"));
+            }
+            None => {
+                return Err(format!("unknown scope '{s}'; allowed: read, prepare, post"));
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(3);
+    if seen[0] {
+        out.push(Permission::Read);
+    }
+    if seen[1] {
+        out.push(Permission::Prepare);
+    }
+    if seen[2] {
+        out.push(Permission::Post);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantPolicyError {
+    /// Only an owner may assign the owner role or change/remove an existing owner.
+    OwnerRequired,
+    /// A company must keep at least one owner.
+    LastOwner,
+}
+
+/// Policy check before setting a person's grant on a company to `new_role`.
+pub fn check_grant_set(
+    actor_role: Role,
+    target_current_role: Option<Role>,
+    new_role: Role,
+    owner_count: i64,
+) -> Result<(), GrantPolicyError> {
+    if (new_role == Role::Owner || target_current_role == Some(Role::Owner)) && actor_role != Role::Owner {
+        return Err(GrantPolicyError::OwnerRequired);
+    }
+    if target_current_role == Some(Role::Owner) && new_role != Role::Owner && owner_count <= 1 {
+        return Err(GrantPolicyError::LastOwner);
+    }
+    Ok(())
+}
+
+/// Policy check before removing a person's grant from a company.
+pub fn check_grant_remove(
+    actor_role: Role,
+    target_current_role: Role,
+    owner_count: i64,
+) -> Result<(), GrantPolicyError> {
+    if target_current_role == Role::Owner && actor_role != Role::Owner {
+        return Err(GrantPolicyError::OwnerRequired);
+    }
+    if target_current_role == Role::Owner && owner_count <= 1 {
+        return Err(GrantPolicyError::LastOwner);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn arb_role() -> impl Strategy<Value = Role> {
+        prop_oneof![
+            Just(Role::Viewer),
+            Just(Role::Accountant),
+            Just(Role::Admin),
+            Just(Role::Owner),
+        ]
+    }
+
+    fn arb_permission() -> impl Strategy<Value = Permission> {
+        prop_oneof![
+            Just(Permission::Read),
+            Just(Permission::Prepare),
+            Just(Permission::Post),
+            Just(Permission::Control),
+            Just(Permission::Admin),
+        ]
+    }
 
     #[test]
     fn roles() {
         assert!(role_allows(Role::Viewer, Permission::Read));
         assert!(!role_allows(Role::Viewer, Permission::Prepare));
+        assert!(!role_allows(Role::Viewer, Permission::Post));
+        assert!(!role_allows(Role::Viewer, Permission::Control));
+        assert!(!role_allows(Role::Viewer, Permission::Admin));
+
+        assert!(role_allows(Role::Accountant, Permission::Read));
+        assert!(role_allows(Role::Accountant, Permission::Prepare));
         assert!(role_allows(Role::Accountant, Permission::Post));
+        assert!(role_allows(Role::Accountant, Permission::Control));
         assert!(!role_allows(Role::Accountant, Permission::Admin));
+
+        assert!(role_allows(Role::Admin, Permission::Admin));
         assert!(role_allows(Role::Owner, Permission::Admin));
+    }
+
+    #[test]
+    fn permissions_map_matches_role_allows() {
+        for role in [Role::Viewer, Role::Accountant, Role::Admin, Role::Owner] {
+            let p = permissions_for_role(role);
+            assert_eq!(p.read, role_allows(role, Permission::Read));
+            assert_eq!(p.prepare, role_allows(role, Permission::Prepare));
+            assert_eq!(p.post, role_allows(role, Permission::Post));
+            assert_eq!(p.control, role_allows(role, Permission::Control));
+            assert_eq!(p.admin, role_allows(role, Permission::Admin));
+        }
     }
 
     #[test]
@@ -115,5 +256,112 @@ mod tests {
         assert!(!scopes_allow(&all, Permission::Control));
         assert!(scopes_allow(&all, Permission::Post));
         assert!(!scopes_allow(&[Permission::Read], Permission::Prepare));
+    }
+
+    #[test]
+    fn parse_agent_scopes_validates_and_normalizes() {
+        let parsed = parse_agent_scopes(&["post".into(), "read".into(), "post".into()]).unwrap();
+        assert_eq!(parsed, vec![Permission::Read, Permission::Post]);
+        assert!(parse_agent_scopes(&[]).is_err());
+        assert!(parse_agent_scopes(&["admin".into()]).is_err());
+        assert!(parse_agent_scopes(&["control".into()]).is_err());
+        assert!(parse_agent_scopes(&["read".into(), "admin".into()]).is_err());
+        assert!(parse_agent_scopes(&["bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn grant_policy_protects_owners() {
+        // Admin can manage non-owner roles.
+        assert_eq!(check_grant_set(Role::Admin, None, Role::Viewer, 1), Ok(()));
+        assert_eq!(check_grant_set(Role::Admin, Some(Role::Viewer), Role::Admin, 1), Ok(()));
+        assert_eq!(check_grant_remove(Role::Admin, Role::Admin, 1), Ok(()));
+
+        // Admin cannot grant owner or alter/remove an owner.
+        assert_eq!(
+            check_grant_set(Role::Admin, None, Role::Owner, 1),
+            Err(GrantPolicyError::OwnerRequired)
+        );
+        assert_eq!(
+            check_grant_set(Role::Admin, Some(Role::Owner), Role::Admin, 2),
+            Err(GrantPolicyError::OwnerRequired)
+        );
+        assert_eq!(
+            check_grant_remove(Role::Admin, Role::Owner, 2),
+            Err(GrantPolicyError::OwnerRequired)
+        );
+
+        // Owner cannot demote or remove the last owner, but can when >= 2 owners exist.
+        assert_eq!(
+            check_grant_set(Role::Owner, Some(Role::Owner), Role::Admin, 1),
+            Err(GrantPolicyError::LastOwner)
+        );
+        assert_eq!(
+            check_grant_remove(Role::Owner, Role::Owner, 1),
+            Err(GrantPolicyError::LastOwner)
+        );
+        assert_eq!(check_grant_set(Role::Owner, Some(Role::Owner), Role::Admin, 2), Ok(()));
+        assert_eq!(check_grant_remove(Role::Owner, Role::Owner, 2), Ok(()));
+    }
+
+    proptest! {
+        #[test]
+        fn role_permissions_are_monotonic(r1 in arb_role(), r2 in arb_role(), p in arb_permission()) {
+            if r1 <= r2 && role_allows(r1, p) {
+                prop_assert!(role_allows(r2, p));
+            }
+        }
+
+        #[test]
+        fn scopes_never_grant_control_or_admin(scopes in prop::collection::vec(arb_permission(), 0..8)) {
+            prop_assert!(!scopes_allow(&scopes, Permission::Control));
+            prop_assert!(!scopes_allow(&scopes, Permission::Admin));
+        }
+
+        #[test]
+        fn parsed_agent_scopes_only_contain_allowed_and_never_duplicate(
+            raw in prop::collection::vec(
+                prop_oneof![Just("read".to_string()), Just("prepare".to_string()), Just("post".to_string())],
+                1..8
+            )
+        ) {
+            let parsed = parse_agent_scopes(&raw).unwrap();
+            prop_assert!(!parsed.is_empty());
+            prop_assert!(parsed.len() <= 3);
+            for p in &parsed {
+                prop_assert!(is_agent_scope(*p));
+            }
+            // Idempotent when re-parsed.
+            let again: Vec<String> = parsed.iter().map(|p| p.as_str().to_owned()).collect();
+            prop_assert_eq!(parse_agent_scopes(&again).unwrap(), parsed);
+        }
+
+        #[test]
+        fn grant_set_never_leaves_zero_owners(
+            actor in arb_role(),
+            current in prop::option::of(arb_role()),
+            next in arb_role(),
+            owners in 1i64..5,
+        ) {
+            if check_grant_set(actor, current, next, owners).is_ok() {
+                let delta = match (current == Some(Role::Owner), next == Role::Owner) {
+                    (true, false) => -1,
+                    (false, true) => 1,
+                    _ => 0,
+                };
+                prop_assert!(owners + delta >= 1);
+            }
+        }
+
+        #[test]
+        fn grant_remove_never_leaves_zero_owners(
+            actor in arb_role(),
+            current in arb_role(),
+            owners in 1i64..5,
+        ) {
+            if check_grant_remove(actor, current, owners).is_ok() {
+                let remaining = if current == Role::Owner { owners - 1 } else { owners };
+                prop_assert!(remaining >= 1);
+            }
+        }
     }
 }
