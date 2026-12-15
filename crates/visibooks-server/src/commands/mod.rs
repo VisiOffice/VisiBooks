@@ -13,6 +13,7 @@ mod company;
 mod journal;
 mod opening_balance;
 pub mod period;
+mod report;
 mod settings;
 
 use std::future::Future;
@@ -429,7 +430,11 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" | "line_segment" => segment::run(cx, name, input).await,
-        "report" => segment::run(cx, name, input).await,
+        // Segment gap reports live with segments; every other report in report.rs.
+        "report" if matches!(name, "report.missing_segments" | "report.unassigned_lines") => {
+            segment::run(cx, name, input).await
+        }
+        "report" => report::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         "setup" => setup::run(cx, name, input).await,

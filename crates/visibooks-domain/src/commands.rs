@@ -15,6 +15,7 @@ mod company;
 mod journal;
 mod opening_balance;
 mod period;
+mod report;
 mod segment;
 mod settings;
 mod setup;
@@ -55,6 +56,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     journal::COMMANDS,
     opening_balance::COMMANDS,
     period::COMMANDS,
+    report::COMMANDS,
     segment::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
