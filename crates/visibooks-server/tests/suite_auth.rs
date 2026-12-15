@@ -929,7 +929,10 @@ async fn server_enforces_suite_entitlement_over_mcp() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["result"]["isError"].is_null());
-    assert_eq!(body["result"]["structuredContent"]["company"]["id"], company_id.to_string());
+    assert_eq!(
+        body["result"]["structuredContent"]["company"]["id"],
+        company_id.to_string()
+    );
     assert_eq!(
         *stub.last_query.lock().unwrap(),
         Some(EntitlementQuery::for_company(company_id))

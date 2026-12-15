@@ -849,6 +849,7 @@ async fn create_account(app: &TestApp, actor: &visibooks_server::Actor, company:
     Uuid::parse_str(v["account"]["id"].as_str().unwrap()).unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_draft_entry(
     app: &TestApp,
     actor: &visibooks_server::Actor,

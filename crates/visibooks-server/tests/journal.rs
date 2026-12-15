@@ -2191,13 +2191,7 @@ async fn reversal_permissions_person_only_rls_and_concurrency() {
     assert_eq!(rev_events, 1, "exactly one journal.reversed audit event");
 }
 
-async fn rest_command(
-    app: &TestApp,
-    person_id: Uuid,
-    company: Uuid,
-    name: &str,
-    input: Value,
-) -> (StatusCode, Value) {
+async fn rest_command(app: &TestApp, person_id: Uuid, company: Uuid, name: &str, input: Value) -> (StatusCode, Value) {
     let req = Request::post(format!("/api/companies/{company}/commands/{name}"))
         .header("x-dev-person", person_id.to_string())
         .header("content-type", "application/json")

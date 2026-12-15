@@ -135,11 +135,7 @@ impl CommandError {
         }
     }
 
-    pub fn conflict_with(
-        code: &'static str,
-        detail: impl Into<String>,
-        extra: serde_json::Map<String, Value>,
-    ) -> Self {
+    pub fn conflict_with(code: &'static str, detail: impl Into<String>, extra: serde_json::Map<String, Value>) -> Self {
         CommandError::ConflictWith {
             code,
             detail: detail.into(),
