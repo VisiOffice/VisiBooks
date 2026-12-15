@@ -11,6 +11,7 @@ mod account;
 mod chart;
 mod company;
 mod journal;
+mod opening_balance;
 pub mod period;
 mod settings;
 
@@ -425,6 +426,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
+        "opening_balance" => opening_balance::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" => segment::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
