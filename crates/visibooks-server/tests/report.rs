@@ -164,6 +164,7 @@ async fn date_boundary_default_as_of_and_draft_exclusion() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     let cash = create_account(
         &app,
@@ -276,7 +277,9 @@ async fn owner_isolation_zero_cross_company_leakage() {
     let owner_a = app.person("Owner A").await;
     let owner_b = app.person("Owner B").await;
     let co_a = app.company(&owner_a).await;
+    app.open_books(&owner_a, co_a, "2000-01-01").await;
     let co_b = app.company(&owner_b).await;
+    app.open_books(&owner_b, co_b, "2000-01-01").await;
 
     let cash_a = create_account(
         &app,
@@ -436,6 +439,7 @@ async fn currency_guardrail_single_currency_consistency_and_row_shape() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     // Create out of number order to verify deterministic sort by account_number.
     let exp = create_account(
@@ -549,6 +553,7 @@ async fn closing_entries_are_included_and_zero_prior_year_pl_accounts() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     let _py_period = create_period(&app, &owner, c, "Dec 2025", "2025-12-01", "2025-12-31").await;
     let jan_period = create_period(&app, &owner, c, "Jan 2026", "2026-01-01", "2026-01-31").await;
@@ -678,6 +683,7 @@ async fn inactive_accounts_and_contra_accounts_stay_in_balance() {
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     let cash = create_account(
         &app,
@@ -783,6 +789,7 @@ async fn reversals_preserve_historical_periods_and_net_to_zero_on_reversal_date(
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
 
     let jan_period = create_period(&app, &owner, c, "Jan 2026", "2026-01-01", "2026-01-31").await;
     let feb_period = create_period(&app, &owner, c, "Feb 2026", "2026-02-01", "2026-02-28").await;
@@ -974,6 +981,7 @@ async fn permissions_rest_mcp_and_zero_events() {
     let viewer = app.person("Viewer").await;
     let stranger = app.person("Stranger").await;
     let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
     let other_c = app.company(&owner).await;
     app.grant(c, &viewer, Role::Viewer).await;
 
