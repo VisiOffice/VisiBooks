@@ -8,5 +8,6 @@ pub mod money;
 pub mod mutation_policy;
 pub mod period;
 pub mod permissions;
+pub mod settings;
 
 pub use money::Cents;

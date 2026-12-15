@@ -1,0 +1,250 @@
+//! Imports Rails `books_settings` for a company into VisiBooks
+//! `company_settings` (and `inbox_tokens` when `inbox_token` is plaintext),
+//! mapping `agents_paused_by_id` through `import_id_map` and flagging any
+//! invalid basis, unresolved user reference, or Rails-encrypted inbox token
+//! rather than silently corrupting data or aborting.
+
+use chrono::{DateTime, NaiveDate, Utc};
+use sqlx::Row;
+use visibooks_domain::settings::AccountingBasis;
+use visibooks_store::import::UpsertOutcome;
+use visibooks_store::settings::{self, ImportSettings, InboxTokenError};
+
+use crate::ImportContext;
+use crate::importers::people::RAILS_TABLE_USERS;
+use crate::importers::{BoxFuture, TableImporter};
+use crate::report::TableOutcome;
+
+pub const RAILS_TABLE_BOOKS_SETTINGS: &str = "books_settings";
+
+/// Detects Rails ActiveRecord::Encryption JSON envelopes (`{"p":"...","h":{...}}`).
+fn looks_like_active_record_encrypted(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    val.as_object()
+        .is_some_and(|obj| obj.contains_key("p") && obj.contains_key("h"))
+}
+
+fn combine_upsert(settings: UpsertOutcome, token: Option<UpsertOutcome>) -> UpsertOutcome {
+    match (settings, token) {
+        (UpsertOutcome::Inserted, _) => UpsertOutcome::Inserted,
+        (UpsertOutcome::Updated, _) => UpsertOutcome::Updated,
+        (UpsertOutcome::Unchanged, Some(UpsertOutcome::Inserted | UpsertOutcome::Updated)) => UpsertOutcome::Updated,
+        (UpsertOutcome::Unchanged, _) => UpsertOutcome::Unchanged,
+    }
+}
+
+pub struct SettingsImporter;
+
+impl TableImporter for SettingsImporter {
+    fn table_name(&self) -> &'static str {
+        RAILS_TABLE_BOOKS_SETTINGS
+    }
+
+    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
+        Box::pin(async move {
+            let mut outcome = TableOutcome::new(RAILS_TABLE_BOOKS_SETTINGS);
+
+            if !cx.rails_table_exists(RAILS_TABLE_BOOKS_SETTINGS).await? {
+                return Ok(outcome);
+            }
+
+            let rows = sqlx::query(
+                "SELECT id,
+                        default_basis,
+                        books_kept_elsewhere,
+                        ai_enabled,
+                        ai_categorization_enabled,
+                        ai_narratives_enabled,
+                        agents_paused_at::timestamptz AS agents_paused_at,
+                        agents_paused_by_id,
+                        segmentation_enabled,
+                        require_full_classification,
+                        ledger_start_date,
+                        inbox_token,
+                        created_at::timestamptz AS created_at,
+                        updated_at::timestamptz AS updated_at
+                 FROM books_settings
+                 WHERE owner_type = $1 AND owner_id = $2
+                 ORDER BY id",
+            )
+            .bind(cx.rails_owner_type)
+            .bind(cx.rails_company_id)
+            .fetch_all(&mut *cx.rails_tx)
+            .await?;
+
+            if rows.is_empty() {
+                return Ok(outcome);
+            }
+
+            let mut iter = rows.into_iter();
+            let row = iter.next().expect("checked non-empty");
+
+            for extra in iter {
+                let extra_id: i64 = extra.get("id");
+                outcome.record_skipped();
+                outcome.flag(
+                    extra_id,
+                    "duplicate_settings_row",
+                    format!(
+                        "Rails books_settings row {extra_id} is a duplicate for {} {}; skipped",
+                        cx.rails_owner_type, cx.rails_company_id
+                    ),
+                );
+            }
+
+            let rails_id: i64 = row.get("id");
+            let raw_basis: String = row.get("default_basis");
+            let books_kept_elsewhere: bool = row.get("books_kept_elsewhere");
+            let ai_enabled: bool = row.get("ai_enabled");
+            let ai_categorization_enabled: bool = row.get("ai_categorization_enabled");
+            let ai_narratives_enabled: bool = row.get("ai_narratives_enabled");
+            let agents_paused_at: Option<DateTime<Utc>> = row.get("agents_paused_at");
+            let agents_paused_by_id: Option<i64> = row.get("agents_paused_by_id");
+            let segmentation_enabled: bool = row.get("segmentation_enabled");
+            let require_full_classification: bool = row.get("require_full_classification");
+            let ledger_start_date: Option<NaiveDate> = row.get("ledger_start_date");
+            let raw_inbox_token: Option<String> = row.get("inbox_token");
+            let created_at: DateTime<Utc> = row.get("created_at");
+            let updated_at: DateTime<Utc> = row.get("updated_at");
+
+            let default_basis = match AccountingBasis::parse(&raw_basis) {
+                Some(b) => b,
+                None => {
+                    outcome.flag(
+                        rails_id,
+                        "invalid_default_basis_defaulted",
+                        format!("Rails default_basis {raw_basis:?} is not 'accrual' or 'cash'; defaulted to 'accrual'"),
+                    );
+                    AccountingBasis::Accrual
+                }
+            };
+
+            let agents_paused = agents_paused_at.is_some();
+            let agents_paused_by = match (agents_paused_at, agents_paused_by_id) {
+                (Some(_), Some(rails_uid)) => match cx.lookup_id(RAILS_TABLE_USERS, rails_uid).await? {
+                    Some(person_id) => Some(person_id),
+                    None => {
+                        outcome.flag(
+                            rails_id,
+                            "missing_agents_paused_by",
+                            format!(
+                                "Rails books_settings {rails_id} has agents_paused_by_id={rails_uid} \
+                                 which was not found in imported users; kept agents_paused=true with paused_by cleared"
+                            ),
+                        );
+                        None
+                    }
+                },
+                (None, Some(rails_uid)) => {
+                    outcome.flag(
+                        rails_id,
+                        "dangling_agents_paused_by",
+                        format!(
+                            "Rails books_settings {rails_id} has agents_paused_by_id={rails_uid} \
+                             without agents_paused_at; cleared paused_by"
+                        ),
+                    );
+                    None
+                }
+                _ => None,
+            };
+
+            let imported = ImportSettings {
+                default_basis,
+                books_kept_elsewhere,
+                ai_enabled,
+                ai_categorization_enabled,
+                ai_narratives_enabled,
+                agents_paused,
+                agents_paused_by,
+                agents_paused_at,
+                segmentation_enabled,
+                require_full_classification,
+                ledger_start_date,
+                created_at,
+                updated_at,
+            };
+
+            let settings_upsert =
+                settings::upsert_imported_settings(&mut cx.target_tx, cx.company_id, &imported).await?;
+            cx.record_id(RAILS_TABLE_BOOKS_SETTINGS, rails_id, cx.company_id)
+                .await?;
+
+            let mut token_upsert = None;
+            if let Some(raw_token) = raw_inbox_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if looks_like_active_record_encrypted(raw_token) {
+                    outcome.flag(
+                        rails_id,
+                        "encrypted_inbox_token_not_imported",
+                        "Rails inbox_token is encrypted with ActiveRecord::Encryption and cannot be \
+                         decrypted here; create a new address with inbox_address.create after import",
+                    );
+                } else {
+                    match settings::upsert_imported_inbox_token(
+                        &mut cx.target_tx,
+                        cx.company_id,
+                        raw_token,
+                        created_at,
+                        cx.now,
+                    )
+                    .await
+                    {
+                        Ok(u) => token_upsert = Some(u),
+                        Err(InboxTokenError::DuplicateHash) => {
+                            outcome.flag(
+                                rails_id,
+                                "duplicate_inbox_token",
+                                "Rails inbox_token conflicts with a token already assigned to another company; skipped",
+                            );
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+
+            outcome.record_upsert(combine_upsert(settings_upsert, token_upsert));
+            Ok(outcome)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_rails_active_record_encryption_payloads() {
+        let encrypted = r#"{"p":"abc123","h":{"iv":"xyz","at":"tag"}}"#;
+        assert!(looks_like_active_record_encrypted(encrypted));
+        assert!(!looks_like_active_record_encrypted("plain-urlsafe-token-123"));
+        assert!(!looks_like_active_record_encrypted("{not json}"));
+        assert!(!looks_like_active_record_encrypted(r#"{"other": 1}"#));
+    }
+
+    #[test]
+    fn combines_settings_and_token_upsert_outcomes() {
+        assert_eq!(
+            combine_upsert(UpsertOutcome::Inserted, Some(UpsertOutcome::Inserted)),
+            UpsertOutcome::Inserted
+        );
+        assert_eq!(
+            combine_upsert(UpsertOutcome::Unchanged, Some(UpsertOutcome::Unchanged)),
+            UpsertOutcome::Unchanged
+        );
+        assert_eq!(
+            combine_upsert(UpsertOutcome::Unchanged, Some(UpsertOutcome::Updated)),
+            UpsertOutcome::Updated
+        );
+        assert_eq!(
+            combine_upsert(UpsertOutcome::Unchanged, Some(UpsertOutcome::Inserted)),
+            UpsertOutcome::Updated
+        );
+        assert_eq!(combine_upsert(UpsertOutcome::Updated, None), UpsertOutcome::Updated);
+    }
+}

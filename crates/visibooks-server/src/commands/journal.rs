@@ -664,7 +664,8 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
             kind: before.kind,
             period: period_window(&period),
             ledger_start_date,
-            // #25: flip to `true` once `company_settings.ledger_start_date` is wired.
+            // A start date that is set is enforced now. Requiring one before any
+            // posting waits for opening balances (#19), the only way to set it.
             require_ledger_start_date: false,
         },
     )

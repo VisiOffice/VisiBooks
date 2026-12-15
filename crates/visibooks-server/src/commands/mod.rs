@@ -11,6 +11,7 @@ mod account;
 mod company;
 mod journal;
 pub mod period;
+mod settings;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -136,6 +137,7 @@ pub struct Cx<'a> {
     /// The persisted mutation decision authorizing this command, when run by
     /// an agent in commit mode. Attached to every event emitted by [`Cx::emit`].
     pub mutation_decision_id: Option<Uuid>,
+    pub inbox_domain: &'a str,
     events: Vec<i64>,
 }
 
@@ -243,6 +245,15 @@ where
         }
         _ => None,
     };
+    if matches!(actor, Actor::Agent { .. })
+        && spec.tier != RiskTier::Read
+        && visibooks_store::settings::is_agents_paused(&mut tx, company_id).await?
+    {
+        return Err(CommandError::refused(
+            "agents_paused",
+            "agent access is paused for this company",
+        ));
+    }
 
     let pending_agent_decision = match actor {
         Actor::Agent { key_id, scopes, .. } if spec.tier != RiskTier::Read => {
@@ -343,6 +354,7 @@ where
         now,
         preview,
         mutation_decision_id,
+        inbox_domain: &state.inbox_domain,
         events: Vec::new(),
     };
     let result = handler(&mut cx, input).await;
@@ -411,6 +423,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "journal" => journal::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
+        "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }

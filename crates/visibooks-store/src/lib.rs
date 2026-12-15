@@ -12,6 +12,7 @@ pub mod import;
 pub mod journal;
 pub mod mutation_decisions;
 pub mod periods;
+pub mod settings;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
