@@ -593,9 +593,12 @@ pub async fn recent_posted_lines_for_account(
         .collect()
 }
 
-/// Returns the company's configured ledger start date.
-///
-/// // #25: read from `company_settings.ledger_start_date` once issue #25 merges.
-pub async fn ledger_start_date(_tx: &mut Tx) -> anyhow::Result<Option<NaiveDate>> {
-    Ok(None)
+/// Returns the company's ledger start date from `company_settings` (`None` when
+/// it isn't set or the company has no settings row yet). The query runs under
+/// the transaction's company scope.
+pub async fn ledger_start_date(tx: &mut Tx) -> anyhow::Result<Option<NaiveDate>> {
+    let date: Option<Option<NaiveDate>> = sqlx::query_scalar("SELECT ledger_start_date FROM company_settings")
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(date.flatten())
 }

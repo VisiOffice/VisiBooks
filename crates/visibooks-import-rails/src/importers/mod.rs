@@ -4,6 +4,7 @@
 pub mod grants;
 pub mod journal_entries;
 pub mod people;
+pub mod settings;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -35,5 +36,6 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(people::PeopleImporter),
         Box::new(grants::GrantsImporter),
         Box::new(journal_entries::JournalEntriesImporter),
+        Box::new(settings::SettingsImporter),
     ]
 }

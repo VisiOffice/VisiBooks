@@ -13,6 +13,7 @@ mod account;
 mod company;
 mod journal;
 mod period;
+mod settings;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,6 +49,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     company::COMMANDS,
     journal::COMMANDS,
     period::COMMANDS,
+    settings::COMMANDS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {

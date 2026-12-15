@@ -1,0 +1,69 @@
+use super::{CommandSpec, NO_INPUT, RiskTier};
+use crate::permissions::Permission;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "settings.get",
+        summary: "Read the company's ledger, AI and agent pause settings (returns defaults when no row exists).",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "settings.update",
+        summary: "Update company-wide ledger and AI settings. Use agents.pause / agents.resume to pause or resume agents.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"default_basis":{"type":"string","enum":["accrual","cash"]},"books_kept_elsewhere":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"ai_categorization_enabled":{"type":"boolean"},"ai_narratives_enabled":{"type":"boolean"},"segmentation_enabled":{"type":"boolean"},"require_full_classification":{"type":"boolean"}}}"#,
+    },
+    CommandSpec {
+        name: "agents.pause",
+        summary: "Pause all agent write commands for this company until resumed by a person.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "agents.resume",
+        summary: "Resume agent write commands for this company.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "capabilities.get",
+        summary: "Return protocol capability flags supported by this server.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "inbox_address.get",
+        summary: "Check whether this company has an active receipt inbox address. The full address is returned only on create or rotate.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "inbox_address.create",
+        summary: "Create a receipt inbox address for this company. The full address is returned once; only its hash is stored.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "inbox_address.rotate",
+        summary: "Rotate this company's receipt inbox address. The old address stops resolving immediately; the new address is returned once.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: NO_INPUT,
+    },
+];

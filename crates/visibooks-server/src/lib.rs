@@ -41,6 +41,8 @@ pub struct AppState {
     pub webauth: Option<webauth::Auth>,
     /// Product/feature entitlement provider. Defaults to [`entitlement::AlwaysEntitled`].
     pub entitlement: Arc<dyn entitlement::Entitlement>,
+    /// Domain used to build receipt inbox email addresses (`receipts+<token>@<domain>`).
+    pub inbox_domain: String,
 }
 
 impl AppState {
@@ -52,6 +54,7 @@ impl AppState {
             dev_auth: false,
             webauth: None,
             entitlement: Arc::new(entitlement::AlwaysEntitled),
+            inbox_domain: visibooks_domain::settings::DEFAULT_INBOX_DOMAIN.to_owned(),
         }
     }
 }

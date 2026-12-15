@@ -1376,3 +1376,28 @@ async fn permissions_preview_and_mcp_agent_boundaries() {
         "forbidden"
     );
 }
+
+#[tokio::test]
+async fn posting_respects_the_ledger_start_date_in_settings() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
+    let early = create_draft(&app, &owner, c, None, "2026-01-05", "Before start", cash, rev, 1_000).await;
+    let late = create_draft(&app, &owner, c, None, "2026-01-20", "After start", cash, rev, 1_000).await;
+
+    let mut tx = app.store.begin(c).await.unwrap();
+    visibooks_store::settings::set_ledger_start_date(&mut tx, c, Some(d(2026, 1, 10)), app.now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        code(app.run(&owner, c, "journal.post", json!({ "id": early["id"] })).await),
+        "date_before_ledger_start"
+    );
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": late["id"] })).await);
+}

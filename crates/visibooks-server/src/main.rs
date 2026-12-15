@@ -54,6 +54,14 @@ struct Args {
     /// to `--entitlement-url`.
     #[arg(long, env = "VISIBOOKS_ENTITLEMENT_TOKEN_ENV")]
     entitlement_token_env: Option<String>,
+
+    /// Domain used for receipt inbox addresses (`receipts+<token>@<domain>`).
+    #[arg(
+        long,
+        env = "VISIBOOKS_INBOX_DOMAIN",
+        default_value = visibooks_domain::settings::DEFAULT_INBOX_DOMAIN
+    )]
+    inbox_domain: String,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -144,6 +152,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let mut state = AppState::new(store.clone(), confirm);
     state.dev_auth = args.dev_auth;
+    let inbox_domain = args.inbox_domain.trim();
+    if !inbox_domain.is_empty() {
+        state.inbox_domain = inbox_domain.to_owned();
+    }
     if state.dev_auth {
         tracing::warn!("dev auth is on: X-Dev-Person is accepted as sign-in");
     }
@@ -196,6 +208,7 @@ mod tests {
             auth_suite_sign_out: false,
             entitlement_url: None,
             entitlement_token_env: None,
+            inbox_domain: visibooks_domain::settings::DEFAULT_INBOX_DOMAIN.into(),
         }
     }
 
