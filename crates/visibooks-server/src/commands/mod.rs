@@ -8,6 +8,7 @@
 
 mod account;
 mod company;
+pub mod period;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -281,6 +282,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
     match area {
         "account" => account::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
+        "period" => period::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }

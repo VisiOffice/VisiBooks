@@ -5,6 +5,7 @@ pub mod account;
 pub mod commands;
 pub mod ledger;
 pub mod money;
+pub mod period;
 pub mod permissions;
 
 pub use money::Cents;
