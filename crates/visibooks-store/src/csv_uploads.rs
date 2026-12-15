@@ -9,9 +9,9 @@ use sqlx::{Acquire, Row};
 use uuid::Uuid;
 use visibooks_domain::csv_import::{CsvUploadStatus, GroupingMode};
 
-use crate::{Tx, new_id};
+use crate::Tx;
 
-const META_COLS: &str = "id, created_by, filename, sha256, byte_size, row_count, entry_count, \
+const META_COLS: &str = "id, created_by, filename, sha256, byte_size, blob_key, row_count, entry_count, \
     imported_count, skipped_count, status, column_mapping, grouping_mode, created_at, updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -21,6 +21,7 @@ pub struct CsvUploadRow {
     pub filename: String,
     pub sha256: String,
     pub byte_size: i64,
+    pub blob_key: Option<String>,
     pub row_count: i32,
     pub entry_count: i32,
     pub imported_count: i32,
@@ -46,10 +47,13 @@ pub struct CsvUploadProvenance {
 }
 
 pub struct NewCsvUpload<'a> {
+    pub id: Uuid,
     pub created_by: Option<Uuid>,
     pub filename: &'a str,
     pub sha256: &'a str,
-    pub raw_csv: &'a [u8],
+    pub byte_size: i64,
+    pub blob_key: Option<&'a str>,
+    pub raw_csv: Option<&'a [u8]>,
     pub row_count: i32,
     pub entry_count: i32,
     pub column_mapping: &'a Value,
@@ -76,6 +80,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<CsvUploadRow> {
         filename: r.get("filename"),
         sha256: r.get("sha256"),
         byte_size: r.get("byte_size"),
+        blob_key: r.get("blob_key"),
         row_count: r.get("row_count"),
         entry_count: r.get("entry_count"),
         imported_count: r.get("imported_count"),
@@ -103,25 +108,24 @@ pub async fn create(
     new: NewCsvUpload<'_>,
     now: DateTime<Utc>,
 ) -> Result<CsvUploadRow, CreateError> {
-    let id = new_id();
-    let byte_size = i64::try_from(new.raw_csv.len()).map_err(|e| CreateError::Db(e.into()))?;
     let sql = format!(
         "INSERT INTO csv_uploads (
-             id, company_id, created_by, filename, sha256, byte_size, raw_csv,
+             id, company_id, created_by, filename, sha256, byte_size, blob_key, raw_csv,
              row_count, entry_count, imported_count, skipped_count, status,
              column_mapping, grouping_mode, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, 'pending', $10, $11, $12, $12)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, 'pending', $11, $12, $13, $13)
          RETURNING {META_COLS}"
     );
 
     let mut sp = tx.begin().await.map_err(|e| CreateError::Db(e.into()))?;
     let res = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(id)
+        .bind(new.id)
         .bind(company_id)
         .bind(new.created_by)
         .bind(new.filename)
         .bind(new.sha256)
-        .bind(byte_size)
+        .bind(new.byte_size)
+        .bind(new.blob_key)
         .bind(new.raw_csv)
         .bind(new.row_count)
         .bind(new.entry_count)

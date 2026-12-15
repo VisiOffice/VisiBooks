@@ -49,7 +49,20 @@ async fn seed(cx: &mut Cx<'_>, input: SeedInput) -> Result<Value, CommandError> 
     }
 
     if accounts::has_any(&mut cx.tx).await? {
-        return Err(CommandError::NoChange("chart.seed"));
+        let existing = accounts::list(&mut cx.tx, None, None).await?;
+        cx.emit(
+            "chart.seed_replayed",
+            Some(cx.company_id),
+            json!({
+                "requested_template": template.as_str(),
+                "existing_count": existing.len(),
+            }),
+        )
+        .await?;
+        return Ok(json!({
+            "seeded": false,
+            "accounts": existing,
+        }));
     }
 
     for acct in template.accounts() {
@@ -87,6 +100,7 @@ async fn seed(cx: &mut Cx<'_>, input: SeedInput) -> Result<Value, CommandError> 
 
     Ok(json!({
         "template": template.as_str(),
+        "seeded": true,
         "accounts": created,
     }))
 }

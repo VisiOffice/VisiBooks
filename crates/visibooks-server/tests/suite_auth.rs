@@ -897,3 +897,79 @@ async fn server_enforces_suite_entitlement_on_company_and_command_routes() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["code"], "entitlement_unavailable");
 }
+
+#[tokio::test]
+async fn server_enforces_suite_entitlement_over_mcp() {
+    let Some(mut app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let company_id = app.company(&owner).await;
+    let (_, agent_key) = app.agent(company_id, &owner, &[Permission::Read]).await;
+
+    let (url, stub) = start_stub_entitlement_server(StubEntitlementMode::Allow { plan: None }).await;
+    app.state.entitlement = Arc::new(SuiteEntitlement::new(&url).unwrap());
+
+    let mcp_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "company_get", "arguments": {} }
+    });
+
+    // Allowed: MCP tool call succeeds.
+    let (status, _, body) = send(
+        &app,
+        Request::post("/mcp")
+            .header(AUTHORIZATION, format!("Bearer {agent_key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(mcp_call.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["result"]["isError"].is_null());
+    assert_eq!(
+        body["result"]["structuredContent"]["company"]["id"],
+        company_id.to_string()
+    );
+    assert_eq!(
+        *stub.last_query.lock().unwrap(),
+        Some(EntitlementQuery::for_company(company_id))
+    );
+
+    // Denied: MCP tool call is refused with `not_entitled`.
+    *stub.mode.lock().unwrap() = StubEntitlementMode::Deny {
+        reason: "plan required".into(),
+    };
+    let (status, _, body) = send(
+        &app,
+        Request::post("/mcp")
+            .header(AUTHORIZATION, format!("Bearer {agent_key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(mcp_call.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true);
+    let err: Value = serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err["code"], "not_entitled");
+    assert_eq!(err["message"], "plan required");
+
+    // Upstream failure: MCP fails closed with `entitlement_unavailable`.
+    *stub.mode.lock().unwrap() = StubEntitlementMode::Status(StatusCode::BAD_GATEWAY);
+    let (status, _, body) = send(
+        &app,
+        Request::post("/mcp")
+            .header(AUTHORIZATION, format!("Bearer {agent_key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(mcp_call.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], true);
+    let err: Value = serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err["code"], "entitlement_unavailable");
+}

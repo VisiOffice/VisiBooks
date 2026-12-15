@@ -54,6 +54,15 @@ pub enum CommandError {
     Refused { code: &'static str, detail: String },
     #[error("{0}")]
     Conflict(String),
+    /// A concurrency or state conflict with a stable `code` and optional
+    /// structured fields (e.g. `edit_conflict` with `current_edit_version`).
+    /// Maps to HTTP 409 Conflict.
+    #[error("{detail}")]
+    ConflictWith {
+        code: &'static str,
+        detail: String,
+        extra: serde_json::Map<String, Value>,
+    },
     #[error("{0} changed nothing")]
     NoChange(&'static str),
     #[error("{0} needs confirmation: call it in preview mode, then commit with the confirm_token it returns")]
@@ -66,6 +75,10 @@ pub enum CommandError {
     MutationNotAuthorized { decision: Box<Decision> },
     #[error("{0}")]
     Forbidden(String),
+    #[error("{0}")]
+    NotEntitled(String),
+    #[error("entitlement check unavailable")]
+    EntitlementUnavailable,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -84,12 +97,15 @@ impl CommandError {
             CommandError::NotFound(_) => "not_found",
             CommandError::Refused { code, .. } => code,
             CommandError::Conflict(_) => "conflict",
+            CommandError::ConflictWith { code, .. } => code,
             CommandError::NoChange(_) => "no_change",
             CommandError::NeedsConfirmation(_) => "needs_confirmation",
             CommandError::BadToken(_) => "bad_confirm_token",
             CommandError::PersonOnly(_) => "person_only",
             CommandError::MutationNotAuthorized { .. } => "mutation_not_authorized",
             CommandError::Forbidden(_) => "forbidden",
+            CommandError::NotEntitled(_) => "not_entitled",
+            CommandError::EntitlementUnavailable => "entitlement_unavailable",
             CommandError::Internal(_) => "internal",
         }
     }
@@ -99,12 +115,15 @@ impl CommandError {
             CommandError::Unknown(_) | CommandError::NotFound(_) => StatusCode::NOT_FOUND,
             CommandError::Invalid(_) | CommandError::Refused { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             CommandError::Conflict(_)
+            | CommandError::ConflictWith { .. }
             | CommandError::NoChange(_)
             | CommandError::NeedsConfirmation(_)
             | CommandError::BadToken(_) => StatusCode::CONFLICT,
-            CommandError::PersonOnly(_) | CommandError::MutationNotAuthorized { .. } | CommandError::Forbidden(_) => {
-                StatusCode::FORBIDDEN
-            }
+            CommandError::PersonOnly(_)
+            | CommandError::MutationNotAuthorized { .. }
+            | CommandError::Forbidden(_)
+            | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
+            CommandError::EntitlementUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             CommandError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -113,6 +132,21 @@ impl CommandError {
         CommandError::Refused {
             code,
             detail: detail.into(),
+        }
+    }
+
+    pub fn conflict_with(code: &'static str, detail: impl Into<String>, extra: serde_json::Map<String, Value>) -> Self {
+        CommandError::ConflictWith {
+            code,
+            detail: detail.into(),
+            extra,
+        }
+    }
+
+    pub fn extra(&self) -> Option<&serde_json::Map<String, Value>> {
+        match self {
+            CommandError::ConflictWith { extra, .. } if !extra.is_empty() => Some(extra),
+            _ => None,
         }
     }
 
@@ -247,9 +281,6 @@ pub async fn run_spec<F>(
 where
     F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
 {
-    if spec.person_only && !matches!(actor, Actor::Person { .. }) {
-        return Err(CommandError::PersonOnly(spec.name));
-    }
     if let Actor::Agent {
         company_id: key_company,
         ..
@@ -259,6 +290,10 @@ where
         return Err(CommandError::Forbidden(
             "this agent key belongs to another company".into(),
         ));
+    }
+    crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
+    if spec.person_only && !matches!(actor, Actor::Person { .. }) {
+        return Err(CommandError::PersonOnly(spec.name));
     }
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);

@@ -855,3 +855,135 @@ async fn date_warnings_use_command_clock_and_posted_csv_upload_id_is_immutable()
         "expected immutability trigger error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn stores_new_uploads_in_blob_store_skips_in_preview_and_reads_legacy_raw_csv() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let (owner, company, _, _, _) = setup_company_with_accounts(&app).await;
+
+    let csv = "entry_id,date,account,debit,credit,memo\n\
+               1,2026-01-10,1000,125.00,,Blob deposit\n\
+               1,2026-01-10,4000,,125.00,Blob deposit\n";
+
+    // 1. Command preview mode (Mode::Preview) rolls back DB AND skips writing to BlobStore.
+    let dry = TestApp::ok(
+        app.preview(
+            &owner,
+            company,
+            "csv_import.preview",
+            json!({ "filename": "dry.csv", "content_base64": b64(csv) }),
+        )
+        .await,
+    );
+    assert_eq!(dry["preview"], true);
+    let dry_id = Uuid::parse_str(dry["csv_upload_id"].as_str().unwrap()).unwrap();
+    let dry_key = visibooks_domain::csv_import::blob_key(company, dry_id);
+    assert!(
+        app.state.blobs.get(&dry_key).await.unwrap().is_none(),
+        "preview mode must not write a blob"
+    );
+
+    // 2. Commit writes raw CSV to BlobStore keyed by upload id, sets blob_key, and leaves raw_csv NULL.
+    let prev = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "csv_import.preview",
+            json!({ "filename": "blob.csv", "content_base64": b64(csv) }),
+        )
+        .await,
+    );
+    let upload_id = Uuid::parse_str(prev["csv_upload_id"].as_str().unwrap()).unwrap();
+    let expected_key = visibooks_domain::csv_import::blob_key(company, upload_id);
+
+    let mut tx = app.store.begin(company).await.unwrap();
+    let loaded = visibooks_store::csv_uploads::get_for_update_with_data(&mut tx, upload_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(loaded.upload.blob_key.as_deref(), Some(expected_key.as_str()));
+    assert!(loaded.raw_csv.is_none(), "new uploads must not populate raw_csv bytea");
+    assert_eq!(
+        app.state.blobs.get(&expected_key).await.unwrap().as_deref(),
+        Some(csv.as_bytes())
+    );
+
+    // Confirm reads the CSV back from BlobStore and creates the draft entry.
+    let conf = TestApp::ok(
+        app.run(&owner, company, "csv_import.confirm", json!({ "id": upload_id }))
+            .await,
+    );
+    assert_eq!(conf["imported_count"], 1);
+    assert_eq!(conf["journal_entries"][0]["total_debits"], 12_500);
+
+    // 3. Legacy row with raw_csv populated and blob_key IS NULL still confirms cleanly.
+    let legacy_csv = "entry_id,date,account,debit,credit,memo\n\
+                      L1,2026-01-12,1000,88.00,,Legacy bytea\n\
+                      L1,2026-01-12,4000,,88.00,Legacy bytea\n";
+    let legacy_id = visibooks_store::new_id();
+    let mut tx = app.store.begin(company).await.unwrap();
+    visibooks_store::csv_uploads::create(
+        &mut tx,
+        company,
+        visibooks_store::csv_uploads::NewCsvUpload {
+            id: legacy_id,
+            created_by: None,
+            filename: "legacy.csv",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            byte_size: legacy_csv.len() as i64,
+            blob_key: None,
+            raw_csv: Some(legacy_csv.as_bytes()),
+            row_count: 2,
+            entry_count: 1,
+            column_mapping: &json!({}),
+            grouping_mode: visibooks_domain::csv_import::GroupingMode::EntryId,
+        },
+        app.now(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let legacy_conf = TestApp::ok(
+        app.run(&owner, company, "csv_import.confirm", json!({ "id": legacy_id }))
+            .await,
+    );
+    assert_eq!(legacy_conf["imported_count"], 1);
+    assert_eq!(legacy_conf["journal_entries"][0]["total_debits"], 8_800);
+
+    // 4. Row with neither blob_key nor raw_csv (e.g. Rails-imported metadata row) returns csv_file_missing.
+    let empty_id = visibooks_store::new_id();
+    let mut tx = app.store.begin(company).await.unwrap();
+    visibooks_store::csv_uploads::create(
+        &mut tx,
+        company,
+        visibooks_store::csv_uploads::NewCsvUpload {
+            id: empty_id,
+            created_by: None,
+            filename: "rails-imported.csv",
+            sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            byte_size: 0,
+            blob_key: None,
+            raw_csv: None,
+            row_count: 2,
+            entry_count: 1,
+            column_mapping: &json!({}),
+            grouping_mode: visibooks_domain::csv_import::GroupingMode::EntryId,
+        },
+        app.now(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        code(
+            app.run(&owner, company, "csv_import.confirm", json!({ "id": empty_id }))
+                .await
+        ),
+        "csv_file_missing"
+    );
+}

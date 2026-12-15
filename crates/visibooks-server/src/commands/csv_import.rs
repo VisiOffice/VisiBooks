@@ -15,6 +15,7 @@ use visibooks_domain::ledger::{
 use visibooks_store::accounts;
 use visibooks_store::csv_uploads::{self, CreateError, CsvUploadRow, NewCsvUpload};
 use visibooks_store::journal::{self, JournalEntryListItem, NewJournalEntry, NewJournalLine};
+use visibooks_store::new_id;
 use visibooks_store::periods::{self, Period, PeriodError};
 
 use super::{CommandError, Cx, parse};
@@ -198,15 +199,21 @@ async fn preview(cx: &mut Cx<'_>, input: PreviewInput) -> Result<Value, CommandE
         serde_json::to_value(&parsed.column_mapping).map_err(|e| CommandError::Internal(e.into()))?;
     let row_count = i32::try_from(parsed.rows.len()).map_err(|e| CommandError::Internal(e.into()))?;
     let entry_count = i32::try_from(preview.entries.len()).map_err(|e| CommandError::Internal(e.into()))?;
+    let byte_size = i64::try_from(bytes.len()).map_err(|e| CommandError::Internal(e.into()))?;
+    let id = new_id();
+    let blob_key = csv_import::blob_key(cx.company_id, id);
 
     let upload = csv_uploads::create(
         &mut cx.tx,
         cx.company_id,
         NewCsvUpload {
+            id,
             created_by: actor_person_id(cx.actor),
             filename,
             sha256: &sha256,
-            raw_csv: &bytes,
+            byte_size,
+            blob_key: Some(&blob_key),
+            raw_csv: None,
             row_count,
             entry_count,
             column_mapping: &column_mapping_json,
@@ -235,6 +242,14 @@ async fn preview(cx: &mut Cx<'_>, input: PreviewInput) -> Result<Value, CommandE
         }),
     )
     .await?;
+
+    if !cx.preview {
+        cx.blobs
+            .put(&blob_key, &bytes, "text/csv")
+            .await
+            .map_err(|e| CommandError::Internal(e.into()))?;
+        cx.defer_blob_delete_on_rollback(blob_key);
+    }
 
     Ok(json!({
         "csv_upload_id": upload.id,
@@ -295,9 +310,16 @@ async fn confirm(cx: &mut Cx<'_>, input: ConfirmInput) -> Result<Value, CommandE
         CsvUploadStatus::Pending => {}
     }
 
-    let raw_bytes = loaded
-        .raw_csv
-        .ok_or_else(|| CommandError::refused("csv_file_missing", "stored CSV bytes are unavailable for this upload"))?;
+    let raw_bytes = if let Some(ref key) = upload.blob_key {
+        cx.blobs
+            .get(key)
+            .await
+            .map_err(|e| CommandError::Internal(e.into()))?
+            .or(loaded.raw_csv)
+    } else {
+        loaded.raw_csv
+    }
+    .ok_or_else(|| CommandError::refused("csv_file_missing", "stored CSV bytes are unavailable for this upload"))?;
     let raw_text = std::str::from_utf8(&raw_bytes)
         .map_err(|_| CommandError::Internal(anyhow::anyhow!("stored csv_upload {} is not valid UTF-8", upload.id)))?;
     let text = csv_import::strip_bom(raw_text);

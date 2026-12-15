@@ -18,6 +18,13 @@ pub const MAX_CSV_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum number of CSV data rows accepted in one upload.
 pub const MAX_CSV_ROWS: usize = 50_000;
 
+/// Builds the object storage key for a CSV journal upload.
+///
+/// Keyed by `upload_id` (not content hash) so each upload owns an independent object.
+pub fn blob_key(company_id: Uuid, upload_id: Uuid) -> String {
+    format!("companies/{company_id}/csv_uploads/{upload_id}.csv")
+}
+
 /// Column alias tables matched case-insensitively after trimming header names.
 pub const ENTRY_ID_ALIASES: &[&str] = &["entry_id", "entry", "id", "group", "group_id", "je_id"];
 pub const DATE_ALIASES: &[&str] = &["date", "entry_date", "txn_date", "transaction_date"];
@@ -1221,6 +1228,17 @@ mod tests {
         assert_eq!(analysis.to_create.len(), 2);
         assert_eq!(analysis.to_create[0].name, "February 2026");
         assert_eq!(analysis.to_create[1].name, "March 2026");
+    }
+
+    #[test]
+    fn blob_key_is_scoped_by_company_and_upload_id() {
+        let company_id = Uuid::now_v7();
+        let upload_a = Uuid::now_v7();
+        let upload_b = Uuid::now_v7();
+        let key_a = blob_key(company_id, upload_a);
+        let key_b = blob_key(company_id, upload_b);
+        assert_ne!(key_a, key_b);
+        assert_eq!(key_a, format!("companies/{company_id}/csv_uploads/{upload_a}.csv"));
     }
 
     proptest! {
