@@ -35,6 +35,14 @@ impl Side {
             Side::Credit => "credit",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "debit" => Side::Debit,
+            "credit" => Side::Credit,
+            _ => return None,
+        })
+    }
 }
 
 /// Lifecycle status of a journal entry.
@@ -53,6 +61,15 @@ impl EntryStatus {
             EntryStatus::Posted => "posted",
             EntryStatus::Reversed => "reversed",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "draft" => EntryStatus::Draft,
+            "posted" => EntryStatus::Posted,
+            "reversed" => EntryStatus::Reversed,
+            _ => return None,
+        })
     }
 }
 
@@ -75,6 +92,69 @@ impl EntryType {
             EntryType::Reversing => "reversing",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "standard" => EntryType::Standard,
+            "adjusting" => EntryType::Adjusting,
+            "closing" => EntryType::Closing,
+            "reversing" => EntryType::Reversing,
+            _ => return None,
+        })
+    }
+}
+
+/// Entry types allowed when a caller creates or edits a manual draft.
+///
+/// `closing` and `reversing` are derived only by dedicated workflows, never
+/// accepted from client input on manual drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualEntryType {
+    #[default]
+    Standard,
+    Adjusting,
+}
+
+impl From<ManualEntryType> for EntryType {
+    fn from(value: ManualEntryType) -> Self {
+        match value {
+            ManualEntryType::Standard => EntryType::Standard,
+            ManualEntryType::Adjusting => EntryType::Adjusting,
+        }
+    }
+}
+
+/// Where a journal entry originated. Derived by the command, never accepted
+/// from client input on manual drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntrySource {
+    Manual,
+    Import,
+    Rule,
+    OwnerAllocation,
+}
+
+impl EntrySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntrySource::Manual => "manual",
+            EntrySource::Import => "import",
+            EntrySource::Rule => "rule",
+            EntrySource::OwnerAllocation => "owner_allocation",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "manual" => EntrySource::Manual,
+            "import" => EntrySource::Import,
+            "rule" => EntrySource::Rule,
+            "owner_allocation" => EntrySource::OwnerAllocation,
+            _ => return None,
+        })
+    }
 }
 
 /// Normal vs opening-balance entry kind.
@@ -91,6 +171,14 @@ impl EntryKind {
             EntryKind::Normal => "normal",
             EntryKind::Opening => "opening",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "normal" => EntryKind::Normal,
+            "opening" => EntryKind::Opening,
+            _ => return None,
+        })
     }
 }
 
@@ -115,6 +203,15 @@ impl PeriodStatus {
     /// Whether postings and draft edits are permitted in this period status.
     pub fn accepts_postings(self) -> bool {
         matches!(self, PeriodStatus::Open)
+    }
+}
+
+impl From<crate::period::PeriodStatus> for PeriodStatus {
+    fn from(status: crate::period::PeriodStatus) -> Self {
+        match status {
+            crate::period::PeriodStatus::Open => PeriodStatus::Open,
+            crate::period::PeriodStatus::Closed => PeriodStatus::Closed,
+        }
     }
 }
 
@@ -448,6 +545,40 @@ pub fn validate_entry(entry: &JournalEntry) -> Result<EntryTotals, LedgerError> 
 
     debug_assert!(debits.is_positive(), "validated entry always has positive total");
     Ok(EntryTotals { debits, credits })
+}
+
+/// Validates a draft entry against its target period (must be open and contain
+/// `entry.date`) and double-entry line invariants.
+pub fn validate_draft(entry: &JournalEntry, period: PeriodWindow) -> Result<EntryTotals, LedgerError> {
+    period.validate()?;
+    if !period.accepts_postings() {
+        return Err(LedgerError::PeriodNotOpen { status: period.status });
+    }
+    if !period.contains(entry.date) {
+        return Err(LedgerError::DateOutsidePeriod {
+            entry_date: entry.date,
+            start_date: period.start_date,
+            end_date: period.end_date,
+        });
+    }
+    validate_entry(entry)
+}
+
+/// Formats the opaque optimistic-concurrency version token for a journal entry.
+pub fn format_edit_version(id: Uuid, edit_revision: i64) -> String {
+    format!("je-{id}-{edit_revision}")
+}
+
+/// Computes the `EntryType` for a duplicated manual draft.
+///
+/// Reversing and closing entries duplicate as `Standard` so manual drafts never
+/// carry workflow-only entry types; `Standard` and `Adjusting` are preserved.
+pub fn duplicate_entry_type(original: EntryType) -> EntryType {
+    match original {
+        EntryType::Standard => EntryType::Standard,
+        EntryType::Adjusting => EntryType::Adjusting,
+        EntryType::Closing | EntryType::Reversing => EntryType::Standard,
+    }
 }
 
 /// Validates that an entry may be posted given its current status, target
@@ -1309,6 +1440,208 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         let parsed: JournalEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, entry);
+    }
+
+    #[test]
+    fn enum_parse_and_helpers() {
+        for s in [Side::Debit, Side::Credit] {
+            assert_eq!(Side::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(Side::parse("other"), None);
+
+        for st in [EntryStatus::Draft, EntryStatus::Posted, EntryStatus::Reversed] {
+            assert_eq!(EntryStatus::parse(st.as_str()), Some(st));
+        }
+        assert_eq!(EntryStatus::parse("void"), None);
+
+        for et in [
+            EntryType::Standard,
+            EntryType::Adjusting,
+            EntryType::Closing,
+            EntryType::Reversing,
+        ] {
+            assert_eq!(EntryType::parse(et.as_str()), Some(et));
+        }
+        assert_eq!(EntryType::parse("unknown"), None);
+
+        for src in [
+            EntrySource::Manual,
+            EntrySource::Import,
+            EntrySource::Rule,
+            EntrySource::OwnerAllocation,
+        ] {
+            assert_eq!(EntrySource::parse(src.as_str()), Some(src));
+        }
+        assert_eq!(EntrySource::parse("api"), None);
+
+        for kind in [EntryKind::Normal, EntryKind::Opening] {
+            assert_eq!(EntryKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(EntryKind::parse("closing"), None);
+
+        assert_eq!(EntryType::from(ManualEntryType::Standard), EntryType::Standard);
+        assert_eq!(EntryType::from(ManualEntryType::Adjusting), EntryType::Adjusting);
+
+        assert_eq!(duplicate_entry_type(EntryType::Standard), EntryType::Standard);
+        assert_eq!(duplicate_entry_type(EntryType::Adjusting), EntryType::Adjusting);
+        assert_eq!(duplicate_entry_type(EntryType::Reversing), EntryType::Standard);
+        assert_eq!(duplicate_entry_type(EntryType::Closing), EntryType::Standard);
+
+        let id = acc(12345);
+        assert_eq!(format_edit_version(id, 0), format!("je-{id}-0"));
+        assert_eq!(format_edit_version(id, 42), format!("je-{id}-42"));
+    }
+
+    #[test]
+    fn validate_draft_checks_period_date_and_balance() {
+        let entry = simple_entry();
+        let open = jan_2026(PeriodStatus::Open);
+        let closed = jan_2026(PeriodStatus::Closed);
+
+        assert_eq!(validate_draft(&entry, open).unwrap().total(), Cents(50_000));
+        assert_eq!(
+            validate_draft(&entry, closed),
+            Err(LedgerError::PeriodNotOpen {
+                status: PeriodStatus::Closed
+            })
+        );
+
+        let mut outside = entry.clone();
+        outside.date = d(2026, 2, 1);
+        assert_eq!(
+            validate_draft(&outside, open),
+            Err(LedgerError::DateOutsidePeriod {
+                entry_date: d(2026, 2, 1),
+                start_date: d(2026, 1, 1),
+                end_date: d(2026, 1, 31),
+            })
+        );
+    }
+
+    #[test]
+    fn ledger_start_date_matrix_some_none_and_required_true_false() {
+        let entry = simple_entry(); // 2026-01-15
+        let open = jan_2026(PeriodStatus::Open);
+
+        // (None, false) -> allowed
+        assert!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Normal,
+                    period: open,
+                    ledger_start_date: None,
+                    require_ledger_start_date: false,
+                }
+            )
+            .is_ok()
+        );
+
+        // (None, true) -> refused LedgerStartDateMissing
+        assert_eq!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Normal,
+                    period: open,
+                    ledger_start_date: None,
+                    require_ledger_start_date: true,
+                }
+            ),
+            Err(LedgerError::LedgerStartDateMissing)
+        );
+
+        // (Some(start), false) -> still enforces entry.date >= start!
+        assert_eq!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Normal,
+                    period: open,
+                    ledger_start_date: Some(d(2026, 1, 16)),
+                    require_ledger_start_date: false,
+                }
+            ),
+            Err(LedgerError::DateBeforeLedgerStart {
+                entry_date: d(2026, 1, 15),
+                ledger_start_date: d(2026, 1, 16),
+            })
+        );
+        assert!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Normal,
+                    period: open,
+                    ledger_start_date: Some(d(2026, 1, 15)),
+                    require_ledger_start_date: false,
+                }
+            )
+            .is_ok()
+        );
+
+        // (Some(start), true) -> allows on/after start, refuses before start.
+        assert!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Normal,
+                    period: open,
+                    ledger_start_date: Some(d(2026, 1, 15)),
+                    require_ledger_start_date: true,
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Normal,
+                    period: open,
+                    ledger_start_date: Some(d(2026, 1, 16)),
+                    require_ledger_start_date: true,
+                }
+            ),
+            Err(LedgerError::DateBeforeLedgerStart {
+                entry_date: d(2026, 1, 15),
+                ledger_start_date: d(2026, 1, 16),
+            })
+        );
+
+        // Opening entry ignores require_ledger_start_date when None, and must match when Some.
+        assert!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Opening,
+                    period: open,
+                    ledger_start_date: None,
+                    require_ledger_start_date: true,
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_for_posting(
+                &entry,
+                PostingContext {
+                    status: EntryStatus::Draft,
+                    kind: EntryKind::Opening,
+                    period: open,
+                    ledger_start_date: Some(d(2026, 1, 15)),
+                    require_ledger_start_date: true,
+                }
+            )
+            .is_ok()
+        );
     }
 
     // ── Property tests ────────────────────────────────────────────────────────

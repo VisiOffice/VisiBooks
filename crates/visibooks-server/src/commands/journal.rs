@@ -1,0 +1,813 @@
+use std::collections::{HashMap, HashSet};
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+use visibooks_domain::Cents;
+use visibooks_domain::ledger::{
+    self, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError, ManualEntryType,
+    PeriodWindow, PostingContext, Side,
+};
+use visibooks_store::accounts;
+use visibooks_store::journal::{
+    self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewJournalEntry,
+    NewJournalLine, UpdateJournalEntry,
+};
+use visibooks_store::periods::{self, Period, PeriodError};
+
+use super::{CommandError, Cx, parse};
+use crate::Actor;
+
+const MAX_RELATED_EVENTS: i64 = 50;
+
+pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
+    match name {
+        "journal.list" => list(cx, parse(input)?).await,
+        "journal.get" => get(cx, parse(input)?).await,
+        "journal.create" => create(cx, parse(input)?).await,
+        "journal.update" => update(cx, parse(input)?).await,
+        "journal.delete" => delete(cx, parse(input)?).await,
+        "journal.post" => post(cx, parse(input)?).await,
+        "journal.duplicate" => duplicate(cx, parse(input)?).await,
+        "journal.set_contact" => set_contact(cx, parse(input)?).await,
+        _ => Err(CommandError::Unknown(name.to_owned())),
+    }
+}
+
+fn ledger_err(e: LedgerError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+fn map_period_err(e: PeriodError) -> CommandError {
+    match e {
+        PeriodError::Closed(p) => CommandError::refused(
+            "period_not_open",
+            format!("period '{}' ({} to {}) is closed", p.name, p.start_date, p.end_date),
+        ),
+        PeriodError::Overlap => CommandError::refused(
+            "period_overlap",
+            "cannot auto-create calendar-month period because a partial period overlaps it",
+        ),
+        PeriodError::Referenced => {
+            CommandError::refused("period_has_entries", "period is referenced by existing ledger records")
+        }
+        PeriodError::Db(err) => CommandError::from(err),
+    }
+}
+
+/// Distinguishes an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) or value (`Some(Some(v))`).
+fn deserialize_patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn period_window(p: &Period) -> PeriodWindow {
+    PeriodWindow {
+        start_date: p.start_date,
+        end_date: p.end_date,
+        status: p.status.into(),
+    }
+}
+
+fn actor_person_id(actor: &Actor) -> Option<Uuid> {
+    match actor {
+        Actor::Person { person_id } => Some(*person_id),
+        Actor::Agent { .. } | Actor::System => None,
+    }
+}
+
+fn normalize_memo(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Enforces that `entry` is still a draft and, if `expected_edit_version` was
+/// supplied, that it matches `entry.edit_version()`.
+///
+/// Always checks draft status before `expected_edit_version` so concurrent
+/// posts return `entry_not_draft` to the losing caller.
+fn check_draft_and_version(entry: &JournalEntryRow, expected_edit_version: Option<&str>) -> Result<(), CommandError> {
+    if entry.status != EntryStatus::Draft {
+        return Err(CommandError::refused(
+            "entry_not_draft",
+            format!("entry is not a draft (current status: {})", entry.status.as_str()),
+        ));
+    }
+    if let Some(expected) = expected_edit_version {
+        let current = entry.edit_version();
+        if expected != current {
+            return Err(CommandError::refused(
+                "edit_conflict",
+                format!("this entry changed (current_edit_version: {current}); reload before saving again"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every referenced `account_id` exists in the company and is active.
+async fn validate_line_accounts(cx: &mut Cx<'_>, lines: &[JournalLine]) -> Result<(), CommandError> {
+    let ids: Vec<Uuid> = lines
+        .iter()
+        .map(|l| l.account_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let found = accounts::get_many_by_ids(&mut cx.tx, &ids).await?;
+    let by_id: HashMap<Uuid, _> = found.into_iter().map(|a| (a.id, a)).collect();
+
+    for line in lines {
+        let Some(acct) = by_id.get(&line.account_id) else {
+            return Err(CommandError::refused(
+                "account_not_found",
+                format!("account {} not found", line.account_id),
+            ));
+        };
+        if !acct.active {
+            return Err(CommandError::refused(
+                "account_inactive",
+                format!(
+                    "account {} ({}) is inactive and cannot receive postings",
+                    acct.number, acct.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct SerializedLine {
+    id: Uuid,
+    account_id: Uuid,
+    account_number: String,
+    account_name: String,
+    side: Side,
+    amount: Cents,
+    memo: Option<String>,
+    position: i32,
+    /// Seam for issue #12 (line segments): empty until segments are added.
+    segments: Vec<Value>,
+}
+
+fn serialize_line(l: JournalLineRow) -> SerializedLine {
+    SerializedLine {
+        id: l.id,
+        account_id: l.account_id,
+        account_number: l.account_number,
+        account_name: l.account_name,
+        side: l.side,
+        amount: l.amount,
+        memo: l.memo,
+        position: l.position,
+        segments: Vec::new(),
+    }
+}
+
+fn serialize_summary(item: JournalEntryListItem) -> Value {
+    let e = item.entry;
+    let edit_version = e.edit_version();
+    json!({
+        "id": e.id,
+        "edit_version": edit_version,
+        "edit_revision": e.edit_revision,
+        "period_id": e.period_id,
+        "entry_date": e.entry_date,
+        "memo": e.memo,
+        "status": e.status,
+        "entry_type": e.entry_type,
+        "source": e.source,
+        "kind": e.kind,
+        "contact_id": e.contact_id,
+        "created_by": e.created_by,
+        "posted_at": e.posted_at,
+        "reversal_of_id": e.reversal_of_id,
+        "reversed_by_id": e.reversed_by_id,
+        "adjusts_entry_id": e.adjusts_entry_id,
+        "adjustment_reason": e.adjustment_reason,
+        "total_debits": item.total_debits,
+        "total_credits": item.total_credits,
+        "account_summaries": item.account_summaries,
+        "created_at": e.created_at,
+        "updated_at": e.updated_at,
+    })
+}
+
+async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, CommandError> {
+    let lines = journal::list_lines(&mut cx.tx, e.id).await?;
+    let adjustment_ids = journal::list_adjustment_ids(&mut cx.tx, e.id).await?;
+    let events = journal::list_related_events(&mut cx.tx, e.id, MAX_RELATED_EVENTS).await?;
+    let created_by_name = match e.created_by {
+        Some(pid) => journal::person_name(&mut cx.tx, pid).await?,
+        None => None,
+    };
+
+    let mut total_debits = Cents::ZERO;
+    let mut total_credits = Cents::ZERO;
+    let mut account_summaries: Vec<AccountSummary> = Vec::new();
+    for l in &lines {
+        match l.side {
+            Side::Debit => total_debits += l.amount,
+            Side::Credit => total_credits += l.amount,
+        }
+        if !account_summaries.iter().any(|a| a.id == l.account_id) {
+            account_summaries.push(AccountSummary {
+                id: l.account_id,
+                number: l.account_number.clone(),
+                name: l.account_name.clone(),
+            });
+        }
+    }
+
+    let edit_version = e.edit_version();
+    let serialized_lines: Vec<SerializedLine> = lines.into_iter().map(serialize_line).collect();
+
+    // Seam for bank feed / CSV upload provenance: attach imported_transaction,
+    // settlement batch, and csv_upload metadata once those tables exist.
+    let provenance = json!({
+        "source": e.source,
+        "created_by": e.created_by,
+        "created_by_name": created_by_name,
+        "created_at": e.created_at,
+    });
+
+    Ok(json!({
+        "id": e.id,
+        "edit_version": edit_version,
+        "edit_revision": e.edit_revision,
+        "period_id": e.period_id,
+        "entry_date": e.entry_date,
+        "memo": e.memo,
+        "status": e.status,
+        "entry_type": e.entry_type,
+        "source": e.source,
+        "kind": e.kind,
+        "contact_id": e.contact_id,
+        "created_by": e.created_by,
+        "created_by_name": created_by_name,
+        "posted_at": e.posted_at,
+        "reversal_of_id": e.reversal_of_id,
+        "reversed_by_id": e.reversed_by_id,
+        "adjusts_entry_id": e.adjusts_entry_id,
+        "adjustment_reason": e.adjustment_reason,
+        "adjustment_ids": adjustment_ids,
+        "total_debits": total_debits,
+        "total_credits": total_credits,
+        "account_summaries": account_summaries,
+        "lines": serialized_lines,
+        "provenance": provenance,
+        "events": events,
+        "created_at": e.created_at,
+        "updated_at": e.updated_at,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {
+    status: Option<EntryStatus>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    account_id: Option<Uuid>,
+}
+
+async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> {
+    if let (Some(from), Some(to)) = (input.from, input.to)
+        && to < from
+    {
+        return Err(CommandError::Invalid("to date must be on or after from date".into()));
+    }
+    let items = journal::list(
+        &mut cx.tx,
+        ListFilter {
+            status: input.status,
+            from: input.from,
+            to: input.to,
+            account_id: input.account_id,
+        },
+    )
+    .await?;
+    let serialized: Vec<Value> = items.into_iter().map(serialize_summary).collect();
+    Ok(json!({ "journal_entries": serialized }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetInput {
+    id: Uuid,
+}
+
+async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
+    let entry = journal::get(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    let detail = serialize_detail(cx, entry).await?;
+    Ok(json!({ "journal_entry": detail }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LineInput {
+    account_id: Uuid,
+    side: Side,
+    amount: Cents,
+    memo: Option<String>,
+    position: Option<i32>,
+}
+
+struct PreparedLine {
+    account_id: Uuid,
+    side: Side,
+    amount: Cents,
+    memo: Option<String>,
+    position: i32,
+}
+
+fn prepare_lines(inputs: &[LineInput]) -> (Vec<JournalLine>, Vec<PreparedLine>) {
+    let mut domain_lines = Vec::with_capacity(inputs.len());
+    let mut store_lines = Vec::with_capacity(inputs.len());
+    for (idx, l) in inputs.iter().enumerate() {
+        let memo = normalize_memo(l.memo.as_deref());
+        let position = l.position.unwrap_or((idx as i32) + 1);
+        domain_lines.push(JournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: memo.clone(),
+        });
+        store_lines.push(PreparedLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo,
+            position,
+        });
+    }
+    (domain_lines, store_lines)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateInput {
+    entry_date: NaiveDate,
+    period_id: Option<Uuid>,
+    memo: Option<String>,
+    entry_type: Option<ManualEntryType>,
+    contact_id: Option<Uuid>,
+    lines: Vec<LineInput>,
+}
+
+async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandError> {
+    let period = match input.period_id {
+        Some(pid) => periods::get_for_update(&mut cx.tx, pid)
+            .await?
+            .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?,
+        None => {
+            let ensured = periods::ensure_open_period_for(&mut cx.tx, cx.company_id, input.entry_date, cx.now)
+                .await
+                .map_err(map_period_err)?;
+            if ensured.created {
+                cx.emit(
+                    "period.created",
+                    Some(ensured.period.id),
+                    json!({
+                        "name": ensured.period.name,
+                        "start_date": ensured.period.start_date,
+                        "end_date": ensured.period.end_date,
+                        "auto_created": true,
+                    }),
+                )
+                .await?;
+            }
+            periods::get_for_update(&mut cx.tx, ensured.period.id)
+                .await?
+                .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?
+        }
+    };
+
+    let memo = normalize_memo(input.memo.as_deref());
+    let entry_type = EntryType::from(input.entry_type.unwrap_or_default());
+    let (domain_lines, prepared_lines) = prepare_lines(&input.lines);
+
+    let domain_entry = JournalEntry::new(input.entry_date, memo.clone(), domain_lines);
+    let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
+    validate_line_accounts(cx, &domain_entry.lines).await?;
+
+    let store_lines: Vec<NewJournalLine<'_>> = prepared_lines
+        .iter()
+        .map(|l| NewJournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.as_deref(),
+            position: l.position,
+        })
+        .collect();
+
+    let created = journal::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewJournalEntry {
+            period_id: period.id,
+            entry_date: input.entry_date,
+            memo: memo.as_deref(),
+            entry_type,
+            source: EntrySource::Manual,
+            kind: EntryKind::Normal,
+            contact_id: input.contact_id,
+            created_by: actor_person_id(cx.actor),
+        },
+        &store_lines,
+        cx.now,
+    )
+    .await?;
+
+    cx.emit(
+        "journal.created",
+        Some(created.id),
+        json!({
+            "journal_entry_id": created.id,
+            "period_id": created.period_id,
+            "entry_date": created.entry_date,
+            "memo": created.memo,
+            "entry_type": created.entry_type,
+            "source": created.source,
+            "total_debits": totals.debits,
+            "total_credits": totals.credits,
+            "line_count": store_lines.len(),
+        }),
+    )
+    .await?;
+
+    let detail = serialize_detail(cx, created).await?;
+    Ok(json!({ "journal_entry": detail }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateInput {
+    id: Uuid,
+    expected_edit_version: Option<String>,
+    period_id: Option<Uuid>,
+    entry_date: Option<NaiveDate>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    memo: Option<Option<String>>,
+    entry_type: Option<ManualEntryType>,
+    lines: Option<Vec<LineInput>>,
+}
+
+async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandError> {
+    let before = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
+
+    if let Some(adjusts_id) = before.adjusts_entry_id {
+        journal::lock_id(&mut cx.tx, adjusts_id).await?;
+    }
+
+    let period_id = input.period_id.unwrap_or(before.period_id);
+    let period = periods::get_for_update(&mut cx.tx, period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+
+    let existing_lines = journal::list_lines(&mut cx.tx, before.id).await?;
+
+    let entry_date = input.entry_date.unwrap_or(before.entry_date);
+    let memo = match input.memo {
+        Some(raw) => normalize_memo(raw.as_deref()),
+        None => before.memo.clone(),
+    };
+    let entry_type = match input.entry_type {
+        Some(et) => EntryType::from(et),
+        None => before.entry_type,
+    };
+
+    let (domain_lines, prepared_new_lines, lines_changed) = match &input.lines {
+        Some(raw_lines) => {
+            let (d_lines, prepared) = prepare_lines(raw_lines);
+            let same = existing_lines.len() == prepared.len()
+                && existing_lines.iter().zip(prepared.iter()).all(|(ex, l)| {
+                    ex.account_id == l.account_id
+                        && ex.side == l.side
+                        && ex.amount == l.amount
+                        && ex.memo == l.memo
+                        && ex.position == l.position
+                });
+            (d_lines, Some(prepared), !same)
+        }
+        None => {
+            let d_lines: Vec<JournalLine> = existing_lines
+                .iter()
+                .map(|l| JournalLine {
+                    account_id: l.account_id,
+                    side: l.side,
+                    amount: l.amount,
+                    memo: l.memo.clone(),
+                })
+                .collect();
+            (d_lines, None, false)
+        }
+    };
+
+    let domain_entry = JournalEntry::new(entry_date, memo.clone(), domain_lines);
+    let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
+    validate_line_accounts(cx, &domain_entry.lines).await?;
+
+    let mut changes = Map::new();
+    record_change(&mut changes, "period_id", &before.period_id, &period_id);
+    record_change(&mut changes, "entry_date", &before.entry_date, &entry_date);
+    record_change(&mut changes, "memo", &before.memo, &memo);
+    record_change(&mut changes, "entry_type", &before.entry_type, &entry_type);
+    if lines_changed {
+        changes.insert(
+            "lines".into(),
+            json!({
+                "line_count": domain_entry.lines.len(),
+                "total_debits": totals.debits,
+                "total_credits": totals.credits,
+            }),
+        );
+    }
+
+    if changes.is_empty() {
+        return Err(CommandError::NoChange("journal.update"));
+    }
+
+    let replace_store_lines: Option<Vec<NewJournalLine<'_>>> = if lines_changed {
+        prepared_new_lines.as_ref().map(|prepared| {
+            prepared
+                .iter()
+                .map(|l| NewJournalLine {
+                    account_id: l.account_id,
+                    side: l.side,
+                    amount: l.amount,
+                    memo: l.memo.as_deref(),
+                    position: l.position,
+                })
+                .collect()
+        })
+    } else {
+        None
+    };
+
+    let updated = journal::update(
+        &mut cx.tx,
+        cx.company_id,
+        before.id,
+        UpdateJournalEntry {
+            period_id,
+            entry_date,
+            memo: memo.as_deref(),
+            entry_type,
+        },
+        replace_store_lines.as_deref(),
+        cx.now,
+    )
+    .await?
+    .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    cx.emit(
+        "journal.updated",
+        Some(updated.id),
+        json!({
+            "journal_entry_id": updated.id,
+            "changes": changes,
+        }),
+    )
+    .await?;
+
+    let detail = serialize_detail(cx, updated).await?;
+    Ok(json!({ "journal_entry": detail }))
+}
+
+fn record_change<T: PartialEq + Serialize>(changes: &mut Map<String, Value>, field: &str, from: &T, to: &T) {
+    if from != to {
+        changes.insert(field.to_owned(), json!({ "from": from, "to": to }));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditionalIdInput {
+    id: Uuid,
+    expected_edit_version: Option<String>,
+}
+
+async fn delete(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, CommandError> {
+    let before = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
+
+    if let Some(adjusts_id) = before.adjusts_entry_id {
+        journal::lock_id(&mut cx.tx, adjusts_id).await?;
+    }
+    periods::get_for_update(&mut cx.tx, before.period_id).await?;
+
+    if !journal::delete(&mut cx.tx, before.id).await? {
+        return Err(CommandError::NotFound("journal_entry"));
+    }
+
+    cx.emit(
+        "journal.deleted",
+        Some(before.id),
+        json!({
+            "journal_entry_id": before.id,
+            "period_id": before.period_id,
+            "entry_date": before.entry_date,
+            "memo": before.memo,
+        }),
+    )
+    .await?;
+
+    Ok(json!({ "deleted": true, "id": before.id }))
+}
+
+async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, CommandError> {
+    let before = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    check_draft_and_version(&before, input.expected_edit_version.as_deref())?;
+
+    if let Some(adjusts_id) = before.adjusts_entry_id {
+        journal::lock_id(&mut cx.tx, adjusts_id).await?;
+    }
+
+    let period = periods::get_for_update(&mut cx.tx, before.period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+
+    let lines = journal::list_lines(&mut cx.tx, before.id).await?;
+    let domain_lines: Vec<JournalLine> = lines
+        .iter()
+        .map(|l| JournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.clone(),
+        })
+        .collect();
+    let domain_entry = JournalEntry::new(before.entry_date, before.memo.clone(), domain_lines);
+
+    validate_line_accounts(cx, &domain_entry.lines).await?;
+
+    let ledger_start_date = journal::ledger_start_date(&mut cx.tx).await?;
+    let totals = ledger::validate_for_posting(
+        &domain_entry,
+        PostingContext {
+            status: before.status,
+            kind: before.kind,
+            period: period_window(&period),
+            ledger_start_date,
+            // #25: flip to `true` once `company_settings.ledger_start_date` is wired.
+            require_ledger_start_date: false,
+        },
+    )
+    .map_err(ledger_err)?;
+
+    // Seam for issue #12 (segments): validate required account segments and
+    // reject closed segments when segmentation is enabled on the company.
+
+    let posted = journal::mark_posted(&mut cx.tx, before.id, cx.now)
+        .await?
+        .ok_or_else(|| CommandError::refused("entry_not_draft", "entry is no longer a draft"))?;
+
+    cx.emit(
+        "journal.posted",
+        Some(posted.id),
+        json!({
+            "journal_entry_id": posted.id,
+            "period_id": posted.period_id,
+            "entry_date": posted.entry_date,
+            "memo": posted.memo,
+            "total_debits": totals.debits,
+            "total_credits": totals.credits,
+        }),
+    )
+    .await?;
+
+    let detail = serialize_detail(cx, posted).await?;
+    Ok(json!({ "journal_entry": detail }))
+}
+
+async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
+    let orig = journal::get(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    let period = periods::get_for_update(&mut cx.tx, orig.period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+
+    let orig_lines = journal::list_lines(&mut cx.tx, orig.id).await?;
+    let domain_lines: Vec<JournalLine> = orig_lines
+        .iter()
+        .map(|l| JournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.clone(),
+        })
+        .collect();
+    let domain_entry = JournalEntry::new(orig.entry_date, orig.memo.clone(), domain_lines);
+    let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
+    validate_line_accounts(cx, &domain_entry.lines).await?;
+
+    let store_lines: Vec<NewJournalLine<'_>> = orig_lines
+        .iter()
+        .map(|l| NewJournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.as_deref(),
+            position: l.position,
+        })
+        .collect();
+
+    let dup = journal::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewJournalEntry {
+            period_id: orig.period_id,
+            entry_date: orig.entry_date,
+            memo: orig.memo.as_deref(),
+            entry_type: ledger::duplicate_entry_type(orig.entry_type),
+            source: EntrySource::Manual,
+            kind: EntryKind::Normal,
+            contact_id: None,
+            created_by: actor_person_id(cx.actor),
+        },
+        &store_lines,
+        cx.now,
+    )
+    .await?;
+
+    // Seam for issue #12 (segments): copy line_segments by position from `orig` to `dup`.
+
+    cx.emit(
+        "journal.duplicated",
+        Some(dup.id),
+        json!({
+            "journal_entry_id": dup.id,
+            "duplicated_from_id": orig.id,
+            "period_id": dup.period_id,
+            "entry_date": dup.entry_date,
+            "memo": dup.memo,
+            "entry_type": dup.entry_type,
+            "total_debits": totals.debits,
+            "total_credits": totals.credits,
+        }),
+    )
+    .await?;
+
+    let detail = serialize_detail(cx, dup).await?;
+    Ok(json!({ "journal_entry": detail }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetContactInput {
+    id: Uuid,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    contact_id: Option<Option<Uuid>>,
+}
+
+async fn set_contact(cx: &mut Cx<'_>, input: SetContactInput) -> Result<Value, CommandError> {
+    let next_contact_id = input
+        .contact_id
+        .ok_or_else(|| CommandError::Invalid("contact_id is required (pass null to clear)".into()))?;
+
+    let before = journal::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    if before.contact_id == next_contact_id {
+        return Err(CommandError::NoChange("journal.set_contact"));
+    }
+
+    // Seam for contacts issue: verify `next_contact_id` belongs to this company
+    // once the `contacts` table exists.
+
+    let updated = journal::set_contact(&mut cx.tx, before.id, next_contact_id, cx.now)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    cx.emit(
+        "journal.contact_updated",
+        Some(updated.id),
+        json!({
+            "journal_entry_id": updated.id,
+            "from": before.contact_id,
+            "to": updated.contact_id,
+        }),
+    )
+    .await?;
+
+    let detail = serialize_detail(cx, updated).await?;
+    Ok(json!({ "journal_entry": detail }))
+}

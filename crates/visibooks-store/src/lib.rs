@@ -9,6 +9,7 @@ pub mod access;
 pub mod accounts;
 pub mod events;
 pub mod import;
+pub mod journal;
 pub mod mutation_decisions;
 pub mod periods;
 

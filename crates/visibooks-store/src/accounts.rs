@@ -157,6 +157,18 @@ pub async fn get_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Account>>
     row.as_ref().map(from_row).transpose()
 }
 
+pub async fn get_many_by_ids(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Account>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {SELECT_COLS} FROM accounts WHERE id = ANY($1)");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(from_row).collect()
+}
+
 pub async fn get_by_number(tx: &mut Tx, number: &str) -> anyhow::Result<Option<Account>> {
     let sql = format!("SELECT {SELECT_COLS} FROM accounts WHERE number = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -291,24 +303,32 @@ pub async fn delete(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
     Ok(r.rows_affected() == 1)
 }
 
-/// Whether this account has any journal lines (draft or posted).
-///
-/// Seam for issue #16 (journal entries & lines): until `journal_lines` exists,
-/// this returns `false`. When #16 lands, replace with an `EXISTS` query against
-/// `journal_lines` so `account.delete` and `account.update` (type/normal_balance
-/// changes) automatically enforce the journal-line guards.
-pub async fn has_journal_lines(_tx: &mut Tx, _account_id: Uuid) -> anyhow::Result<bool> {
-    Ok(false)
+/// Whether this account has any journal lines (draft, posted, or reversed).
+pub async fn has_journal_lines(tx: &mut Tx, account_id: Uuid) -> anyhow::Result<bool> {
+    let row = sqlx::query("SELECT EXISTS (SELECT 1 FROM journal_lines WHERE account_id = $1) AS found")
+        .bind(account_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(row.get("found"))
 }
 
-/// Raw posted balance (`SUM(debit_cents - credit_cents)`) for an account.
+/// Raw posted balance (`SUM(debit_cents - credit_cents)`) for an account across
+/// posted and reversed journal entries.
 ///
-/// Seam for issue #16 (journal entries & lines): until `journal_lines` exists,
-/// this returns `Cents::ZERO`. When #16 lands, compute the sum over posted
-/// journal lines here (and pair with `NormalBalance::from_debit_minus_credit`
-/// for normal-side display) so `account.deactivate` refuses non-zero balances
-/// and `account.list` / `account.get` can surface live balances without a
-/// cached balance table.
-pub async fn posted_balance(_tx: &mut Tx, _account_id: Uuid) -> anyhow::Result<Cents> {
-    Ok(Cents::ZERO)
+/// Pair with [`NormalBalance::from_debit_minus_credit`] for normal-side display.
+pub async fn posted_balance(tx: &mut Tx, account_id: Uuid) -> anyhow::Result<Cents> {
+    let row = sqlx::query(
+        "SELECT COALESCE(
+             SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE -jl.amount_cents END),
+             0
+         )::bigint AS balance_cents
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE jl.account_id = $1
+           AND je.status IN ('posted', 'reversed')",
+    )
+    .bind(account_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Cents(row.get("balance_cents")))
 }
