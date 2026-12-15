@@ -1603,7 +1603,7 @@ async fn end_to_end_default_importers_imports_ledger_and_trial_balance_ties() {
         })
         .collect();
 
-    let posted_lines = reports::posted_lines_as_of(&mut tx, as_of).await.unwrap();
+    let posted_lines = reports::posted_lines_as_of(&mut tx, as_of, None).await.unwrap();
     let tb = ledger::trial_balance(&posted_lines, &tb_accounts, as_of).unwrap();
 
     assert!(tb.in_balance, "trial balance should tie: {tb:?}");
