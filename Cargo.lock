@@ -2153,6 +2153,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "visibooks-import-rails"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "visibooks-domain",
+ "visibooks-store",
+]
+
+[[package]]
 name = "visibooks-server"
 version = "0.1.0"
 dependencies = [
