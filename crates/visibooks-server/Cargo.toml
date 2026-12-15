@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 visibooks-domain.workspace = true
 visibooks-store.workspace = true
+webauth.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -31,5 +33,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+base64 = "0.22"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
