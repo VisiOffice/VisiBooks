@@ -5,8 +5,8 @@
 -- specific settings (receivables, Stripe, payroll, etc.) belong to their own
 -- tables when those features land.
 --
--- `inbox_tokens` stores only the SHA-256 hash of each receipt inbox token so
--- the raw token is never persisted. Forced RLS isolates both tables by
+-- `inbox_tokens` keeps each receipt inbox token (readable by the company so the
+-- address can be shown again) and its SHA-256 hash for inbound lookups. Forced RLS isolates both tables by
 -- `company_id`; `inbox_tokens` also has a narrow SELECT-only policy so inbound
 -- email routing (`company_for_inbox_token`) can resolve an exact active token
 -- hash to its company without scanning every company.
@@ -39,6 +39,9 @@ CREATE TABLE inbox_tokens (
     id uuid PRIMARY KEY,
     company_id uuid NOT NULL REFERENCES companies(id),
     token_hash bytea NOT NULL UNIQUE,
+    -- The token itself, so the company can read its receipts address again. It only
+    -- lets someone send documents into the inbox; lookups go by token_hash.
+    token text,
     created_by uuid REFERENCES people(id),
     created_at timestamptz NOT NULL,
     revoked_at timestamptz

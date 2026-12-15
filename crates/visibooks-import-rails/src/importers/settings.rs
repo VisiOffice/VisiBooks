@@ -186,11 +186,10 @@ impl TableImporter for SettingsImporter {
                          decrypted here; create a new address with inbox_address.create after import",
                     );
                 } else {
-                    let hash = settings::hash_inbox_token(raw_token);
                     match settings::upsert_imported_inbox_token(
                         &mut cx.target_tx,
                         cx.company_id,
-                        &hash,
+                        raw_token,
                         created_at,
                         cx.now,
                     )

@@ -20,10 +20,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "agents.pause",
-        summary: "Pause all agent write commands for this company until resumed by a person.",
+        summary: "Pause all agent write commands for this company until resumed by a person. Any accountant can pull this brake; resuming needs an admin.",
         tier: RiskTier::Routine,
         person_only: true,
-        permission: Permission::Admin,
+        permission: Permission::Control,
         input_schema: NO_INPUT,
     },
     CommandSpec {

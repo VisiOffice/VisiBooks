@@ -253,8 +253,9 @@ async fn agents_pause_and_resume_records_audit_events_and_blocks_agent_writes() 
         code(app.run(&viewer, company_a, "agents.pause", empty()).await),
         "forbidden"
     );
+    // Resuming needs an admin even though any accountant may pause.
     assert_eq!(
-        code(app.run(&accountant, company_a, "agents.pause", empty()).await),
+        code(app.run(&accountant, company_a, "agents.resume", empty()).await),
         "forbidden"
     );
     assert_eq!(
@@ -299,6 +300,11 @@ async fn agents_pause_and_resume_records_audit_events_and_blocks_agent_writes() 
     // Pausing again is a no-op.
     assert_eq!(
         code(app.run(&admin, company_a, "agents.pause", empty()).await),
+        "no_change"
+    );
+    // An accountant passes the permission gate for pausing (already paused, so no change).
+    assert_eq!(
+        code(app.run(&accountant, company_a, "agents.pause", empty()).await),
         "no_change"
     );
 
@@ -436,7 +442,7 @@ async fn inbox_address_create_get_rotate_and_lookup() {
     assert_eq!(initial["inbox_domain"], DEFAULT_INBOX_DOMAIN);
     assert_eq!(initial["created_at"], Value::Null);
     assert!(initial.get("inbox_token").is_none());
-    assert!(initial.get("inbox_email").is_none());
+    assert_eq!(initial["inbox_email"], Value::Null);
 
     // Rotating before creating returns not_found (ported from Rails inbox_tokens_controller).
     assert_eq!(
@@ -511,11 +517,12 @@ async fn inbox_address_create_get_rotate_and_lookup() {
     assert_eq!(visible_after_lookup, 0);
     unscoped.rollback().await.unwrap();
 
-    // `inbox_address.get` confirms existence without exposing the raw token or email.
+    // `inbox_address.get` shows the same address again (people copy it from settings),
+    // never the bare token field.
     let got = TestApp::ok(app.run(&agent, c, "inbox_address.get", empty()).await);
     assert_eq!(got["has_inbox_address"], true);
     assert!(got.get("inbox_token").is_none());
-    assert!(got.get("inbox_email").is_none());
+    assert_eq!(got["inbox_email"], created["inbox_email"]);
 
     // Calling create a second time refuses with `inbox_address_exists`.
     assert_eq!(
@@ -636,9 +643,8 @@ async fn rls_isolates_settings_and_inbox_tokens_across_companies() {
 
     // Global uniqueness of token_hash prevents two companies from storing the same hash.
     let c = app.company(&alice).await;
-    let dup_hash = store_settings::hash_inbox_token(a_token);
     let mut tx_c = app.store.begin(c).await.unwrap();
-    let err = store_settings::create_inbox_token(&mut tx_c, c, &dup_hash, None, app.now())
+    let err = store_settings::create_inbox_token(&mut tx_c, c, a_token, None, app.now())
         .await
         .unwrap_err();
     assert!(matches!(err, store_settings::InboxTokenError::DuplicateHash), "{err:?}");

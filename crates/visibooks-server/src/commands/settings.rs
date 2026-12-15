@@ -176,12 +176,10 @@ async fn get_capabilities() -> Result<Value, CommandError> {
     Ok(json!({ "capabilities": domain_settings::current_capabilities() }))
 }
 
-fn new_inbox_token() -> (String, Vec<u8>) {
+fn new_inbox_token() -> String {
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes).expect("random bytes");
-    let raw = hex::encode(bytes);
-    let hash = settings::hash_inbox_token(&raw);
-    (raw, hash)
+    hex::encode(bytes)
 }
 
 fn map_inbox_token_error(err: InboxTokenError) -> CommandError {
@@ -197,8 +195,13 @@ fn map_inbox_token_error(err: InboxTokenError) -> CommandError {
 
 async fn get_inbox_address(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let active = settings::active_inbox_token(&mut cx.tx, cx.company_id).await?;
+    let inbox_email = active
+        .as_ref()
+        .and_then(|t| t.token.as_deref())
+        .map(|token| domain_settings::format_inbox_address(token, cx.inbox_domain));
     Ok(json!({
         "has_inbox_address": active.is_some(),
+        "inbox_email": inbox_email,
         "inbox_domain": cx.inbox_domain,
         "created_at": active.as_ref().map(|t| t.created_at),
         "created_by": active.as_ref().and_then(|t| t.created_by),
@@ -218,8 +221,8 @@ async fn create_inbox_address(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "an inbox address already exists; use inbox_address.rotate to replace it",
         ));
     }
-    let (raw_token, token_hash) = new_inbox_token();
-    let record = settings::create_inbox_token(&mut cx.tx, cx.company_id, &token_hash, Some(person_id), cx.now)
+    let raw_token = new_inbox_token();
+    let record = settings::create_inbox_token(&mut cx.tx, cx.company_id, &raw_token, Some(person_id), cx.now)
         .await
         .map_err(map_inbox_token_error)?;
     // Never write the raw token, full address or hash to the event log.
@@ -246,12 +249,12 @@ async fn rotate_inbox_address(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let existing = settings::active_inbox_token_for_update(&mut cx.tx, cx.company_id)
         .await?
         .ok_or(CommandError::NotFound("inbox_address"))?;
-    let (raw_token, token_hash) = new_inbox_token();
+    let raw_token = new_inbox_token();
     let record = settings::rotate_inbox_token(
         &mut cx.tx,
         cx.company_id,
         existing.id,
-        &token_hash,
+        &raw_token,
         Some(person_id),
         cx.now,
     )

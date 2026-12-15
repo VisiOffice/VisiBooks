@@ -374,10 +374,13 @@ pub async fn upsert_imported_settings(
     Ok(UpsertOutcome::Inserted)
 }
 
-/// Metadata for a receipt inbox token. Never carries the raw token or its hash.
+/// A receipt inbox token. The token is kept out of serialization; callers turn
+/// it into the inbox address explicitly.
 #[derive(Debug, Clone, Serialize)]
 pub struct InboxTokenRecord {
     pub id: Uuid,
+    #[serde(skip)]
+    pub token: Option<String>,
     pub company_id: Uuid,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
@@ -410,6 +413,7 @@ fn map_inbox_token_err(err: sqlx::Error) -> InboxTokenError {
 fn row_to_inbox_token(r: &sqlx::postgres::PgRow) -> InboxTokenRecord {
     InboxTokenRecord {
         id: r.get("id"),
+        token: r.get("token"),
         company_id: r.get("company_id"),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
@@ -425,7 +429,7 @@ pub fn hash_inbox_token(token: &str) -> Vec<u8> {
 /// Returns the active (unrevoked) inbox token metadata for `company_id`, if any.
 pub async fn active_inbox_token(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<Option<InboxTokenRecord>> {
     let row = sqlx::query(
-        "SELECT id, company_id, created_by, created_at, revoked_at
+        "SELECT id, token, company_id, created_by, created_at, revoked_at
          FROM inbox_tokens
          WHERE company_id = $1 AND revoked_at IS NULL",
     )
@@ -438,7 +442,7 @@ pub async fn active_inbox_token(tx: &mut Tx, company_id: Uuid) -> anyhow::Result
 /// Locks and returns the active inbox token metadata for `company_id`.
 pub async fn active_inbox_token_for_update(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<Option<InboxTokenRecord>> {
     let row = sqlx::query(
-        "SELECT id, company_id, created_by, created_at, revoked_at
+        "SELECT id, token, company_id, created_by, created_at, revoked_at
          FROM inbox_tokens
          WHERE company_id = $1 AND revoked_at IS NULL
          FOR UPDATE",
@@ -449,25 +453,26 @@ pub async fn active_inbox_token_for_update(tx: &mut Tx, company_id: Uuid) -> any
     Ok(row.as_ref().map(row_to_inbox_token))
 }
 
-/// Inserts a new active inbox token hash for `company_id`.
+/// Inserts a new active inbox token (and its hash) for `company_id`.
 pub async fn create_inbox_token(
     tx: &mut Tx,
     company_id: Uuid,
-    token_hash: &[u8],
+    token: &str,
     created_by: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<InboxTokenRecord, InboxTokenError> {
     let id = new_id();
     let row = sqlx::query(
-        "INSERT INTO inbox_tokens (id, company_id, token_hash, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, company_id, created_by, created_at, revoked_at",
+        "INSERT INTO inbox_tokens (id, company_id, token_hash, token, created_by, created_at)
+         VALUES ($1, $2, $3, $6, $4, $5)
+         RETURNING id, token, company_id, created_by, created_at, revoked_at",
     )
     .bind(id)
     .bind(company_id)
-    .bind(token_hash)
+    .bind(hash_inbox_token(token))
     .bind(created_by)
     .bind(now)
+    .bind(token)
     .fetch_one(&mut **tx)
     .await
     .map_err(map_inbox_token_err)?;
@@ -480,7 +485,7 @@ pub async fn rotate_inbox_token(
     tx: &mut Tx,
     company_id: Uuid,
     old_token_id: Uuid,
-    new_token_hash: &[u8],
+    new_token: &str,
     created_by: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> Result<InboxTokenRecord, InboxTokenError> {
@@ -496,7 +501,7 @@ pub async fn rotate_inbox_token(
     .await
     .map_err(map_inbox_token_err)?;
 
-    create_inbox_token(tx, company_id, new_token_hash, created_by, now).await
+    create_inbox_token(tx, company_id, new_token, created_by, now).await
 }
 
 /// Idempotent upsert of an imported inbox token hash for `company_id`.
@@ -506,10 +511,12 @@ pub async fn rotate_inbox_token(
 pub async fn upsert_imported_inbox_token(
     tx: &mut Tx,
     company_id: Uuid,
-    token_hash: &[u8],
+    token: &str,
     created_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<UpsertOutcome, InboxTokenError> {
+    let token_hash = hash_inbox_token(token);
+    let token_hash = token_hash.as_slice();
     let mut sp = tx.begin().await.map_err(map_inbox_token_err)?;
 
     let existing = sqlx::query(
@@ -542,14 +549,15 @@ pub async fn upsert_imported_inbox_token(
             .map_err(map_inbox_token_err)?;
 
             let inserted = sqlx::query(
-                "INSERT INTO inbox_tokens (id, company_id, token_hash, created_by, created_at)
-                 VALUES ($1, $2, $3, NULL, $4)
+                "INSERT INTO inbox_tokens (id, company_id, token_hash, token, created_by, created_at)
+                 VALUES ($1, $2, $3, $5, NULL, $4)
                  ON CONFLICT (token_hash) DO NOTHING",
             )
             .bind(new_id())
             .bind(company_id)
             .bind(token_hash)
             .bind(now)
+            .bind(token)
             .execute(&mut *sp)
             .await
             .map_err(map_inbox_token_err)?;
@@ -562,14 +570,15 @@ pub async fn upsert_imported_inbox_token(
         }
     } else {
         let inserted = sqlx::query(
-            "INSERT INTO inbox_tokens (id, company_id, token_hash, created_by, created_at)
-             VALUES ($1, $2, $3, NULL, $4)
+            "INSERT INTO inbox_tokens (id, company_id, token_hash, token, created_by, created_at)
+             VALUES ($1, $2, $3, $5, NULL, $4)
              ON CONFLICT (token_hash) DO NOTHING",
         )
         .bind(new_id())
         .bind(company_id)
         .bind(token_hash)
         .bind(created_at)
+        .bind(token)
         .execute(&mut *sp)
         .await
         .map_err(map_inbox_token_err)?;
