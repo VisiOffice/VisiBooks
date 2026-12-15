@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod commands;
 pub mod confirm;
+pub mod entitlement;
 pub mod mcp;
 
 use std::sync::Arc;
@@ -32,9 +33,14 @@ pub struct AppState {
     /// Read through `Cx::now` in commands; tests swap it to move time.
     pub clock: Clock,
     pub confirm: confirm::ConfirmKey,
-    /// Accept `X-Dev-Person` as sign-in. Never on in production; replaced by
-    /// suite sign-in (webauth-rs).
+    /// Accept `X-Dev-Person` as sign-in. Never on in production; only enabled
+    /// explicitly via `--dev-auth`.
     pub dev_auth: bool,
+    /// Suite OIDC browser sign-in (`webauth`). `None` when browser sign-in is
+    /// not configured.
+    pub webauth: Option<webauth::Auth>,
+    /// Product/feature entitlement provider. Defaults to [`entitlement::AlwaysEntitled`].
+    pub entitlement: Arc<dyn entitlement::Entitlement>,
 }
 
 impl AppState {
@@ -44,6 +50,8 @@ impl AppState {
             clock: Arc::new(Utc::now),
             confirm,
             dev_auth: false,
+            webauth: None,
+            entitlement: Arc::new(entitlement::AlwaysEntitled),
         }
     }
 }
@@ -64,13 +72,18 @@ pub enum Actor {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let webauth_router = state.webauth.as_ref().map(webauth::Auth::router);
+    let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
         .route("/api/companies", get(list_companies).post(create_company))
         .route("/api/companies/{company_id}/commands/{name}", post(run_command))
         .route("/mcp", post(mcp::handle))
-        .with_state(state)
+        .with_state(state);
+    if let Some(auth_routes) = webauth_router {
+        app = app.merge(auth_routes);
+    }
+    app
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -176,8 +189,8 @@ async fn create_company(
         Ok(tx) => tx,
         Err(e) => return error_response(&e.into()),
     };
-    match access::get_person(&mut tx, person_id).await {
-        Ok(Some(_)) => {}
+    let person = match access::get_person(&mut tx, person_id).await {
+        Ok(Some(p)) => p,
         Ok(None) => {
             tx.rollback().await.ok();
             return error_response(&CommandError::Forbidden("person not found".into()));
@@ -186,7 +199,19 @@ async fn create_company(
             tx.rollback().await.ok();
             return error_response(&e.into());
         }
+    };
+    tx.rollback().await.ok();
+
+    let ent_query =
+        entitlement::EntitlementQuery::for_person(person.issuer, person.subject).with_feature("create_company");
+    if let Err(resp) = check_entitlement(&state, &ent_query).await {
+        return resp;
     }
+
+    let mut tx = match state.store.begin_unscoped().await {
+        Ok(tx) => tx,
+        Err(e) => return error_response(&e.into()),
+    };
     let company = match access::create_company_with_options(&mut tx, name, currency, fiscal_month, person_id, now).await
     {
         Ok(c) => c,
@@ -256,6 +281,9 @@ async fn run_command(
     Path((company_id, name)): Path<(Uuid, String)>,
     Json(req): Json<CommandRequest>,
 ) -> Response {
+    if let Err(resp) = check_entitlement(&state, &entitlement::EntitlementQuery::for_company(company_id)).await {
+        return resp;
+    }
     let input = if req.input.is_null() { json!({}) } else { req.input };
     let mode = if req.preview {
         Mode::Preview
@@ -267,6 +295,35 @@ async fn run_command(
     match commands::run(&state, &actor.0, company_id, &name, input, mode).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error_response(&e),
+    }
+}
+
+async fn check_entitlement(state: &AppState, query: &entitlement::EntitlementQuery) -> Result<(), Response> {
+    match state.entitlement.check(query).await {
+        Ok(decision) if decision.allowed => Ok(()),
+        Ok(decision) => {
+            let message = decision
+                .reason
+                .unwrap_or_else(|| "this account is not entitled to perform this action".into());
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": { "code": "not_entitled", "message": message } })),
+            )
+                .into_response())
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "entitlement check failed");
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "code": "entitlement_unavailable",
+                        "message": "entitlement check unavailable",
+                    }
+                })),
+            )
+                .into_response())
+        }
     }
 }
 

@@ -64,6 +64,174 @@ pub async fn upsert_person(
     Ok(person(&r))
 }
 
+/// Issuer assigned to people imported from the legacy Rails database.
+/// Matches `visibooks_import_rails::DEFAULT_ISSUER`.
+pub const RAILS_IMPORT_ISSUER: &str = "rails-import";
+
+/// How a suite sign-in identity was matched to a `people` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PersonResolution {
+    /// Matched an existing person by `(issuer, subject)`.
+    Existing,
+    /// Linked a unique imported (`rails-import`) person by verified email,
+    /// rewriting their `(issuer, subject)` while keeping their `id` and grants.
+    LinkedFromImport,
+    /// Created a new person row.
+    Created,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPerson {
+    pub person: Person,
+    pub outcome: PersonResolution,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolvePersonError {
+    #[error("ambiguous email link: {matches} imported people share this verified email")]
+    AmbiguousEmail { matches: usize },
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// Resolves a verified suite identity `(issuer, subject)` to a VisiBooks `Person`.
+///
+/// 1. Looks up an existing person by `(issuer, subject)` and refreshes email/name
+///    if changed.
+/// 2. If none exists and `email` is non-blank (and `issuer != RAILS_IMPORT_ISSUER`),
+///    looks for imported people (`issuer = 'rails-import'`) matching `email`
+///    case-insensitively:
+///    - Exactly one match: rewrites their `(issuer, subject)` in place so all
+///      existing grants survive, and refreshes email/non-empty name.
+///    - More than one match: returns [`ResolvePersonError::AmbiguousEmail`]
+///      without modifying or creating any row.
+/// 3. Otherwise creates a new person row (`ON CONFLICT (issuer, subject)` handles
+///    concurrent first sign-ins cleanly).
+pub async fn resolve_suite_person(
+    tx: &mut Tx,
+    issuer: &str,
+    subject: &str,
+    email: &str,
+    name: &str,
+    now: DateTime<Utc>,
+) -> Result<ResolvedPerson, ResolvePersonError> {
+    let trimmed_email = email.trim();
+    let trimmed_name = name.trim();
+
+    if let Some(row) = sqlx::query(
+        "SELECT id, issuer, subject, email, name
+         FROM people
+         WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_optional(&mut **tx)
+    .await?
+    {
+        let existing = person(&row);
+        let next_name = if trimmed_name.is_empty() {
+            existing.name.as_str()
+        } else {
+            trimmed_name
+        };
+        if existing.email == trimmed_email && existing.name == next_name {
+            return Ok(ResolvedPerson {
+                person: existing,
+                outcome: PersonResolution::Existing,
+            });
+        }
+        let updated = sqlx::query(
+            "UPDATE people
+             SET email = $2, name = $3
+             WHERE id = $1
+             RETURNING id, issuer, subject, email, name",
+        )
+        .bind(existing.id)
+        .bind(trimmed_email)
+        .bind(next_name)
+        .fetch_one(&mut **tx)
+        .await?;
+        return Ok(ResolvedPerson {
+            person: person(&updated),
+            outcome: PersonResolution::Existing,
+        });
+    }
+
+    if !trimmed_email.is_empty() && issuer != RAILS_IMPORT_ISSUER {
+        let candidates = sqlx::query(
+            "SELECT id, issuer, subject, email, name
+             FROM people
+             WHERE issuer = $1 AND lower(btrim(email)) = lower($2)
+             ORDER BY id
+             FOR UPDATE",
+        )
+        .bind(RAILS_IMPORT_ISSUER)
+        .bind(trimmed_email)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        match candidates.len() {
+            0 => {}
+            1 => {
+                let candidate = person(&candidates[0]);
+                let next_name = if trimmed_name.is_empty() {
+                    candidate.name.as_str()
+                } else {
+                    trimmed_name
+                };
+                let linked = sqlx::query(
+                    "UPDATE people
+                     SET issuer = $2, subject = $3, email = $4, name = $5
+                     WHERE id = $1
+                     RETURNING id, issuer, subject, email, name",
+                )
+                .bind(candidate.id)
+                .bind(issuer)
+                .bind(subject)
+                .bind(trimmed_email)
+                .bind(next_name)
+                .fetch_one(&mut **tx)
+                .await?;
+                return Ok(ResolvedPerson {
+                    person: person(&linked),
+                    outcome: PersonResolution::LinkedFromImport,
+                });
+            }
+            matches => {
+                return Err(ResolvePersonError::AmbiguousEmail { matches });
+            }
+        }
+    }
+
+    let inserted = sqlx::query(
+        "INSERT INTO people (id, issuer, subject, email, name, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (issuer, subject) DO UPDATE SET
+             email = EXCLUDED.email,
+             name = CASE WHEN EXCLUDED.name = '' THEN people.name ELSE EXCLUDED.name END
+         RETURNING id, issuer, subject, email, name, (xmax = 0) AS inserted",
+    )
+    .bind(new_id())
+    .bind(issuer)
+    .bind(subject)
+    .bind(trimmed_email)
+    .bind(trimmed_name)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let outcome = if inserted.get::<bool, _>("inserted") {
+        PersonResolution::Created
+    } else {
+        PersonResolution::Existing
+    };
+
+    Ok(ResolvedPerson {
+        person: person(&inserted),
+        outcome,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Company {
     pub id: Uuid,
