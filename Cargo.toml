@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/visibooks-domain", "crates/visibooks-store", "crates/visibooks-server", "crates/visibooks-import-rails"]
+members = [
+    "crates/visibooks-domain",
+    "crates/visibooks-import-rails",
+    "crates/visibooks-server",
+    "crates/visibooks-store",
+    "crates/webauth",
+]
 resolver = "3"
 
 [workspace.package]
