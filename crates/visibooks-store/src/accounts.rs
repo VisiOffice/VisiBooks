@@ -5,7 +5,7 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::Row;
+use sqlx::{Acquire, PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType, CashFlowCategory, NormalBalance};
@@ -178,14 +178,31 @@ pub async fn get_by_number(tx: &mut Tx, number: &str) -> anyhow::Result<Option<A
     row.as_ref().map(from_row).transpose()
 }
 
+/// True if the current company has at least one account (active or inactive).
+pub async fn has_any(tx: &mut Tx) -> anyhow::Result<bool> {
+    let row = sqlx::query("SELECT EXISTS (SELECT 1 FROM accounts) AS found")
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(row.get("found"))
+}
+
 /// All account numbers currently used in this company (for auto-numbering).
 pub async fn list_numbers(tx: &mut Tx) -> anyhow::Result<Vec<String>> {
     let rows = sqlx::query("SELECT number FROM accounts").fetch_all(&mut **tx).await?;
     Ok(rows.into_iter().map(|r| r.get("number")).collect())
 }
 
-pub async fn create(
-    tx: &mut Tx,
+/// All lowercased account names currently used in this company (for
+/// case-insensitive duplicate detection in bulk import).
+pub async fn list_names_lower(tx: &mut Tx) -> anyhow::Result<Vec<String>> {
+    let rows = sqlx::query("SELECT LOWER(name) AS name FROM accounts")
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(rows.into_iter().map(|r| r.get("name")).collect())
+}
+
+async fn create_on(
+    conn: &mut PgConnection,
     company_id: Uuid,
     new: NewAccount<'_>,
     now: DateTime<Utc>,
@@ -213,10 +230,42 @@ pub async fn create(
         .bind(new.counterparty_company_id)
         .bind(new.faces_owner)
         .bind(now)
-        .fetch_one(&mut **tx)
+        .fetch_one(conn)
         .await
         .map_err(map_sqlx_err)?;
     from_row(&row).map_err(WriteError::Db)
+}
+
+pub async fn create(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewAccount<'_>,
+    now: DateTime<Utc>,
+) -> Result<Account, WriteError> {
+    create_on(tx, company_id, new, now).await
+}
+
+/// Inserts an account inside a Postgres savepoint so a constraint failure
+/// rolls back only this row without poisoning the enclosing transaction.
+pub async fn create_in_savepoint(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewAccount<'_>,
+    now: DateTime<Utc>,
+) -> Result<Account, WriteError> {
+    let mut sp = tx.begin().await.map_err(|e| WriteError::Db(e.into()))?;
+    match create_on(&mut sp, company_id, new, now).await {
+        Ok(acct) => {
+            sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
+            Ok(acct)
+        }
+        Err(err) => {
+            if let Err(rb_err) = sp.rollback().await {
+                return Err(WriteError::Db(rb_err.into()));
+            }
+            Err(err)
+        }
+    }
 }
 
 pub async fn update(

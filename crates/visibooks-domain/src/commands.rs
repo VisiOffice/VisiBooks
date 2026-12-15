@@ -10,11 +10,13 @@ use serde::Serialize;
 
 mod access;
 mod account;
+mod chart;
 mod company;
 mod journal;
 mod period;
 mod segment;
 mod settings;
+mod setup;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,11 +49,13 @@ pub struct CommandSpec {
 pub const AREAS: &[&[CommandSpec]] = &[
     access::COMMANDS,
     account::COMMANDS,
+    chart::COMMANDS,
     company::COMMANDS,
     journal::COMMANDS,
     period::COMMANDS,
     segment::COMMANDS,
     settings::COMMANDS,
+    setup::COMMANDS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {

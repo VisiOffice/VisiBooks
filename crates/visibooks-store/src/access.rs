@@ -396,6 +396,14 @@ pub async fn owner_count(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<i64> {
     Ok(r.get("n"))
 }
 
+pub async fn grant_count(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<i64> {
+    let r = sqlx::query("SELECT count(*) AS n FROM grants WHERE company_id = $1")
+        .bind(company_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(r.get("n"))
+}
+
 pub async fn set_grant(
     tx: &mut Tx,
     company_id: Uuid,

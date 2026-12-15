@@ -8,6 +8,7 @@
 
 mod access_control;
 mod account;
+mod chart;
 mod company;
 mod journal;
 pub mod period;
@@ -16,6 +17,7 @@ mod settings;
 use std::future::Future;
 use std::pin::Pin;
 mod segment;
+mod setup;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -420,12 +422,14 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
     let area = name.split_once('.').map(|(a, _)| a).unwrap_or(name);
     match area {
         "account" => account::run(cx, name, input).await,
+        "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" => segment::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
+        "setup" => setup::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
