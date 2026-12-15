@@ -66,6 +66,10 @@ pub enum CommandError {
     MutationNotAuthorized { decision: Box<Decision> },
     #[error("{0}")]
     Forbidden(String),
+    #[error("{0}")]
+    NotEntitled(String),
+    #[error("entitlement check unavailable")]
+    EntitlementUnavailable,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -90,6 +94,8 @@ impl CommandError {
             CommandError::PersonOnly(_) => "person_only",
             CommandError::MutationNotAuthorized { .. } => "mutation_not_authorized",
             CommandError::Forbidden(_) => "forbidden",
+            CommandError::NotEntitled(_) => "not_entitled",
+            CommandError::EntitlementUnavailable => "entitlement_unavailable",
             CommandError::Internal(_) => "internal",
         }
     }
@@ -102,9 +108,11 @@ impl CommandError {
             | CommandError::NoChange(_)
             | CommandError::NeedsConfirmation(_)
             | CommandError::BadToken(_) => StatusCode::CONFLICT,
-            CommandError::PersonOnly(_) | CommandError::MutationNotAuthorized { .. } | CommandError::Forbidden(_) => {
-                StatusCode::FORBIDDEN
-            }
+            CommandError::PersonOnly(_)
+            | CommandError::MutationNotAuthorized { .. }
+            | CommandError::Forbidden(_)
+            | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
+            CommandError::EntitlementUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             CommandError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -247,9 +255,6 @@ pub async fn run_spec<F>(
 where
     F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
 {
-    if spec.person_only && !matches!(actor, Actor::Person { .. }) {
-        return Err(CommandError::PersonOnly(spec.name));
-    }
     if let Actor::Agent {
         company_id: key_company,
         ..
@@ -259,6 +264,10 @@ where
         return Err(CommandError::Forbidden(
             "this agent key belongs to another company".into(),
         ));
+    }
+    crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
+    if spec.person_only && !matches!(actor, Actor::Person { .. }) {
+        return Err(CommandError::PersonOnly(spec.name));
     }
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);

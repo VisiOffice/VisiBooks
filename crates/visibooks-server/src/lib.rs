@@ -227,8 +227,8 @@ async fn create_company(
 
     let ent_query =
         entitlement::EntitlementQuery::for_person(person.issuer, person.subject).with_feature("create_company");
-    if let Err(resp) = check_entitlement(&state, &ent_query).await {
-        return resp;
+    if let Err(err) = check_entitlement(&state, &ent_query).await {
+        return error_response(&err);
     }
 
     let mut tx = match state.store.begin_unscoped().await {
@@ -305,9 +305,6 @@ async fn run_command(
     Path((company_id, name)): Path<(Uuid, String)>,
     Json(req): Json<CommandRequest>,
 ) -> Response {
-    if let Err(resp) = check_entitlement(&state, &entitlement::EntitlementQuery::for_company(company_id)).await {
-        return resp;
-    }
     let input = if req.input.is_null() { json!({}) } else { req.input };
     let mode = if req.preview {
         Mode::Preview
@@ -322,31 +319,21 @@ async fn run_command(
     }
 }
 
-async fn check_entitlement(state: &AppState, query: &entitlement::EntitlementQuery) -> Result<(), Response> {
+pub(crate) async fn check_entitlement(
+    state: &AppState,
+    query: &entitlement::EntitlementQuery,
+) -> Result<(), CommandError> {
     match state.entitlement.check(query).await {
         Ok(decision) if decision.allowed => Ok(()),
         Ok(decision) => {
             let message = decision
                 .reason
                 .unwrap_or_else(|| "this account is not entitled to perform this action".into());
-            Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": { "code": "not_entitled", "message": message } })),
-            )
-                .into_response())
+            Err(CommandError::NotEntitled(message))
         }
         Err(err) => {
             tracing::error!(error = %err, "entitlement check failed");
-            Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": {
-                        "code": "entitlement_unavailable",
-                        "message": "entitlement check unavailable",
-                    }
-                })),
-            )
-                .into_response())
+            Err(CommandError::EntitlementUnavailable)
         }
     }
 }
