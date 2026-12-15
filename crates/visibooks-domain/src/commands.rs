@@ -37,7 +37,9 @@ pub struct CommandSpec {
     pub input_schema: &'static str,
 }
 
-/// Every area's commands. Add one line per area.
+/// Every area's commands. Add one line per area, keeping the list sorted (one
+/// line each, so parallel branches merge without conflicts).
+#[rustfmt::skip]
 pub const AREAS: &[&[CommandSpec]] = &[
     account::COMMANDS,
     company::COMMANDS,
