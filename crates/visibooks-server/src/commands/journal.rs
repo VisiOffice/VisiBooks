@@ -11,6 +11,7 @@ use visibooks_domain::ledger::{
 };
 use visibooks_domain::segment::{self as domain_segment, LineSegmentAssignment, SegmentCheckLine, SegmentError};
 use visibooks_store::accounts::{self, Account};
+use visibooks_store::csv_uploads;
 use visibooks_store::journal::{
     self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewJournalEntry,
     NewJournalLine, NewReversalEntry, UpdateJournalEntry,
@@ -297,6 +298,7 @@ fn serialize_summary(item: JournalEntryListItem) -> Value {
         "source": e.source,
         "kind": e.kind,
         "contact_id": e.contact_id,
+        "csv_upload_id": e.csv_upload_id,
         "created_by": e.created_by,
         "posted_at": e.posted_at,
         "reversal_of_id": e.reversal_of_id,
@@ -348,14 +350,24 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
         })
         .collect();
 
-    // Seam for bank feed / CSV upload provenance: attach imported_transaction,
-    // settlement batch, and csv_upload metadata once those tables exist.
-    let provenance = json!({
-        "source": e.source,
-        "created_by": e.created_by,
-        "created_by_name": created_by_name,
-        "created_at": e.created_at,
-    });
+    let csv_provenance = match e.csv_upload_id {
+        Some(uid) => csv_uploads::provenance_for(&mut cx.tx, uid).await?,
+        None => None,
+    };
+
+    // Seam for bank feed / CSV upload provenance: attach imported_transaction
+    // and settlement batch metadata once those tables exist.
+    let mut provenance_map = Map::new();
+    provenance_map.insert("source".into(), json!(e.source));
+    provenance_map.insert("created_by".into(), json!(e.created_by));
+    provenance_map.insert("created_by_name".into(), json!(created_by_name));
+    provenance_map.insert("created_at".into(), json!(e.created_at));
+    if let Some(cp) = csv_provenance {
+        provenance_map.insert("csv_upload_id".into(), json!(cp.id));
+        provenance_map.insert("csv_filename".into(), json!(cp.filename));
+        provenance_map.insert("csv_uploaded_at".into(), json!(cp.uploaded_at));
+    }
+    let provenance = Value::Object(provenance_map);
 
     Ok(json!({
         "id": e.id,
@@ -369,6 +381,7 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Result<Value, 
         "source": e.source,
         "kind": e.kind,
         "contact_id": e.contact_id,
+        "csv_upload_id": e.csv_upload_id,
         "created_by": e.created_by,
         "created_by_name": created_by_name,
         "posted_at": e.posted_at,
@@ -561,6 +574,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             source: EntrySource::Manual,
             kind: EntryKind::Normal,
             contact_id: input.contact_id,
+            csv_upload_id: None,
             created_by: actor_person_id(cx.actor),
         },
         &store_lines,
@@ -971,6 +985,7 @@ async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandErr
             source: EntrySource::Manual,
             kind: EntryKind::Normal,
             contact_id: None,
+            csv_upload_id: None,
             created_by: actor_person_id(cx.actor),
         },
         &store_lines,

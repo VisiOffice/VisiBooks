@@ -17,7 +17,7 @@ use crate::events::Event;
 use crate::{Tx, new_id};
 
 const ENTRY_COLS: &str = "id, period_id, entry_date, memo, status, entry_type, source, kind, \
-    contact_id, created_by, posted_at, reversal_of_id, reversed_by_id, \
+    contact_id, csv_upload_id, created_by, posted_at, reversal_of_id, reversed_by_id, \
     adjusts_entry_id, adjustment_reason, edit_revision, created_at, updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -31,6 +31,7 @@ pub struct JournalEntryRow {
     pub source: EntrySource,
     pub kind: EntryKind,
     pub contact_id: Option<Uuid>,
+    pub csv_upload_id: Option<Uuid>,
     pub created_by: Option<Uuid>,
     pub posted_at: Option<DateTime<Utc>>,
     pub reversal_of_id: Option<Uuid>,
@@ -107,6 +108,7 @@ pub struct NewJournalEntry<'a> {
     pub source: EntrySource,
     pub kind: EntryKind,
     pub contact_id: Option<Uuid>,
+    pub csv_upload_id: Option<Uuid>,
     pub created_by: Option<Uuid>,
 }
 
@@ -157,6 +159,7 @@ fn entry_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalEntryRow> 
         source,
         kind,
         contact_id: r.get("contact_id"),
+        csv_upload_id: r.get("csv_upload_id"),
         created_by: r.get("created_by"),
         posted_at: r.get("posted_at"),
         reversal_of_id: r.get("reversal_of_id"),
@@ -210,6 +213,26 @@ pub async fn list(tx: &mut Tx, filter: ListFilter) -> anyhow::Result<Vec<Journal
         .await?;
 
     let entries: Vec<JournalEntryRow> = rows.iter().map(entry_from_row).collect::<anyhow::Result<_>>()?;
+    hydrate_list_items(tx, entries).await
+}
+
+/// Lists all journal entries originating from a given CSV upload in creation order.
+pub async fn list_by_csv_upload(tx: &mut Tx, csv_upload_id: Uuid) -> anyhow::Result<Vec<JournalEntryListItem>> {
+    let sql = format!(
+        "SELECT {ENTRY_COLS}
+         FROM journal_entries
+         WHERE csv_upload_id = $1
+         ORDER BY created_at ASC, id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(csv_upload_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let entries: Vec<JournalEntryRow> = rows.iter().map(entry_from_row).collect::<anyhow::Result<_>>()?;
+    hydrate_list_items(tx, entries).await
+}
+
+async fn hydrate_list_items(tx: &mut Tx, entries: Vec<JournalEntryRow>) -> anyhow::Result<Vec<JournalEntryListItem>> {
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -383,9 +406,9 @@ pub async fn create_returning_line_ids(
     sqlx::query(
         "INSERT INTO journal_entries (
              id, company_id, period_id, entry_date, memo,
-             status, entry_type, source, kind, contact_id, created_by,
+             status, entry_type, source, kind, contact_id, csv_upload_id, created_by,
              edit_revision, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, 0, $11, $11)",
+         ) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, $11, 0, $12, $12)",
     )
     .bind(id)
     .bind(company_id)
@@ -396,6 +419,7 @@ pub async fn create_returning_line_ids(
     .bind(new.source.as_str())
     .bind(new.kind.as_str())
     .bind(new.contact_id)
+    .bind(new.csv_upload_id)
     .bind(new.created_by)
     .bind(now)
     .execute(&mut **tx)
