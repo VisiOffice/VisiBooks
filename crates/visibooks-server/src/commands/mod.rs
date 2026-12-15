@@ -6,6 +6,7 @@
 //! and one line in [`execute`]. The registry entry lives in
 //! `visibooks_domain::commands::<area>`.
 
+mod account;
 mod company;
 
 use axum::http::StatusCode;
@@ -278,6 +279,7 @@ pub async fn run(
 async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Value, CommandError> {
     let area = name.split_once('.').map(|(a, _)| a).unwrap_or(name);
     match area {
+        "account" => account::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }

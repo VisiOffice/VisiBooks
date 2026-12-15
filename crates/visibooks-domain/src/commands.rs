@@ -8,6 +8,7 @@
 use crate::permissions::Permission;
 use serde::Serialize;
 
+mod account;
 mod company;
 
 /// How much ceremony a command needs before it runs.
@@ -36,7 +37,7 @@ pub struct CommandSpec {
 }
 
 /// Every area's commands. Add one line per area.
-pub const AREAS: &[&[CommandSpec]] = &[company::COMMANDS];
+pub const AREAS: &[&[CommandSpec]] = &[account::COMMANDS, company::COMMANDS];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {
     AREAS.iter().flat_map(|a| a.iter())

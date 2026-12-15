@@ -1,0 +1,404 @@
+use serde::{Deserialize, Deserializer};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
+use visibooks_domain::account::{self, AccountRuleError, AccountSubType, AccountType, CashFlowCategory, NormalBalance};
+use visibooks_store::access;
+use visibooks_store::accounts::{self, NewAccount, UpdateAccount, WriteError};
+
+use super::{CommandError, Cx, parse};
+use crate::Actor;
+
+pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
+    match name {
+        "account.list" => list(cx, parse(input)?).await,
+        "account.get" => get(cx, parse(input)?).await,
+        "account.create" => create(cx, parse(input)?).await,
+        "account.update" => update(cx, parse(input)?).await,
+        "account.deactivate" => set_active(cx, parse(input)?, false).await,
+        "account.reactivate" => set_active(cx, parse(input)?, true).await,
+        "account.delete" => delete(cx, parse(input)?).await,
+        _ => Err(CommandError::Unknown(name.to_owned())),
+    }
+}
+
+fn rule_err(e: AccountRuleError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+fn write_err(e: WriteError, number: &str) -> CommandError {
+    match e {
+        WriteError::DuplicateNumber => CommandError::refused(
+            "duplicate_account_number",
+            format!("account number {number} already exists"),
+        ),
+        WriteError::DuplicateAccountsPayable => CommandError::refused(
+            "duplicate_accounts_payable",
+            "company already has an accounts_payable account",
+        ),
+        WriteError::Db(err) => CommandError::Internal(err),
+    }
+}
+
+fn validate_name(raw: &str) -> Result<&str, CommandError> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().count() > 200 {
+        return Err(CommandError::Invalid("name must be 1-200 characters".into()));
+    }
+    Ok(s)
+}
+
+fn validate_number(raw: &str) -> Result<&str, CommandError> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().count() > 50 {
+        return Err(CommandError::Invalid("number must be 1-50 characters".into()));
+    }
+    Ok(s)
+}
+
+async fn ensure_counterparty_accessible(cx: &mut Cx<'_>, counterparty_id: Uuid) -> Result<(), CommandError> {
+    let accessible = match cx.actor {
+        Actor::Person { person_id } => access::role_of(&mut cx.tx, counterparty_id, *person_id)
+            .await?
+            .is_some(),
+        Actor::Agent { .. } | Actor::System => access::get_company(&mut cx.tx, counterparty_id).await?.is_some(),
+    };
+    if !accessible {
+        return Err(CommandError::refused(
+            "counterparty_not_found",
+            "counterparty company not found",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {
+    active: Option<bool>,
+    account_type: Option<AccountType>,
+}
+
+async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> {
+    let items = accounts::list(&mut cx.tx, input.active, input.account_type).await?;
+    // Seam for issue #16: once `journal_lines` exists, join/aggregate posted
+    // line totals here and attach live balances without a balance cache table.
+    Ok(json!({ "accounts": items }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetInput {
+    id: Option<Uuid>,
+    number: Option<String>,
+}
+
+async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
+    let acct = match (input.id, input.number) {
+        (Some(id), None) => accounts::get_by_id(&mut cx.tx, id).await?,
+        (None, Some(raw)) => {
+            let number = validate_number(&raw)?;
+            accounts::get_by_number(&mut cx.tx, number).await?
+        }
+        _ => return Err(CommandError::Invalid("provide either id or number".into())),
+    }
+    .ok_or(CommandError::NotFound("account"))?;
+    // Seam for issue #16: once `journal_lines` exists, add posted balance and
+    // recent posted lines (signed via `NormalBalance::from_debit_minus_credit`).
+    Ok(json!({ "account": acct }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateInput {
+    name: String,
+    number: Option<String>,
+    account_type: AccountType,
+    sub_type: Option<AccountSubType>,
+    normal_balance: Option<NormalBalance>,
+    cash_flow_category: Option<CashFlowCategory>,
+    #[serde(default)]
+    is_1099_reportable: bool,
+    parent_id: Option<Uuid>,
+    counterparty_company_id: Option<Uuid>,
+    #[serde(default)]
+    faces_owner: bool,
+}
+
+async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandError> {
+    let name = validate_name(&input.name)?;
+    account::validate_sub_type(input.account_type, input.sub_type).map_err(rule_err)?;
+    account::validate_intercompany(
+        &cx.company_id,
+        input.counterparty_company_id.as_ref(),
+        input.faces_owner,
+    )
+    .map_err(rule_err)?;
+
+    if let Some(pid) = input.parent_id
+        && accounts::get_by_id(&mut cx.tx, pid).await?.is_none()
+    {
+        return Err(CommandError::refused("parent_not_found", "parent account not found"));
+    }
+    if let Some(cid) = input.counterparty_company_id {
+        ensure_counterparty_accessible(cx, cid).await?;
+    }
+
+    let number = match input.number {
+        Some(ref raw) => validate_number(raw)?.to_owned(),
+        None => {
+            let existing = accounts::list_numbers(&mut cx.tx).await?;
+            account::next_available_number(input.account_type, existing.iter().map(String::as_str)).map_err(rule_err)?
+        }
+    };
+    let normal_balance = account::resolve_normal_balance(input.account_type, input.normal_balance);
+
+    let acct = accounts::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewAccount {
+            number: &number,
+            name,
+            account_type: input.account_type,
+            sub_type: input.sub_type,
+            normal_balance,
+            cash_flow_category: input.cash_flow_category,
+            is_1099_reportable: input.is_1099_reportable,
+            parent_id: input.parent_id,
+            counterparty_company_id: input.counterparty_company_id,
+            faces_owner: input.faces_owner,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(|e| write_err(e, &number))?;
+
+    cx.emit("account.created", Some(acct.id), json!({ "account": acct }))
+        .await?;
+    Ok(json!({ "account": acct }))
+}
+
+/// Distinguishes an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) or value (`Some(Some(v))`).
+fn deserialize_patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateInput {
+    id: Uuid,
+    name: Option<String>,
+    number: Option<String>,
+    account_type: Option<AccountType>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    sub_type: Option<Option<AccountSubType>>,
+    normal_balance: Option<NormalBalance>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    cash_flow_category: Option<Option<CashFlowCategory>>,
+    is_1099_reportable: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    parent_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    counterparty_company_id: Option<Option<Uuid>>,
+    faces_owner: Option<bool>,
+}
+
+async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandError> {
+    let before = accounts::get_by_id(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("account"))?;
+
+    let name = match input.name {
+        Some(ref raw) => validate_name(raw)?,
+        None => before.name.as_str(),
+    };
+    let number = match input.number {
+        Some(ref raw) => validate_number(raw)?,
+        None => before.number.as_str(),
+    };
+    let account_type = input.account_type.unwrap_or(before.account_type);
+    let type_changed = account_type != before.account_type;
+    let normal_balance = match input.normal_balance {
+        Some(nb) => nb,
+        // Fix Rails "Don't carry over": when account_type changes without an
+        // explicit normal_balance, recompute from the new type so they agree.
+        None if type_changed => account_type.default_normal_balance(),
+        None => before.normal_balance,
+    };
+    let nb_changed = normal_balance != before.normal_balance;
+
+    if (type_changed || nb_changed) && accounts::has_journal_lines(&mut cx.tx, before.id).await? {
+        return Err(CommandError::refused(
+            "account_has_journal_lines",
+            "cannot change account_type or normal_balance on an account with journal lines",
+        ));
+    }
+
+    let sub_type = input.sub_type.unwrap_or(before.sub_type);
+    let cash_flow_category = input.cash_flow_category.unwrap_or(before.cash_flow_category);
+    let is_1099_reportable = input.is_1099_reportable.unwrap_or(before.is_1099_reportable);
+    let parent_id = input.parent_id.unwrap_or(before.parent_id);
+    let counterparty_company_id = input.counterparty_company_id.unwrap_or(before.counterparty_company_id);
+    let faces_owner = input.faces_owner.unwrap_or(before.faces_owner);
+
+    account::validate_sub_type(account_type, sub_type).map_err(rule_err)?;
+    account::validate_intercompany(&cx.company_id, counterparty_company_id.as_ref(), faces_owner).map_err(rule_err)?;
+
+    if parent_id != before.parent_id
+        && let Some(pid) = parent_id
+    {
+        if accounts::get_by_id(&mut cx.tx, pid).await?.is_none() {
+            return Err(CommandError::refused("parent_not_found", "parent account not found"));
+        }
+        if accounts::is_ancestor(&mut cx.tx, before.id, pid).await? {
+            return Err(CommandError::refused(
+                "parent_cycle",
+                "parent account cannot be this account or one of its descendants",
+            ));
+        }
+    }
+
+    if counterparty_company_id != before.counterparty_company_id
+        && let Some(cid) = counterparty_company_id
+    {
+        ensure_counterparty_accessible(cx, cid).await?;
+    }
+
+    let mut changes = Map::new();
+    record_change(&mut changes, "name", &before.name, &name.to_owned());
+    record_change(&mut changes, "number", &before.number, &number.to_owned());
+    record_change(&mut changes, "account_type", &before.account_type, &account_type);
+    record_change(&mut changes, "sub_type", &before.sub_type, &sub_type);
+    record_change(&mut changes, "normal_balance", &before.normal_balance, &normal_balance);
+    record_change(
+        &mut changes,
+        "cash_flow_category",
+        &before.cash_flow_category,
+        &cash_flow_category,
+    );
+    record_change(
+        &mut changes,
+        "is_1099_reportable",
+        &before.is_1099_reportable,
+        &is_1099_reportable,
+    );
+    record_change(&mut changes, "parent_id", &before.parent_id, &parent_id);
+    record_change(
+        &mut changes,
+        "counterparty_company_id",
+        &before.counterparty_company_id,
+        &counterparty_company_id,
+    );
+    record_change(&mut changes, "faces_owner", &before.faces_owner, &faces_owner);
+
+    if changes.is_empty() {
+        return Err(CommandError::NoChange("account.update"));
+    }
+
+    let after = accounts::update(
+        &mut cx.tx,
+        before.id,
+        UpdateAccount {
+            number,
+            name,
+            account_type,
+            sub_type,
+            normal_balance,
+            cash_flow_category,
+            is_1099_reportable,
+            parent_id,
+            counterparty_company_id,
+            faces_owner,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(|e| write_err(e, number))?
+    .ok_or(CommandError::NotFound("account"))?;
+
+    cx.emit("account.updated", Some(after.id), json!({ "changes": changes }))
+        .await?;
+    Ok(json!({ "account": after }))
+}
+
+fn record_change<T: PartialEq + serde::Serialize>(changes: &mut Map<String, Value>, field: &str, from: &T, to: &T) {
+    if from != to {
+        changes.insert(field.to_owned(), json!({ "from": from, "to": to }));
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdInput {
+    id: Uuid,
+}
+
+async fn set_active(cx: &mut Cx<'_>, input: IdInput, active: bool) -> Result<Value, CommandError> {
+    let before = accounts::get_by_id(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("account"))?;
+
+    if before.active == active {
+        return Err(CommandError::NoChange(cx.spec.name));
+    }
+
+    if !active {
+        let balance = accounts::posted_balance(&mut cx.tx, before.id).await?;
+        if !balance.is_zero() {
+            return Err(CommandError::refused(
+                "account_has_balance",
+                "cannot deactivate an account with a non-zero balance",
+            ));
+        }
+    }
+
+    let updated = accounts::set_active(&mut cx.tx, before.id, active, cx.now)
+        .await?
+        .ok_or(CommandError::NoChange(cx.spec.name))?;
+
+    let kind = if active {
+        "account.reactivated"
+    } else {
+        "account.deactivated"
+    };
+    cx.emit(
+        kind,
+        Some(updated.id),
+        json!({ "number": updated.number, "name": updated.name }),
+    )
+    .await?;
+    Ok(json!({ "account": updated }))
+}
+
+async fn delete(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let before = accounts::get_by_id(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("account"))?;
+
+    if accounts::has_journal_lines(&mut cx.tx, before.id).await? {
+        return Err(CommandError::Conflict(
+            "cannot delete account with journal lines".into(),
+        ));
+    }
+
+    let unlinked_children = accounts::count_children(&mut cx.tx, before.id).await?;
+    if !accounts::delete(&mut cx.tx, before.id).await? {
+        return Err(CommandError::NotFound("account"));
+    }
+
+    cx.emit(
+        "account.deleted",
+        Some(before.id),
+        json!({
+            "number": before.number,
+            "name": before.name,
+            "unlinked_children": unlinked_children,
+        }),
+    )
+    .await?;
+    Ok(json!({ "deleted": before, "unlinked_children": unlinked_children }))
+}
