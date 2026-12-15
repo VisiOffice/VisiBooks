@@ -7,6 +7,7 @@ pub mod commands;
 pub mod ledger;
 pub mod money;
 pub mod mutation_policy;
+pub mod opening_balance;
 pub mod period;
 pub mod permissions;
 pub mod segment;

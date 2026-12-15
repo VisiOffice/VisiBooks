@@ -11,6 +11,7 @@ pub mod events;
 pub mod import;
 pub mod journal;
 pub mod mutation_decisions;
+pub mod opening_balances;
 pub mod periods;
 pub mod segments;
 pub mod settings;

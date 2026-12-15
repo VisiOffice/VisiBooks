@@ -4,6 +4,7 @@
 pub mod events;
 pub mod grants;
 pub mod journal_entries;
+pub mod opening_balance_versions;
 pub mod people;
 pub mod segments;
 pub mod settings;
@@ -39,6 +40,7 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(grants::GrantsImporter),
         Box::new(journal_entries::JournalEntriesImporter),
         Box::new(settings::SettingsImporter),
+        Box::new(opening_balance_versions::OpeningBalanceVersionsImporter),
         Box::new(events::EventsImporter),
         Box::new(segments::SegmentTypesImporter),
         Box::new(segments::SegmentsImporter),
