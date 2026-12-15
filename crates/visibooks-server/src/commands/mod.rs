@@ -8,6 +8,7 @@
 
 mod access_control;
 mod account;
+mod attachment;
 mod chart;
 mod company;
 mod csv_import;
@@ -20,6 +21,7 @@ mod settings;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 mod segment;
 mod setup;
 
@@ -36,6 +38,7 @@ use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::{Tx, access};
 
+use crate::storage::BlobStore;
 use crate::{Actor, AppState};
 
 #[derive(Debug, thiserror::Error)]
@@ -145,10 +148,29 @@ pub struct Cx<'a> {
     /// an agent in commit mode. Attached to every event emitted by [`Cx::emit`].
     pub mutation_decision_id: Option<Uuid>,
     pub inbox_domain: &'a str,
+    pub blobs: &'a Arc<dyn BlobStore>,
     events: Vec<i64>,
+    commit_blob_deletes: Vec<String>,
+    rollback_blob_deletes: Vec<String>,
 }
 
 impl Cx<'_> {
+    /// Schedules a blob key to be deleted only after this command's transaction
+    /// commits. Ignored in preview mode or when the transaction rolls back.
+    pub fn defer_blob_delete_after_commit(&mut self, key: String) {
+        if !self.preview {
+            self.commit_blob_deletes.push(key);
+        }
+    }
+
+    /// Schedules a blob key to be best-effort deleted if this command's
+    /// transaction rolls back or fails to commit.
+    pub fn defer_blob_delete_on_rollback(&mut self, key: String) {
+        if !self.preview {
+            self.rollback_blob_deletes.push(key);
+        }
+    }
+
     /// Appends an event in the command's transaction. Every write emits at
     /// least one; a write command that emits none is refused as `no_change`.
     pub async fn emit(&mut self, kind: &str, entity_id: Option<Uuid>, payload: Value) -> Result<i64, CommandError> {
@@ -362,23 +384,35 @@ where
         preview,
         mutation_decision_id,
         inbox_domain: &state.inbox_domain,
+        blobs: &state.blobs,
         events: Vec::new(),
+        commit_blob_deletes: Vec::new(),
+        rollback_blob_deletes: Vec::new(),
     };
     let result = handler(&mut cx, input).await;
-    let Cx { tx, events, .. } = cx;
+    let Cx {
+        tx,
+        events,
+        commit_blob_deletes,
+        rollback_blob_deletes,
+        ..
+    } = cx;
     let mut value = match result {
         Ok(v) => v,
         Err(e) => {
             tx.rollback().await?;
+            cleanup_blobs(&state.blobs, &rollback_blob_deletes).await;
             return Err(e);
         }
     };
     if spec.tier != RiskTier::Read && events.is_empty() {
         tx.rollback().await?;
+        cleanup_blobs(&state.blobs, &rollback_blob_deletes).await;
         return Err(CommandError::NoChange(spec.name));
     }
     if spec.tier == RiskTier::Read && !events.is_empty() {
         tx.rollback().await?;
+        cleanup_blobs(&state.blobs, &rollback_blob_deletes).await;
         return Err(CommandError::Internal(anyhow::anyhow!(
             "read command {} appended events",
             spec.name
@@ -386,8 +420,13 @@ where
     }
     if preview {
         tx.rollback().await?;
+        cleanup_blobs(&state.blobs, &rollback_blob_deletes).await;
     } else {
-        tx.commit().await?;
+        if let Err(e) = tx.commit().await {
+            cleanup_blobs(&state.blobs, &rollback_blob_deletes).await;
+            return Err(e.into());
+        }
+        cleanup_blobs(&state.blobs, &commit_blob_deletes).await;
     }
     if let Value::Object(map) = &mut value {
         if !events.is_empty() && !preview {
@@ -421,11 +460,20 @@ fn build_agent_evidence(decision: &Decision, key_id: Uuid, input: &Value) -> Res
     Ok(evidence)
 }
 
+async fn cleanup_blobs(blobs: &Arc<dyn BlobStore>, keys: &[String]) {
+    for key in keys {
+        if let Err(err) = blobs.delete(key).await {
+            tracing::warn!(blob_key = %key, error = %err, "best-effort blob delete failed");
+        }
+    }
+}
+
 /// Routes a command to its area's handler. Add one line per area.
 async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Value, CommandError> {
     let area = name.split_once('.').map(|(a, _)| a).unwrap_or(name);
     match area {
         "account" => account::run(cx, name, input).await,
+        "attachment" => attachment::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,

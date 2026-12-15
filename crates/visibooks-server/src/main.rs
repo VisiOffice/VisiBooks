@@ -5,10 +5,12 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::entitlement::SuiteEntitlement;
+use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::Store;
 
 const DEFAULT_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET";
+const DEFAULT_S3_SECRET_ENV: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -62,6 +64,41 @@ struct Args {
         default_value = visibooks_domain::settings::DEFAULT_INBOX_DOMAIN
     )]
     inbox_domain: String,
+
+    /// Blob storage backend: `local` (filesystem, default) or `s3` (S3/R2).
+    #[arg(long, env = "VISIBOOKS_STORAGE_BACKEND", default_value = "local")]
+    storage_backend: String,
+    /// Directory for local filesystem blob storage (`--storage-backend=local`).
+    #[arg(long, env = "VISIBOOKS_STORAGE_DIR", default_value = "./data/blobs")]
+    storage_dir: String,
+    /// Optional public origin (`scheme://host[:port]`) prepended to local signed
+    /// download URLs. Falls back to `--auth-public-origin` when unset.
+    #[arg(long, env = "VISIBOOKS_STORAGE_PUBLIC_ORIGIN")]
+    storage_public_origin: Option<String>,
+    /// Optional name of the env var holding a hex-encoded (>= 32 bytes) HMAC key
+    /// for signing local download URLs. Defaults to a subkey derived from
+    /// `--confirm-key`.
+    #[arg(long, env = "VISIBOOKS_DOWNLOAD_SIGNING_KEY_ENV")]
+    download_signing_key_env: Option<String>,
+    /// S3-compatible endpoint URL (e.g. `https://<account>.r2.cloudflarestorage.com`).
+    #[arg(long, env = "VISIBOOKS_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+    /// S3 bucket name (`--storage-backend=s3`).
+    #[arg(long, env = "VISIBOOKS_S3_BUCKET")]
+    s3_bucket: Option<String>,
+    /// S3 region (`auto` for Cloudflare R2).
+    #[arg(long, env = "VISIBOOKS_S3_REGION", default_value = "auto")]
+    s3_region: String,
+    /// S3 access key ID (`--storage-backend=s3`).
+    #[arg(long, env = "VISIBOOKS_S3_ACCESS_KEY_ID")]
+    s3_access_key_id: Option<String>,
+    /// Name of the environment variable holding the S3 secret access key.
+    /// Defaults to `VISIBOOKS_S3_SECRET_ACCESS_KEY`. Never logged.
+    #[arg(long, env = "VISIBOOKS_S3_SECRET_ACCESS_KEY_ENV")]
+    s3_secret_access_key_env: Option<String>,
+    /// Use path-style S3 URLs (`true` by default for R2/MinIO compatibility).
+    #[arg(long, env = "VISIBOOKS_S3_PATH_STYLE", default_value_t = true)]
+    s3_path_style: bool,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -133,6 +170,62 @@ fn parse_entitlement(
     Ok(Some(client))
 }
 
+fn parse_blob_store(
+    args: &Args,
+    confirm: &ConfirmKey,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn BlobStore>, String)> {
+    match args.storage_backend.trim().to_ascii_lowercase().as_str() {
+        "local" => {
+            let dir = args.storage_dir.trim();
+            if dir.is_empty() {
+                bail!("--storage-dir (VISIBOOKS_STORAGE_DIR) must not be empty");
+            }
+            let signing_key = match non_empty(args.download_signing_key_env.as_deref()) {
+                Some(env_name) => {
+                    let raw_hex = read_env(&env_name)
+                        .with_context(|| format!("download signing key env var {env_name:?} is not set"))?;
+                    let bytes = hex::decode(raw_hex.trim())
+                        .with_context(|| format!("download signing key env var {env_name:?} must be valid hex"))?;
+                    DownloadSigningKey::new(&bytes)?
+                }
+                None => DownloadSigningKey::from_subkey(confirm.derive_subkey(b"visibooks-blob-download-v1")),
+            };
+            let public_origin = non_empty(args.storage_public_origin.as_deref())
+                .or_else(|| non_empty(args.auth_public_origin.as_deref()));
+            let store = LocalBlobStore::new(dir, signing_key).with_public_origin(public_origin);
+            let summary = format!("local ({dir})");
+            Ok((Arc::new(store), summary))
+        }
+        "s3" => {
+            let endpoint = non_empty(args.s3_endpoint.as_deref())
+                .context("--s3-endpoint (VISIBOOKS_S3_ENDPOINT) is required when --storage-backend=s3")?;
+            let bucket = non_empty(args.s3_bucket.as_deref())
+                .context("--s3-bucket (VISIBOOKS_S3_BUCKET) is required when --storage-backend=s3")?;
+            let access_key_id = non_empty(args.s3_access_key_id.as_deref())
+                .context("--s3-access-key-id (VISIBOOKS_S3_ACCESS_KEY_ID) is required when --storage-backend=s3")?;
+            let secret_env_name =
+                non_empty(args.s3_secret_access_key_env.as_deref()).unwrap_or_else(|| DEFAULT_S3_SECRET_ENV.to_owned());
+            let secret_access_key = read_env(&secret_env_name)
+                .with_context(|| format!("S3 secret access key env var {secret_env_name:?} is not set"))?;
+            if secret_access_key.is_empty() {
+                bail!("S3 secret access key env var {secret_env_name:?} must not be empty");
+            }
+            let store = S3BlobStore::new(S3Config {
+                endpoint: endpoint.clone(),
+                bucket: bucket.clone(),
+                region: args.s3_region.clone(),
+                access_key_id,
+                secret_access_key,
+                path_style: args.s3_path_style,
+            })?;
+            let summary = format!("s3 (bucket={}, region={})", store.bucket_name(), store.region());
+            Ok((Arc::new(store), summary))
+        }
+        other => bail!("unsupported --storage-backend {other:?}; expected 'local' or 's3'"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -146,11 +239,14 @@ async fn main() -> anyhow::Result<()> {
     let suite_entitlement = parse_entitlement(&args, |name| std::env::var(name))?;
 
     let store = Store::connect(&args.database_url).await?;
-    let confirm = match args.confirm_key {
+    let confirm = match args.confirm_key.as_deref() {
         Some(hex_key) => ConfirmKey::new(&hex::decode(hex_key)?),
         None => ConfirmKey::random(),
     };
+    let (blob_store, blob_summary) = parse_blob_store(&args, &confirm, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
+    state.blobs = blob_store;
+    tracing::info!(storage = %blob_summary, "blob storage configured");
     state.dev_auth = args.dev_auth;
     let inbox_domain = args.inbox_domain.trim();
     if !inbox_domain.is_empty() {
@@ -209,6 +305,16 @@ mod tests {
             entitlement_url: None,
             entitlement_token_env: None,
             inbox_domain: visibooks_domain::settings::DEFAULT_INBOX_DOMAIN.into(),
+            storage_backend: "local".into(),
+            storage_dir: "./data/blobs".into(),
+            storage_public_origin: None,
+            download_signing_key_env: None,
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_region: "auto".into(),
+            s3_access_key_id: None,
+            s3_secret_access_key_env: None,
+            s3_path_style: true,
         }
     }
 
@@ -293,5 +399,32 @@ mod tests {
         .unwrap()
         .expect("configured");
         assert_eq!(ent.url(), "http://127.0.0.1:9999/check");
+    }
+
+    #[test]
+    fn blob_store_config_defaults_to_local_and_validates_s3_secret_env() {
+        let confirm = ConfirmKey::new(&[3u8; 32]);
+        let (_, summary) = parse_blob_store(&base_args(), &confirm, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(summary, "local (./data/blobs)");
+
+        let mut s3_missing_secret = base_args();
+        s3_missing_secret.storage_backend = "s3".into();
+        s3_missing_secret.s3_endpoint = Some("https://acct.r2.cloudflarestorage.com".into());
+        s3_missing_secret.s3_bucket = Some("books".into());
+        s3_missing_secret.s3_access_key_id = Some("AKIA123".into());
+        s3_missing_secret.s3_secret_access_key_env = Some("MY_R2_SECRET".into());
+        let err = parse_blob_store(&s3_missing_secret, &confirm, |_| Err(std::env::VarError::NotPresent))
+            .err()
+            .expect("missing secret must fail");
+        assert!(err.to_string().contains("MY_R2_SECRET"));
+
+        let secret = "never-put-me-in-logs-or-summary";
+        let (_, s3_summary) = parse_blob_store(&s3_missing_secret, &confirm, |name| match name {
+            "MY_R2_SECRET" => Ok(secret.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert_eq!(s3_summary, "s3 (bucket=books, region=auto)");
+        assert!(!s3_summary.contains(secret));
     }
 }
