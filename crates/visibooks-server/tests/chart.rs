@@ -92,6 +92,7 @@ async fn chart_seed_standard_accrual_matches_rails_spec() {
     // Ports Rails chart_seeder_spec.rb: default template creates 24 starter accounts.
     let seeded = TestApp::ok(app.run(&owner, c1, "chart.seed", empty()).await);
     assert_eq!(seeded["template"], "standard_accrual");
+    assert_eq!(seeded["seeded"], true);
     let accounts = seeded["accounts"].as_array().unwrap();
     assert_eq!(accounts.len(), 24);
     assert_eq!(accounts[0]["created_at"], json!(t));
@@ -119,25 +120,30 @@ async fn chart_seed_standard_accrual_matches_rails_spec() {
     assert_eq!(by_num("2400")["name"], "Due To / Due From");
     assert_eq!(accounts.iter().filter(|a| a["faces_owner"] == true).count(), 1);
 
-    // Ports Rails chart_seeder_spec.rb: idempotent — second seed does not create duplicates.
-    assert_eq!(code(app.run(&owner, c1, "chart.seed", empty()).await), "no_change");
-    assert_eq!(
-        code(
-            app.run(&owner, c1, "chart.seed", json!({ "template": "property" }))
-                .await
-        ),
-        "no_change"
+    // Ports Rails chart_seeder_spec.rb: idempotent — second seed returns existing chart without creating duplicates.
+    let second = TestApp::ok(app.run(&owner, c1, "chart.seed", empty()).await);
+    assert_eq!(second["seeded"], false);
+    assert_eq!(second["accounts"], seeded["accounts"]);
+
+    let second_other_tpl = TestApp::ok(
+        app.run(&owner, c1, "chart.seed", json!({ "template": "property" }))
+            .await,
     );
+    assert_eq!(second_other_tpl["seeded"], false);
+    assert_eq!(second_other_tpl["accounts"], seeded["accounts"]);
+
     let listed = TestApp::ok(app.run(&owner, c1, "account.list", empty()).await);
     assert_eq!(listed["accounts"].as_array().unwrap().len(), 24);
 
-    // Event log recorded a single chart.seeded event.
+    // Event log recorded a single chart.seeded event plus the two replays.
     let events = TestApp::ok(app.run(&owner, c1, "event.list", empty()).await);
     let evs = events["events"].as_array().unwrap();
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0]["kind"], "chart.seeded");
-    assert_eq!(evs[0]["payload"]["template"], "standard_accrual");
-    assert_eq!(evs[0]["payload"]["count"], 24);
+    let seeded_evs: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "chart.seeded").collect();
+    assert_eq!(seeded_evs.len(), 1);
+    assert_eq!(seeded_evs[0]["payload"]["template"], "standard_accrual");
+    assert_eq!(seeded_evs[0]["payload"]["count"], 24);
+    let replay_evs: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "chart.seed_replayed").collect();
+    assert_eq!(replay_evs.len(), 2);
 
     // Company 2 is completely isolated and still empty until seeded independently.
     let c2_before = TestApp::ok(app.run(&owner, c2, "account.list", empty()).await);
@@ -255,7 +261,7 @@ async fn chart_seed_supports_all_templates_and_blank_seeds_nothing() {
     );
     assert_eq!(after_blank["accounts"].as_array().unwrap().len(), 18);
 
-    // Company that already has one manually created account is not seeded.
+    // Company that already has one manually created account returns that existing chart unchanged.
     let c_manual = app.company(&owner).await;
     TestApp::ok(
         app.run(
@@ -266,10 +272,10 @@ async fn chart_seed_supports_all_templates_and_blank_seeds_nothing() {
         )
         .await,
     );
-    assert_eq!(
-        code(app.run(&owner, c_manual, "chart.seed", empty()).await),
-        "no_change"
-    );
+    let manual_seed = TestApp::ok(app.run(&owner, c_manual, "chart.seed", empty()).await);
+    assert_eq!(manual_seed["seeded"], false);
+    assert_eq!(manual_seed["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(manual_seed["accounts"][0]["name"], "Custom Cash");
     let manual_list = TestApp::ok(app.run(&owner, c_manual, "account.list", empty()).await);
     assert_eq!(manual_list["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(manual_list["accounts"][0]["name"], "Custom Cash");
