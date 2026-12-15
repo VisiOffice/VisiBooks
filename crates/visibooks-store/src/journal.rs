@@ -366,6 +366,19 @@ pub async fn create(
     lines: &[NewJournalLine<'_>],
     now: DateTime<Utc>,
 ) -> anyhow::Result<JournalEntryRow> {
+    let (entry, _) = create_returning_line_ids(tx, company_id, new, lines, now).await?;
+    Ok(entry)
+}
+
+/// Same as [`create`], also returning the newly inserted `journal_lines.id`
+/// values in the same order as `lines`.
+pub async fn create_returning_line_ids(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewJournalEntry<'_>,
+    lines: &[NewJournalLine<'_>],
+    now: DateTime<Utc>,
+) -> anyhow::Result<(JournalEntryRow, Vec<Uuid>)> {
     let id = new_id();
     sqlx::query(
         "INSERT INTO journal_entries (
@@ -388,12 +401,13 @@ pub async fn create(
     .execute(&mut **tx)
     .await?;
 
-    insert_lines(tx, company_id, id, lines, now).await?;
+    let line_ids = insert_lines(tx, company_id, id, lines, now).await?;
 
     // Re-read after line inserts so edit_revision reflects the post-trigger value.
-    get(tx, id)
+    let entry = get(tx, id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("newly created journal entry {id} vanished"))
+        .ok_or_else(|| anyhow::anyhow!("newly created journal entry {id} vanished"))?;
+    Ok((entry, line_ids))
 }
 
 pub async fn update(
@@ -404,6 +418,21 @@ pub async fn update(
     replace_lines: Option<&[NewJournalLine<'_>]>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<JournalEntryRow>> {
+    Ok(update_returning_line_ids(tx, company_id, id, patch, replace_lines, now)
+        .await?
+        .map(|(entry, _)| entry))
+}
+
+/// Same as [`update`], also returning the newly inserted `journal_lines.id`
+/// values when `replace_lines` was `Some`.
+pub async fn update_returning_line_ids(
+    tx: &mut Tx,
+    company_id: Uuid,
+    id: Uuid,
+    patch: UpdateJournalEntry<'_>,
+    replace_lines: Option<&[NewJournalLine<'_>]>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<(JournalEntryRow, Option<Vec<Uuid>>)>> {
     let updated = sqlx::query(
         "UPDATE journal_entries
          SET period_id = $2, entry_date = $3, memo = $4, entry_type = $5, updated_at = $6
@@ -422,15 +451,17 @@ pub async fn update(
         return Ok(None);
     }
 
-    if let Some(lines) = replace_lines {
+    let new_line_ids = if let Some(lines) = replace_lines {
         sqlx::query("DELETE FROM journal_lines WHERE journal_entry_id = $1")
             .bind(id)
             .execute(&mut **tx)
             .await?;
-        insert_lines(tx, company_id, id, lines, now).await?;
-    }
+        Some(insert_lines(tx, company_id, id, lines, now).await?)
+    } else {
+        None
+    };
 
-    get(tx, id).await
+    Ok(get(tx, id).await?.map(|entry| (entry, new_line_ids)))
 }
 
 async fn insert_lines(
@@ -439,7 +470,8 @@ async fn insert_lines(
     entry_id: Uuid,
     lines: &[NewJournalLine<'_>],
     now: DateTime<Utc>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(lines.len());
     for line in lines {
         let line_id = new_id();
         sqlx::query(
@@ -459,8 +491,9 @@ async fn insert_lines(
         .bind(now)
         .execute(&mut **tx)
         .await?;
+        ids.push(line_id);
     }
-    Ok(())
+    Ok(ids)
 }
 
 pub async fn delete(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {

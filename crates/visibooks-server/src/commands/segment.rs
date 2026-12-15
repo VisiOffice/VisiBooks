@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::ledger::EntryStatus;
 use visibooks_domain::segment::{self, MAX_CODE_LEN, SegmentError, SegmentStatus};
 use visibooks_store::accounts;
+use visibooks_store::import::UpsertOutcome;
 use visibooks_store::segments::{
     self, NewSegment, NewSegmentType, Segment, SegmentType, UpdateSegment, UpdateSegmentType, WriteError,
 };
+use visibooks_store::settings;
 
 use super::{CommandError, Cx, parse};
+
+const MAX_UNASSIGNED_LINES: i64 = 200;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
     match name {
@@ -26,6 +32,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "segment_requirement.list" => list_requirements(cx, parse(input)?).await,
         "segment_requirement.set" => set_requirements(cx, parse(input)?).await,
         "segment_requirement.clear" => clear_requirements(cx, parse(input)?).await,
+        "line_segment.batch_assign" => batch_assign(cx, parse(input)?).await,
+        "report.missing_segments" => missing_segments(cx, parse(input)?).await,
+        "report.unassigned_lines" => unassigned_lines(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -50,11 +59,24 @@ fn write_err(e: WriteError, code_hint: &str) -> CommandError {
         WriteError::SegmentTypeHasSegments => {
             CommandError::Conflict("cannot delete segment type while segments exist".into())
         }
+        WriteError::SegmentTypeHasLineSegments => {
+            CommandError::Conflict("cannot delete segment type with journal line assignments".into())
+        }
+        WriteError::SegmentHasLineSegments => {
+            CommandError::Conflict("cannot delete segment with journal line assignments".into())
+        }
         WriteError::ParentWrongType => rule_err(SegmentError::ParentWrongType),
         WriteError::DuplicateRequirement => CommandError::refused(
             "duplicate_segment_requirement",
             "account already requires this segment type",
         ),
+        WriteError::DuplicateLineSegmentType => CommandError::refused(
+            "duplicate_line_segment_type",
+            "journal line already has a segment for this segment type",
+        ),
+        WriteError::SegmentWrongType => {
+            CommandError::refused("segment_wrong_type", "segment must belong to the declared segment type")
+        }
         WriteError::Db(err) => CommandError::Internal(err),
     }
 }
@@ -196,11 +218,16 @@ struct CreateTypeInput {
 }
 
 async fn create_type(cx: &mut Cx<'_>, input: CreateTypeInput) -> Result<Value, CommandError> {
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    if !company_settings.segmentation_enabled {
+        return Err(CommandError::refused(
+            "segmentation_disabled",
+            "segmentation is not enabled in company settings",
+        ));
+    }
+
     let name = validate_name(&input.name)?;
     let code = validate_type_code(&input.code)?;
-
-    // Seam for issue #25 (settings): once `segmentation_enabled` exists in
-    // company settings, refuse segment type creation when segmentation is off.
 
     let count = segments::count_types(&mut cx.tx).await? as usize;
     segment::validate_segment_type_limit(count).map_err(rule_err)?;
@@ -654,5 +681,177 @@ async fn clear_requirements(cx: &mut Cx<'_>, input: ClearRequirementsInput) -> R
         "removed_segment_type_ids": removed,
         "required_segment_type_ids": remaining_ids,
         "requirements": remaining,
+    }))
+}
+
+// ── Line segment batch assign & gap reports ───────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchAssignInput {
+    segment_type_id: Uuid,
+    segment_id: Uuid,
+    journal_line_ids: Vec<Uuid>,
+}
+
+async fn batch_assign(cx: &mut Cx<'_>, input: BatchAssignInput) -> Result<Value, CommandError> {
+    if input.journal_line_ids.is_empty() {
+        return Err(CommandError::Invalid("journal_line_ids must not be empty".into()));
+    }
+
+    let segment_type = segments::get_type_by_id(&mut cx.tx, input.segment_type_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment_type"))?;
+
+    let seg = segments::get_segment_by_id(&mut cx.tx, input.segment_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment"))?;
+
+    if seg.segment_type_id != segment_type.id {
+        return Err(CommandError::refused(
+            "segment_wrong_type",
+            format!(
+                "segment '{}' does not belong to segment type '{}'",
+                seg.name, segment_type.name
+            ),
+        ));
+    }
+
+    let unique_line_ids: Vec<Uuid> = input
+        .journal_line_ids
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let found_lines = segments::find_journal_lines_meta(&mut cx.tx, &unique_line_ids).await?;
+    if found_lines.len() != unique_line_ids.len() {
+        return Err(CommandError::refused(
+            "journal_lines_not_found",
+            "one or more journal lines were not found or belong to another company",
+        ));
+    }
+
+    let mut created: usize = 0;
+    let mut updated: usize = 0;
+    let mut changed_line_ids: Vec<Uuid> = Vec::new();
+    let mut affected_entry_ids: BTreeSet<Uuid> = BTreeSet::new();
+    let mut posted_line_count: usize = 0;
+
+    for meta in &found_lines {
+        let outcome =
+            segments::upsert_line_segment(&mut cx.tx, cx.company_id, meta.id, segment_type.id, seg.id, cx.now)
+                .await
+                .map_err(|e| write_err(e, &seg.code))?;
+
+        match outcome {
+            UpsertOutcome::Inserted => {
+                created += 1;
+                changed_line_ids.push(meta.id);
+                affected_entry_ids.insert(meta.journal_entry_id);
+                if meta.status != EntryStatus::Draft {
+                    posted_line_count += 1;
+                }
+            }
+            UpsertOutcome::Updated => {
+                updated += 1;
+                changed_line_ids.push(meta.id);
+                affected_entry_ids.insert(meta.journal_entry_id);
+                if meta.status != EntryStatus::Draft {
+                    posted_line_count += 1;
+                }
+            }
+            UpsertOutcome::Unchanged => {}
+        }
+    }
+
+    let total = created + updated;
+    if total == 0 {
+        return Err(CommandError::NoChange("line_segment.batch_assign"));
+    }
+
+    let entry_ids: Vec<Uuid> = affected_entry_ids.into_iter().collect();
+    cx.emit(
+        "line_segment.batch_assigned",
+        Some(seg.id),
+        json!({
+            "segment_type_id": segment_type.id,
+            "segment_id": seg.id,
+            "created": created,
+            "updated": updated,
+            "total": total,
+            "journal_line_ids": changed_line_ids,
+            "journal_entry_ids": entry_ids,
+            "posted_line_count": posted_line_count,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "segment_type_id": segment_type.id,
+        "segment_id": seg.id,
+        "created": created,
+        "updated": updated,
+        "total": total,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyInput {}
+
+async fn missing_segments(cx: &mut Cx<'_>, _input: EmptyInput) -> Result<Value, CommandError> {
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    if !company_settings.segmentation_enabled {
+        return Ok(json!({
+            "segmentation_enabled": false,
+            "gaps": [],
+            "total_missing": 0,
+        }));
+    }
+
+    let report = segments::missing_segments_report(&mut cx.tx).await?;
+    Ok(json!({
+        "segmentation_enabled": true,
+        "gaps": report.gaps,
+        "total_missing": report.total_missing,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnassignedLinesInput {
+    segment_type_id: Uuid,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+}
+
+async fn unassigned_lines(cx: &mut Cx<'_>, input: UnassignedLinesInput) -> Result<Value, CommandError> {
+    let segment_type = segments::get_type_by_id(&mut cx.tx, input.segment_type_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment_type"))?;
+
+    let today = cx.now.date_naive();
+    let from = input
+        .from
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(today.year(), today.month(), 1).expect("valid first of month"));
+    let to = input.to.unwrap_or(today);
+    if to < from {
+        return Err(CommandError::Invalid("to date must be on or after from date".into()));
+    }
+
+    let (lines, total_count) =
+        segments::unassigned_lines_report(&mut cx.tx, segment_type.id, from, to, MAX_UNASSIGNED_LINES).await?;
+
+    Ok(json!({
+        "segment_type": {
+            "id": segment_type.id,
+            "name": segment_type.name,
+            "code": segment_type.code,
+        },
+        "from": from,
+        "to": to,
+        "lines": lines,
+        "total_count": total_count,
     }))
 }

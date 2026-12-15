@@ -1,10 +1,11 @@
 //! Integration tests for importing Rails `books_segment_types`,
-//! `books_segments`, and `books_account_segment_requirements`.
+//! `books_segments`, `books_account_segment_requirements`, and
+//! `books_line_segments`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use sqlx::{PgPool, Row};
 use visibooks_domain::account::{AccountType, NormalBalance};
 use visibooks_domain::segment::SegmentStatus;
@@ -13,6 +14,7 @@ use visibooks_import_rails::{
     run_import_on_pools,
 };
 use visibooks_store::accounts::{self, NewAccount};
+use visibooks_store::periods;
 use visibooks_store::{Store, import, segments};
 
 static DB_URL: OnceLock<Option<String>> = OnceLock::new();
@@ -141,6 +143,57 @@ async fn create_fake_rails_schema(pool: &PgPool) {
             created_at timestamp NOT NULL,
             updated_at timestamp NOT NULL
         )",
+        "CREATE TABLE IF NOT EXISTS rails.books_periods (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            name varchar NOT NULL,
+            start_date date NOT NULL,
+            end_date date NOT NULL,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails.books_journal_entries (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            period_id bigint NOT NULL,
+            entry_date date NOT NULL,
+            memo text,
+            status integer NOT NULL DEFAULT 0,
+            entry_type integer NOT NULL DEFAULT 0,
+            source integer NOT NULL DEFAULT 0,
+            kind varchar NOT NULL DEFAULT 'normal',
+            contact_id bigint,
+            created_by_user_id bigint,
+            posted_at timestamp,
+            reversal_of_id bigint,
+            reversed_by_id bigint,
+            adjusts_entry_id bigint,
+            adjustment_reason text,
+            edit_revision bigint NOT NULL DEFAULT 0,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails.books_journal_lines (
+            id bigint PRIMARY KEY,
+            journal_entry_id bigint NOT NULL,
+            account_id bigint NOT NULL,
+            debit_amount_minor bigint NOT NULL DEFAULT 0,
+            credit_amount_minor bigint NOT NULL DEFAULT 0,
+            memo text,
+            position integer,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails.books_line_segments (
+            id bigint PRIMARY KEY,
+            journal_line_id bigint NOT NULL,
+            segment_type_id bigint NOT NULL,
+            segment_id bigint NOT NULL,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
     ];
     for stmt in ddl {
         sqlx::query(stmt).execute(pool).await.expect("create fake rails schema");
@@ -206,8 +259,59 @@ impl TableImporter for TestAccountsImporter {
     }
 }
 
+/// Minimal test importer for `books_periods` so journal entry & line segment
+/// tests can resolve imported period UUIDs via `import_id_map`.
+struct TestPeriodsImporter;
+
+impl TableImporter for TestPeriodsImporter {
+    fn table_name(&self) -> &'static str {
+        "books_periods"
+    }
+
+    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
+        Box::pin(async move {
+            let mut outcome = TableOutcome::new("books_periods");
+            let rows = sqlx::query(
+                "SELECT id, name, start_date, end_date, created_at::timestamptz AS created_at
+                 FROM books_periods
+                 WHERE owner_type = $1 AND owner_id = $2
+                 ORDER BY id",
+            )
+            .bind(cx.rails_owner_type)
+            .bind(cx.rails_company_id)
+            .fetch_all(&mut *cx.rails_tx)
+            .await?;
+
+            for row in rows {
+                let rails_id: i64 = row.get("id");
+                if cx.lookup_id("books_periods", rails_id).await?.is_some() {
+                    outcome.record_skipped();
+                    continue;
+                }
+                let name: String = row.get("name");
+                let start_date: NaiveDate = row.get("start_date");
+                let end_date: NaiveDate = row.get("end_date");
+                let created_at: DateTime<Utc> = row.get("created_at");
+                let p = periods::create(
+                    &mut cx.target_tx,
+                    cx.company_id,
+                    &name,
+                    start_date,
+                    end_date,
+                    created_at,
+                )
+                .await
+                .unwrap();
+                cx.record_id("books_periods", rails_id, p.id).await?;
+                outcome.record_imported();
+            }
+            Ok(outcome)
+        })
+    }
+}
+
 fn importers_with_test_accounts() -> Vec<Box<dyn TableImporter>> {
-    let mut list: Vec<Box<dyn TableImporter>> = vec![Box::new(TestAccountsImporter)];
+    let mut list: Vec<Box<dyn TableImporter>> = vec![Box::new(TestAccountsImporter), Box::new(TestPeriodsImporter)];
     list.extend(default_importers());
     list
 }
@@ -317,6 +421,78 @@ async fn insert_req(pool: &PgPool, id: i64, account_id: i64, segment_type_id: i6
     .unwrap();
 }
 
+async fn insert_period(pool: &PgPool, id: i64, team_id: i64, name: &str, start: NaiveDate, end: NaiveDate) {
+    let ts = fixed_now().naive_utc();
+    sqlx::query(
+        "INSERT INTO rails.books_periods (id, owner_type, owner_id, name, start_date, end_date, created_at, updated_at)
+         VALUES ($1, 'Team', $2, $3, $4, $5, $6, $6)",
+    )
+    .bind(id)
+    .bind(team_id)
+    .bind(name)
+    .bind(start)
+    .bind(end)
+    .bind(ts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_entry(pool: &PgPool, id: i64, team_id: i64, period_id: i64, entry_date: NaiveDate, status: i32) {
+    let ts = fixed_now().naive_utc();
+    let posted_at = (status != 0).then_some(ts);
+    sqlx::query(
+        "INSERT INTO rails.books_journal_entries (
+             id, owner_type, owner_id, period_id, entry_date, memo, status, posted_at, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, $4, 'Imported entry', $5, $6, $7, $7)",
+    )
+    .bind(id)
+    .bind(team_id)
+    .bind(period_id)
+    .bind(entry_date)
+    .bind(status)
+    .bind(posted_at)
+    .bind(ts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_line(pool: &PgPool, id: i64, entry_id: i64, account_id: i64, debit: i64, credit: i64, position: i32) {
+    let ts = fixed_now().naive_utc();
+    sqlx::query(
+        "INSERT INTO rails.books_journal_lines (
+             id, journal_entry_id, account_id, debit_amount_minor, credit_amount_minor, position, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+    )
+    .bind(id)
+    .bind(entry_id)
+    .bind(account_id)
+    .bind(debit)
+    .bind(credit)
+    .bind(position)
+    .bind(ts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn insert_line_segment(pool: &PgPool, id: i64, line_id: i64, segment_type_id: i64, segment_id: i64) {
+    let ts = fixed_now().naive_utc();
+    sqlx::query(
+        "INSERT INTO rails.books_line_segments (id, journal_line_id, segment_type_id, segment_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(id)
+    .bind(line_id)
+    .bind(segment_type_id)
+    .bind(segment_id)
+    .bind(ts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently() {
     let Some(db) = setup_db().await else { return };
@@ -327,7 +503,36 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
     insert_team(&db.pool, other_team_id, "Other Co").await;
 
     let acct_id = next_rails_id();
+    let cash_id = next_rails_id();
     insert_account(&db.pool, acct_id, team_id, "5100", "Repairs").await;
+    insert_account(&db.pool, cash_id, team_id, "1000", "Cash").await;
+
+    let period_id = next_rails_id();
+    insert_period(
+        &db.pool,
+        period_id,
+        team_id,
+        "January 2026",
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(),
+    )
+    .await;
+
+    // Posted journal entry with two lines.
+    let je_id = next_rails_id();
+    let line_debit_id = next_rails_id();
+    let line_credit_id = next_rails_id();
+    insert_entry(
+        &db.pool,
+        je_id,
+        team_id,
+        period_id,
+        NaiveDate::from_ymd_opt(2026, 1, 15).unwrap(),
+        1,
+    )
+    .await;
+    insert_line(&db.pool, line_debit_id, je_id, acct_id, 50_000, 0, 1).await;
+    insert_line(&db.pool, line_credit_id, je_id, cash_id, 0, 50_000, 2).await;
 
     let type_prop = next_rails_id();
     let type_job = next_rails_id();
@@ -360,6 +565,12 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
     let req_id = next_rails_id();
     insert_req(&db.pool, req_id, acct_id, type_prop).await;
 
+    // Two line segments on the posted debit line (Property + Job).
+    let ls_prop_id = next_rails_id();
+    let ls_job_id = next_rails_id();
+    insert_line_segment(&db.pool, ls_prop_id, line_debit_id, type_prop, child_id).await;
+    insert_line_segment(&db.pool, ls_job_id, line_debit_id, type_job, closed_job_id).await;
+
     let first = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
         .await
         .unwrap();
@@ -367,6 +578,7 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
     assert_eq!(first.table("books_segment_types").unwrap().imported, 2);
     assert_eq!(first.table("books_segments").unwrap().imported, 3);
     assert_eq!(first.table("books_account_segment_requirements").unwrap().imported, 1);
+    assert_eq!(first.table("books_line_segments").unwrap().imported, 2);
     assert!(
         first.flagged.iter().all(|f| f.table == "memberships"),
         "unexpected flags: {:?}",
@@ -392,6 +604,10 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
         .await
         .unwrap()
         .unwrap();
+    let line_debit_uuid = import::lookup_id(&mut tx, first.company_id, "books_journal_lines", line_debit_id)
+        .await
+        .unwrap()
+        .unwrap();
 
     let child_row = segments::get_segment_by_id(&mut tx, child_uuid).await.unwrap().unwrap();
     assert_eq!(child_row.parent_id, Some(parent_uuid));
@@ -407,6 +623,14 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
 
     let reqs = segments::list_requirements(&mut tx, None, None).await.unwrap();
     assert_eq!(reqs.len(), 1);
+
+    let line_segs = segments::list_line_segments_for_lines(&mut tx, &[line_debit_uuid])
+        .await
+        .unwrap();
+    let attached = line_segs.get(&line_debit_uuid).unwrap();
+    assert_eq!(attached.len(), 2);
+    assert_eq!(attached[0].segment_id, child_uuid);
+    assert_eq!(attached[1].segment_id, closed_uuid);
     tx.rollback().await.unwrap();
 
     // Second run with no changes is completely idempotent.
@@ -421,6 +645,9 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
     assert_eq!(second.table("books_segments").unwrap().skipped, 3);
     assert_eq!(second.table("books_account_segment_requirements").unwrap().imported, 0);
     assert_eq!(second.table("books_account_segment_requirements").unwrap().skipped, 1);
+    assert_eq!(second.table("books_line_segments").unwrap().imported, 0);
+    assert_eq!(second.table("books_line_segments").unwrap().updated, 0);
+    assert_eq!(second.table("books_line_segments").unwrap().skipped, 2);
 
     // Mutate Rails data and rerun: updates in place keeping the same UUIDs.
     sqlx::query("UPDATE rails.books_segment_types SET name = 'Properties' WHERE id = $1")
@@ -433,17 +660,29 @@ async fn imports_segment_types_segments_hierarchy_and_requirements_idempotently(
         .execute(&db.pool)
         .await
         .unwrap();
+    sqlx::query("UPDATE rails.books_line_segments SET segment_id = $2 WHERE id = $1")
+        .bind(ls_prop_id)
+        .bind(parent_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     let third = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
         .await
         .unwrap();
     assert_eq!(third.table("books_segment_types").unwrap().updated, 1);
     assert_eq!(third.table("books_segments").unwrap().updated, 1);
+    assert_eq!(third.table("books_line_segments").unwrap().updated, 1);
+    assert_eq!(third.table("books_line_segments").unwrap().skipped, 1);
 
     let mut tx = db.store.begin(first.company_id).await.unwrap();
     let updated_child = segments::get_segment_by_id(&mut tx, child_uuid).await.unwrap().unwrap();
     assert_eq!(updated_child.status, SegmentStatus::Complete);
     assert_eq!(updated_child.parent_id, None);
+    let line_segs_after = segments::list_line_segments_for_lines(&mut tx, &[line_debit_uuid])
+        .await
+        .unwrap();
+    assert_eq!(line_segs_after[&line_debit_uuid][0].segment_id, parent_uuid);
     tx.rollback().await.unwrap();
 }
 
@@ -509,6 +748,65 @@ async fn flags_bad_segment_rows_without_aborting_import() {
     let missing_acct_req = next_rails_id();
     insert_req(&db.pool, missing_acct_req, next_rails_id(), valid_types[0]).await;
 
+    // One valid posted entry + one unbalanced posted entry (which will be skipped,
+    // making its line unimported for the missing_journal_line test).
+    let acct_a = next_rails_id();
+    let acct_b = next_rails_id();
+    insert_account(&db.pool, acct_a, team_id, "1000", "Cash").await;
+    insert_account(&db.pool, acct_b, team_id, "5000", "Expense").await;
+    let period_id = next_rails_id();
+    insert_period(
+        &db.pool,
+        period_id,
+        team_id,
+        "Feb 2026",
+        NaiveDate::from_ymd_opt(2026, 2, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 2, 28).unwrap(),
+    )
+    .await;
+
+    let good_je = next_rails_id();
+    let good_l1 = next_rails_id();
+    let good_l2 = next_rails_id();
+    insert_entry(
+        &db.pool,
+        good_je,
+        team_id,
+        period_id,
+        NaiveDate::from_ymd_opt(2026, 2, 5).unwrap(),
+        1,
+    )
+    .await;
+    insert_line(&db.pool, good_l1, good_je, acct_b, 1000, 0, 1).await;
+    insert_line(&db.pool, good_l2, good_je, acct_a, 0, 1000, 2).await;
+
+    let bad_je = next_rails_id();
+    let skipped_line = next_rails_id();
+    insert_entry(
+        &db.pool,
+        bad_je,
+        team_id,
+        period_id,
+        NaiveDate::from_ymd_opt(2026, 2, 6).unwrap(),
+        1,
+    )
+    .await;
+    insert_line(&db.pool, skipped_line, bad_je, acct_b, 500, 0, 1).await;
+
+    // Line segments:
+    // - 1 valid row on good_l1 (type 0 -> root_t0)
+    // - 1 duplicate (good_l1, type 0 -> cyc_a) -> duplicate_line_segment_type
+    // - 1 wrong type (good_l2, type 1 -> root_t0 which belongs to type 0) -> segment_wrong_type
+    // - 1 referencing skipped segment (good_l2, type 0 -> bad_status) -> missing_segment
+    // - 1 referencing skipped segment type (good_l2, sixth_type -> orphan_seg) -> missing_segment_type
+    // - 1 referencing unimported journal line (skipped_line, type 0 -> root_t0) -> missing_journal_line
+    insert_line_segment(&db.pool, next_rails_id(), good_l1, valid_types[0], root_t0).await;
+    insert_line_segment(&db.pool, next_rails_id(), good_l1, valid_types[0], cyc_a).await;
+    insert_line_segment(&db.pool, next_rails_id(), good_l2, valid_types[1], root_t0).await;
+    insert_line_segment(&db.pool, next_rails_id(), good_l2, valid_types[0], bad_status).await;
+    insert_line_segment(&db.pool, next_rails_id(), good_l2, sixth_type, orphan_seg).await;
+    insert_line_segment(&db.pool, next_rails_id(), skipped_line, valid_types[0], root_t0).await;
+
     let report = run_import_on_pools(&db.pool, &db.store, &opts(&db, team_id), importers_with_test_accounts())
         .await
         .unwrap();
@@ -518,6 +816,8 @@ async fn flags_bad_segment_rows_without_aborting_import() {
     assert_eq!(report.table("books_segments").unwrap().imported, 4);
     assert_eq!(report.table("books_segments").unwrap().skipped, 2);
     assert_eq!(report.table("books_account_segment_requirements").unwrap().skipped, 1);
+    assert_eq!(report.table("books_line_segments").unwrap().imported, 1);
+    assert_eq!(report.table("books_line_segments").unwrap().skipped, 5);
 
     let flag_codes: Vec<&str> = report.flagged.iter().map(|f| f.code.as_str()).collect();
     for expected in [
@@ -528,6 +828,10 @@ async fn flags_bad_segment_rows_without_aborting_import() {
         "unknown_status",
         "missing_segment_type",
         "missing_account",
+        "missing_journal_line",
+        "missing_segment",
+        "segment_wrong_type",
+        "duplicate_line_segment_type",
     ] {
         assert!(
             flag_codes.contains(&expected),

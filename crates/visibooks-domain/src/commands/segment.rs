@@ -1,4 +1,4 @@
-use super::{CommandSpec, RiskTier};
+use super::{CommandSpec, NO_INPUT, RiskTier};
 use crate::permissions::Permission;
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -105,5 +105,29 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: true,
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["account_id"],"properties":{"account_id":{"type":"string","format":"uuid"},"segment_type_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "line_segment.batch_assign",
+        summary: "Assign one segment of a segment type to multiple journal lines (works on draft and posted lines) and emit an audit event.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["segment_type_id","segment_id","journal_line_ids"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid"},"journal_line_ids":{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
+        name: "report.missing_segments",
+        summary: "Report account segment requirement gaps across journal lines of any status, with up to 5 most recent sample lines per gap.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: NO_INPUT,
+    },
+    CommandSpec {
+        name: "report.unassigned_lines",
+        summary: "List up to 200 posted, non-reversing journal lines in a date range lacking a segment of the given segment type, plus total_count.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["segment_type_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"from":{"type":"string","format":"date"},"to":{"type":"string","format":"date"}}}"#,
     },
 ];
