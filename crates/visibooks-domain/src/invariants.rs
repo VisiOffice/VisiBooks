@@ -1,0 +1,780 @@
+//! Ledger invariant checks: assertions about whether a company's books can be
+//! trusted, independent of workload.
+//!
+//! Every check answers with structured evidence and a fix hint, never a bare
+//! boolean. Pure rules live here with no I/O and no clock; feature areas supply
+//! the database queries and register into the server's isolated check runner.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::Cents;
+use crate::account::AccountSubType;
+use crate::ledger::{AccountTotals, EntryStatus, LedgerError, PostedLine, Side};
+use crate::settings::AccountingBasis;
+
+/// Canonical check names matching the VisiBooks invariant catalog.
+pub const CHECK_TRIAL_BALANCE_TIES: &str = "trial_balance_ties";
+pub const CHECK_SUBLEDGER_MATCHES_CONTROL: &str = "subledger_matches_control";
+pub const CHECK_VENDORS_HOLD_CREDIT: &str = "vendors_hold_credit";
+pub const CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER: &str = "applied_payments_reached_the_ledger";
+pub const CHECK_CLEARING_COMES_BACK_TO_ZERO: &str = "clearing_comes_back_to_zero";
+pub const CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS: &str = "inventory_ties_to_its_movements";
+pub const CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF: &str = "nothing_is_issued_from_an_empty_shelf";
+pub const CHECK_BALANCES_VISIBLE_IN_REPORTS: &str = "balances_visible_in_reports";
+pub const CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS: &str = "funded_accounts_have_feeds";
+pub const CHECK_FEEDS_ARE_CURRENT: &str = "feeds_are_current";
+pub const CHECK_PENDING_ROWS_CAN_POST: &str = "pending_rows_can_post";
+pub const CHECK_PROVIDER_AGREES_WITH_THE_ROW: &str = "provider_agrees_with_the_row";
+pub const CHECK_DISPUTES_GET_SETTLED: &str = "disputes_get_settled";
+pub const CHECK_BLOCKED_DOCUMENTS_GET_LOOKED_AT: &str = "blocked_documents_get_looked_at";
+pub const CHECK_BASIS_MATCHES_THE_BOOKS: &str = "basis_matches_the_books";
+pub const CHECK_CONTACTS_ARE_DISTINCT: &str = "contacts_are_distinct";
+pub const CHECK_INTERCOMPANY_BALANCES_AGREE: &str = "intercompany_balances_agree";
+
+/// Severity of an invariant failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The books are wrong now.
+    Critical,
+    /// The books are at risk of becoming wrong.
+    Warning,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Critical => "critical",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+/// One finding produced when an invariant check fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFailure {
+    pub check: String,
+    pub severity: Severity,
+    pub summary: String,
+    pub evidence: Value,
+    pub fix_hint: String,
+}
+
+/// A check that could not complete because it raised an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckError {
+    pub check: String,
+    pub error: String,
+}
+
+/// A registered check whose underlying feature has not landed yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedCheck {
+    pub check: String,
+    pub reason: String,
+    pub issue: u32,
+}
+
+/// Outcome of running a single invariant check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// Check passed with no findings.
+    Passed,
+    /// Check found one or more invariant violations.
+    Failed(Vec<CheckFailure>),
+    /// Check is registered but its backing feature is not yet available.
+    Skipped { reason: String, issue: u32 },
+    /// Check raised an unexpected error and was isolated from the other checks.
+    Errored(String),
+}
+
+impl CheckOutcome {
+    /// Returns [`CheckOutcome::Failed`] containing a single failure.
+    pub fn failed(failure: CheckFailure) -> Self {
+        CheckOutcome::Failed(vec![failure])
+    }
+
+    /// Converts a list of failures into [`CheckOutcome::Passed`] when empty or
+    /// [`CheckOutcome::Failed`] when non-empty.
+    pub fn from_failures(failures: Vec<CheckFailure>) -> Self {
+        if failures.is_empty() {
+            CheckOutcome::Passed
+        } else {
+            CheckOutcome::Failed(failures)
+        }
+    }
+}
+
+/// Company identified in an [`InvariantReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportEntity {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// Metadata attached to an [`InvariantReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportMeta {
+    pub generated_at: DateTime<Utc>,
+}
+
+/// Complete output of `ledger.check_invariants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantReport {
+    pub entity: ReportEntity,
+    /// True when there are no `critical` failures.
+    pub ok: bool,
+    /// True when there are no failures at all (`critical` or `warning`).
+    pub clean: bool,
+    pub critical_count: usize,
+    pub warning_count: usize,
+    pub failures: Vec<CheckFailure>,
+    pub passed: Vec<String>,
+    pub skipped: Vec<SkippedCheck>,
+    pub errored: Vec<CheckError>,
+    pub meta: ReportMeta,
+}
+
+impl InvariantReport {
+    /// Builds a report from an ordered stream of `(check_name, outcome)` pairs.
+    pub fn build(
+        entity: ReportEntity,
+        generated_at: DateTime<Utc>,
+        outcomes: impl IntoIterator<Item = (String, CheckOutcome)>,
+    ) -> Self {
+        let mut failures = Vec::new();
+        let mut passed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut errored = Vec::new();
+
+        for (check, outcome) in outcomes {
+            match outcome {
+                CheckOutcome::Passed => passed.push(check),
+                CheckOutcome::Failed(mut found) => {
+                    if found.is_empty() {
+                        passed.push(check);
+                    } else {
+                        failures.append(&mut found);
+                    }
+                }
+                CheckOutcome::Skipped { reason, issue } => {
+                    skipped.push(SkippedCheck { check, reason, issue });
+                }
+                CheckOutcome::Errored(error) => {
+                    errored.push(CheckError { check, error });
+                }
+            }
+        }
+
+        let critical_count = failures.iter().filter(|f| f.severity == Severity::Critical).count();
+        let warning_count = failures.iter().filter(|f| f.severity == Severity::Warning).count();
+        let ok = critical_count == 0;
+        let clean = failures.is_empty();
+
+        Self {
+            entity,
+            ok,
+            clean,
+            critical_count,
+            warning_count,
+            failures,
+            passed,
+            skipped,
+            errored,
+            meta: ReportMeta { generated_at },
+        }
+    }
+}
+
+/// Pure input row describing one account and its aggregated posted debit/credit
+/// totals, used by account-level invariant checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountBalanceSnapshot {
+    pub number: String,
+    pub name: String,
+    pub sub_type: Option<AccountSubType>,
+    pub active: bool,
+    pub totals: AccountTotals,
+}
+
+/// Formats integer [`Cents`] as dollars (e.g. `Cents(5000)` -> `"$50.00"`,
+/// `Cents(-7500)` -> `"-$75.00"`) without floating-point arithmetic.
+pub fn format_dollars(cents: Cents) -> String {
+    let sign = if cents.is_negative() { "-" } else { "" };
+    let abs = cents.0.unsigned_abs();
+    format!("{sign}${}.{:02}", abs / 100, abs % 100)
+}
+
+/// `trial_balance_ties` (accrual): verifies that every posted or reversed
+/// line in the ledger balances (`sum(debits) == sum(credits)`). This is the
+/// same set of lines `report.trial_balance` reads, so a pass here means the
+/// report ties. Draft lines are ignored.
+///
+/// The cash-basis counterpart lands with cash-basis reporting (issue #39).
+pub fn check_trial_balance_ties(lines: &[PostedLine]) -> Result<CheckOutcome, LedgerError> {
+    let (mut debits, mut credits) = (Cents::ZERO, Cents::ZERO);
+    for line in lines.iter().filter(|l| l.status != EntryStatus::Draft) {
+        let total = match line.side {
+            Side::Debit => &mut debits,
+            Side::Credit => &mut credits,
+        };
+        *total = total.checked_add(line.amount).ok_or(LedgerError::AmountOverflow)?;
+    }
+    if debits == credits {
+        return Ok(CheckOutcome::Passed);
+    }
+    let difference = debits - credits;
+    Ok(CheckOutcome::failed(CheckFailure {
+        check: CHECK_TRIAL_BALANCE_TIES.to_owned(),
+        severity: Severity::Critical,
+        summary: format!("Accrual trial balance is out by {}", format_dollars(difference)),
+        evidence: json!({
+            "basis": "accrual",
+            "debits_minor": debits,
+            "credits_minor": credits,
+            "difference_minor": difference,
+        }),
+        fix_hint: "A posted entry is unbalanced. Find it before trusting any report.".to_owned(),
+    }))
+}
+
+/// `balances_visible_in_reports`: flags inactive accounts carrying a non-zero
+/// posted balance (`debit - credit`), which would be omitted from reports that
+/// filter out inactive accounts.
+pub fn check_balances_visible_in_reports(accounts: &[AccountBalanceSnapshot]) -> CheckOutcome {
+    let mut hidden: Vec<(&str, &str, Cents)> = accounts
+        .iter()
+        .filter(|a| !a.active)
+        .filter_map(|a| {
+            let bal = a.totals.net_debit();
+            (!bal.is_zero()).then_some((a.number.as_str(), a.name.as_str(), bal))
+        })
+        .collect();
+
+    if hidden.is_empty() {
+        return CheckOutcome::Passed;
+    }
+
+    hidden.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+
+    let total: Cents = hidden.iter().map(|(_, _, bal)| *bal).sum();
+    let evidence_accounts: Vec<Value> = hidden
+        .iter()
+        .map(|(number, name, bal)| {
+            json!({
+                "account": format!("{number} {name}"),
+                "balance_minor": bal,
+            })
+        })
+        .collect();
+
+    CheckOutcome::failed(CheckFailure {
+        check: CHECK_BALANCES_VISIBLE_IN_REPORTS.to_owned(),
+        severity: Severity::Critical,
+        summary: format!(
+            "{} inactive account(s) carry a balance and are omitted from reports",
+            hidden.len()
+        ),
+        evidence: json!({
+            "accounts": evidence_accounts,
+            "total_minor": total,
+        }),
+        fix_hint: "Reports exclude inactive accounts, so the balance sheet will not tie. \
+                   Reactivate them, or clear the balance. Posting to an inactive account \
+                   should not have been permitted."
+            .to_owned(),
+    })
+}
+
+/// `basis_matches_the_books`: warns when a company configured for cash-basis
+/// reporting carries non-zero AR or AP balances.
+pub fn check_basis_matches_the_books(
+    default_basis: AccountingBasis,
+    accounts: &[AccountBalanceSnapshot],
+) -> CheckOutcome {
+    if default_basis != AccountingBasis::Cash {
+        return CheckOutcome::Passed;
+    }
+
+    let mut carried: Vec<(&str, &str, Cents)> = accounts
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.sub_type,
+                Some(AccountSubType::AccountsReceivable | AccountSubType::AccountsPayable)
+            )
+        })
+        .filter_map(|a| {
+            let bal = a.totals.net_credit().abs();
+            (!bal.is_zero()).then_some((a.number.as_str(), a.name.as_str(), bal))
+        })
+        .collect();
+
+    if carried.is_empty() {
+        return CheckOutcome::Passed;
+    }
+
+    carried.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+
+    let total: Cents = carried.iter().map(|(_, _, bal)| *bal).sum();
+    let evidence_accounts: Vec<Value> = carried
+        .iter()
+        .map(|(number, name, bal)| {
+            json!({
+                "account": format!("{number} {name}"),
+                "balance_minor": bal,
+            })
+        })
+        .collect();
+
+    CheckOutcome::failed(CheckFailure {
+        check: CHECK_BASIS_MATCHES_THE_BOOKS.to_owned(),
+        severity: Severity::Warning,
+        summary: format!(
+            "Reported on cash basis while carrying {} of AR/AP",
+            format_dollars(total)
+        ),
+        evidence: json!({
+            "basis": default_basis.as_str(),
+            "accounts": evidence_accounts,
+        }),
+        fix_hint: "Receivables and payables do not belong on a cash-basis balance sheet. \
+                   Confirm the basis against how this entity actually files — a blanket \
+                   default is not evidence."
+            .to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use proptest::prelude::*;
+
+    fn d(year: i32, month: u32, day: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    fn ts() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap()
+    }
+
+    fn acc(n: u128) -> Uuid {
+        Uuid::from_u128(n)
+    }
+
+    fn snapshot(
+        id: Uuid,
+        number: &str,
+        name: &str,
+        sub_type: Option<AccountSubType>,
+        active: bool,
+        debit: i64,
+        credit: i64,
+    ) -> AccountBalanceSnapshot {
+        AccountBalanceSnapshot {
+            number: number.to_owned(),
+            name: name.to_owned(),
+            sub_type,
+            active,
+            totals: AccountTotals {
+                account_id: id,
+                debit: Cents(debit),
+                credit: Cents(credit),
+            },
+        }
+    }
+
+    #[test]
+    fn format_dollars_handles_positive_negative_and_zero() {
+        assert_eq!(format_dollars(Cents(0)), "$0.00");
+        assert_eq!(format_dollars(Cents(5)), "$0.05");
+        assert_eq!(format_dollars(Cents(5000)), "$50.00");
+        assert_eq!(format_dollars(Cents(-7500)), "-$75.00");
+        assert_eq!(format_dollars(Cents(-1)), "-$0.01");
+    }
+
+    #[test]
+    fn trial_balance_ties_passes_empty_and_balanced_lines() {
+        assert_eq!(check_trial_balance_ties(&[]).unwrap(), CheckOutcome::Passed);
+
+        let lines = vec![
+            PostedLine {
+                account_id: acc(1),
+                side: Side::Debit,
+                amount: Cents(5000),
+                date: d(2026, 3, 10),
+                status: EntryStatus::Posted,
+                entry_type: crate::ledger::EntryType::Standard,
+            },
+            PostedLine {
+                account_id: acc(2),
+                side: Side::Credit,
+                amount: Cents(5000),
+                date: d(2026, 3, 10),
+                status: EntryStatus::Posted,
+                entry_type: crate::ledger::EntryType::Standard,
+            },
+        ];
+        assert_eq!(check_trial_balance_ties(&lines).unwrap(), CheckOutcome::Passed);
+    }
+
+    #[test]
+    fn trial_balance_ties_reports_critical_failure_with_evidence_when_unbalanced() {
+        let lines = vec![
+            PostedLine {
+                account_id: acc(1),
+                side: Side::Debit,
+                amount: Cents(10_000),
+                date: d(2026, 3, 10),
+                status: EntryStatus::Posted,
+                entry_type: crate::ledger::EntryType::Standard,
+            },
+            PostedLine {
+                account_id: acc(2),
+                side: Side::Credit,
+                amount: Cents(7_500),
+                date: d(2026, 3, 10),
+                status: EntryStatus::Posted,
+                entry_type: crate::ledger::EntryType::Standard,
+            },
+        ];
+        let CheckOutcome::Failed(failures) = check_trial_balance_ties(&lines).unwrap() else {
+            panic!("expected unbalanced trial balance to fail");
+        };
+        assert_eq!(failures.len(), 1);
+        let f = &failures[0];
+        assert_eq!(f.check, CHECK_TRIAL_BALANCE_TIES);
+        assert_eq!(f.severity, Severity::Critical);
+        assert_eq!(f.summary, "Accrual trial balance is out by $25.00");
+        assert_eq!(
+            f.evidence,
+            json!({
+                "basis": "accrual",
+                "debits_minor": 10_000,
+                "credits_minor": 7_500,
+                "difference_minor": 2_500,
+            })
+        );
+        assert!(f.fix_hint.contains("unbalanced"));
+    }
+
+    #[test]
+    fn balances_visible_in_reports_catches_inactive_account_with_balance() {
+        let accounts = vec![
+            snapshot(acc(1), "5000", "COGS", Some(AccountSubType::Cogs), true, 7_500, 0),
+            snapshot(acc(2), "1010", "Checking", Some(AccountSubType::Bank), false, 0, 7_500),
+            snapshot(
+                acc(3),
+                "1020",
+                "Closed Zero",
+                Some(AccountSubType::Bank),
+                false,
+                500,
+                500,
+            ),
+        ];
+
+        let CheckOutcome::Failed(failures) = check_balances_visible_in_reports(&accounts) else {
+            panic!("expected failure for inactive account carrying a balance");
+        };
+        assert_eq!(failures.len(), 1);
+        let f = &failures[0];
+        assert_eq!(f.check, CHECK_BALANCES_VISIBLE_IN_REPORTS);
+        assert_eq!(f.severity, Severity::Critical);
+        assert_eq!(
+            f.summary,
+            "1 inactive account(s) carry a balance and are omitted from reports"
+        );
+        assert_eq!(
+            f.evidence,
+            json!({
+                "accounts": [{ "account": "1010 Checking", "balance_minor": -7_500 }],
+                "total_minor": -7_500,
+            })
+        );
+        assert!(f.fix_hint.contains("Reactivate them"));
+    }
+
+    #[test]
+    fn balances_visible_in_reports_passes_when_inactive_accounts_have_zero_balance() {
+        let accounts = vec![
+            snapshot(acc(1), "1010", "Checking", Some(AccountSubType::Bank), true, 5_000, 0),
+            snapshot(
+                acc(2),
+                "1020",
+                "Old Bank",
+                Some(AccountSubType::Bank),
+                false,
+                1_000,
+                1_000,
+            ),
+        ];
+        assert_eq!(check_balances_visible_in_reports(&accounts), CheckOutcome::Passed);
+    }
+
+    #[test]
+    fn basis_matches_the_books_warns_on_cash_basis_with_ar_or_ap_balance() {
+        let accounts = vec![
+            snapshot(
+                acc(1),
+                "2000",
+                "Accounts Payable",
+                Some(AccountSubType::AccountsPayable),
+                true,
+                0,
+                4_000,
+            ),
+            snapshot(
+                acc(2),
+                "1100",
+                "Accounts Receivable",
+                Some(AccountSubType::AccountsReceivable),
+                true,
+                2_500,
+                0,
+            ),
+            snapshot(acc(3), "1010", "Checking", Some(AccountSubType::Bank), true, 10_000, 0),
+        ];
+
+        // Accrual basis passes even with AR/AP balances.
+        assert_eq!(
+            check_basis_matches_the_books(AccountingBasis::Accrual, &accounts),
+            CheckOutcome::Passed
+        );
+
+        // Cash basis warns with both accounts sorted by number.
+        let CheckOutcome::Failed(failures) = check_basis_matches_the_books(AccountingBasis::Cash, &accounts) else {
+            panic!("expected warning for cash basis carrying AR/AP");
+        };
+        assert_eq!(failures.len(), 1);
+        let f = &failures[0];
+        assert_eq!(f.check, CHECK_BASIS_MATCHES_THE_BOOKS);
+        assert_eq!(f.severity, Severity::Warning);
+        assert_eq!(f.summary, "Reported on cash basis while carrying $65.00 of AR/AP");
+        assert_eq!(
+            f.evidence,
+            json!({
+                "basis": "cash",
+                "accounts": [
+                    { "account": "1100 Accounts Receivable", "balance_minor": 2_500 },
+                    { "account": "2000 Accounts Payable", "balance_minor": 4_000 },
+                ],
+            })
+        );
+        assert!(f.fix_hint.contains("how this entity actually files"));
+    }
+
+    #[test]
+    fn basis_matches_the_books_passes_on_cash_basis_when_arap_is_zero() {
+        let accounts = vec![
+            snapshot(
+                acc(1),
+                "2000",
+                "Accounts Payable",
+                Some(AccountSubType::AccountsPayable),
+                true,
+                4_000,
+                4_000,
+            ),
+            snapshot(acc(2), "1010", "Checking", Some(AccountSubType::Bank), true, 10_000, 0),
+        ];
+        assert_eq!(
+            check_basis_matches_the_books(AccountingBasis::Cash, &accounts),
+            CheckOutcome::Passed
+        );
+    }
+
+    #[test]
+    fn report_build_sets_ok_clean_and_counts_accurately() {
+        let entity = ReportEntity {
+            id: acc(99),
+            name: "Assert LLC".to_owned(),
+        };
+
+        // Warning only -> ok = true, clean = false.
+        let warning_failure = CheckFailure {
+            check: CHECK_BASIS_MATCHES_THE_BOOKS.to_owned(),
+            severity: Severity::Warning,
+            summary: "warn".to_owned(),
+            evidence: json!({}),
+            fix_hint: "fix".to_owned(),
+        };
+        let r_warn = InvariantReport::build(
+            entity.clone(),
+            ts(),
+            vec![
+                (CHECK_TRIAL_BALANCE_TIES.to_owned(), CheckOutcome::Passed),
+                (
+                    CHECK_BASIS_MATCHES_THE_BOOKS.to_owned(),
+                    CheckOutcome::failed(warning_failure.clone()),
+                ),
+                (
+                    CHECK_CONTACTS_ARE_DISTINCT.to_owned(),
+                    CheckOutcome::Skipped {
+                        reason: "not yet implemented".to_owned(),
+                        issue: 67,
+                    },
+                ),
+            ],
+        );
+        assert!(r_warn.ok);
+        assert!(!r_warn.clean);
+        assert_eq!(r_warn.critical_count, 0);
+        assert_eq!(r_warn.warning_count, 1);
+        assert_eq!(r_warn.passed, vec![CHECK_TRIAL_BALANCE_TIES]);
+        assert_eq!(r_warn.skipped.len(), 1);
+        assert_eq!(r_warn.skipped[0].issue, 67);
+        assert!(r_warn.errored.is_empty());
+
+        // Critical + warning + errored -> ok = false, clean = false.
+        let critical_failure = CheckFailure {
+            check: CHECK_BALANCES_VISIBLE_IN_REPORTS.to_owned(),
+            severity: Severity::Critical,
+            summary: "crit".to_owned(),
+            evidence: json!({}),
+            fix_hint: "fix".to_owned(),
+        };
+        let r_crit = InvariantReport::build(
+            entity,
+            ts(),
+            vec![
+                (
+                    CHECK_TRIAL_BALANCE_TIES.to_owned(),
+                    CheckOutcome::Errored("boom".to_owned()),
+                ),
+                (
+                    CHECK_BALANCES_VISIBLE_IN_REPORTS.to_owned(),
+                    CheckOutcome::failed(critical_failure),
+                ),
+                (
+                    CHECK_BASIS_MATCHES_THE_BOOKS.to_owned(),
+                    CheckOutcome::failed(warning_failure),
+                ),
+            ],
+        );
+        assert!(!r_crit.ok);
+        assert!(!r_crit.clean);
+        assert_eq!(r_crit.critical_count, 1);
+        assert_eq!(r_crit.warning_count, 1);
+        assert_eq!(r_crit.errored.len(), 1);
+        assert_eq!(r_crit.errored[0].check, CHECK_TRIAL_BALANCE_TIES);
+        assert_eq!(r_crit.errored[0].error, "boom");
+    }
+
+    proptest! {
+        #[test]
+        fn balanced_random_entries_always_pass_trial_balance_ties(
+            entries in prop::collection::vec((1u128..12, 1u128..12, 1i64..1_000_000, 0u32..365), 0..80)
+        ) {
+            let mut lines = Vec::with_capacity(entries.len() * 2);
+            let base = d(2026, 1, 1);
+            for (dr, cr, amt, day_offset) in entries {
+                let date = base + chrono::Duration::days(i64::from(day_offset));
+                lines.push(PostedLine {
+                    account_id: acc(dr),
+                    side: Side::Debit,
+                    amount: Cents(amt),
+                    date,
+                    status: EntryStatus::Posted,
+                    entry_type: crate::ledger::EntryType::Standard,
+                });
+                lines.push(PostedLine {
+                    account_id: acc(cr),
+                    side: Side::Credit,
+                    amount: Cents(amt),
+                    date,
+                    status: EntryStatus::Posted,
+                    entry_type: crate::ledger::EntryType::Standard,
+                });
+            }
+            prop_assert_eq!(check_trial_balance_ties(&lines).unwrap(), CheckOutcome::Passed);
+        }
+
+        #[test]
+        fn unbalanced_lines_always_fail_with_exact_difference(
+            debits in 1i64..1_000_000,
+            credits in 1i64..1_000_000,
+        ) {
+            prop_assume!(debits != credits);
+            let lines = vec![
+                PostedLine {
+                    account_id: acc(1),
+                    side: Side::Debit,
+                    amount: Cents(debits),
+                    date: d(2026, 1, 1),
+                    status: EntryStatus::Posted,
+                    entry_type: crate::ledger::EntryType::Standard,
+                },
+                PostedLine {
+                    account_id: acc(2),
+                    side: Side::Credit,
+                    amount: Cents(credits),
+                    date: d(2026, 1, 1),
+                    status: EntryStatus::Posted,
+                    entry_type: crate::ledger::EntryType::Standard,
+                },
+            ];
+            let CheckOutcome::Failed(failures) = check_trial_balance_ties(&lines).unwrap() else {
+                prop_assert!(false, "expected failure");
+                unreachable!();
+            };
+            prop_assert_eq!(failures.len(), 1);
+            prop_assert_eq!(failures[0].severity, Severity::Critical);
+            prop_assert_eq!(&failures[0].evidence["debits_minor"], &json!(debits));
+            prop_assert_eq!(&failures[0].evidence["credits_minor"], &json!(credits));
+            prop_assert_eq!(&failures[0].evidence["difference_minor"], &json!(debits - credits));
+        }
+
+        #[test]
+        fn report_counts_and_flags_are_consistent(
+            severities in prop::collection::vec(prop_oneof![Just(Severity::Critical), Just(Severity::Warning)], 0..20),
+            pass_count in 0usize..10,
+            error_count in 0usize..5,
+            skip_count in 0usize..5,
+        ) {
+            let mut outcomes = Vec::new();
+            for i in 0..pass_count {
+                outcomes.push((format!("pass_{i}"), CheckOutcome::Passed));
+            }
+            for (i, sev) in severities.iter().copied().enumerate() {
+                outcomes.push((
+                    format!("fail_{i}"),
+                    CheckOutcome::failed(CheckFailure {
+                        check: format!("fail_{i}"),
+                        severity: sev,
+                        summary: "s".to_owned(),
+                        evidence: json!({}),
+                        fix_hint: "h".to_owned(),
+                    }),
+                ));
+            }
+            for i in 0..error_count {
+                outcomes.push((format!("err_{i}"), CheckOutcome::Errored("e".to_owned())));
+            }
+            for i in 0..skip_count {
+                outcomes.push((
+                    format!("skip_{i}"),
+                    CheckOutcome::Skipped {
+                        reason: "r".to_owned(),
+                        issue: 15,
+                    },
+                ));
+            }
+            let report = InvariantReport::build(
+                ReportEntity { id: acc(1), name: "Co".to_owned() },
+                ts(),
+                outcomes,
+            );
+            prop_assert_eq!(report.critical_count + report.warning_count, report.failures.len());
+            prop_assert_eq!(report.ok, report.critical_count == 0);
+            prop_assert_eq!(report.clean, report.failures.is_empty());
+            prop_assert_eq!(report.passed.len(), pass_count);
+            prop_assert_eq!(report.errored.len(), error_count);
+            prop_assert_eq!(report.skipped.len(), skip_count);
+        }
+    }
+}

@@ -13,6 +13,7 @@ mod account;
 mod chart;
 mod company;
 mod journal;
+mod ledger;
 mod opening_balance;
 mod period;
 mod report;
@@ -54,6 +55,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     chart::COMMANDS,
     company::COMMANDS,
     journal::COMMANDS,
+    ledger::COMMANDS,
     opening_balance::COMMANDS,
     period::COMMANDS,
     report::COMMANDS,

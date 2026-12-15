@@ -5,6 +5,7 @@ pub mod auth;
 pub mod commands;
 pub mod confirm;
 pub mod entitlement;
+pub mod invariants;
 pub mod mcp;
 
 use std::sync::Arc;
