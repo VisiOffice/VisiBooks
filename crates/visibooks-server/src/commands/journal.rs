@@ -1217,7 +1217,7 @@ async fn execute_reversal(
     .await?
     .ok_or_else(|| ledger_err(LedgerError::EntryAlreadyReversed))?;
 
-    // Seam for issue #12 (segments): copy line_segments by position from `orig` to `reversal`.
+    copy_segments_by_position(cx, &orig_lines, reversal.id).await?;
 
     let lineage_end_reason = if is_void {
         "journal_entry_void_reversed"
@@ -1245,6 +1245,40 @@ async fn execute_reversal(
         "journal_entry": orig_detail,
         "reversal": rev_detail,
     }))
+}
+
+/// Copies each original line's segments onto the reversal line in the same
+/// position, so segment reports net to zero once an entry is reversed.
+async fn copy_segments_by_position(
+    cx: &mut Cx<'_>,
+    orig_lines: &[JournalLineRow],
+    reversal_id: Uuid,
+) -> Result<(), CommandError> {
+    let orig_ids: Vec<Uuid> = orig_lines.iter().map(|l| l.id).collect();
+    let segs_by_line = segments::list_line_segments_for_lines(&mut cx.tx, &orig_ids).await?;
+    if segs_by_line.is_empty() {
+        return Ok(());
+    }
+    let rev_lines = journal::list_lines(&mut cx.tx, reversal_id).await?;
+    for orig in orig_lines {
+        let Some(segs) = segs_by_line.get(&orig.id) else {
+            continue;
+        };
+        let Some(rev) = rev_lines.iter().find(|r| r.position == orig.position) else {
+            continue;
+        };
+        let assignments: Vec<LineSegmentAssignment> = segs
+            .iter()
+            .map(|s| LineSegmentAssignment {
+                segment_type_id: s.segment_type_id,
+                segment_id: s.segment_id,
+            })
+            .collect();
+        segments::insert_line_segments(&mut cx.tx, cx.company_id, rev.id, &assignments, cx.now)
+            .await
+            .map_err(map_segment_write_err)?;
+    }
+    Ok(())
 }
 
 /// Side-effect seam run inside the reversal transaction after the reversing

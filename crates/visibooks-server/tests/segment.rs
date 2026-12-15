@@ -2191,3 +2191,56 @@ async fn report_missing_segments_and_unassigned_lines() {
     assert_eq!(big_unassigned["total_count"], 205);
     assert_eq!(big_unassigned["lines"].as_array().unwrap().len(), 200);
 }
+
+#[tokio::test]
+async fn reversal_copies_line_segments_by_position() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    enable_segmentation(&app, &owner, c).await;
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let repairs = create_account(&app, &owner, c, json!({ "name": "Repairs", "account_type": "expense" })).await;
+    let prop_type = create_type(&app, &owner, c, json!({ "name": "Property", "code": "property" })).await;
+    let oak = create_segment(
+        &app,
+        &owner,
+        c,
+        json!({ "segment_type_id": prop_type["id"], "name": "Unit A", "code": "unit_a" }),
+    )
+    .await;
+
+    let entry = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Repair",
+                "lines": [
+                    { "account_id": repairs["id"], "side": "debit", "amount": 5000,
+                      "segments": [{ "segment_type_id": prop_type["id"], "segment_id": oak["id"] }] },
+                    { "account_id": cash["id"], "side": "credit", "amount": 5000 }
+                ]
+            }),
+        )
+        .await,
+    )["journal_entry"]
+        .clone();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": entry["id"] })).await);
+
+    let reversed = TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": entry["id"] }))
+            .await,
+    );
+    let rev_lines = reversed["reversal"]["lines"].as_array().unwrap();
+    let rev_repairs = rev_lines.iter().find(|l| l["account_id"] == repairs["id"]).unwrap();
+    assert_eq!(rev_repairs["side"], "credit");
+    let segs = rev_repairs["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0]["segment_id"], oak["id"]);
+    let rev_cash = rev_lines.iter().find(|l| l["account_id"] == cash["id"]).unwrap();
+    assert!(rev_cash["segments"].as_array().unwrap().is_empty());
+}
