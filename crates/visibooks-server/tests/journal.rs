@@ -2341,3 +2341,1362 @@ async fn edit_conflict_and_entry_not_draft_return_409_with_current_edit_version_
     assert_eq!(mcp_err["code"], "entry_not_draft");
     assert_eq!(mcp_err["current_edit_version"], v3);
 }
+
+// ── Issue #18: Linked journal adjustments ─────────────────────────────────────
+
+#[tokio::test]
+async fn linked_adjustment_lifecycle_idempotency_tombstone_and_post_retry() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let accountant = app.person("Accountant").await;
+    let c = app.company(&owner).await;
+    app.grant(c, &accountant, Role::Accountant).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Cash", "account_type": "asset" }),
+    )
+    .await;
+    let income = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4000", "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    let period = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+
+    // 1. Capabilities advertise linked_adjustment_drafts and conditional_journal_edits.
+    let caps = TestApp::ok(app.run(&owner, c, "capabilities.get", empty()).await);
+    assert_eq!(caps["capabilities"]["linked_adjustment_drafts"], true);
+    assert_eq!(caps["capabilities"]["conditional_journal_edits"], true);
+
+    // 2. Post an eligible manual journal entry.
+    let src_draft = create_draft(&app, &owner, c, Some(period), "2026-01-15", "Sale", cash, income, 1000).await;
+    let src_id = Uuid::parse_str(src_draft["id"].as_str().unwrap()).unwrap();
+
+    // Draft is not eligible yet.
+    assert_eq!(src_draft["can_create_adjustment"], false);
+    assert_eq!(src_draft["adjustment_unavailable_reason"], "entry_not_posted");
+
+    let posted = TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": src_id })).await);
+    assert_eq!(posted["journal_entry"]["can_create_adjustment"], true);
+    assert_eq!(posted["journal_entry"]["adjustment_unavailable_reason"], Value::Null);
+
+    // 3. Preview does not persist the adjustment or idempotency key.
+    let prev = TestApp::ok(
+        app.preview(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-20",
+                "reason": "  Reclass expense  ",
+                "idempotency_key": "test-key",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(prev["preview"], true);
+    assert_eq!(prev["journal_entry"]["status"], "draft");
+    let src_after_preview = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": src_id })).await);
+    assert_eq!(src_after_preview["journal_entry"]["adjustment_ids"], json!([]));
+
+    // 4. Create the empty linked adjusting draft.
+    let created = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-20",
+                "reason": "  Reclass expense  ",
+                "idempotency_key": "test-key",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(created["replayed"], false);
+    let draft = &created["journal_entry"];
+    let draft_id = Uuid::parse_str(draft["id"].as_str().unwrap()).unwrap();
+    assert_eq!(draft["status"], "draft");
+    assert_eq!(draft["entry_type"], "adjusting");
+    assert_eq!(draft["source"], "manual");
+    assert_eq!(draft["kind"], "normal");
+    assert_eq!(draft["adjusts_entry_id"], src_id.to_string());
+    assert_eq!(draft["adjustment_reason"], "Reclass expense");
+    assert_eq!(draft["memo"], format!("Adjustment of #{src_id}: Reclass expense"));
+    assert_eq!(draft["lines"], json!([]));
+
+    // 5. Idempotent retry returns the same draft without emitting another journal.adjustment_created.
+    let retried = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-20",
+                "reason": "Reclass expense",
+                "idempotency_key": "test-key",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(retried["replayed"], true);
+    assert_eq!(retried["journal_entry"]["id"], draft["id"]);
+
+    let evs = TestApp::ok(app.run(&owner, c, "event.list", json!({ "entity_id": draft_id })).await);
+    let created_events = evs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "journal.adjustment_created")
+        .count();
+    assert_eq!(created_events, 1);
+
+    // 6. Different input or different actor with the same key -> idempotency_conflict.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": period,
+                    "entry_date": "2026-01-20",
+                    "reason": "Different",
+                    "idempotency_key": "test-key",
+                }),
+            )
+            .await
+        ),
+        "idempotency_conflict"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &accountant,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": period,
+                    "entry_date": "2026-01-20",
+                    "reason": "Reclass expense",
+                    "idempotency_key": "test-key",
+                }),
+            )
+            .await
+        ),
+        "idempotency_conflict"
+    );
+
+    // Source detail lists adjustment_ids and includes the adjustment_created event.
+    let src_detail = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": src_id })).await);
+    assert_eq!(src_detail["journal_entry"]["adjustment_ids"], json!([draft_id]));
+    assert!(
+        src_detail["journal_entry"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "journal.adjustment_created")
+    );
+
+    // 7. Deleting the draft leaves a tombstone; reusing the key refuses idempotency_conflict.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.delete",
+            json!({ "id": draft_id, "expected_edit_version": draft["edit_version"] }),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": period,
+                    "entry_date": "2026-01-20",
+                    "reason": "Reclass expense",
+                    "idempotency_key": "test-key",
+                }),
+            )
+            .await
+        ),
+        "idempotency_conflict"
+    );
+    let src_after_del = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": src_id })).await);
+    assert_eq!(src_after_del["journal_entry"]["adjustment_ids"], json!([]));
+
+    // 8. Retries remain valid after the adjustment is posted AND after the source becomes ineligible (reversed).
+    let adj2 = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-21",
+                "reason": "Post and retry",
+                "idempotency_key": "post-retry-key",
+            }),
+        )
+        .await,
+    );
+    let adj2_id = Uuid::parse_str(adj2["journal_entry"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({
+                "id": adj2_id,
+                "lines": [
+                    { "account_id": cash, "side": "credit", "amount": 100 },
+                    { "account_id": income, "side": "debit", "amount": 100 },
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": adj2_id })).await);
+
+    // Reverse the source so it is no longer eligible for new adjustments.
+    TestApp::ok(app.confirm(&owner, c, "journal.reverse", json!({ "id": src_id })).await);
+
+    // Retry with the same key and inputs STILL returns the existing posted adjustment.
+    let retry_after_post_and_rev = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-21",
+                "reason": "Post and retry",
+                "idempotency_key": "post-retry-key",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(retry_after_post_and_rev["replayed"], true);
+    assert_eq!(retry_after_post_and_rev["journal_entry"]["id"], adj2_id.to_string());
+    assert_eq!(retry_after_post_and_rev["journal_entry"]["status"], "posted");
+}
+
+#[tokio::test]
+async fn linked_adjustment_eligibility_reasons_closed_origin_and_cross_company() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let other_owner = app.person("Other").await;
+    let c = app.company(&owner).await;
+    let c_other = app.company(&other_owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+    app.open_books(&other_owner, c_other, "2000-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let income = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4000", "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    let ar = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1100", "name": "Accounts Receivable", "account_type": "asset", "sub_type": "accounts_receivable" }),
+    )
+    .await;
+    let jan = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+    let feb = create_period(&app, &owner, c, "February 2026", "2026-02-01", "2026-02-28").await;
+    let foreign_period = create_period(&app, &other_owner, c_other, "Jan Other", "2026-01-01", "2026-01-31").await;
+
+    // 1. Draft entry -> entry_not_posted.
+    let draft = create_draft(&app, &owner, c, Some(jan), "2026-01-15", "Sale", cash, income, 1000).await;
+    let src_id = Uuid::parse_str(draft["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "Draft check",
+                    "idempotency_key": "k-draft",
+                }),
+            )
+            .await
+        ),
+        "entry_not_posted"
+    );
+
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": src_id })).await);
+
+    // 2. Input validations: blank reason, >2000 chars, invalid key, date outside period, invalid date/period types.
+    for bad in [
+        json!({ "id": src_id, "period_id": jan, "entry_date": "2026-01-20", "reason": "   ", "idempotency_key": "k-v1" }),
+        json!({ "id": src_id, "period_id": jan, "entry_date": "2026-01-20", "reason": "x".repeat(2001), "idempotency_key": "k-v2" }),
+        json!({ "id": src_id, "period_id": jan, "entry_date": "2026-02-30", "reason": "Bad date", "idempotency_key": "k-v3" }),
+        json!({ "id": src_id, "period_id": [jan], "entry_date": "2026-01-20", "reason": "Bad period", "idempotency_key": "k-v4" }),
+        json!({ "id": src_id, "period_id": jan, "entry_date": "2026-01-20", "reason": "Missing key", "idempotency_key": Value::Null }),
+        json!({ "id": src_id, "period_id": jan, "entry_date": "2026-01-20", "reason": "Bad key", "idempotency_key": "bad key!" }),
+        json!({ "id": src_id, "period_id": jan, "entry_date": "2026-01-20", "reason": "Too long key", "idempotency_key": "a".repeat(129) }),
+    ] {
+        assert_eq!(
+            code(app.run(&owner, c, "journal.create_adjustment", bad).await),
+            "invalid_input"
+        );
+    }
+
+    // Date outside target period -> date_outside_period.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": jan,
+                    "entry_date": "2026-02-15",
+                    "reason": "Wrong month",
+                    "idempotency_key": "k-outside",
+                }),
+            )
+            .await
+        ),
+        "date_outside_period"
+    );
+
+    // 3. Cross-company source and cross-company target period are rejected.
+    assert_eq!(
+        code(
+            app.run(
+                &other_owner,
+                c_other,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": foreign_period,
+                    "entry_date": "2026-01-20",
+                    "reason": "Cross company source",
+                    "idempotency_key": "k-cross-src",
+                }),
+            )
+            .await
+        ),
+        "not_found"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": foreign_period,
+                    "entry_date": "2026-01-20",
+                    "reason": "Cross company period",
+                    "idempotency_key": "k-cross-period",
+                }),
+            )
+            .await
+        ),
+        "period_not_found"
+    );
+
+    // 4. Control account source -> restricted_account.
+    let ar_draft = create_draft(&app, &owner, c, Some(jan), "2026-01-16", "AR entry", ar, income, 500).await;
+    let ar_id = Uuid::parse_str(ar_draft["id"].as_str().unwrap()).unwrap();
+    let ar_posted = TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": ar_id })).await);
+    assert_eq!(ar_posted["journal_entry"]["can_create_adjustment"], false);
+    assert_eq!(
+        ar_posted["journal_entry"]["adjustment_unavailable_reason"],
+        "restricted_account"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": ar_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "AR adjust",
+                    "idempotency_key": "k-ar",
+                }),
+            )
+            .await
+        ),
+        "restricted_account"
+    );
+
+    // 5. Inactive account on source -> restricted_account.
+    //    Zero out the account's net balance with a second posted entry so
+    //    account.deactivate succeeds while misc_id remains posted and unreversed.
+    let misc = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5010", "name": "Misc Expense", "account_type": "expense" }),
+    )
+    .await;
+    let misc_draft = create_draft(&app, &owner, c, Some(jan), "2026-01-16", "Misc", misc, cash, 300).await;
+    let misc_id = Uuid::parse_str(misc_draft["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": misc_id })).await);
+    let misc_offset = create_draft(&app, &owner, c, Some(jan), "2026-01-16", "Misc offset", cash, misc, 300).await;
+    let misc_offset_id = Uuid::parse_str(misc_offset["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(&owner, c, "journal.post", json!({ "id": misc_offset_id }))
+            .await,
+    );
+    TestApp::ok(app.run(&owner, c, "account.deactivate", json!({ "id": misc })).await);
+    let misc_detail = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": misc_id })).await);
+    assert_eq!(misc_detail["journal_entry"]["can_create_adjustment"], false);
+    assert_eq!(
+        misc_detail["journal_entry"]["adjustment_unavailable_reason"],
+        "restricted_account"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": misc_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "Inactive source",
+                    "idempotency_key": "k-inactive",
+                }),
+            )
+            .await
+        ),
+        "restricted_account"
+    );
+
+    // 6. CSV-imported entry -> source_workflow_entry.
+    use base64::Engine;
+    let csv_bytes = "date,account,debit,credit,memo\n2026-01-17,1000,25.00,,CSV in\n2026-01-17,4000,,25.00,CSV in\n";
+    let csv_prev = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "csv_import.preview",
+            json!({
+                "filename": "import.csv",
+                "content_base64": base64::engine::general_purpose::STANDARD.encode(csv_bytes),
+            }),
+        )
+        .await,
+    );
+    let upload_id = csv_prev["csv_upload_id"].as_str().unwrap();
+    let csv_conf = TestApp::ok(
+        app.run(&owner, c, "csv_import.confirm", json!({ "id": upload_id }))
+            .await,
+    );
+    let csv_entry_id = Uuid::parse_str(csv_conf["journal_entries"][0]["id"].as_str().unwrap()).unwrap();
+    let csv_posted = TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": csv_entry_id })).await);
+    assert_eq!(csv_posted["journal_entry"]["can_create_adjustment"], false);
+    assert_eq!(
+        csv_posted["journal_entry"]["adjustment_unavailable_reason"],
+        "source_workflow_entry"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": csv_entry_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "CSV adjust",
+                    "idempotency_key": "k-csv",
+                }),
+            )
+            .await
+        ),
+        "source_workflow_entry"
+    );
+
+    // 7. Reversed original -> entry_reversed; reversing entry -> source_workflow_entry.
+    let to_rev = create_draft(
+        &app,
+        &owner,
+        c,
+        Some(jan),
+        "2026-01-18",
+        "To reverse",
+        cash,
+        income,
+        400,
+    )
+    .await;
+    let to_rev_id = Uuid::parse_str(to_rev["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": to_rev_id })).await);
+    let rev_res = TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": to_rev_id }))
+            .await,
+    );
+    let reversal_id = Uuid::parse_str(rev_res["reversal"]["id"].as_str().unwrap()).unwrap();
+
+    assert_eq!(
+        rev_res["journal_entry"]["adjustment_unavailable_reason"],
+        "entry_reversed"
+    );
+    assert_eq!(
+        rev_res["reversal"]["adjustment_unavailable_reason"],
+        "source_workflow_entry"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": to_rev_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "Reversed adjust",
+                    "idempotency_key": "k-rev-orig",
+                }),
+            )
+            .await
+        ),
+        "entry_reversed"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": reversal_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "Reversal adjust",
+                    "idempotency_key": "k-rev-entry",
+                }),
+            )
+            .await
+        ),
+        "source_workflow_entry"
+    );
+
+    // 8. Closed original period with an explicitly selected open target period succeeds.
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan })).await);
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create_adjustment",
+                json!({
+                    "id": src_id,
+                    "period_id": jan,
+                    "entry_date": "2026-01-20",
+                    "reason": "Into closed Jan",
+                    "idempotency_key": "k-closed-jan",
+                }),
+            )
+            .await
+        ),
+        "period_not_open"
+    );
+    let feb_adj = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": feb,
+                "entry_date": "2026-02-10",
+                "reason": "Adjust closed Jan in Feb",
+                "idempotency_key": "k-open-feb",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(feb_adj["journal_entry"]["period_id"], feb.to_string());
+    assert_eq!(feb_adj["journal_entry"]["entry_date"], "2026-02-10");
+}
+
+#[tokio::test]
+async fn linked_adjustment_validates_target_accounts_segments_immutability_and_source_recheck() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let other = app.person("Other").await;
+    let c = app.company(&owner).await;
+    let c_other = app.company(&other).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let income = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4000", "name": "Revenue", "account_type": "revenue" }),
+    )
+    .await;
+    let control_ar = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1100", "name": "AR", "account_type": "asset", "sub_type": "accounts_receivable" }),
+    )
+    .await;
+    let foreign_acct = create_account(
+        &app,
+        &other,
+        c_other,
+        json!({ "number": "1000", "name": "Other Cash", "account_type": "asset" }),
+    )
+    .await;
+    let period = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+
+    let src = create_draft(
+        &app,
+        &owner,
+        c,
+        Some(period),
+        "2026-01-15",
+        "Original",
+        cash,
+        income,
+        1000,
+    )
+    .await;
+    let src_id = Uuid::parse_str(src["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": src_id })).await);
+
+    // 1. Cannot forge adjustment link through journal.create.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.create",
+                json!({
+                    "period_id": period,
+                    "entry_date": "2026-01-20",
+                    "adjusts_entry_id": src_id,
+                    "adjustment_reason": "Forged",
+                    "lines": [
+                        { "account_id": cash, "side": "credit", "amount": 100 },
+                        { "account_id": income, "side": "debit", "amount": 100 },
+                    ]
+                }),
+            )
+            .await
+        ),
+        "invalid_input"
+    );
+
+    let created = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-20",
+                "reason": "Reclass expense",
+                "idempotency_key": "k-edit-rules",
+            }),
+        )
+        .await,
+    );
+    let draft_id = Uuid::parse_str(created["journal_entry"]["id"].as_str().unwrap()).unwrap();
+    let v0 = created["journal_entry"]["edit_version"].as_str().unwrap().to_owned();
+
+    // 2. Cannot mutate adjusts_entry_id / adjustment_reason via journal.update or direct SQL;
+    //    cannot change entry_type away from adjusting.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.update",
+                json!({ "id": draft_id, "adjustment_reason": "Tampered" }),
+            )
+            .await
+        ),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.update",
+                json!({ "id": draft_id, "entry_type": "standard" }),
+            )
+            .await
+        ),
+        "adjustment_entry_type_immutable"
+    );
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        let err = sqlx::query("UPDATE journal_entries SET adjustment_reason = 'SQL tamper' WHERE id = $1")
+            .bind(draft_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("immutable"), "unexpected SQL error: {err}");
+        tx.rollback().await.unwrap();
+    }
+
+    // 3. Rejected target accounts (control or foreign) roll back without advancing edit_version.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.update",
+                json!({
+                    "id": draft_id,
+                    "expected_edit_version": v0,
+                    "lines": [
+                        { "account_id": control_ar, "side": "debit", "amount": 100 },
+                        { "account_id": income, "side": "credit", "amount": 100 },
+                    ]
+                }),
+            )
+            .await
+        ),
+        "restricted_account"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.update",
+                json!({
+                    "id": draft_id,
+                    "expected_edit_version": v0,
+                    "lines": [
+                        { "account_id": foreign_acct, "side": "debit", "amount": 100 },
+                        { "account_id": income, "side": "credit", "amount": 100 },
+                    ]
+                }),
+            )
+            .await
+        ),
+        "account_not_found"
+    );
+    let after_reject = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": draft_id })).await);
+    assert_eq!(after_reject["journal_entry"]["edit_version"], v0);
+    assert_eq!(after_reject["journal_entry"]["lines"], json!([]));
+
+    // 4. Empty linked draft cannot post, but can update its memo while source is eligible.
+    assert_eq!(
+        code(app.run(&owner, c, "journal.post", json!({ "id": draft_id })).await),
+        "no_lines"
+    );
+    let memo_updated = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({ "id": draft_id, "expected_edit_version": v0, "memo": "Refined memo" }),
+        )
+        .await,
+    );
+    assert_eq!(memo_updated["journal_entry"]["memo"], "Refined memo");
+
+    // 5. Segments: enable segmentation, require a segment type on cash, verify closed segment
+    //    is refused on edit, missing required segment is refused on post, and open segment posts cleanly.
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "segmentation_enabled": true }))
+            .await,
+    );
+    let seg_type = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Department", "code": "dept" }),
+        )
+        .await,
+    );
+    let seg_type_id = Uuid::parse_str(seg_type["segment_type"]["id"].as_str().unwrap()).unwrap();
+    let open_seg = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": seg_type_id, "name": "Ops", "code": "OPS" }),
+        )
+        .await,
+    );
+    let open_seg_id = Uuid::parse_str(open_seg["segment"]["id"].as_str().unwrap()).unwrap();
+    let closed_seg = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": seg_type_id, "name": "Legacy", "code": "OLD", "status": "closed" }),
+        )
+        .await,
+    );
+    let closed_seg_id = Uuid::parse_str(closed_seg["segment"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_requirement.set",
+            json!({ "account_id": cash, "segment_type_ids": [seg_type_id] }),
+        )
+        .await,
+    );
+
+    // Closed segment refused on linked adjustment edit.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.update",
+                json!({
+                    "id": draft_id,
+                    "lines": [
+                        {
+                            "account_id": cash,
+                            "side": "credit",
+                            "amount": 100,
+                            "segments": [{ "segment_type_id": seg_type_id, "segment_id": closed_seg_id }],
+                        },
+                        { "account_id": income, "side": "debit", "amount": 100 },
+                    ]
+                }),
+            )
+            .await
+        ),
+        "closed_segment"
+    );
+
+    // Save lines without required segment -> succeeds as draft, refused at post.
+    let saved_no_seg = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({
+                "id": draft_id,
+                "lines": [
+                    { "account_id": cash, "side": "credit", "amount": 100 },
+                    { "account_id": income, "side": "debit", "amount": 100 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let v_no_seg = saved_no_seg["journal_entry"]["edit_version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.post",
+                json!({ "id": draft_id, "expected_edit_version": v_no_seg }),
+            )
+            .await
+        ),
+        "missing_required_segment"
+    );
+
+    // Attach open segment and post -> succeeds, source unchanged, balance nets to 900.
+    let saved_with_seg = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({
+                "id": draft_id,
+                "expected_edit_version": v_no_seg,
+                "lines": [
+                    {
+                        "account_id": cash,
+                        "side": "credit",
+                        "amount": 100,
+                        "segments": [{ "segment_type_id": seg_type_id, "segment_id": open_seg_id }],
+                    },
+                    { "account_id": income, "side": "debit", "amount": 100 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let v_with_seg = saved_with_seg["journal_entry"]["edit_version"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let posted_adj = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.post",
+            json!({ "id": draft_id, "expected_edit_version": v_with_seg }),
+        )
+        .await,
+    );
+    assert_eq!(posted_adj["journal_entry"]["status"], "posted");
+
+    let src_still = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": src_id })).await);
+    assert_eq!(src_still["journal_entry"]["total_debits"], 1000);
+    let tb = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    let cash_row = tb["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == cash.to_string())
+        .unwrap();
+    assert_eq!(cash_row["balance"], 900);
+
+    // 6. Re-checks source eligibility on save and post (reversing source invalidates pending draft).
+    let pending = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-22",
+                "reason": "Pending before reversal",
+                "idempotency_key": "k-recheck",
+            }),
+        )
+        .await,
+    );
+    let pending_id = Uuid::parse_str(pending["journal_entry"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({
+                "id": pending_id,
+                "lines": [
+                    {
+                        "account_id": cash,
+                        "side": "credit",
+                        "amount": 50,
+                        "segments": [{ "segment_type_id": seg_type_id, "segment_id": open_seg_id }],
+                    },
+                    { "account_id": income, "side": "debit", "amount": 50 },
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(app.confirm(&owner, c, "journal.reverse", json!({ "id": src_id })).await);
+
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.update",
+                json!({ "id": pending_id, "memo": "Not valid now" }),
+            )
+            .await
+        ),
+        "entry_reversed"
+    );
+    assert_eq!(
+        code(app.run(&owner, c, "journal.post", json!({ "id": pending_id })).await),
+        "entry_reversed"
+    );
+    let pending_after = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": pending_id })).await);
+    assert_eq!(pending_after["journal_entry"]["status"], "draft");
+    assert_ne!(pending_after["journal_entry"]["memo"], "Not valid now");
+
+    // 7. Re-checks target line accounts on post if an account becomes a control sub-type after save,
+    //    even while the source entry itself remains eligible.
+    let bank = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1020", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let mut_acct = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1090", "name": "Other Asset", "account_type": "asset", "sub_type": "other_asset" }),
+    )
+    .await;
+    let src2 = create_draft(&app, &owner, c, Some(period), "2026-01-23", "Src2", bank, income, 500).await;
+    let src2_id = Uuid::parse_str(src2["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": src2_id })).await);
+    let adj3 = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src2_id,
+                "period_id": period,
+                "entry_date": "2026-01-24",
+                "reason": "Later restricted",
+                "idempotency_key": "k-later-restricted",
+            }),
+        )
+        .await,
+    );
+    let adj3_id = Uuid::parse_str(adj3["journal_entry"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.update",
+            json!({
+                "id": adj3_id,
+                "lines": [
+                    { "account_id": mut_acct, "side": "debit", "amount": 50 },
+                    { "account_id": income, "side": "credit", "amount": 50 },
+                ]
+            }),
+        )
+        .await,
+    );
+    // Reclassify target account to a control sub-type -> posting the adjustment is refused.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "account.update",
+            json!({ "id": mut_acct, "sub_type": "fixed_asset" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(app.run(&owner, c, "journal.post", json!({ "id": adj3_id })).await),
+        "restricted_account"
+    );
+}
+
+#[tokio::test]
+async fn linked_adjustment_permissions_agent_prepare_mcp_and_rls() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let viewer = app.person("Viewer").await;
+    let c1 = app.company(&owner).await;
+    let c2 = app.company(&owner).await;
+    app.grant(c1, &viewer, Role::Viewer).await;
+    app.open_books(&owner, c1, "2000-01-01").await;
+    app.open_books(&owner, c2, "2000-01-01").await;
+
+    let cash1 = create_account(&app, &owner, c1, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev1 = create_account(&app, &owner, c1, json!({ "name": "Rev", "account_type": "revenue" })).await;
+    let p1 = create_period(&app, &owner, c1, "Jan 1", "2026-01-01", "2026-01-31").await;
+    let e1 = create_draft(&app, &owner, c1, Some(p1), "2026-01-15", "E1", cash1, rev1, 1000).await;
+    let e1_id = Uuid::parse_str(e1["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c1, "journal.post", json!({ "id": e1_id })).await);
+
+    let cash2 = create_account(&app, &owner, c2, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev2 = create_account(&app, &owner, c2, json!({ "name": "Rev", "account_type": "revenue" })).await;
+    let p2 = create_period(&app, &owner, c2, "Jan 2", "2026-01-01", "2026-01-31").await;
+    let e2 = create_draft(&app, &owner, c2, Some(p2), "2026-01-15", "E2", cash2, rev2, 2000).await;
+    let e2_id = Uuid::parse_str(e2["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c2, "journal.post", json!({ "id": e2_id })).await);
+
+    // 1. Viewer cannot create adjustments and journal.get does not advertise the action.
+    let viewer_get = TestApp::ok(app.run(&viewer, c1, "journal.get", json!({ "id": e1_id })).await);
+    assert_eq!(viewer_get["journal_entry"]["can_create_adjustment"], false);
+    assert_eq!(
+        viewer_get["journal_entry"]["adjustment_unavailable_reason"],
+        "insufficient_permission"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &viewer,
+                c1,
+                "journal.create_adjustment",
+                json!({
+                    "id": e1_id,
+                    "period_id": p1,
+                    "entry_date": "2026-01-20",
+                    "reason": "Viewer attempt",
+                    "idempotency_key": "k-viewer",
+                }),
+            )
+            .await
+        ),
+        "forbidden"
+    );
+
+    // 2. Read-only agent cannot create adjustments and does not see can_create_adjustment == true.
+    let (read_agent, _) = app.agent(c1, &owner, &[Permission::Read]).await;
+    let read_get = TestApp::ok(app.run(&read_agent, c1, "journal.get", json!({ "id": e1_id })).await);
+    assert_eq!(read_get["journal_entry"]["can_create_adjustment"], false);
+    assert_eq!(
+        read_get["journal_entry"]["adjustment_unavailable_reason"],
+        "insufficient_permission"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &read_agent,
+                c1,
+                "journal.create_adjustment",
+                json!({
+                    "id": e1_id,
+                    "period_id": p1,
+                    "entry_date": "2026-01-20",
+                    "reason": "Read agent",
+                    "idempotency_key": "k-read-agent",
+                }),
+            )
+            .await
+        ),
+        "mutation_not_authorized"
+    );
+
+    // 3. Prepare-scoped agent CAN create and edit a linked adjustment draft (including via MCP),
+    //    while posting remains person-only.
+    let (prep_agent, prep_key) = app.agent(c1, &owner, &[Permission::Read, Permission::Prepare]).await;
+    let prep_get = TestApp::ok(app.run(&prep_agent, c1, "journal.get", json!({ "id": e1_id })).await);
+    assert_eq!(prep_get["journal_entry"]["can_create_adjustment"], true);
+
+    let tools = mcp(
+        &app,
+        &prep_key,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"journal_create_adjustment"));
+
+    let mcp_call = mcp(
+        &app,
+        &prep_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "journal_create_adjustment",
+                "arguments": {
+                    "id": e1_id,
+                    "period_id": p1,
+                    "entry_date": "2026-01-20",
+                    "reason": "Agent prepared",
+                    "idempotency_key": "shared-key-across-companies",
+                }
+            }
+        }),
+    )
+    .await;
+    let agent_adj_id = Uuid::parse_str(
+        mcp_call["result"]["structuredContent"]["journal_entry"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    TestApp::ok(
+        app.run(
+            &prep_agent,
+            c1,
+            "journal.update",
+            json!({
+                "id": agent_adj_id,
+                "lines": [
+                    { "account_id": cash1, "side": "credit", "amount": 50 },
+                    { "account_id": rev1, "side": "debit", "amount": 50 },
+                ]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(
+            app.run(&prep_agent, c1, "journal.post", json!({ "id": agent_adj_id }))
+                .await
+        ),
+        "person_only"
+    );
+    // Person signs off and posts the agent's adjustment draft.
+    TestApp::ok(app.run(&owner, c1, "journal.post", json!({ "id": agent_adj_id })).await);
+
+    // 4. RLS scopes adjustment_requests by company: c2 can reuse the same idempotency_key independently,
+    //    and unscoped queries see 0 rows.
+    let c2_adj = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "journal.create_adjustment",
+            json!({
+                "id": e2_id,
+                "period_id": p2,
+                "entry_date": "2026-01-20",
+                "reason": "Company 2 adjustment",
+                "idempotency_key": "shared-key-across-companies",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(c2_adj["replayed"], false);
+
+    let mut unscoped = app.store.begin_unscoped().await.unwrap();
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM adjustment_requests")
+        .fetch_one(&mut *unscoped)
+        .await
+        .unwrap();
+    assert_eq!(visible, 0, "unscoped query must see 0 adjustment_requests rows");
+    unscoped.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn linked_adjustment_concurrent_retries_and_conflicting_key() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Revenue", "account_type": "revenue" })).await;
+    let period = create_period(&app, &owner, c, "January 2026", "2026-01-01", "2026-01-31").await;
+
+    let src = create_draft(&app, &owner, c, Some(period), "2026-01-15", "Original", cash, rev, 1000).await;
+    let src_id = Uuid::parse_str(src["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": src_id })).await);
+
+    // 1. Port of journal_concurrency_spec.rb: simultaneous identical retries create
+    //    exactly one adjustment draft and exactly one journal.adjustment_created event.
+    let req = json!({
+        "id": src_id,
+        "period_id": period,
+        "entry_date": "2026-01-20",
+        "reason": "Reclass",
+        "idempotency_key": "concurrent-key",
+    });
+    let (r1, r2) = tokio::join!(
+        app.run(&owner, c, "journal.create_adjustment", req.clone()),
+        app.run(&owner, c, "journal.create_adjustment", req),
+    );
+    let a = TestApp::ok(r1);
+    let b = TestApp::ok(r2);
+    let id_a = a["journal_entry"]["id"].as_str().unwrap();
+    let id_b = b["journal_entry"]["id"].as_str().unwrap();
+    assert_eq!(id_a, id_b, "both concurrent retries must return the same draft id");
+
+    let src_detail = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": src_id })).await);
+    assert_eq!(
+        src_detail["journal_entry"]["adjustment_ids"].as_array().unwrap().len(),
+        1
+    );
+
+    let adj_uuid = Uuid::parse_str(id_a).unwrap();
+    let evs = TestApp::ok(app.run(&owner, c, "event.list", json!({ "entity_id": adj_uuid })).await);
+    let created_count = evs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "journal.adjustment_created")
+        .count();
+    assert_eq!(created_count, 1, "exactly one journal.adjustment_created audit event");
+
+    // 2. Simultaneous requests with the same key and different inputs: one wins, one gets idempotency_conflict.
+    let (c1, c2) = tokio::join!(
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-20",
+                "reason": "Reason A",
+                "idempotency_key": "concurrent-conflict-key",
+            }),
+        ),
+        app.run(
+            &owner,
+            c,
+            "journal.create_adjustment",
+            json!({
+                "id": src_id,
+                "period_id": period,
+                "entry_date": "2026-01-20",
+                "reason": "Reason B",
+                "idempotency_key": "concurrent-conflict-key",
+            }),
+        ),
+    );
+    let loser = match (c1, c2) {
+        (Ok(_), Err(l)) | (Err(l), Ok(_)) => l,
+        (Ok(_), Ok(_)) => panic!("both conflicting concurrent requests succeeded"),
+        (Err(e1), Err(e2)) => panic!("both conflicting concurrent requests failed: {e1} / {e2}"),
+    };
+    assert_eq!(loser.code(), "idempotency_conflict");
+}

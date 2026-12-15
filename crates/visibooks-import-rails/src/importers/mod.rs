@@ -2,6 +2,7 @@
 //! and register it in [`default_importers`] in dependency order.
 
 pub mod accounts;
+pub mod adjustment_requests;
 pub mod attachments;
 pub mod csv_uploads;
 pub mod events;
@@ -46,6 +47,7 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(periods::PeriodsImporter),
         Box::new(csv_uploads::CsvUploadsImporter),
         Box::new(journal_entries::JournalEntriesImporter),
+        Box::new(adjustment_requests::AdjustmentRequestsImporter),
         Box::new(attachments::AttachmentsImporter::new()),
         Box::new(settings::SettingsImporter),
         Box::new(opening_balance_versions::OpeningBalanceVersionsImporter),

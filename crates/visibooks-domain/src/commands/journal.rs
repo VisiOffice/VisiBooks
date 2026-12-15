@@ -82,4 +82,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","void_date"],"properties":{"id":{"type":"string","format":"uuid"},"void_date":{"type":"string","format":"date"},"period_id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "journal.create_adjustment",
+        summary: "Create an empty manual adjusting draft linked to an eligible posted manual journal entry. Idempotent by idempotency_key.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","period_id","entry_date","reason","idempotency_key"],"properties":{"id":{"type":"string","format":"uuid","description":"ID of the posted manual journal entry to adjust."},"period_id":{"type":"string","format":"uuid","description":"ID of the open target accounting period."},"entry_date":{"type":"string","format":"date","description":"ISO date (YYYY-MM-DD) within the target period."},"reason":{"type":"string","minLength":1,"maxLength":2000,"description":"Non-blank adjustment reason (1-2000 characters after trimming)."},"idempotency_key":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]{1,128}$","description":"Client-supplied idempotency key scoped to the company."}}}"#,
+    },
 ];
