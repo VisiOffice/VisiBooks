@@ -5,14 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
-use visibooks_domain::account::{self, AccountSubType, AccountType, NormalBalance};
+use visibooks_domain::account::{self, AccountSubType, AccountType};
 use visibooks_domain::ledger::{
     self, AccountTotals, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError,
     PeriodWindow, PostingContext, Side,
 };
 use visibooks_domain::opening_balance::{
     self, AccountBalanceChange, ClosedPeriodConflict, ClosedPeriodConflictReason, ClosedPeriodInfo,
-    OPENING_EQUITY_ACCOUNT_NAME, OpeningBalanceAccount, OpeningBalanceSource, RawOpeningLine,
+    OpeningBalanceAccount, OpeningBalanceSource, RawOpeningLine,
 };
 use visibooks_store::Tx;
 use visibooks_store::accounts::{self, Account, NewAccount, WriteError};
@@ -21,7 +21,7 @@ use visibooks_store::opening_balances::{self, NewOpeningBalanceVersion, OpeningB
 use visibooks_store::periods::{self, Period, PeriodError};
 use visibooks_store::settings;
 
-use super::{CommandError, Cx, parse};
+use super::{CommandError, Cx, ledger as ledger_cmd, parse};
 use crate::Actor;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -326,61 +326,6 @@ async fn validate_line_accounts(cx: &mut Cx<'_>, lines: &[JournalLine]) -> Resul
     Ok(())
 }
 
-async fn ensure_opening_equity_account(cx: &mut Cx<'_>, existing: Option<Account>) -> Result<Account, CommandError> {
-    if let Some(acct) = existing {
-        if !acct.active {
-            return Err(CommandError::refused(
-                "account_inactive",
-                format!(
-                    "account {} ({}) is inactive and cannot receive opening balance offset",
-                    acct.number, acct.name
-                ),
-            ));
-        }
-        return Ok(acct);
-    }
-
-    let used_numbers = accounts::list_numbers(&mut cx.tx).await?;
-    let number = account::next_available_number(AccountType::Equity, used_numbers.iter().map(String::as_str))
-        .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
-
-    let created = accounts::create(
-        &mut cx.tx,
-        cx.company_id,
-        NewAccount {
-            number: &number,
-            name: OPENING_EQUITY_ACCOUNT_NAME,
-            account_type: AccountType::Equity,
-            sub_type: Some(AccountSubType::OwnersEquity),
-            normal_balance: NormalBalance::Credit,
-            cash_flow_category: None,
-            is_1099_reportable: false,
-            parent_id: None,
-            counterparty_company_id: None,
-            faces_owner: false,
-        },
-        cx.now,
-    )
-    .await
-    .map_err(map_account_write_err)?;
-
-    cx.emit(
-        "account.created",
-        Some(created.id),
-        json!({
-            "account_id": created.id,
-            "number": created.number,
-            "name": created.name,
-            "account_type": created.account_type,
-            "sub_type": created.sub_type,
-            "auto_created": true,
-        }),
-    )
-    .await?;
-
-    Ok(created)
-}
-
 async fn check_start_date_shift(
     cx: &mut Cx<'_>,
     previous_start_date: Option<NaiveDate>,
@@ -464,7 +409,7 @@ async fn save_under_lock(
     entry_source: EntrySource,
     evidence: &Value,
 ) -> Result<SaveResult, CommandError> {
-    let existing_oe = opening_balances::find_account_by_name_ci(&mut cx.tx, OPENING_EQUITY_ACCOUNT_NAME).await?;
+    let existing_oe = ledger_cmd::find_opening_equity_account(cx).await?;
     let prepared =
         opening_balance::build_opening_lines(raw_lines, existing_oe.as_ref().map(|a| a.id)).map_err(ledger_err)?;
 
@@ -559,7 +504,7 @@ async fn save_under_lock(
     };
 
     let opening_equity_id = if prepared.plug.is_some() {
-        Some(ensure_opening_equity_account(cx, existing_oe).await?.id)
+        Some(ledger_cmd::ensure_opening_equity_account(cx, existing_oe).await?.id)
     } else {
         existing_oe.map(|a| a.id)
     };
