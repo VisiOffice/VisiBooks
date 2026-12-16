@@ -26,6 +26,7 @@ pub mod proposal;
 pub mod recurring;
 pub mod search;
 pub mod segment;
+pub mod service;
 pub mod settings;
 pub mod verb_map;
 

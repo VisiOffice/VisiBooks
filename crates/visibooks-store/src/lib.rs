@@ -24,6 +24,7 @@ pub mod recurring;
 pub mod reports;
 pub mod search;
 pub mod segments;
+pub mod services;
 pub mod settings;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};

@@ -27,6 +27,7 @@ mod recurring;
 mod report;
 mod search;
 mod segment;
+mod service;
 mod settings;
 mod setup;
 
@@ -78,6 +79,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     report::COMMANDS,
     search::COMMANDS,
     segment::COMMANDS,
+    service::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
 ];

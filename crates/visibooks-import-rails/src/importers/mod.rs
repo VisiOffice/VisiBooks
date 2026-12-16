@@ -17,6 +17,7 @@ pub mod people;
 pub mod periods;
 pub mod recurring;
 pub mod segments;
+pub mod services;
 pub mod settings;
 
 use std::future::Future;
@@ -68,6 +69,8 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(agent_keys::AgentKeysImporter),
         Box::new(accounts::AccountsImporter),
         Box::new(contacts::ContactsImporter),
+        // Keep after accounts (and tax_rates when #69 lands) and before invoices (#70).
+        Box::new(services::ServicesImporter),
         Box::new(periods::PeriodsImporter),
         Box::new(csv_importer),
         Box::new(journal_entries::JournalEntriesImporter),
