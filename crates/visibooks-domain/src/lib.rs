@@ -6,6 +6,7 @@ pub mod attachment;
 pub mod cash_flow;
 pub mod chart;
 pub mod close_readiness;
+pub mod closing_entry;
 pub mod commands;
 pub mod csv_import;
 pub mod general_ledger;

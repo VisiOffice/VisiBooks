@@ -94,25 +94,30 @@ impl FromStr for ProposalStatus {
 
 /// Proposal kinds supported for creation and execution.
 ///
-/// Designed as a small enum with one executor per variant so issue #37
-/// (reversals and closing entries) and later phases (automations, vendor
-/// workflows, categorization) are purely additive.
+/// Designed as a small enum with one executor per variant so later phases
+/// (automations, vendor workflows, categorization) remain purely additive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalKind {
     JournalEntry,
+    Reversal,
+    ClosingEntry,
 }
 
 impl ProposalKind {
     pub fn as_str(self) -> &'static str {
         match self {
             ProposalKind::JournalEntry => "journal_entry",
+            ProposalKind::Reversal => "reversal",
+            ProposalKind::ClosingEntry => "closing_entry",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "journal_entry" => ProposalKind::JournalEntry,
+            "reversal" => ProposalKind::Reversal,
+            "closing_entry" => ProposalKind::ClosingEntry,
             _ => return None,
         })
     }
@@ -328,11 +333,14 @@ mod tests {
         }
         assert!(ProposalStatus::parse("expired").is_none());
 
-        assert_eq!(
-            ProposalKind::from_str("journal_entry").unwrap(),
-            ProposalKind::JournalEntry
-        );
-        assert!(ProposalKind::parse("reversal").is_none());
+        for k in [
+            ProposalKind::JournalEntry,
+            ProposalKind::Reversal,
+            ProposalKind::ClosingEntry,
+        ] {
+            assert_eq!(ProposalKind::from_str(k.as_str()).unwrap(), k);
+        }
+        assert!(ProposalKind::parse("automation").is_none());
         assert!(is_valid_kind_name("journal_entry"));
         assert!(is_valid_kind_name("vendor_workflow"));
         assert!(!is_valid_kind_name(""));

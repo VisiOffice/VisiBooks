@@ -1,12 +1,18 @@
+use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::account::AccountType;
+use visibooks_domain::closing_entry::{self, ClosingError, ClosingSplit, FULL_PERCENT_THOUSANDTHS, SplitPercent};
+use visibooks_domain::ledger::{self, EntryType, TrialBalanceAccount};
 use visibooks_domain::mutation_policy;
 use visibooks_domain::proposal::{self, ProposalError, ProposalKind, ProposalStatus};
 use visibooks_store::events::ActorKind;
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::proposals::{self, AgentProposalRow, NewProposal};
+use visibooks_store::{accounts, periods, reports};
 
+use super::journal as journal_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
 
@@ -22,6 +28,10 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
 }
 
 fn proposal_err(e: ProposalError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+fn closing_err(e: ClosingError) -> CommandError {
     CommandError::refused(e.code(), e.to_string())
 }
 
@@ -54,47 +64,145 @@ fn serialize_proposal(p: &AgentProposalRow) -> Value {
     })
 }
 
+/// Output produced by a kind-specific preparation/preview handler on
+/// `proposal.create`.
+struct PreparedProposal {
+    /// Stored `agent_proposals.kind` (`journal_entry` for both manual journal
+    /// entries and generated closing entries; `reversal` for reversals).
+    stored_kind: ProposalKind,
+    /// Concrete payload stored on `agent_proposals.payload` and hashed with SHA-256.
+    stored_payload: Value,
+    /// Server-rendered preview stored on `agent_proposals.preview`.
+    preview: Value,
+    /// Extra top-level fields returned in the `proposal.create` response
+    /// (e.g. `net_income` and `line_count` for `closing_entry`).
+    extra_response_fields: Map<String, Value>,
+    /// Extra fields merged into the `proposal.created` event payload.
+    extra_event_fields: Map<String, Value>,
+}
+
 /// Output produced by a kind-specific executor on success.
 struct ExecutionOutput {
     /// Kind-specific fields merged into `agent_proposals.result` and the
-    /// `proposal.approved` event payload (e.g. `journal_entry_id`).
+    /// `proposal.approved` event payload (e.g. `journal_entry_id`,
+    /// `reversed_entry_id`, `reversal_entry_id`).
     result_fields: Map<String, Value>,
 }
 
-/// Computes and validates the stored preview for one proposal kind by running
-/// the target command in preview mode (inside a rolled-back savepoint).
-///
-/// New kinds (e.g. issue #37 reversals and closing entries) add one arm here.
-async fn preview_for_kind(cx: &mut Cx<'_>, kind: ProposalKind, payload: Value) -> Result<Value, CommandError> {
+/// Validates input and computes the stored payload + preview for one proposal
+/// kind. Any database validation writes happen inside a rolled-back preview
+/// savepoint so nothing is persisted until the proposal row itself is inserted.
+async fn prepare_for_kind(
+    cx: &mut Cx<'_>,
+    kind: ProposalKind,
+    payload: Value,
+) -> Result<PreparedProposal, CommandError> {
     match kind {
-        ProposalKind::JournalEntry => preview_journal_entry(cx, payload).await,
+        ProposalKind::JournalEntry => prepare_journal_entry(cx, payload).await,
+        ProposalKind::Reversal => prepare_reversal(cx, payload).await,
+        ProposalKind::ClosingEntry => prepare_closing_entry(cx, payload).await,
     }
 }
 
 /// Executes the stored payload for one proposal kind under the caller's lock
 /// and savepoint as the approving person.
-///
-/// New kinds (e.g. issue #37 reversals and closing entries) add one arm here.
 async fn execute_for_kind(
     cx: &mut Cx<'_>,
     kind: ProposalKind,
     payload: Value,
 ) -> Result<ExecutionOutput, CommandError> {
     match kind {
-        ProposalKind::JournalEntry => execute_journal_entry(cx, payload).await,
+        ProposalKind::JournalEntry | ProposalKind::ClosingEntry => execute_journal_entry(cx, payload).await,
+        ProposalKind::Reversal => execute_reversal(cx, payload).await,
     }
 }
 
-async fn preview_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Value, CommandError> {
-    cx.run_subcommand("journal.create", payload).await
+// ── journal_entry ─────────────────────────────────────────────────────────────
+
+async fn prepare_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let preview_payload = payload.clone();
+    let preview = cx
+        .in_preview_savepoint("proposal_preview", move |cx| {
+            Box::pin(cx.run_subcommand("journal.create", preview_payload))
+        })
+        .await?;
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::JournalEntry,
+        stored_payload: payload,
+        preview,
+        extra_response_fields: Map::new(),
+        extra_event_fields: Map::new(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredClosingEntryPayload {
+    entry_date: NaiveDate,
+    period_id: Option<Uuid>,
+    memo: Option<String>,
+    entry_type: String,
+    contact_id: Option<Uuid>,
+    lines: Vec<journal_cmd::LineInput>,
+}
+
+/// Resolves an already-existing period covering `entry_date` without creating
+/// one. Returns `period_not_found` when no period covers `entry_date`.
+async fn find_existing_period_id(cx: &mut Cx<'_>, entry_date: NaiveDate) -> Result<Uuid, CommandError> {
+    let covering = periods::find_covering_date(&mut cx.tx, entry_date)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", format!("no open period covers {entry_date}")))?;
+    Ok(covering.id)
 }
 
 async fn execute_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<ExecutionOutput, CommandError> {
-    let created = cx.run_subcommand("journal.create", payload).await?;
+    let is_closing = payload.get("entry_type").and_then(Value::as_str) == Some("closing");
+
+    let created = if is_closing {
+        let parsed: StoredClosingEntryPayload = parse(payload)?;
+        if parsed.entry_type != "closing" {
+            return Err(CommandError::Invalid("expected closing entry_type".into()));
+        }
+        // `proposal.approve` is `person_only: true` and requires `Permission::Post`;
+        // creating the draft via `create_entry_in_tx(..., auto_create_period = false)`
+        // keeps `journal.create` closed to `entry_type: closing` while never
+        // auto-creating a period on approval.
+        journal_cmd::create_entry_in_tx(
+            cx,
+            journal_cmd::CreateEntryParams {
+                entry_date: parsed.entry_date,
+                period_id: parsed.period_id,
+                memo: parsed.memo,
+                entry_type: EntryType::Closing,
+                contact_id: parsed.contact_id,
+                lines: parsed.lines,
+            },
+            false,
+        )
+        .await?
+    } else {
+        let mut exec_payload = payload;
+        let obj = exec_payload
+            .as_object_mut()
+            .ok_or_else(|| CommandError::Invalid("payload must be a JSON object".into()))?;
+        let has_period_id = obj.get("period_id").is_some_and(|v| !v.is_null());
+        if !has_period_id {
+            let date_val = obj
+                .get("entry_date")
+                .cloned()
+                .ok_or_else(|| CommandError::Invalid("missing field `entry_date`".into()))?;
+            let entry_date: NaiveDate = parse(date_val)?;
+            let period_id = find_existing_period_id(cx, entry_date).await?;
+            obj.insert("period_id".into(), json!(period_id));
+        }
+        cx.run_subcommand("journal.create", exec_payload).await?
+    };
+
     let entry_id_str = created
         .pointer("/journal_entry/id")
         .and_then(Value::as_str)
-        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("journal.create returned no id")))?;
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("journal entry creation returned no id")))?;
     let entry_id: Uuid = entry_id_str
         .parse()
         .map_err(|e| CommandError::Internal(anyhow::anyhow!("invalid journal entry id: {e}")))?;
@@ -105,6 +213,255 @@ async fn execute_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Execut
     result_fields.insert("journal_entry_id".into(), json!(entry_id));
     Ok(ExecutionOutput { result_fields })
 }
+
+// ── reversal ──────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReversalPayload {
+    journal_entry_id: Uuid,
+}
+
+async fn prepare_reversal(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let input: ReversalPayload = parse(payload)?;
+    let entry_id = input.journal_entry_id;
+
+    let preview = cx
+        .in_preview_savepoint("proposal_preview", move |cx| {
+            Box::pin(journal_cmd::reverse_in_tx(cx, entry_id))
+        })
+        .await?;
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::Reversal,
+        stored_payload: json!({ "journal_entry_id": entry_id }),
+        preview,
+        extra_response_fields: Map::new(),
+        extra_event_fields: Map::new(),
+    })
+}
+
+async fn execute_reversal(cx: &mut Cx<'_>, payload: Value) -> Result<ExecutionOutput, CommandError> {
+    let input: ReversalPayload = parse(payload)?;
+    let reversed = cx
+        .run_subcommand("journal.reverse", json!({ "id": input.journal_entry_id }))
+        .await?;
+
+    let reversed_id_str = reversed
+        .pointer("/journal_entry/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("journal.reverse returned no original entry id")))?;
+    let reversed_entry_id: Uuid = reversed_id_str
+        .parse()
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("invalid reversed entry id: {e}")))?;
+
+    let reversal_id_str = reversed
+        .pointer("/reversal/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("journal.reverse returned no reversal id")))?;
+    let reversal_entry_id: Uuid = reversal_id_str
+        .parse()
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("invalid reversal entry id: {e}")))?;
+
+    let mut result_fields = Map::new();
+    result_fields.insert("reversed_entry_id".into(), json!(reversed_entry_id));
+    result_fields.insert("reversal_entry_id".into(), json!(reversal_entry_id));
+    Ok(ExecutionOutput { result_fields })
+}
+
+// ── closing_entry ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosingSplitInput {
+    account_id: Option<Uuid>,
+    account_number: Option<String>,
+    percent: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClosingEntryPayloadInput {
+    close_date: NaiveDate,
+    entry_date: Option<NaiveDate>,
+    memo: Option<String>,
+    splits: Vec<ClosingSplitInput>,
+}
+
+async fn prepare_closing_entry(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let input: ClosingEntryPayloadInput = parse(payload)?;
+    let entry_date = match input.entry_date {
+        Some(d) => d,
+        None => input
+            .close_date
+            .succ_opt()
+            .ok_or_else(|| CommandError::Invalid("close_date is out of range".into()))?,
+    };
+
+    // Parse all split percents first (exact decimal thousandths, never floats).
+    let mut parsed_splits = Vec::with_capacity(input.splits.len());
+    let mut total_thousandths: u64 = 0;
+    for split in &input.splits {
+        let pct = split
+            .percent
+            .parse::<SplitPercent>()
+            .map_err(|e| CommandError::Invalid(e.to_string()))?;
+        total_thousandths += u64::from(pct.thousandths());
+        parsed_splits.push((split, pct));
+    }
+
+    if total_thousandths != u64::from(FULL_PERCENT_THOUSANDTHS) {
+        return Err(closing_err(ClosingError::SplitsMustTotal100 { total_thousandths }));
+    }
+
+    // Resolve each split account (by account_id or account_number) and enforce equity.
+    let mut resolved_splits = Vec::with_capacity(parsed_splits.len());
+    for (split, pct) in parsed_splits {
+        let acct = match (split.account_id, split.account_number.as_deref()) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(CommandError::Invalid(
+                    "each split must provide exactly one of account_id or account_number".into(),
+                ));
+            }
+            (Some(id), None) => accounts::get_by_id(&mut cx.tx, id)
+                .await?
+                .ok_or_else(|| CommandError::refused("account_not_found", format!("split account {id} not found")))?,
+            (None, Some(raw_num)) => {
+                let num = raw_num.trim();
+                if num.is_empty() {
+                    return Err(CommandError::Invalid("split account_number cannot be blank".into()));
+                }
+                accounts::get_by_number(&mut cx.tx, num).await?.ok_or_else(|| {
+                    CommandError::refused("account_not_found", format!("split account {num} not found"))
+                })?
+            }
+        };
+
+        if pct.is_zero() {
+            return Err(closing_err(ClosingError::ZeroSplitPercent {
+                account_number: acct.number,
+            }));
+        }
+        if acct.account_type != AccountType::Equity {
+            return Err(closing_err(ClosingError::SplitNotEquity {
+                account_number: acct.number,
+                account_name: acct.name,
+            }));
+        }
+
+        resolved_splits.push(ClosingSplit {
+            account_id: acct.id,
+            account_number: acct.number,
+            account_name: acct.name,
+            account_type: acct.account_type,
+            percent: pct,
+        });
+    }
+
+    // Compute per-account P&L nets through `close_date` via the shared trial-balance
+    // pipeline (never a separate report query).
+    let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
+    let tb_accounts: Vec<TrialBalanceAccount> = all_accounts
+        .into_iter()
+        .map(|a| TrialBalanceAccount {
+            id: a.id,
+            number: a.number,
+            name: a.name,
+            account_type: a.account_type,
+            normal_balance: a.normal_balance,
+            active: a.active,
+        })
+        .collect();
+    let posted_lines = reports::posted_lines_as_of(&mut cx.tx, input.close_date, None).await?;
+    let tb = ledger::trial_balance(&posted_lines, &tb_accounts, input.close_date)
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?;
+
+    let plan = closing_entry::build_closing_entry(&tb, entry_date, &resolved_splits, input.memo.as_deref())
+        .map_err(closing_err)?;
+
+    let line_count = plan.lines.len();
+    let net_income = plan.net_income;
+
+    let stored_lines: Vec<Value> = plan
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| {
+            json!({
+                "account_id": l.account_id,
+                "side": l.side,
+                "amount": l.amount,
+                "position": (idx as i32) + 1,
+            })
+        })
+        .collect();
+    let stored_payload = json!({
+        "entry_date": plan.entry_date,
+        "memo": plan.memo,
+        "entry_type": "closing",
+        "lines": stored_lines,
+    });
+
+    let preview_lines: Vec<journal_cmd::LineInput> = plan
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| journal_cmd::LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.clone(),
+            contact_id: None,
+            position: Some((idx as i32) + 1),
+            segments: Vec::new(),
+        })
+        .collect();
+    let preview_memo = Some(plan.memo.clone());
+    let preview_entry_date = plan.entry_date;
+
+    let mut preview = cx
+        .in_preview_savepoint("proposal_preview", move |cx| {
+            Box::pin(journal_cmd::create_entry_in_tx(
+                cx,
+                journal_cmd::CreateEntryParams {
+                    entry_date: preview_entry_date,
+                    period_id: None,
+                    memo: preview_memo,
+                    entry_type: EntryType::Closing,
+                    contact_id: None,
+                    lines: preview_lines,
+                },
+                true,
+            ))
+        })
+        .await?;
+
+    if let Some(obj) = preview.as_object_mut() {
+        obj.insert("net_income".into(), json!(net_income));
+        obj.insert("line_count".into(), json!(line_count));
+        obj.insert("close_date".into(), json!(plan.close_date));
+    }
+
+    let mut extra_response_fields = Map::new();
+    extra_response_fields.insert("net_income".into(), json!(net_income));
+    extra_response_fields.insert("line_count".into(), json!(line_count));
+
+    let mut extra_event_fields = Map::new();
+    extra_event_fields.insert("source_kind".into(), json!("closing_entry"));
+    extra_event_fields.insert("close_date".into(), json!(plan.close_date));
+    extra_event_fields.insert("net_income".into(), json!(net_income));
+    extra_event_fields.insert("line_count".into(), json!(line_count));
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::JournalEntry,
+        stored_payload,
+        preview,
+        extra_response_fields,
+        extra_event_fields,
+    })
+}
+
+// ── command handlers ──────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,16 +479,8 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         return Err(CommandError::Invalid("payload must be a JSON object".into()));
     }
 
-    let kind = input.kind;
-    let payload = input.payload;
-    let preview_payload = payload.clone();
-    let preview = cx
-        .in_preview_savepoint("proposal_preview", move |cx| {
-            Box::pin(preview_for_kind(cx, kind, preview_payload))
-        })
-        .await?;
-
-    let payload_sha256 = proposal::payload_sha256(&payload);
+    let prepared = prepare_for_kind(cx, input.kind, input.payload).await?;
+    let payload_sha256 = proposal::payload_sha256(&prepared.stored_payload);
     let proposed_by = match cx.actor {
         Actor::Agent { key_id, .. } => Some(*key_id),
         Actor::Person { .. } | Actor::System => None,
@@ -141,35 +490,41 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         &mut cx.tx,
         NewProposal {
             company_id: cx.company_id,
-            kind: kind.as_str(),
+            kind: prepared.stored_kind.as_str(),
             title: title.as_deref(),
             rationale: &rationale,
-            payload: &payload,
-            preview: &preview,
+            payload: &prepared.stored_payload,
+            preview: &prepared.preview,
             proposed_by,
             at: cx.now,
         },
     )
     .await?;
 
-    cx.emit(
-        "proposal.created",
-        Some(created.id),
-        json!({
-            "proposal_id": created.id,
-            "kind": created.kind,
-            "title": created.title,
-            "status": created.status,
-            "proposed_by": created.proposed_by,
-            "payload_sha256": payload_sha256,
-        }),
-    )
-    .await?;
+    let mut event_map = Map::new();
+    event_map.insert("proposal_id".into(), json!(created.id));
+    event_map.insert("kind".into(), json!(created.kind));
+    event_map.insert("title".into(), json!(created.title));
+    event_map.insert("status".into(), json!(created.status));
+    event_map.insert("proposed_by".into(), json!(created.proposed_by));
+    event_map.insert("payload_sha256".into(), json!(payload_sha256));
+    for (k, v) in prepared.extra_event_fields {
+        event_map.insert(k, v);
+    }
 
-    Ok(json!({
-        "proposal": serialize_proposal(&created),
-        "message": "Proposal queued for human review — it will post only when approved.",
-    }))
+    cx.emit("proposal.created", Some(created.id), Value::Object(event_map))
+        .await?;
+
+    let mut resp = Map::new();
+    resp.insert("proposal".into(), serialize_proposal(&created));
+    for (k, v) in prepared.extra_response_fields {
+        resp.insert(k, v);
+    }
+    resp.insert(
+        "message".into(),
+        json!("Proposal queued for human review — it will post only when approved."),
+    );
+    Ok(Value::Object(resp))
 }
 
 #[derive(Deserialize)]

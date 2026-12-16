@@ -547,22 +547,22 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LineSegmentInput {
-    segment_type_id: Uuid,
-    segment_id: Uuid,
+pub(crate) struct LineSegmentInput {
+    pub(crate) segment_type_id: Uuid,
+    pub(crate) segment_id: Uuid,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LineInput {
-    account_id: Uuid,
-    side: Side,
-    amount: Cents,
-    memo: Option<String>,
-    contact_id: Option<Uuid>,
-    position: Option<i32>,
+pub(crate) struct LineInput {
+    pub(crate) account_id: Uuid,
+    pub(crate) side: Side,
+    pub(crate) amount: Cents,
+    pub(crate) memo: Option<String>,
+    pub(crate) contact_id: Option<Uuid>,
+    pub(crate) position: Option<i32>,
     #[serde(default)]
-    segments: Vec<LineSegmentInput>,
+    pub(crate) segments: Vec<LineSegmentInput>,
 }
 
 struct PreparedLine {
@@ -619,12 +619,55 @@ struct CreateInput {
     lines: Vec<LineInput>,
 }
 
+/// Internal parameters for creating a draft journal entry, allowing
+/// workflow-only `EntryType` values (such as `EntryType::Closing` from a
+/// human-approved closing-entry proposal) without accepting `closing` or
+/// `reversing` on the public `journal.create` command.
+pub(crate) struct CreateEntryParams {
+    pub(crate) entry_date: NaiveDate,
+    pub(crate) period_id: Option<Uuid>,
+    pub(crate) memo: Option<String>,
+    pub(crate) entry_type: EntryType,
+    pub(crate) contact_id: Option<Uuid>,
+    pub(crate) lines: Vec<LineInput>,
+}
+
 async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandError> {
+    let entry_type = EntryType::from(input.entry_type.unwrap_or_default());
+    create_entry_in_tx(
+        cx,
+        CreateEntryParams {
+            entry_date: input.entry_date,
+            period_id: input.period_id,
+            memo: input.memo,
+            entry_type,
+            contact_id: input.contact_id,
+            lines: input.lines,
+        },
+        true,
+    )
+    .await
+}
+
+/// Creates a balanced draft journal entry inside the caller's transaction.
+///
+/// When `auto_create_period` is `true` (used by `journal.create` and proposal
+/// preview savepoints), an omitted `period_id` resolves or auto-creates a
+/// calendar-month open period via `periods::ensure_open_period_for`. When
+/// `auto_create_period` is `false` (used by `proposal.approve`), an omitted
+/// `period_id` requires an already-existing open period covering `entry_date`
+/// and refuses with `period_not_found` (or `period_not_open`) without ever
+/// creating a period.
+pub(crate) async fn create_entry_in_tx(
+    cx: &mut Cx<'_>,
+    input: CreateEntryParams,
+    auto_create_period: bool,
+) -> Result<Value, CommandError> {
     let period = match input.period_id {
         Some(pid) => periods::get_for_update(&mut cx.tx, pid)
             .await?
             .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?,
-        None => {
+        None if auto_create_period => {
             let ensured = periods::ensure_open_period_for(&mut cx.tx, cx.company_id, input.entry_date, cx.now)
                 .await
                 .map_err(map_period_err)?;
@@ -645,10 +688,23 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
                 .await?
                 .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?
         }
+        None => {
+            let covering = periods::find_covering_date(&mut cx.tx, input.entry_date)
+                .await?
+                .ok_or_else(|| {
+                    CommandError::refused(
+                        "period_not_found",
+                        format!("no open period covers {}", input.entry_date),
+                    )
+                })?;
+            periods::get_for_update(&mut cx.tx, covering.id)
+                .await?
+                .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?
+        }
     };
 
     let memo = normalize_memo(input.memo.as_deref());
-    let entry_type = EntryType::from(input.entry_type.unwrap_or_default());
+    let entry_type = input.entry_type;
     let (domain_lines, prepared_lines) = prepare_lines(&input.lines);
 
     let domain_entry = JournalEntry::new(input.entry_date, memo.clone(), domain_lines);
@@ -1294,8 +1350,14 @@ async fn set_contact(cx: &mut Cx<'_>, input: SetContactInput) -> Result<Value, C
     Ok(json!({ "journal_entry": detail }))
 }
 
-async fn reverse(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
-    let orig = journal::get_for_update(&mut cx.tx, input.id)
+/// Runs the canonical reversal path for `id` inside the caller's transaction.
+///
+/// Used directly by `journal.reverse` and inside a rolled-back preview
+/// savepoint by `proposal.create` (`kind: "reversal"`), keeping validation and
+/// flipped-line serialization single-sourced while `journal.reverse` remains
+/// `person_only: true`.
+pub(crate) async fn reverse_in_tx(cx: &mut Cx<'_>, id: Uuid) -> Result<Value, CommandError> {
+    let orig = journal::get_for_update(&mut cx.tx, id)
         .await?
         .ok_or(CommandError::NotFound("journal_entry"))?;
 
@@ -1304,6 +1366,10 @@ async fn reverse(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError
         .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
 
     execute_reversal(cx, orig, period, None).await
+}
+
+async fn reverse(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
+    reverse_in_tx(cx, input.id).await
 }
 
 #[derive(Deserialize)]

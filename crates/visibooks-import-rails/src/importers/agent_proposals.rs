@@ -1,13 +1,18 @@
 //! Imports Rails `books_agent_proposals` into VisiBooks `agent_proposals`.
 //!
-//! - `journal_entry` proposals: imports both `pending` and decided (`approved`,
-//!   `rejected`, `failed`) rows. Translates Rails `journal_entry` payloads
-//!   (`account_id` bigint + `debit_minor`/`credit_minor`) into VisiBooks
-//!   `journal.create` payloads (`account_id` UUID + `side`/`amount`) so pending
-//!   proposals can be approved via `proposal.approve` after cutover.
-//! - Other Rails kinds (`reversal`, `automation`, `vendor_workflow`,
-//!   `categorization`, etc.): imported as decided history only; `pending` rows
-//!   of unsupported kinds are flagged and skipped.
+//! - `journal_entry` proposals (including `entry_type: closing`): imports both
+//!   `pending` and decided (`approved`, `rejected`, `failed`) rows. Translates
+//!   Rails `journal_entry` payloads (`account_id` bigint +
+//!   `debit_minor`/`credit_minor`) into VisiBooks payloads (`account_id` UUID +
+//!   `side`/`amount`) so pending proposals can be approved via
+//!   `proposal.approve` after cutover.
+//! - `reversal` proposals: imports both `pending` and decided rows. Remaps
+//!   `payload.journal_entry_id` (and `result.reversed_entry_id` /
+//!   `result.reversal_entry_id`) through `import_id_map` so pending reversals
+//!   can be approved via `proposal.approve` after cutover.
+//! - Other Rails kinds (`automation`, `vendor_workflow`, `categorization`,
+//!   etc.): imported as decided history only; `pending` rows of unsupported
+//!   kinds are flagged and skipped.
 //! - Rails `expired` status (enum `3`, unused in Rails and dropped in
 //!   VisiBooks) is flagged and skipped.
 //! - `proposed_by` is left NULL because legacy Rails `api_keys` are not
@@ -70,12 +75,7 @@ fn translate_journal_entry_payload(
     let entry_type = match obj.get("entry_type").and_then(Value::as_str).unwrap_or("standard") {
         "standard" => "standard",
         "adjusting" => "adjusting",
-        "closing" => {
-            return Err((
-                "unsupported_pending_entry_type",
-                "pending journal_entry proposal with entry_type 'closing' is not supported yet (issue #37)".into(),
-            ));
-        }
+        "closing" => "closing",
         other => {
             return Err((
                 "invalid_entry_type",
@@ -156,27 +156,47 @@ fn translate_journal_entry_payload(
     Ok(Value::Object(out))
 }
 
-/// Remaps integer `journal_entry_id` inside `result` through `entries_map`
-/// when present. Returns an optional flag if the referenced entry was not
-/// imported.
-fn remap_result(raw: Value, entries_map: &HashMap<i64, Uuid>) -> (Value, Option<(&'static str, String)>) {
+/// Translates a Rails `reversal` proposal payload (`{ "journal_entry_id": bigint }`)
+/// into a VisiBooks reversal proposal payload (`{ "journal_entry_id": uuid }`).
+fn translate_reversal_payload(raw: &Value, entries_map: &HashMap<i64, Uuid>) -> Result<Value, (&'static str, String)> {
+    let obj = raw
+        .as_object()
+        .ok_or(("invalid_payload", "reversal payload is not a JSON object".into()))?;
+    let rails_entry_id = obj.get("journal_entry_id").and_then(Value::as_i64).ok_or((
+        "invalid_payload",
+        "reversal payload missing integer journal_entry_id".into(),
+    ))?;
+    let entry_uuid = entries_map.get(&rails_entry_id).copied().ok_or((
+        "missing_journal_entry",
+        format!("reversal payload references journal_entry {rails_entry_id} which is not in import_id_map"),
+    ))?;
+    Ok(json!({ "journal_entry_id": entry_uuid }))
+}
+
+/// Remaps integer journal entry id fields (`journal_entry_id`,
+/// `reversed_entry_id`, `reversal_entry_id`) inside `result` through
+/// `entries_map` when present. Returns flags for any referenced entry not found
+/// in `entries_map`.
+fn remap_result(raw: Value, entries_map: &HashMap<i64, Uuid>) -> (Value, Vec<(&'static str, String)>) {
     let Value::Object(mut map) = raw else {
-        return (json!({}), None);
+        return (json!({}), Vec::new());
     };
-    let mut flag = None;
-    if let Some(rails_entry_id) = map.get("journal_entry_id").and_then(Value::as_i64) {
-        if let Some(entry_uuid) = entries_map.get(&rails_entry_id).copied() {
-            map.insert("journal_entry_id".into(), json!(entry_uuid));
-        } else {
-            flag = Some((
-                "unmapped_result_journal_entry",
-                format!(
-                    "result references journal_entry {rails_entry_id} which is not in import_id_map; preserved original id"
-                ),
-            ));
+    let mut flags = Vec::new();
+    for field in ["journal_entry_id", "reversed_entry_id", "reversal_entry_id"] {
+        if let Some(rails_entry_id) = map.get(field).and_then(Value::as_i64) {
+            if let Some(entry_uuid) = entries_map.get(&rails_entry_id).copied() {
+                map.insert(field.into(), json!(entry_uuid));
+            } else {
+                flags.push((
+                    "unmapped_result_journal_entry",
+                    format!(
+                        "result.{field} references journal_entry {rails_entry_id} which is not in import_id_map; preserved original id"
+                    ),
+                ));
+            }
         }
     }
-    (Value::Object(map), flag)
+    (Value::Object(map), flags)
 }
 
 impl TableImporter for AgentProposalsImporter {
@@ -252,7 +272,7 @@ impl TableImporter for AgentProposalsImporter {
                     continue;
                 }
 
-                if kind != "journal_entry" && status.is_pending() {
+                if !matches!(kind, "journal_entry" | "reversal") && status.is_pending() {
                     outcome.record_skipped();
                     outcome.flag(
                         rails_id,
@@ -279,37 +299,37 @@ impl TableImporter for AgentProposalsImporter {
 
                 let title = proposal::normalize_title(raw_title.as_deref());
 
-                let payload = if kind == "journal_entry" {
-                    match translate_journal_entry_payload(&raw_payload, &accounts_map) {
-                        Ok(translated) => translated,
-                        Err((code, msg)) if status.is_pending() => {
-                            outcome.record_skipped();
-                            outcome.flag(
-                                rails_id,
-                                code,
-                                format!("Rails agent_proposal {rails_id}: {msg}; skipped"),
-                            );
-                            continue;
-                        }
-                        Err((code, msg)) => {
-                            // Decided historical proposal: keep audit record even if payload
-                            // cannot be translated into an executable journal.create input.
-                            outcome.flag(
-                                rails_id,
-                                code,
-                                format!(
-                                    "Rails decided agent_proposal {rails_id}: {msg}; preserved raw payload as history"
-                                ),
-                            );
-                            raw_payload
-                        }
+                let translated_res = match kind {
+                    "journal_entry" => Some(translate_journal_entry_payload(&raw_payload, &accounts_map)),
+                    "reversal" => Some(translate_reversal_payload(&raw_payload, &entries_map)),
+                    _ => None,
+                };
+                let payload = match translated_res {
+                    Some(Ok(translated)) => translated,
+                    Some(Err((code, msg))) if status.is_pending() => {
+                        outcome.record_skipped();
+                        outcome.flag(
+                            rails_id,
+                            code,
+                            format!("Rails agent_proposal {rails_id}: {msg}; skipped"),
+                        );
+                        continue;
                     }
-                } else {
-                    raw_payload
+                    Some(Err((code, msg))) => {
+                        // Decided historical proposal: keep audit record even if payload
+                        // cannot be translated into an executable input.
+                        outcome.flag(
+                            rails_id,
+                            code,
+                            format!("Rails decided agent_proposal {rails_id}: {msg}; preserved raw payload as history"),
+                        );
+                        raw_payload
+                    }
+                    None => raw_payload,
                 };
 
-                let (result, result_flag) = remap_result(raw_result, &entries_map);
-                if let Some((code, msg)) = result_flag {
+                let (result, result_flags) = remap_result(raw_result, &entries_map);
+                for (code, msg) in result_flags {
                     outcome.flag(rails_id, code, format!("Rails agent_proposal {rails_id}: {msg}"));
                 }
 
