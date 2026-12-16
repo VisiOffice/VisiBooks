@@ -2017,3 +2017,73 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
         "period_not_open"
     );
 }
+
+/// A year can be closed only once: a closing entry dated the day after the close
+/// date is invisible to the trial balance through the close date, so both
+/// `proposal.create` and `proposal.approve` check for a live closing entry.
+#[tokio::test]
+async fn closing_entry_refuses_to_close_the_same_year_twice() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Alice Owner").await;
+    let company = app.company(&owner).await;
+    app.open_books(&owner, company, "2025-12-01").await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "period.create",
+            json!({ "name": "January 2026", "start_date": "2026-01-01", "end_date": "2026-01-31" }),
+        )
+        .await,
+    );
+    let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+    let revenue = create_account(&app, &owner, company, "4010", "Rent Income", "revenue").await;
+    create_account(&app, &owner, company, "3240", "Capital A", "equity").await;
+    let (agent, _) = app
+        .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+        .await;
+    post_simple_entry(&app, &owner, company, cash, revenue, "2025-12-15", "Dec rent", 100_000).await;
+
+    let propose = || {
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Close 2025 into capital.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }]
+                }
+            }),
+        )
+    };
+
+    // Two pending proposals for the same year.
+    let first = TestApp::ok(propose().await);
+    let second = TestApp::ok(propose().await);
+    let first_id = first["proposal"]["id"].as_str().unwrap().to_owned();
+    let second_id = second["proposal"]["id"].as_str().unwrap().to_owned();
+
+    TestApp::ok(
+        app.run(&owner, company, "proposal.approve", json!({ "id": first_id }))
+            .await,
+    );
+
+    // Approving the second would close 2025 again: execution fails and is recorded.
+    let second_result = TestApp::ok(
+        app.run(&owner, company, "proposal.approve", json!({ "id": second_id }))
+            .await,
+    );
+    assert_eq!(second_result["proposal"]["status"], "failed");
+    assert_eq!(
+        second_result["proposal"]["result"]["error"]["code"],
+        "closing_entry_exists"
+    );
+
+    // A fresh proposal is refused up front.
+    assert_eq!(code(propose().await), "closing_entry_exists");
+}

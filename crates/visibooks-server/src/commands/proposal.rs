@@ -147,6 +147,20 @@ struct StoredClosingEntryPayload {
     lines: Vec<journal_cmd::LineInput>,
 }
 
+/// Refuses with `closing_entry_exists` when a draft or posted closing entry is
+/// dated in `(after, through]`.
+async fn refuse_if_closing_exists(cx: &mut Cx<'_>, after: NaiveDate, through: NaiveDate) -> Result<(), CommandError> {
+    if let Some((id, date)) =
+        visibooks_store::journal::find_live_closing_entry_between(&mut cx.tx, after, through).await?
+    {
+        return Err(CommandError::refused(
+            "closing_entry_exists",
+            format!("closing entry {id} dated {date} already closes this year; reverse it first"),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolves an already-existing period covering `entry_date` without creating
 /// one. Returns `period_not_found` when no period covers `entry_date`.
 async fn find_existing_period_id(cx: &mut Cx<'_>, entry_date: NaiveDate) -> Result<Uuid, CommandError> {
@@ -163,6 +177,11 @@ async fn execute_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Execut
         let parsed: StoredClosingEntryPayload = parse(payload)?;
         if parsed.entry_type != "closing" {
             return Err(CommandError::Invalid("expected closing entry_type".into()));
+        }
+        // Another closing proposal for the same date may have been approved
+        // since this one was created; re-check so a year is never closed twice.
+        if let Some(day_before) = parsed.entry_date.pred_opt() {
+            refuse_if_closing_exists(cx, day_before, parsed.entry_date).await?;
         }
         // `proposal.approve` is `person_only: true` and requires `Permission::Post`;
         // creating the draft via `create_entry_in_tx(..., auto_create_period = false)`
@@ -299,6 +318,10 @@ async fn prepare_closing_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Prepar
     };
 
     // Parse all split percents first (exact decimal thousandths, never floats).
+    if entry_date > input.close_date {
+        refuse_if_closing_exists(cx, input.close_date, entry_date).await?;
+    }
+
     let mut parsed_splits = Vec::with_capacity(input.splits.len());
     let mut total_thousandths: u64 = 0;
     for split in &input.splits {

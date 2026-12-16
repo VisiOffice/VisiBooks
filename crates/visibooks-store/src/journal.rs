@@ -883,6 +883,34 @@ pub struct DraftEntrySummary {
     pub memo: Option<String>,
 }
 
+/// Returns the id and date of a draft or posted (not reversed) closing entry
+/// dated after `after` and on or before `through`, if any.
+///
+/// Closing entries default to the day after the close date, so a trial balance
+/// through the close date does not see them; this is the guard that keeps one
+/// year from being closed twice.
+pub async fn find_live_closing_entry_between(
+    tx: &mut Tx,
+    after: NaiveDate,
+    through: NaiveDate,
+) -> anyhow::Result<Option<(Uuid, NaiveDate)>> {
+    let row = sqlx::query(
+        "SELECT id, entry_date
+         FROM journal_entries
+         WHERE entry_type = 'closing'
+           AND status IN ('draft', 'posted')
+           AND entry_date > $1
+           AND entry_date <= $2
+         ORDER BY entry_date ASC, id ASC
+         LIMIT 1",
+    )
+    .bind(after)
+    .bind(through)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|r| (r.get("id"), r.get("entry_date"))))
+}
+
 /// Counts draft journal entries belonging to `period_id` or dated within `[start_date, end_date]`.
 pub async fn count_drafts_in_period(
     tx: &mut Tx,
