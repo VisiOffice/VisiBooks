@@ -229,6 +229,12 @@ pub const CONTACT_REFERENCES: &[ContactReference] = &[
         collision: MergeCollisionStrategy::ReassignAll,
     },
     ContactReference {
+        table: "imported_transactions",
+        column: "contact_id",
+        has_updated_at: true,
+        collision: MergeCollisionStrategy::ReassignAll,
+    },
+    ContactReference {
         table: "recurring_entry_lines",
         column: "contact_id",
         has_updated_at: true,
