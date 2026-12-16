@@ -18,6 +18,7 @@ mod opening_balance;
 pub mod period;
 mod recurring;
 mod report;
+mod search;
 mod settings;
 
 use std::future::Future;
@@ -524,6 +525,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
             segment::run(cx, name, input).await
         }
         "report" => report::run(cx, name, input).await,
+        "search" => search::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         "setup" => setup::run(cx, name, input).await,
