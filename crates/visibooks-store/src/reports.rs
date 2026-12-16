@@ -232,6 +232,52 @@ pub async fn posted_account_totals_before(
     })
 }
 
+/// Sums posted and reversed debit/credit totals for `account_id` in
+/// `filter.from..=filter.to` (inclusive), sharing [`posted_lines_as_of`]'s
+/// inclusion rule, `exclude_closing` flag, and optional segment filter.
+pub async fn posted_account_totals_in_range(
+    tx: &mut Tx,
+    account_id: Uuid,
+    filter: &RangeLineFilter,
+) -> anyhow::Result<AccountTotals> {
+    if let Some(filter_account_id) = filter.account_id
+        && filter_account_id != account_id
+    {
+        anyhow::bail!(
+            "posted_account_totals_in_range account_id ({account_id}) does not match RangeLineFilter.account_id ({filter_account_id})"
+        );
+    }
+    let seg = filter.segment.unwrap_or_default();
+    let seg_sql = segment_filter_sql(5, 6);
+    let sql = format!(
+        "SELECT
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS debit_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS credit_cents
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND je.entry_date >= $1
+           AND je.entry_date <= $2
+           AND jl.account_id = $3
+           AND (NOT $4::boolean OR je.entry_type <> 'closing')
+           AND {seg_sql}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(account_id)
+        .bind(filter.exclude_closing)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    Ok(AccountTotals {
+        account_id,
+        debit: Cents(row.get("debit_cents")),
+        credit: Cents(row.get("credit_cents")),
+    })
+}
+
 /// Counts posted and reversed lines matching `filter` in `from..=to`, sharing
 /// [`posted_lines_as_of`]'s inclusion rule and segment filter.
 pub async fn count_posted_lines_in_range(tx: &mut Tx, filter: &RangeLineFilter) -> anyhow::Result<i64> {

@@ -1044,6 +1044,16 @@ async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Resul
     let report = general_ledger::account_activity(&acct, &fetched, from, to, cursor, limit)
         .map_err(|e| CommandError::Internal(anyhow::anyhow!("account activity calculation failed: {e}")))?;
 
+    // Compute the whole-range net change across from..=to using the exact same
+    // RangeLineFilter so paginated callers reading any single page still see
+    // the full range change (equals general ledger closing - opening).
+    let range_totals = reports::posted_account_totals_in_range(&mut cx.tx, acct.id, &filter).await?;
+    let range_net_change = match acct.normal_balance {
+        visibooks_domain::account::NormalBalance::Debit => range_totals.debit.checked_sub(range_totals.credit),
+        visibooks_domain::account::NormalBalance::Credit => range_totals.credit.checked_sub(range_totals.debit),
+    }
+    .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("account activity range_net_change overflow")))?;
+
     let mut params = Map::new();
     params.insert("account_id".into(), json!(acct.id));
     params.insert("from".into(), json!(report.from));
@@ -1067,6 +1077,7 @@ async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Resul
         "to": report.to,
         "line_count": report.line_count,
         "net_change": report.net_change,
+        "range_net_change": range_net_change,
         "truncated": report.truncated,
         "next_cursor": report.next_cursor,
         "lines": report.lines,
