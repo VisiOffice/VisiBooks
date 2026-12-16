@@ -18,6 +18,7 @@ mod company;
 mod connection;
 mod contact;
 mod csv_import;
+mod invoice;
 mod journal;
 mod ledger;
 mod ledger_export;
@@ -73,6 +74,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     connection::COMMANDS,
     contact::COMMANDS,
     csv_import::COMMANDS,
+    invoice::COMMANDS,
     journal::COMMANDS,
     ledger::COMMANDS,
     ledger_export::COMMANDS,

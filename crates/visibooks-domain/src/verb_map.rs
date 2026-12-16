@@ -484,7 +484,7 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "list_customer_invoices",
         phase: Some(3),
         status: VerbStatus::Carried,
-        command: None,
+        command: Some("invoice.list"),
         variant: None,
         rails_route: "GET /api/v1/books/agent/customer_invoices",
         rails_scope: "agent:read",

@@ -16,6 +16,7 @@ mod company;
 mod connection;
 mod contact;
 mod csv_import;
+mod invoice;
 mod journal;
 mod ledger;
 mod ledger_export;
@@ -674,6 +675,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "contact" => contact::run(cx, name, input).await,
         "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
+        "invoice" => invoice::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,

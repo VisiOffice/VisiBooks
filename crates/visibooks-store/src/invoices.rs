@@ -1,0 +1,955 @@
+//! Customer invoices and invoice lines storage. Every query runs inside a
+//! company-scoped [`Tx`] protected by forced row-level security.
+
+use std::fmt;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use sqlx::{Acquire, PgConnection, Row};
+use uuid::Uuid;
+use visibooks_domain::Cents;
+use visibooks_domain::invoice::{InvoiceStatus, Quantity};
+use visibooks_domain::search::like_substring_pattern;
+
+use crate::import::UpsertOutcome;
+use crate::{Tx, new_id};
+
+/// Stored customer invoice header row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invoice {
+    pub id: Uuid,
+    pub contact_id: Uuid,
+    pub invoice_number: Option<String>,
+    pub status: InvoiceStatus,
+    pub issue_date: NaiveDate,
+    pub due_date: NaiveDate,
+    pub currency: String,
+    pub default_tax_rate_id: Option<Uuid>,
+    pub subtotal_cents: Cents,
+    pub discount_cents: Cents,
+    pub tax_cents: Cents,
+    pub total_cents: Cents,
+    pub amount_paid_cents: Cents,
+    pub balance_due_cents: Cents,
+    pub notes: Option<String>,
+    pub journal_entry_id: Option<Uuid>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub voided_at: Option<DateTime<Utc>>,
+    pub last_sent_at: Option<DateTime<Utc>>,
+    pub payment_token: Option<String>,
+    pub reminder_policy_id: Option<Uuid>,
+    pub reminders_paused: bool,
+    pub source: Option<String>,
+    pub external_id: Option<String>,
+    pub external_created_at: Option<DateTime<Utc>>,
+    pub external_updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Stored invoice header paired with its contact's display name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceWithContact {
+    pub invoice: Invoice,
+    pub contact_name: String,
+}
+
+/// Stored invoice line row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceLine {
+    pub id: Uuid,
+    pub invoice_id: Uuid,
+    pub position: i32,
+    pub description: String,
+    pub quantity: Quantity,
+    pub unit_price_cents: Cents,
+    pub amount_cents: Cents,
+    pub tax_rate_id: Option<Uuid>,
+    pub tax_rate_millipercent_snapshot: Option<i32>,
+    pub tax_amount_cents: Cents,
+    pub service_id: Option<Uuid>,
+    pub revenue_account_id: Option<Uuid>,
+    pub segment_id: Option<Uuid>,
+    pub source: Option<String>,
+    pub external_id: Option<String>,
+    pub external_created_at: Option<DateTime<Utc>>,
+    pub external_updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+const INVOICE_COLS: &str = "id, contact_id, invoice_number, status, issue_date, due_date, currency, \
+    default_tax_rate_id, subtotal_cents, discount_cents, tax_cents, total_cents, \
+    amount_paid_cents, balance_due_cents, notes, journal_entry_id, posted_at, \
+    voided_at, last_sent_at, payment_token, reminder_policy_id, reminders_paused, \
+    source, external_id, external_created_at, external_updated_at, created_at, updated_at";
+
+const INVOICE_COLS_ALIASED: &str = "i.id, i.contact_id, i.invoice_number, i.status, i.issue_date, i.due_date, \
+    i.currency, i.default_tax_rate_id, i.subtotal_cents, i.discount_cents, i.tax_cents, i.total_cents, \
+    i.amount_paid_cents, i.balance_due_cents, i.notes, i.journal_entry_id, i.posted_at, \
+    i.voided_at, i.last_sent_at, i.payment_token, i.reminder_policy_id, i.reminders_paused, \
+    i.source, i.external_id, i.external_created_at, i.external_updated_at, i.created_at, i.updated_at";
+
+const LINE_COLS: &str = "id, invoice_id, position, description, quantity::text AS quantity, \
+    unit_price_cents, amount_cents, tax_rate_id, tax_rate_millipercent_snapshot, \
+    tax_amount_cents, service_id, revenue_account_id, segment_id, \
+    source, external_id, external_created_at, external_updated_at, created_at, updated_at";
+
+fn invoice_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Invoice> {
+    let raw_status: &str = r.get("status");
+    let status = InvoiceStatus::parse(raw_status)
+        .ok_or_else(|| anyhow::anyhow!("invalid invoice status in db: {raw_status}"))?;
+    Ok(Invoice {
+        id: r.get("id"),
+        contact_id: r.get("contact_id"),
+        invoice_number: r.get("invoice_number"),
+        status,
+        issue_date: r.get("issue_date"),
+        due_date: r.get("due_date"),
+        currency: r.get("currency"),
+        default_tax_rate_id: r.get("default_tax_rate_id"),
+        subtotal_cents: Cents(r.get("subtotal_cents")),
+        discount_cents: Cents(r.get("discount_cents")),
+        tax_cents: Cents(r.get("tax_cents")),
+        total_cents: Cents(r.get("total_cents")),
+        amount_paid_cents: Cents(r.get("amount_paid_cents")),
+        balance_due_cents: Cents(r.get("balance_due_cents")),
+        notes: r.get("notes"),
+        journal_entry_id: r.get("journal_entry_id"),
+        posted_at: r.get("posted_at"),
+        voided_at: r.get("voided_at"),
+        last_sent_at: r.get("last_sent_at"),
+        payment_token: r.get("payment_token"),
+        reminder_policy_id: r.get("reminder_policy_id"),
+        reminders_paused: r.get("reminders_paused"),
+        source: r.get("source"),
+        external_id: r.get("external_id"),
+        external_created_at: r.get("external_created_at"),
+        external_updated_at: r.get("external_updated_at"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn line_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<InvoiceLine> {
+    let raw_qty: String = r.get("quantity");
+    let quantity: Quantity = raw_qty
+        .parse()
+        .map_err(|e| anyhow::anyhow!("invalid invoice_line quantity in db ({raw_qty:?}): {e}"))?;
+    Ok(InvoiceLine {
+        id: r.get("id"),
+        invoice_id: r.get("invoice_id"),
+        position: r.get("position"),
+        description: r.get("description"),
+        quantity,
+        unit_price_cents: Cents(r.get("unit_price_cents")),
+        amount_cents: Cents(r.get("amount_cents")),
+        tax_rate_id: r.get("tax_rate_id"),
+        tax_rate_millipercent_snapshot: r.get("tax_rate_millipercent_snapshot"),
+        tax_amount_cents: Cents(r.get("tax_amount_cents")),
+        service_id: r.get("service_id"),
+        revenue_account_id: r.get("revenue_account_id"),
+        segment_id: r.get("segment_id"),
+        source: r.get("source"),
+        external_id: r.get("external_id"),
+        external_created_at: r.get("external_created_at"),
+        external_updated_at: r.get("external_updated_at"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+#[derive(Debug)]
+pub enum WriteError {
+    DuplicateInvoiceNumber,
+    DuplicateExternalId,
+    DuplicatePaymentToken,
+    DuplicateLineExternalId,
+    ImmutableInvoice,
+    Db(anyhow::Error),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteError::DuplicateInvoiceNumber => f.write_str("duplicate invoice_number for company"),
+            WriteError::DuplicateExternalId => f.write_str("duplicate external_id for company and source"),
+            WriteError::DuplicatePaymentToken => f.write_str("duplicate payment_token"),
+            WriteError::DuplicateLineExternalId => f.write_str("duplicate line external_id for invoice and source"),
+            WriteError::ImmutableInvoice => f.write_str("posted or void invoice cannot be modified"),
+            WriteError::Db(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+fn map_write_err(e: sqlx::Error) -> WriteError {
+    if let sqlx::Error::Database(ref db_err) = e {
+        if db_err.code().as_deref() == Some("23505") {
+            match db_err.constraint() {
+                Some("invoices_company_number_unique") => return WriteError::DuplicateInvoiceNumber,
+                Some(
+                    "invoices_company_source_external_id_unique" | "invoices_company_external_id_no_source_unique",
+                ) => {
+                    return WriteError::DuplicateExternalId;
+                }
+                Some("invoices_payment_token_unique") => return WriteError::DuplicatePaymentToken,
+                Some(
+                    "invoice_lines_invoice_source_external_id_unique"
+                    | "invoice_lines_invoice_external_id_no_source_unique",
+                ) => {
+                    return WriteError::DuplicateLineExternalId;
+                }
+                _ => {}
+            }
+        }
+        if db_err.code().as_deref() == Some("23514")
+            && matches!(
+                db_err.constraint(),
+                Some(
+                    "invoices_immutable_when_posted"
+                        | "invoices_immutable_when_void"
+                        | "invoice_lines_immutable_when_posted"
+                )
+            )
+        {
+            return WriteError::ImmutableInvoice;
+        }
+    }
+    WriteError::Db(e.into())
+}
+
+#[derive(Debug, Default)]
+pub struct InvoiceFilter<'a> {
+    pub status: Option<InvoiceStatus>,
+    pub contact_id: Option<Uuid>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub open_only: bool,
+    pub without_ledger_entry: bool,
+    pub query: Option<&'a str>,
+    pub limit: i64,
+}
+
+pub struct NewDraftInvoice<'a> {
+    pub contact_id: Uuid,
+    pub invoice_number: Option<&'a str>,
+    pub issue_date: NaiveDate,
+    pub due_date: NaiveDate,
+    pub currency: &'a str,
+    pub default_tax_rate_id: Option<Uuid>,
+    pub subtotal_cents: Cents,
+    pub discount_cents: Cents,
+    pub tax_cents: Cents,
+    pub total_cents: Cents,
+    pub balance_due_cents: Cents,
+    pub notes: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub external_id: Option<&'a str>,
+}
+
+pub struct UpdateDraftInvoice<'a> {
+    pub contact_id: Uuid,
+    pub invoice_number: Option<&'a str>,
+    pub issue_date: NaiveDate,
+    pub due_date: NaiveDate,
+    pub currency: &'a str,
+    pub default_tax_rate_id: Option<Uuid>,
+    pub subtotal_cents: Cents,
+    pub discount_cents: Cents,
+    pub tax_cents: Cents,
+    pub total_cents: Cents,
+    pub balance_due_cents: Cents,
+    pub notes: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub external_id: Option<&'a str>,
+}
+
+pub struct NewInvoiceLine<'a> {
+    pub position: i32,
+    pub description: &'a str,
+    pub quantity: Quantity,
+    pub unit_price_cents: Cents,
+    pub amount_cents: Cents,
+    pub tax_rate_id: Option<Uuid>,
+    pub tax_amount_cents: Cents,
+    pub service_id: Option<Uuid>,
+    pub revenue_account_id: Option<Uuid>,
+    pub segment_id: Option<Uuid>,
+    pub source: Option<&'a str>,
+    pub external_id: Option<&'a str>,
+}
+
+/// Lists invoices for the company without filtering by contact type (vendor
+/// contacts' invoices remain visible).
+pub async fn list(tx: &mut Tx, filter: InvoiceFilter<'_>) -> anyhow::Result<Vec<InvoiceWithContact>> {
+    let query_pattern = filter
+        .query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(like_substring_pattern);
+    let limit = filter.limit.clamp(1, 500);
+
+    let sql = format!(
+        "SELECT {INVOICE_COLS_ALIASED}, c.name AS contact_name \
+         FROM invoices i \
+         JOIN contacts c ON c.id = i.contact_id \
+         WHERE ($1::text IS NULL OR i.status = $1) \
+           AND ($2::uuid IS NULL OR i.contact_id = $2) \
+           AND ($3::date IS NULL OR i.issue_date >= $3) \
+           AND ($4::date IS NULL OR i.issue_date <= $4) \
+           AND (NOT $5::bool OR i.balance_due_cents > 0) \
+           AND (NOT $6::bool OR i.journal_entry_id IS NULL) \
+           AND ($7::text IS NULL OR COALESCE(i.invoice_number, '') ILIKE $7 ESCAPE '\\' OR c.name ILIKE $7 ESCAPE '\\') \
+         ORDER BY i.issue_date DESC, i.created_at DESC, i.id DESC \
+         LIMIT $8"
+    );
+
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.status.map(InvoiceStatus::as_str))
+        .bind(filter.contact_id)
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(filter.open_only)
+        .bind(filter.without_ledger_entry)
+        .bind(query_pattern)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            Ok(InvoiceWithContact {
+                invoice: invoice_from_row(r)?,
+                contact_name: r.get("contact_name"),
+            })
+        })
+        .collect()
+}
+
+pub async fn get_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<InvoiceWithContact>> {
+    let sql = format!(
+        "SELECT {INVOICE_COLS_ALIASED}, c.name AS contact_name \
+         FROM invoices i \
+         JOIN contacts c ON c.id = i.contact_id \
+         WHERE i.id = $1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref()
+        .map(|r| {
+            Ok(InvoiceWithContact {
+                invoice: invoice_from_row(r)?,
+                contact_name: r.get("contact_name"),
+            })
+        })
+        .transpose()
+}
+
+pub async fn get_for_update(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Invoice>> {
+    let sql = format!("SELECT {INVOICE_COLS} FROM invoices WHERE id = $1 FOR UPDATE");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(invoice_from_row).transpose()
+}
+
+pub async fn list_lines(tx: &mut Tx, invoice_id: Uuid) -> anyhow::Result<Vec<InvoiceLine>> {
+    let sql = format!(
+        "SELECT {LINE_COLS} \
+         FROM invoice_lines \
+         WHERE invoice_id = $1 \
+         ORDER BY position ASC, id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(invoice_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(line_from_row).collect()
+}
+
+async fn insert_lines_conn(
+    conn: &mut PgConnection,
+    company_id: Uuid,
+    invoice_id: Uuid,
+    lines: &[NewInvoiceLine<'_>],
+    now: DateTime<Utc>,
+) -> Result<Vec<InvoiceLine>, WriteError> {
+    let sql = format!(
+        "INSERT INTO invoice_lines ( \
+             id, company_id, invoice_id, position, description, quantity, \
+             unit_price_cents, amount_cents, tax_rate_id, tax_rate_millipercent_snapshot, \
+             tax_amount_cents, service_id, revenue_account_id, segment_id, \
+             source, external_id, created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, $5, $6::numeric, $7, $8, $9, NULL, \
+             $10, $11, $12, $13, $14, $15, $16, $16 \
+         ) RETURNING {LINE_COLS}"
+    );
+    let mut inserted = Vec::with_capacity(lines.len());
+    for line in lines {
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(new_id())
+            .bind(company_id)
+            .bind(invoice_id)
+            .bind(line.position)
+            .bind(line.description)
+            .bind(line.quantity.to_string())
+            .bind(line.unit_price_cents.0)
+            .bind(line.amount_cents.0)
+            .bind(line.tax_rate_id)
+            .bind(line.tax_amount_cents.0)
+            .bind(line.service_id)
+            .bind(line.revenue_account_id)
+            .bind(line.segment_id)
+            .bind(line.source)
+            .bind(line.external_id)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_write_err)?;
+        inserted.push(line_from_row(&row).map_err(WriteError::Db)?);
+    }
+    inserted.sort_by_key(|l| (l.position, l.id));
+    Ok(inserted)
+}
+
+pub async fn create_draft(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewDraftInvoice<'_>,
+    lines: &[NewInvoiceLine<'_>],
+    now: DateTime<Utc>,
+) -> Result<(Invoice, Vec<InvoiceLine>), WriteError> {
+    let id = new_id();
+    let sql = format!(
+        "INSERT INTO invoices ( \
+             id, company_id, contact_id, invoice_number, status, issue_date, due_date, \
+             currency, default_tax_rate_id, subtotal_cents, discount_cents, tax_cents, \
+             total_cents, amount_paid_cents, balance_due_cents, notes, \
+             source, external_id, created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, 'draft', $5, $6, \
+             $7, $8, $9, $10, $11, \
+             $12, 0, $13, $14, \
+             $15, $16, $17, $17 \
+         ) RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(new.contact_id)
+        .bind(new.invoice_number)
+        .bind(new.issue_date)
+        .bind(new.due_date)
+        .bind(new.currency)
+        .bind(new.default_tax_rate_id)
+        .bind(new.subtotal_cents.0)
+        .bind(new.discount_cents.0)
+        .bind(new.tax_cents.0)
+        .bind(new.total_cents.0)
+        .bind(new.balance_due_cents.0)
+        .bind(new.notes)
+        .bind(new.source)
+        .bind(new.external_id)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+
+    let invoice = invoice_from_row(&row).map_err(WriteError::Db)?;
+    let conn = tx.acquire().await.map_err(|e| WriteError::Db(e.into()))?;
+    let inserted_lines = insert_lines_conn(conn, company_id, invoice.id, lines, now).await?;
+    Ok((invoice, inserted_lines))
+}
+
+pub async fn update_draft(
+    tx: &mut Tx,
+    company_id: Uuid,
+    id: Uuid,
+    upd: UpdateDraftInvoice<'_>,
+    replace_lines: Option<&[NewInvoiceLine<'_>]>,
+    now: DateTime<Utc>,
+) -> Result<Option<(Invoice, Vec<InvoiceLine>)>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET contact_id = $2, \
+             invoice_number = $3, \
+             issue_date = $4, \
+             due_date = $5, \
+             currency = $6, \
+             default_tax_rate_id = $7, \
+             subtotal_cents = $8, \
+             discount_cents = $9, \
+             tax_cents = $10, \
+             total_cents = $11, \
+             balance_due_cents = $12, \
+             notes = $13, \
+             source = $14, \
+             external_id = $15, \
+             updated_at = $16 \
+         WHERE id = $1 AND status = 'draft' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(upd.contact_id)
+        .bind(upd.invoice_number)
+        .bind(upd.issue_date)
+        .bind(upd.due_date)
+        .bind(upd.currency)
+        .bind(upd.default_tax_rate_id)
+        .bind(upd.subtotal_cents.0)
+        .bind(upd.discount_cents.0)
+        .bind(upd.tax_cents.0)
+        .bind(upd.total_cents.0)
+        .bind(upd.balance_due_cents.0)
+        .bind(upd.notes)
+        .bind(upd.source)
+        .bind(upd.external_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let invoice = invoice_from_row(&row).map_err(WriteError::Db)?;
+
+    let lines = match replace_lines {
+        Some(new_lines) => {
+            sqlx::query("DELETE FROM invoice_lines WHERE invoice_id = $1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_write_err)?;
+            let conn = tx.acquire().await.map_err(|e| WriteError::Db(e.into()))?;
+            insert_lines_conn(conn, company_id, id, new_lines, now).await?
+        }
+        None => list_lines(tx, id).await.map_err(WriteError::Db)?,
+    };
+
+    Ok(Some((invoice, lines)))
+}
+
+pub async fn delete_draft(tx: &mut Tx, id: Uuid) -> Result<bool, WriteError> {
+    let res = sqlx::query("DELETE FROM invoices WHERE id = $1 AND status = 'draft'")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    Ok(res.rows_affected() > 0)
+}
+
+// ── Rails importer support ────────────────────────────────────────────────────
+
+pub struct ImportInvoice<'a> {
+    pub contact_id: Uuid,
+    pub invoice_number: Option<&'a str>,
+    pub status: InvoiceStatus,
+    pub issue_date: NaiveDate,
+    pub due_date: NaiveDate,
+    pub currency: &'a str,
+    pub default_tax_rate_id: Option<Uuid>,
+    pub subtotal_cents: Cents,
+    pub discount_cents: Cents,
+    pub tax_cents: Cents,
+    pub total_cents: Cents,
+    pub amount_paid_cents: Cents,
+    pub balance_due_cents: Cents,
+    pub notes: Option<&'a str>,
+    pub journal_entry_id: Option<Uuid>,
+    pub posted_at: Option<DateTime<Utc>>,
+    pub voided_at: Option<DateTime<Utc>>,
+    pub last_sent_at: Option<DateTime<Utc>>,
+    pub payment_token: Option<&'a str>,
+    pub reminders_paused: bool,
+    pub source: Option<&'a str>,
+    pub external_id: Option<&'a str>,
+    pub external_created_at: Option<DateTime<Utc>>,
+    pub external_updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub struct ImportInvoiceLine<'a> {
+    pub id: Uuid,
+    pub position: i32,
+    pub description: &'a str,
+    pub quantity: Quantity,
+    pub unit_price_cents: Cents,
+    pub amount_cents: Cents,
+    pub tax_rate_id: Option<Uuid>,
+    pub tax_rate_millipercent_snapshot: Option<i32>,
+    pub tax_amount_cents: Cents,
+    pub service_id: Option<Uuid>,
+    pub revenue_account_id: Option<Uuid>,
+    pub segment_id: Option<Uuid>,
+    pub source: Option<&'a str>,
+    pub external_id: Option<&'a str>,
+    pub external_created_at: Option<DateTime<Utc>>,
+    pub external_updated_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn header_doc_fields_equal(cur: &Invoice, imp: &ImportInvoice<'_>) -> bool {
+    cur.contact_id == imp.contact_id
+        && cur.invoice_number.as_deref() == imp.invoice_number
+        && cur.issue_date == imp.issue_date
+        && cur.due_date == imp.due_date
+        && cur.currency == imp.currency
+        && cur.default_tax_rate_id == imp.default_tax_rate_id
+        && cur.subtotal_cents == imp.subtotal_cents
+        && cur.discount_cents == imp.discount_cents
+        && cur.tax_cents == imp.tax_cents
+        && cur.total_cents == imp.total_cents
+        && cur.notes.as_deref() == imp.notes
+        && cur.posted_at == imp.posted_at
+}
+
+fn header_all_fields_equal(cur: &Invoice, imp: &ImportInvoice<'_>) -> bool {
+    header_doc_fields_equal(cur, imp)
+        && cur.status == imp.status
+        && cur.amount_paid_cents == imp.amount_paid_cents
+        && cur.balance_due_cents == imp.balance_due_cents
+        && cur.journal_entry_id == imp.journal_entry_id
+        && cur.voided_at == imp.voided_at
+        && cur.last_sent_at == imp.last_sent_at
+        && cur.payment_token.as_deref() == imp.payment_token
+        && cur.reminders_paused == imp.reminders_paused
+        && cur.source.as_deref() == imp.source
+        && cur.external_id.as_deref() == imp.external_id
+        && cur.external_created_at == imp.external_created_at
+        && cur.external_updated_at == imp.external_updated_at
+}
+
+fn lines_equal(cur: &[InvoiceLine], imp: &[ImportInvoiceLine<'_>]) -> bool {
+    if cur.len() != imp.len() {
+        return false;
+    }
+    cur.iter().zip(imp.iter()).all(|(a, b)| {
+        a.position == b.position
+            && a.description == b.description
+            && a.quantity == b.quantity
+            && a.unit_price_cents == b.unit_price_cents
+            && a.amount_cents == b.amount_cents
+            && a.tax_rate_id == b.tax_rate_id
+            && a.tax_rate_millipercent_snapshot == b.tax_rate_millipercent_snapshot
+            && a.tax_amount_cents == b.tax_amount_cents
+            && a.service_id == b.service_id
+            && a.revenue_account_id == b.revenue_account_id
+            && a.segment_id == b.segment_id
+            && a.source.as_deref() == b.source
+            && a.external_id.as_deref() == b.external_id
+            && a.external_created_at == b.external_created_at
+            && a.external_updated_at == b.external_updated_at
+    })
+}
+
+async fn insert_import_lines_conn(
+    conn: &mut PgConnection,
+    company_id: Uuid,
+    invoice_id: Uuid,
+    lines: &[ImportInvoiceLine<'_>],
+) -> Result<Vec<InvoiceLine>, WriteError> {
+    let sql = format!(
+        "INSERT INTO invoice_lines ( \
+             id, company_id, invoice_id, position, description, quantity, \
+             unit_price_cents, amount_cents, tax_rate_id, tax_rate_millipercent_snapshot, \
+             tax_amount_cents, service_id, revenue_account_id, segment_id, \
+             source, external_id, external_created_at, external_updated_at, \
+             created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, $5, $6::numeric, $7, $8, $9, $10, \
+             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 \
+         ) RETURNING {LINE_COLS}"
+    );
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(line.id)
+            .bind(company_id)
+            .bind(invoice_id)
+            .bind(line.position)
+            .bind(line.description)
+            .bind(line.quantity.to_string())
+            .bind(line.unit_price_cents.0)
+            .bind(line.amount_cents.0)
+            .bind(line.tax_rate_id)
+            .bind(line.tax_rate_millipercent_snapshot)
+            .bind(line.tax_amount_cents.0)
+            .bind(line.service_id)
+            .bind(line.revenue_account_id)
+            .bind(line.segment_id)
+            .bind(line.source)
+            .bind(line.external_id)
+            .bind(line.external_created_at)
+            .bind(line.external_updated_at)
+            .bind(line.created_at)
+            .bind(line.updated_at)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_write_err)?;
+        out.push(line_from_row(&row).map_err(WriteError::Db)?);
+    }
+    Ok(out)
+}
+
+async fn import_upsert_conn(
+    conn: &mut PgConnection,
+    company_id: Uuid,
+    existing_id: Option<Uuid>,
+    imp: &ImportInvoice<'_>,
+    imp_lines: &[ImportInvoiceLine<'_>],
+) -> Result<(Invoice, Vec<InvoiceLine>, UpsertOutcome), WriteError> {
+    if let Some(id) = existing_id {
+        let select_sql = format!("SELECT {INVOICE_COLS} FROM invoices WHERE id = $1");
+        if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(select_sql))
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(map_write_err)?
+        {
+            let cur = invoice_from_row(&row).map_err(WriteError::Db)?;
+            let lines_sql =
+                format!("SELECT {LINE_COLS} FROM invoice_lines WHERE invoice_id = $1 ORDER BY position ASC, id ASC");
+            let cur_line_rows = sqlx::query(sqlx::AssertSqlSafe(lines_sql))
+                .bind(id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(map_write_err)?;
+            let cur_lines: Vec<InvoiceLine> = cur_line_rows
+                .iter()
+                .map(line_from_row)
+                .collect::<anyhow::Result<_>>()
+                .map_err(WriteError::Db)?;
+
+            if header_all_fields_equal(&cur, imp) && lines_equal(&cur_lines, imp_lines) {
+                return Ok((cur, cur_lines, UpsertOutcome::Unchanged));
+            }
+
+            if cur.status == InvoiceStatus::Draft {
+                // Draft: update header as draft, replace lines, then transition to target status.
+                let upd_sql = format!(
+                    "UPDATE invoices \
+                     SET contact_id = $2, invoice_number = $3, issue_date = $4, due_date = $5, \
+                         currency = $6, default_tax_rate_id = $7, subtotal_cents = $8, \
+                         discount_cents = $9, tax_cents = $10, total_cents = $11, \
+                         amount_paid_cents = $12, balance_due_cents = $13, notes = $14, \
+                         journal_entry_id = $15, posted_at = $16, voided_at = $17, \
+                         last_sent_at = $18, payment_token = $19, reminders_paused = $20, \
+                         source = $21, external_id = $22, external_created_at = $23, \
+                         external_updated_at = $24, updated_at = $25 \
+                     WHERE id = $1 \
+                     RETURNING {INVOICE_COLS}"
+                );
+                let _ = sqlx::query(sqlx::AssertSqlSafe(upd_sql))
+                    .bind(id)
+                    .bind(imp.contact_id)
+                    .bind(imp.invoice_number)
+                    .bind(imp.issue_date)
+                    .bind(imp.due_date)
+                    .bind(imp.currency)
+                    .bind(imp.default_tax_rate_id)
+                    .bind(imp.subtotal_cents.0)
+                    .bind(imp.discount_cents.0)
+                    .bind(imp.tax_cents.0)
+                    .bind(imp.total_cents.0)
+                    .bind(imp.amount_paid_cents.0)
+                    .bind(imp.balance_due_cents.0)
+                    .bind(imp.notes)
+                    .bind(imp.journal_entry_id)
+                    .bind(imp.posted_at)
+                    .bind(imp.voided_at)
+                    .bind(imp.last_sent_at)
+                    .bind(imp.payment_token)
+                    .bind(imp.reminders_paused)
+                    .bind(imp.source)
+                    .bind(imp.external_id)
+                    .bind(imp.external_created_at)
+                    .bind(imp.external_updated_at)
+                    .bind(imp.updated_at)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_write_err)?;
+
+                sqlx::query("DELETE FROM invoice_lines WHERE invoice_id = $1")
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_write_err)?;
+                let new_lines = insert_import_lines_conn(conn, company_id, id, imp_lines).await?;
+
+                let status_sql =
+                    format!("UPDATE invoices SET status = $2, updated_at = $3 WHERE id = $1 RETURNING {INVOICE_COLS}");
+                let final_row = sqlx::query(sqlx::AssertSqlSafe(status_sql))
+                    .bind(id)
+                    .bind(imp.status.as_str())
+                    .bind(imp.updated_at)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(map_write_err)?;
+                let updated = invoice_from_row(&final_row).map_err(WriteError::Db)?;
+                return Ok((updated, new_lines, UpsertOutcome::Updated));
+            }
+
+            // Posted or void: lines and document fields must remain immutable.
+            if !header_doc_fields_equal(&cur, imp) || !lines_equal(&cur_lines, imp_lines) {
+                return Err(WriteError::ImmutableInvoice);
+            }
+
+            // Apply allowed mutable-field / posted->void updates through the trigger.
+            let upd_sql = format!(
+                "UPDATE invoices \
+                 SET status = $2, \
+                     amount_paid_cents = $3, \
+                     balance_due_cents = $4, \
+                     journal_entry_id = $5, \
+                     voided_at = $6, \
+                     last_sent_at = $7, \
+                     payment_token = $8, \
+                     reminders_paused = $9, \
+                     source = $10, \
+                     external_id = $11, \
+                     external_created_at = $12, \
+                     external_updated_at = $13, \
+                     updated_at = $14 \
+                 WHERE id = $1 \
+                 RETURNING {INVOICE_COLS}"
+            );
+            let final_row = sqlx::query(sqlx::AssertSqlSafe(upd_sql))
+                .bind(id)
+                .bind(imp.status.as_str())
+                .bind(imp.amount_paid_cents.0)
+                .bind(imp.balance_due_cents.0)
+                .bind(imp.journal_entry_id)
+                .bind(imp.voided_at)
+                .bind(imp.last_sent_at)
+                .bind(imp.payment_token)
+                .bind(imp.reminders_paused)
+                .bind(imp.source)
+                .bind(imp.external_id)
+                .bind(imp.external_created_at)
+                .bind(imp.external_updated_at)
+                .bind(imp.updated_at)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_write_err)?;
+            let updated = invoice_from_row(&final_row).map_err(WriteError::Db)?;
+            return Ok((updated, cur_lines, UpsertOutcome::Updated));
+        }
+    }
+
+    // Fresh insert: insert as 'draft', insert lines, then transition to target status
+    // so both header and line immutability triggers are respected.
+    let id = existing_id.unwrap_or_else(new_id);
+    let insert_sql = format!(
+        "INSERT INTO invoices ( \
+             id, company_id, contact_id, invoice_number, status, issue_date, due_date, \
+             currency, default_tax_rate_id, subtotal_cents, discount_cents, tax_cents, \
+             total_cents, amount_paid_cents, balance_due_cents, notes, journal_entry_id, \
+             posted_at, voided_at, last_sent_at, payment_token, reminders_paused, \
+             source, external_id, external_created_at, external_updated_at, \
+             created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, 'draft', $5, $6, \
+             $7, $8, $9, $10, $11, \
+             $12, $13, $14, $15, $16, \
+             $17, $18, $19, $20, $21, \
+             $22, $23, $24, $25, \
+             $26, $27 \
+         ) RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(imp.contact_id)
+        .bind(imp.invoice_number)
+        .bind(imp.issue_date)
+        .bind(imp.due_date)
+        .bind(imp.currency)
+        .bind(imp.default_tax_rate_id)
+        .bind(imp.subtotal_cents.0)
+        .bind(imp.discount_cents.0)
+        .bind(imp.tax_cents.0)
+        .bind(imp.total_cents.0)
+        .bind(imp.amount_paid_cents.0)
+        .bind(imp.balance_due_cents.0)
+        .bind(imp.notes)
+        .bind(imp.journal_entry_id)
+        .bind(imp.posted_at)
+        .bind(imp.voided_at)
+        .bind(imp.last_sent_at)
+        .bind(imp.payment_token)
+        .bind(imp.reminders_paused)
+        .bind(imp.source)
+        .bind(imp.external_id)
+        .bind(imp.external_created_at)
+        .bind(imp.external_updated_at)
+        .bind(imp.created_at)
+        .bind(imp.updated_at)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_write_err)?;
+
+    let mut invoice = invoice_from_row(&row).map_err(WriteError::Db)?;
+    let lines = insert_import_lines_conn(conn, company_id, invoice.id, imp_lines).await?;
+
+    if imp.status != InvoiceStatus::Draft {
+        let status_sql =
+            format!("UPDATE invoices SET status = $2, updated_at = $3 WHERE id = $1 RETURNING {INVOICE_COLS}");
+        let final_row = sqlx::query(sqlx::AssertSqlSafe(status_sql))
+            .bind(invoice.id)
+            .bind(imp.status.as_str())
+            .bind(imp.updated_at)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_write_err)?;
+        invoice = invoice_from_row(&final_row).map_err(WriteError::Db)?;
+    }
+
+    Ok((invoice, lines, UpsertOutcome::Inserted))
+}
+
+/// Runs an invoice + lines import upsert inside a Postgres savepoint so a
+/// single bad/colliding row rolls back cleanly without aborting the outer
+/// transaction.
+pub async fn import_upsert_in_savepoint(
+    tx: &mut Tx,
+    company_id: Uuid,
+    existing_id: Option<Uuid>,
+    imp: &ImportInvoice<'_>,
+    imp_lines: &[ImportInvoiceLine<'_>],
+) -> Result<(Invoice, Vec<InvoiceLine>, UpsertOutcome), WriteError> {
+    let conn = tx.acquire().await.map_err(|e| WriteError::Db(e.into()))?;
+    sqlx::query("SAVEPOINT import_invoice_row")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| WriteError::Db(e.into()))?;
+
+    match import_upsert_conn(conn, company_id, existing_id, imp, imp_lines).await {
+        Ok(val) => {
+            sqlx::query("RELEASE SAVEPOINT import_invoice_row")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| WriteError::Db(e.into()))?;
+            Ok(val)
+        }
+        Err(err) => {
+            sqlx::query("ROLLBACK TO SAVEPOINT import_invoice_row")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| WriteError::Db(e.into()))?;
+            sqlx::query("RELEASE SAVEPOINT import_invoice_row")
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| WriteError::Db(e.into()))?;
+            Err(err)
+        }
+    }
+}
