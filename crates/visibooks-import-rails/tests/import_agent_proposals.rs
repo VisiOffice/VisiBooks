@@ -460,13 +460,13 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
     )
     .await;
 
-    // 5. Pending non-journal_entry kind -> FLAGGED and skipped.
+    // 5. Pending reversal -> imported & payload.journal_entry_id remapped to UUID.
     let pending_rev = insert_proposal(
         &db.pool,
         team_id,
         "reversal",
         Some("Pending reversal"),
-        "Pending reversal proposal not yet executable in issue 36.",
+        "Pending reversal proposal is importable and executable in issue 37.",
         &json!({ "journal_entry_id": je_id }),
         &json!({}),
         0,
@@ -477,19 +477,20 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
     )
     .await;
 
-    // 6. Pending journal_entry with closing entry_type -> FLAGGED and skipped.
+    // 6. Pending journal_entry with closing entry_type -> imported & translated.
     let pending_closing = insert_proposal(
         &db.pool,
         team_id,
         "journal_entry",
         Some("Year-end close"),
-        "Pending closing journal entry belongs to issue 37.",
+        "Pending closing journal entry is importable and executable in issue 37.",
         &json!({
             "entry_date": "2026-02-28",
             "entry_type": "closing",
+            "memo": "2026 year-end close: income to equity",
             "lines": [
-                { "account_id": expense_id, "debit_minor": 1000, "credit_minor": 0 },
-                { "account_id": bank_id, "debit_minor": 0, "credit_minor": 1000 },
+                { "account_id": expense_id, "debit_minor": 1000, "credit_minor": 0, "position": 1 },
+                { "account_id": bank_id, "debit_minor": 0, "credit_minor": 1000, "position": 2 },
             ]
         }),
         &json!({}),
@@ -501,7 +502,58 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
     )
     .await;
 
-    // 7. Legacy expired status (3) -> FLAGGED and skipped.
+    // 7. Approved reversal -> imported with reversed_entry_id and reversal_entry_id remapped.
+    let approved_rev = insert_proposal(
+        &db.pool,
+        team_id,
+        "reversal",
+        Some("Approved reversal"),
+        "Approved reversal entry with both result entry ids remapped.",
+        &json!({ "journal_entry_id": je_id }),
+        &json!({}),
+        1,
+        &json!({ "reversed_entry_id": je_id, "reversal_entry_id": je_id }),
+        Some(user_id),
+        Some(reviewed_ts),
+        Some(reviewed_ts),
+    )
+    .await;
+
+    // 8. Pending unsupported kind (automation) -> FLAGGED and skipped.
+    let pending_auto = insert_proposal(
+        &db.pool,
+        team_id,
+        "automation",
+        Some("Pending automation"),
+        "Pending automation proposal belongs to a later phase.",
+        &json!({ "name": "Staples", "description_pattern": "STAPLES" }),
+        &json!({}),
+        0,
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // 9. Pending reversal referencing an unmapped journal_entry -> FLAGGED and skipped.
+    let unmapped_pending_rev = insert_proposal(
+        &db.pool,
+        team_id,
+        "reversal",
+        Some("Missing target reversal"),
+        "Pending reversal referencing a non-existent journal entry.",
+        &json!({ "journal_entry_id": 999_999_999i64 }),
+        &json!({}),
+        0,
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // 10. Legacy expired status (3) -> FLAGGED and skipped.
     let expired_row = insert_proposal(
         &db.pool,
         team_id,
@@ -518,7 +570,7 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
     )
     .await;
 
-    // 8. Invalid short rationale -> FLAGGED and skipped (does not abort import).
+    // 11. Invalid short rationale -> FLAGGED and skipped (does not abort import).
     let bad_rationale = insert_proposal(
         &db.pool,
         team_id,
@@ -555,9 +607,10 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
         .find(|t| t.table == RAILS_TABLE_AGENT_PROPOSALS)
         .expect("agent_proposals table report");
 
-    // 5 imported (pending_je, approved_je, rejected_je, decided_auto, decided_rev),
-    // 4 skipped (pending_rev, pending_closing, expired_row, bad_rationale).
-    assert_eq!(table_rep.imported, 5);
+    // 8 imported (pending_je, approved_je, rejected_je, decided_auto, decided_rev,
+    //   pending_rev, pending_closing, approved_rev),
+    // 4 skipped (pending_auto, unmapped_pending_rev, expired_row, bad_rationale).
+    assert_eq!(table_rep.imported, 8);
     assert_eq!(table_rep.skipped, 4);
 
     let flag_codes: Vec<(i64, &str)> = report
@@ -566,8 +619,8 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
         .filter(|f| f.table == RAILS_TABLE_AGENT_PROPOSALS)
         .map(|f| (f.rails_id, f.code.as_str()))
         .collect();
-    assert!(flag_codes.contains(&(pending_rev, "unsupported_pending_kind")));
-    assert!(flag_codes.contains(&(pending_closing, "unsupported_pending_entry_type")));
+    assert!(flag_codes.contains(&(pending_auto, "unsupported_pending_kind")));
+    assert!(flag_codes.contains(&(unmapped_pending_rev, "missing_journal_entry")));
     assert!(flag_codes.contains(&(expired_row, "unsupported_expired_status")));
     assert!(flag_codes.contains(&(bad_rationale, "invalid_rationale")));
 
@@ -618,6 +671,38 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
     assert_eq!(rejected_row.result["reason"], "wrong account");
     assert!(rejected_row.executed_at.is_none());
 
+    // Pending reversal has remapped journal_entry_id UUID.
+    let pending_rev_row = proposals::get(&mut tx, prop_map[&pending_rev]).await.unwrap().unwrap();
+    assert_eq!(pending_rev_row.kind, "reversal");
+    assert_eq!(pending_rev_row.status, ProposalStatus::Pending);
+    assert_eq!(pending_rev_row.payload["journal_entry_id"], je_map[&je_id].to_string());
+
+    // Pending closing journal_entry preserved entry_type="closing" and translated lines.
+    let pending_closing_row = proposals::get(&mut tx, prop_map[&pending_closing])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_closing_row.kind, "journal_entry");
+    assert_eq!(pending_closing_row.status, ProposalStatus::Pending);
+    assert_eq!(pending_closing_row.payload["entry_type"], "closing");
+    assert_eq!(pending_closing_row.payload["entry_date"], "2026-02-28");
+    let clines = pending_closing_row.payload["lines"].as_array().unwrap();
+    assert_eq!(clines.len(), 2);
+    assert_eq!(clines[0]["account_id"], acct_map[&expense_id].to_string());
+    assert_eq!(clines[0]["side"], "debit");
+    assert_eq!(clines[0]["amount"], 1000);
+    assert_eq!(clines[1]["account_id"], acct_map[&bank_id].to_string());
+    assert_eq!(clines[1]["side"], "credit");
+    assert_eq!(clines[1]["amount"], 1000);
+
+    // Approved reversal has both reversed_entry_id and reversal_entry_id remapped.
+    let approved_rev_row = proposals::get(&mut tx, prop_map[&approved_rev]).await.unwrap().unwrap();
+    assert_eq!(approved_rev_row.kind, "reversal");
+    assert_eq!(approved_rev_row.status, ProposalStatus::Approved);
+    assert_eq!(approved_rev_row.payload["journal_entry_id"], je_map[&je_id].to_string());
+    assert_eq!(approved_rev_row.result["reversed_entry_id"], je_map[&je_id].to_string());
+    assert_eq!(approved_rev_row.result["reversal_entry_id"], je_map[&je_id].to_string());
+
     // Decided non-journal_entry history imported cleanly.
     let auto_row = proposals::get(&mut tx, prop_map[&decided_auto]).await.unwrap().unwrap();
     assert_eq!(auto_row.kind, "automation");
@@ -626,6 +711,7 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
     let rev_row = proposals::get(&mut tx, prop_map[&decided_rev]).await.unwrap().unwrap();
     assert_eq!(rev_row.kind, "reversal");
     assert_eq!(rev_row.status, ProposalStatus::Failed);
+    assert_eq!(rev_row.payload["journal_entry_id"], je_map[&je_id].to_string());
 
     tx.rollback().await.unwrap();
 
@@ -640,6 +726,6 @@ async fn imports_pending_and_decided_journal_proposals_and_decided_history_for_o
         .unwrap();
     assert_eq!(rerun_rep.imported, 0);
     assert_eq!(rerun_rep.updated, 0);
-    // 5 unchanged + 4 bad/unsupported = 9 skipped on rerun.
-    assert_eq!(rerun_rep.skipped, 9);
+    // 8 unchanged + 4 bad/unsupported = 12 skipped on rerun.
+    assert_eq!(rerun_rep.skipped, 12);
 }
