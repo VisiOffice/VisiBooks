@@ -293,6 +293,14 @@ impl TableImporter for ServicesImporter {
                             ),
                         );
                     }
+                    Err(WriteError::UnknownTaxRate) => {
+                        outcome.record_skipped();
+                        outcome.flag(
+                            rails_id,
+                            "missing_default_tax_rate",
+                            format!("Rails service {rails_id} referenced a tax rate rejected by the database; skipped"),
+                        );
+                    }
                     Err(WriteError::Db(err)) => return Err(err),
                 }
             }

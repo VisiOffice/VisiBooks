@@ -189,7 +189,38 @@ async fn crud_normalization_patch_semantics_events_and_account_delete() {
         json!({ "name": "Office Expense", "account_type": "expense" }),
     )
     .await;
-    let tax_rate_id = Uuid::now_v7();
+    let rate = |name: &str, kind: &str| json!({ "name": name, "rate_millipercent": 8875, "kind": kind });
+    let tax_rate_id: Uuid =
+        TestApp::ok(app.run(&owner, c, "tax_rate.create", rate("Sales Tax", "sales")).await)["tax_rate"]["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+    let purchase_rate_id =
+        TestApp::ok(app.run(&owner, c, "tax_rate.create", rate("Use Tax", "purchase")).await)["tax_rate"]["id"].clone();
+    let archived_rate_id =
+        TestApp::ok(app.run(&owner, c, "tax_rate.create", rate("Old Rate", "both")).await)["tax_rate"]["id"].clone();
+    TestApp::ok(
+        app.run(&owner, c, "tax_rate.archive", json!({ "id": archived_rate_id }))
+            .await,
+    );
+
+    // A default tax rate must exist in this company, apply to sales, and be active.
+    for (bad, code) in [
+        (json!(Uuid::now_v7()), "tax_rate_not_found"),
+        (purchase_rate_id, "tax_rate_not_for_sales"),
+        (archived_rate_id, "tax_rate_archived"),
+    ] {
+        let res = app
+            .run(
+                &owner,
+                c,
+                "service.create",
+                json!({ "name": "Bad Tax Service", "default_tax_rate_id": bad }),
+            )
+            .await;
+        assert_eq!(common::code(res), code);
+    }
 
     // Preview rolls back cleanly without persisting.
     let previewed = TestApp::ok(

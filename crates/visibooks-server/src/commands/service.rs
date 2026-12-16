@@ -6,6 +6,7 @@ use visibooks_domain::account::AccountType;
 use visibooks_domain::service::{self, MAX_DESCRIPTION_CHARS, MAX_EXTERNAL_CHARS, ServiceValidationError};
 use visibooks_store::accounts;
 use visibooks_store::services::{self, NewService, ServiceFilter, UpdateService, WriteError};
+use visibooks_store::tax_rates;
 
 use super::{CommandError, Cx, parse};
 
@@ -39,6 +40,7 @@ fn write_err(e: WriteError) -> CommandError {
             "not_revenue_account",
             "revenue_account_id must reference a revenue account",
         ),
+        WriteError::UnknownTaxRate => CommandError::refused("tax_rate_not_found", "tax rate not found"),
         WriteError::Db(err) => CommandError::Internal(err),
     }
 }
@@ -54,6 +56,26 @@ async fn ensure_revenue_account(cx: &mut Cx<'_>, acct_id: Uuid) -> Result<(), Co
                 "account '{}' has type {}, expected revenue",
                 acct.name, acct.account_type
             ),
+        ));
+    }
+    Ok(())
+}
+
+/// A service's default tax rate must exist, be charged on sales, and be active.
+async fn ensure_sales_tax_rate(cx: &mut Cx<'_>, tax_rate_id: Uuid) -> Result<(), CommandError> {
+    let Some(rate) = tax_rates::get_by_id(&mut cx.tx, tax_rate_id).await? else {
+        return Err(CommandError::refused("tax_rate_not_found", "tax rate not found"));
+    };
+    if !rate.kind.charged_on_sales() {
+        return Err(CommandError::refused(
+            "tax_rate_not_for_sales",
+            format!("tax rate '{}' is charged on purchases only", rate.name),
+        ));
+    }
+    if rate.archived_at.is_some() {
+        return Err(CommandError::refused(
+            "tax_rate_archived",
+            format!("tax rate '{}' is archived", rate.name),
         ));
     }
     Ok(())
@@ -109,8 +131,6 @@ struct CreateInput {
     description: Option<String>,
     default_unit_price_cents: Option<Cents>,
     revenue_account_id: Option<Uuid>,
-    // Note: tax_rates lands in parallel issue #69; existence/FK validation
-    // will be wired once both #68 and #69 are on main.
     default_tax_rate_id: Option<Uuid>,
     source: Option<String>,
     external_id: Option<String>,
@@ -130,6 +150,9 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 
     if let Some(acct_id) = input.revenue_account_id {
         ensure_revenue_account(cx, acct_id).await?;
+    }
+    if let Some(tax_rate_id) = input.default_tax_rate_id {
+        ensure_sales_tax_rate(cx, tax_rate_id).await?;
     }
 
     let created = services::create(
@@ -193,6 +216,11 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     };
     let revenue_account_id = input.revenue_account_id.unwrap_or(before.revenue_account_id);
     let default_tax_rate_id = input.default_tax_rate_id.unwrap_or(before.default_tax_rate_id);
+    if let Some(tax_rate_id) = default_tax_rate_id
+        && default_tax_rate_id != before.default_tax_rate_id
+    {
+        ensure_sales_tax_rate(cx, tax_rate_id).await?;
+    }
     let source = match input.source {
         Some(raw) => {
             service::normalize_optional_text(raw.as_deref(), "source", MAX_EXTERNAL_CHARS).map_err(validation_err)?

@@ -68,6 +68,7 @@ pub enum WriteError {
     DuplicateName,
     DuplicateExternalId,
     NotRevenueAccount,
+    UnknownTaxRate,
     Db(anyhow::Error),
 }
 
@@ -77,6 +78,7 @@ impl fmt::Display for WriteError {
             WriteError::DuplicateName => f.write_str("duplicate service name for company"),
             WriteError::DuplicateExternalId => f.write_str("duplicate external_id for company and source"),
             WriteError::NotRevenueAccount => f.write_str("revenue_account_id must reference a revenue account"),
+            WriteError::UnknownTaxRate => f.write_str("default_tax_rate_id must reference a tax rate in this company"),
             WriteError::Db(e) => fmt::Display::fmt(e, f),
         }
     }
@@ -96,6 +98,9 @@ fn map_write_err(e: sqlx::Error) -> WriteError {
                 }
                 _ => {}
             }
+        }
+        if db_err.code().as_deref() == Some("23503") && db_err.constraint() == Some("services_default_tax_rate_fk") {
+            return WriteError::UnknownTaxRate;
         }
         if db_err.code().as_deref() == Some("23514")
             && db_err.constraint() == Some("services_revenue_account_must_be_revenue")
