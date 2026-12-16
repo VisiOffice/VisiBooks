@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -7,10 +7,13 @@ use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{self, AccountSubType, AccountType, NormalBalance};
 use visibooks_domain::ledger::{
-    self, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError, PeriodWindow,
-    PostingContext, Side,
+    self, AccountTotals, EntryKind, EntrySource, EntryStatus, EntryType, JournalEntry, JournalLine, LedgerError,
+    PeriodWindow, PostingContext, Side,
 };
-use visibooks_domain::opening_balance::{self, OPENING_EQUITY_ACCOUNT_NAME, OpeningBalanceSource, RawOpeningLine};
+use visibooks_domain::opening_balance::{
+    self, AccountBalanceChange, ClosedPeriodConflict, ClosedPeriodConflictReason, ClosedPeriodInfo,
+    OPENING_EQUITY_ACCOUNT_NAME, OpeningBalanceAccount, OpeningBalanceSource, RawOpeningLine,
+};
 use visibooks_store::Tx;
 use visibooks_store::accounts::{self, Account, NewAccount, WriteError};
 use visibooks_store::journal::{self, JournalEntryRow, JournalLineRow, NewJournalEntry, NewJournalLine};
@@ -96,8 +99,11 @@ fn ledger_err(e: LedgerError) -> CommandError {
 fn map_period_err(e: PeriodError) -> CommandError {
     match e {
         PeriodError::Closed(p) => CommandError::refused(
-            "period_not_open",
-            format!("period '{}' ({} to {}) is closed", p.name, p.start_date, p.end_date),
+            "opening_balance_period_closed",
+            format!(
+                "cannot save opening balances: period '{}' ({} to {}) is closed; reopen it first",
+                p.name, p.start_date, p.end_date
+            ),
         ),
         PeriodError::Overlap => CommandError::refused(
             "period_overlap",
@@ -108,6 +114,63 @@ fn map_period_err(e: PeriodError) -> CommandError {
         }
         PeriodError::Db(err) => CommandError::from(err),
     }
+}
+
+fn map_closed_period_conflict(c: ClosedPeriodConflict) -> CommandError {
+    let p = c.period;
+    let detail = match c.reason {
+        ClosedPeriodConflictReason::StartDateInClosedPeriod => format!(
+            "cannot save opening balances: period '{}' ({} to {}) covering the ledger start date is closed; reopen it first",
+            p.name, p.start_date, p.end_date
+        ),
+        ClosedPeriodConflictReason::ExistingOpeningInClosedPeriod => format!(
+            "cannot modify opening balances: period '{}' ({} to {}) containing the current opening entry is closed; reopen it first",
+            p.name, p.start_date, p.end_date
+        ),
+        ClosedPeriodConflictReason::BalancesWouldChange => format!(
+            "cannot save opening balances: closed period '{}' ({} to {}) balances would change; reopen it first",
+            p.name, p.start_date, p.end_date
+        ),
+    };
+    CommandError::refused("opening_balance_period_closed", detail)
+}
+
+async fn load_closed_periods(tx: &mut Tx) -> Result<Vec<ClosedPeriodInfo>, CommandError> {
+    let closed = periods::list_closed_for_share(tx).await?;
+    Ok(closed
+        .into_iter()
+        .map(|p| ClosedPeriodInfo {
+            id: p.id,
+            name: p.name,
+            start_date: p.start_date,
+            end_date: p.end_date,
+        })
+        .collect())
+}
+
+async fn compute_ledger_balance_changes(
+    tx: &mut Tx,
+    before_totals: &BTreeMap<Uuid, AccountTotals>,
+    after_totals: &BTreeMap<Uuid, AccountTotals>,
+) -> Result<Vec<AccountBalanceChange>, CommandError> {
+    let mut ids_set: BTreeSet<Uuid> = BTreeSet::new();
+    ids_set.extend(before_totals.keys().copied());
+    ids_set.extend(after_totals.keys().copied());
+    if ids_set.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = ids_set.into_iter().collect();
+    let found = accounts::get_many_by_ids(tx, &ids).await?;
+    let ob_accounts: Vec<OpeningBalanceAccount> = found
+        .into_iter()
+        .map(|a| OpeningBalanceAccount {
+            id: a.id,
+            number: a.number,
+            name: a.name,
+            normal_balance: a.normal_balance,
+        })
+        .collect();
+    opening_balance::compute_balance_changes(before_totals, after_totals, &ob_accounts).map_err(ledger_err)
 }
 
 fn map_account_write_err(e: WriteError) -> CommandError {
@@ -186,6 +249,8 @@ fn serialize_opening_entry(e: &JournalEntryRow, lines: Vec<JournalLineRow>) -> V
         "kind": e.kind,
         "created_by": e.created_by,
         "posted_at": e.posted_at,
+        "reversal_of_id": e.reversal_of_id,
+        "reversed_by_id": e.reversed_by_id,
         "total_debits": total_debits,
         "total_credits": total_credits,
         "lines": serialized_lines,
@@ -316,11 +381,10 @@ async fn ensure_opening_equity_account(cx: &mut Cx<'_>, existing: Option<Account
     Ok(created)
 }
 
-async fn check_start_date_shift_and_lock(
+async fn check_start_date_shift(
     cx: &mut Cx<'_>,
     previous_start_date: Option<NaiveDate>,
     new_start_date: NaiveDate,
-    existing_entry_id: Option<Uuid>,
 ) -> Result<(), CommandError> {
     if let Some((old_date, target_date)) =
         opening_balance::forward_start_date_shift(previous_start_date, new_start_date)
@@ -338,13 +402,6 @@ async fn check_start_date_shift_and_lock(
         }
     }
 
-    if opening_balances::has_other_posted_entries(&mut cx.tx, existing_entry_id).await? {
-        return Err(CommandError::refused(
-            "opening_balance_locked",
-            "opening balances are locked because other posted entries exist",
-        ));
-    }
-
     Ok(())
 }
 
@@ -352,7 +409,12 @@ async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let ledger_start_date = journal::ledger_start_date(&mut cx.tx).await?;
     let opening_entry = opening_balances::get_opening_entry(&mut cx.tx).await?;
     let active_version = opening_balances::get_active_version(&mut cx.tx).await?;
-    let locked = opening_balances::has_other_posted_entries(&mut cx.tx, opening_entry.as_ref().map(|e| e.id)).await?;
+    let closed_periods = load_closed_periods(&mut cx.tx).await?;
+    let locked = opening_balance::has_blocking_closed_period(
+        &closed_periods,
+        ledger_start_date,
+        opening_entry.as_ref().map(|e| (e.period_id, e.entry_date)),
+    );
 
     let serialized_entry = match opening_entry {
         Some(entry) => {
@@ -383,7 +445,11 @@ async fn versions(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
 struct SaveResult {
     ledger_start_date: NaiveDate,
     opening_entry: Option<Value>,
+    reversed_opening_entry: Option<Value>,
+    reversal_entry: Option<Value>,
     active_version: OpeningBalanceVersionRow,
+    locked: bool,
+    balance_changes: Vec<AccountBalanceChange>,
     reopened_reconciliation_ids: Vec<Uuid>,
 }
 
@@ -404,6 +470,58 @@ async fn save_under_lock(
 
     validate_line_accounts(cx, &prepared.lines).await?;
 
+    let existing_line_rows = match existing_entry {
+        Some(ref existing) => journal::list_lines(&mut cx.tx, existing.id).await?,
+        None => Vec::new(),
+    };
+    let existing_domain_lines: Vec<JournalLine> = existing_line_rows
+        .iter()
+        .map(|l| JournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.clone(),
+        })
+        .collect();
+
+    // Use a nil sentinel for a not-yet-created Opening Equity account so closed-period
+    // and no_change checks run before creating any period or account rows.
+    let check_oe_id = existing_oe.as_ref().map(|a| a.id).unwrap_or(Uuid::nil());
+    let check_new_lines = if prepared.is_start_fresh() {
+        Vec::new()
+    } else {
+        prepared.to_journal_lines(Some(check_oe_id))
+    };
+
+    let closed_periods = load_closed_periods(&mut cx.tx).await?;
+    if let Some(conflict) = opening_balance::check_closed_period_conflict(
+        &closed_periods,
+        existing_entry
+            .as_ref()
+            .map(|e| (e.period_id, e.entry_date, existing_domain_lines.as_slice())),
+        ledger_start_date,
+        &check_new_lines,
+    )
+    .map_err(ledger_err)?
+    {
+        return Err(map_closed_period_conflict(conflict));
+    }
+
+    if opening_balance::is_no_change(
+        previous_start_date,
+        ledger_start_date,
+        &existing_domain_lines,
+        &check_new_lines,
+    )
+    .map_err(ledger_err)?
+    {
+        return Err(CommandError::NoChange(cx.spec.name));
+    }
+
+    let before_totals = journal::account_balances(&mut cx.tx, None).await?;
+    let has_other_posted =
+        opening_balances::has_other_posted_entries(&mut cx.tx, existing_entry.as_ref().map(|e| e.id)).await?;
+
     let ensured_period = periods::ensure_open_period_for(&mut cx.tx, cx.company_id, ledger_start_date, cx.now)
         .await
         .map_err(map_period_err)?;
@@ -423,6 +541,22 @@ async fn save_under_lock(
     let period = periods::get_for_update(&mut cx.tx, ensured_period.period.id)
         .await?
         .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+    if !period.status.accepts_edits() {
+        return Err(map_period_err(PeriodError::Closed(period)));
+    }
+
+    let existing_period = match existing_entry {
+        Some(ref existing) if existing.period_id != period.id => {
+            let p = periods::get_for_update(&mut cx.tx, existing.period_id)
+                .await?
+                .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+            if !p.status.accepts_edits() {
+                return Err(map_period_err(PeriodError::Closed(p)));
+            }
+            Some(p)
+        }
+        _ => None,
+    };
 
     let opening_equity_id = if prepared.plug.is_some() {
         Some(ensure_opening_equity_account(cx, existing_oe).await?.id)
@@ -436,8 +570,7 @@ async fn save_under_lock(
 
     if let Some(ref existing) = existing_entry {
         if prior_active_version.is_none() {
-            let existing_lines = journal::list_lines(&mut cx.tx, existing.id).await?;
-            let baseline_snapshot = build_version_snapshot(&existing_lines);
+            let baseline_snapshot = build_version_snapshot(&existing_line_rows);
             let baseline_evidence = json!({ "captured_before_first_versioned_edit": true });
             opening_balances::record_version(
                 &mut cx.tx,
@@ -457,8 +590,6 @@ async fn save_under_lock(
         reopened_reconciliation_ids = detach_and_reopen_reconciliations(&mut cx.tx, existing.id).await?;
     }
 
-    settings::set_ledger_start_date(&mut cx.tx, cx.company_id, Some(ledger_start_date), cx.now).await?;
-
     let actor_id = actor_person_id(cx.actor);
     let event_kind = if is_update {
         "opening_balance.updated"
@@ -466,10 +597,47 @@ async fn save_under_lock(
         "opening_balance.created"
     };
 
-    if prepared.is_start_fresh() {
+    let mut reversed_opening_row: Option<JournalEntryRow> = None;
+    let mut reversal_row: Option<JournalEntryRow> = None;
+
+    // When other posted entries exist, never edit or delete the posted opening
+    // entry: reverse it through the canonical journal reversal machinery first.
+    let existing_for_in_place = if has_other_posted {
         if let Some(existing) = existing_entry {
+            let orig_period = existing_period.as_ref().unwrap_or(&period);
+            let (updated_orig, reversal) = super::journal::reverse_entry_in_tx(cx, existing, orig_period, None).await?;
+            reversed_opening_row = Some(updated_orig);
+            reversal_row = Some(reversal);
+        }
+        None
+    } else {
+        existing_entry
+    };
+
+    settings::set_ledger_start_date(&mut cx.tx, cx.company_id, Some(ledger_start_date), cx.now).await?;
+
+    let reversed_opening_entry = match reversed_opening_row.as_ref() {
+        Some(entry) => {
+            let lines = journal::list_lines(&mut cx.tx, entry.id).await?;
+            Some(serialize_opening_entry(entry, lines))
+        }
+        None => None,
+    };
+    let reversal_entry = match reversal_row.as_ref() {
+        Some(entry) => {
+            let lines = journal::list_lines(&mut cx.tx, entry.id).await?;
+            Some(serialize_opening_entry(entry, lines))
+        }
+        None => None,
+    };
+
+    if prepared.is_start_fresh() {
+        if let Some(existing) = existing_for_in_place {
             opening_balances::delete_opening_entry(&mut cx.tx, existing.id).await?;
         }
+
+        let after_totals = journal::account_balances(&mut cx.tx, None).await?;
+        let balance_changes = compute_ledger_balance_changes(&mut cx.tx, &before_totals, &after_totals).await?;
 
         let empty_snapshot = json!({ "lines": [] });
         let version = opening_balances::record_version(
@@ -492,20 +660,29 @@ async fn save_under_lock(
             Some(version.id),
             json!({
                 "journal_entry_id": Value::Null,
+                "reversed_opening_entry_id": reversed_opening_row.as_ref().map(|e| e.id),
+                "reversal_entry_id": reversal_row.as_ref().map(|e| e.id),
                 "opening_balance_version_id": version.id,
                 "version_number": version.version_number,
                 "ledger_start_date": version.ledger_start_date,
                 "source": version.source,
                 "start_fresh": true,
+                "balance_changes": balance_changes,
                 "reopened_reconciliation_ids": reopened_reconciliation_ids,
             }),
         )
         .await?;
 
+        let locked = opening_balance::has_blocking_closed_period(&closed_periods, Some(ledger_start_date), None);
+
         return Ok(SaveResult {
             ledger_start_date,
             opening_entry: None,
+            reversed_opening_entry,
+            reversal_entry,
             active_version: version,
+            locked,
+            balance_changes,
             reopened_reconciliation_ids,
         });
     }
@@ -538,7 +715,7 @@ async fn save_under_lock(
         })
         .collect();
 
-    let posted_entry = match existing_entry {
+    let posted_entry = match existing_for_in_place {
         Some(existing) => {
             opening_balances::replace_opening_entry(
                 &mut cx.tx,
@@ -580,6 +757,9 @@ async fn save_under_lock(
         }
     };
 
+    let after_totals = journal::account_balances(&mut cx.tx, None).await?;
+    let balance_changes = compute_ledger_balance_changes(&mut cx.tx, &before_totals, &after_totals).await?;
+
     let posted_lines = journal::list_lines(&mut cx.tx, posted_entry.id).await?;
     let snapshot = build_version_snapshot(&posted_lines);
     let version = opening_balances::record_version(
@@ -602,6 +782,8 @@ async fn save_under_lock(
         Some(posted_entry.id),
         json!({
             "journal_entry_id": posted_entry.id,
+            "reversed_opening_entry_id": reversed_opening_row.as_ref().map(|e| e.id),
+            "reversal_entry_id": reversal_row.as_ref().map(|e| e.id),
             "opening_balance_version_id": version.id,
             "version_number": version.version_number,
             "ledger_start_date": version.ledger_start_date,
@@ -609,15 +791,26 @@ async fn save_under_lock(
             "total_debits": totals.debits,
             "total_credits": totals.credits,
             "line_count": posted_lines.len(),
+            "balance_changes": balance_changes,
             "reopened_reconciliation_ids": reopened_reconciliation_ids,
         }),
     )
     .await?;
 
+    let locked = opening_balance::has_blocking_closed_period(
+        &closed_periods,
+        Some(ledger_start_date),
+        Some((posted_entry.period_id, posted_entry.entry_date)),
+    );
+
     Ok(SaveResult {
         ledger_start_date,
         opening_entry: Some(serialize_opening_entry(&posted_entry, posted_lines)),
+        reversed_opening_entry,
+        reversal_entry,
         active_version: version,
+        locked,
+        balance_changes,
         reopened_reconciliation_ids,
     })
 }
@@ -627,13 +820,7 @@ async fn save(cx: &mut Cx<'_>, input: SaveInput) -> Result<Value, CommandError> 
     let previous_start_date = opening_balances::lock_or_create_settings(&mut cx.tx, cx.company_id, cx.now).await?;
     let existing_entry = opening_balances::get_opening_entry_for_update(&mut cx.tx).await?;
 
-    check_start_date_shift_and_lock(
-        cx,
-        previous_start_date,
-        input.ledger_start_date,
-        existing_entry.as_ref().map(|e| e.id),
-    )
-    .await?;
+    check_start_date_shift(cx, previous_start_date, input.ledger_start_date).await?;
 
     let raw_lines: Vec<RawOpeningLine> = input
         .lines
@@ -661,8 +848,11 @@ async fn save(cx: &mut Cx<'_>, input: SaveInput) -> Result<Value, CommandError> 
     Ok(json!({
         "ledger_start_date": res.ledger_start_date,
         "opening_entry": res.opening_entry,
+        "reversed_opening_entry": res.reversed_opening_entry,
+        "reversal_entry": res.reversal_entry,
         "active_version": res.active_version,
-        "locked": false,
+        "locked": res.locked,
+        "balance_changes": res.balance_changes,
         "reopened_reconciliation_ids": res.reopened_reconciliation_ids,
     }))
 }
@@ -686,13 +876,7 @@ async fn import_csv(cx: &mut Cx<'_>, input: ImportInput) -> Result<Value, Comman
     let previous_start_date = opening_balances::lock_or_create_settings(&mut cx.tx, cx.company_id, cx.now).await?;
     let existing_entry = opening_balances::get_opening_entry_for_update(&mut cx.tx).await?;
 
-    check_start_date_shift_and_lock(
-        cx,
-        previous_start_date,
-        input.ledger_start_date,
-        existing_entry.as_ref().map(|e| e.id),
-    )
-    .await?;
+    check_start_date_shift(cx, previous_start_date, input.ledger_start_date).await?;
 
     let mut raw_lines = Vec::with_capacity(input.accounts.len());
     let mut created_account_ids = Vec::new();
@@ -788,8 +972,11 @@ async fn import_csv(cx: &mut Cx<'_>, input: ImportInput) -> Result<Value, Comman
     Ok(json!({
         "ledger_start_date": res.ledger_start_date,
         "opening_entry": res.opening_entry,
+        "reversed_opening_entry": res.reversed_opening_entry,
+        "reversal_entry": res.reversal_entry,
         "active_version": res.active_version,
-        "locked": false,
+        "locked": res.locked,
+        "balance_changes": res.balance_changes,
         "reopened_reconciliation_ids": res.reopened_reconciliation_ids,
         "created_account_ids": created_account_ids,
     }))

@@ -86,6 +86,21 @@ pub async fn list(tx: &mut Tx, status: Option<PeriodStatus>) -> Result<Vec<Perio
     rows.iter().map(period_from_row).collect()
 }
 
+/// Lists all closed periods for the current company ordered by `start_date`,
+/// taking a `FOR SHARE` row lock to serialize against concurrent close/reopen.
+pub async fn list_closed_for_share(tx: &mut Tx) -> Result<Vec<Period>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, name, start_date, end_date, status, created_at, updated_at
+         FROM periods
+         WHERE status = 'closed'
+         ORDER BY start_date ASC, id ASC
+         FOR SHARE",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(period_from_row).collect()
+}
+
 pub async fn get(tx: &mut Tx, id: Uuid) -> Result<Option<Period>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, name, start_date, end_date, status, created_at, updated_at

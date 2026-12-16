@@ -1359,12 +1359,19 @@ async fn void_reverse(cx: &mut Cx<'_>, input: VoidReverseInput) -> Result<Value,
     execute_reversal(cx, orig, period, Some(input.void_date)).await
 }
 
-async fn execute_reversal(
+/// Reverses a posted journal entry inside the caller's transaction using the
+/// canonical reversal path (validation, flipped lines, `reversal_of_id` /
+/// `reversed_by_id` linkage, line-segment copying, reversal side-effects, and
+/// the `journal.reversed` audit event).
+///
+/// Used by `journal.reverse`, `journal.void_reverse`, and post-posting opening
+/// balance corrections (`opening_balance.save` / `opening_balance.import`).
+pub(crate) async fn reverse_entry_in_tx(
     cx: &mut Cx<'_>,
     orig: JournalEntryRow,
-    target_period: Period,
+    target_period: &Period,
     void_date: Option<NaiveDate>,
-) -> Result<Value, CommandError> {
+) -> Result<(JournalEntryRow, JournalEntryRow), CommandError> {
     let is_void = void_date.is_some();
     let reversal_date = void_date.unwrap_or(orig.entry_date);
 
@@ -1372,7 +1379,7 @@ async fn execute_reversal(
         orig.status,
         orig.entry_type,
         orig.reversed_by_id.is_some(),
-        period_window(&target_period),
+        period_window(target_period),
         reversal_date,
     )
     .map_err(ledger_err)?;
@@ -1457,6 +1464,16 @@ async fn execute_reversal(
 
     cx.emit("journal.reversed", Some(updated_orig.id), payload).await?;
 
+    Ok((updated_orig, reversal))
+}
+
+async fn execute_reversal(
+    cx: &mut Cx<'_>,
+    orig: JournalEntryRow,
+    target_period: Period,
+    void_date: Option<NaiveDate>,
+) -> Result<Value, CommandError> {
+    let (updated_orig, reversal) = reverse_entry_in_tx(cx, orig, &target_period, void_date).await?;
     let orig_detail = serialize_detail(cx, updated_orig).await?;
     let rev_detail = serialize_detail(cx, reversal).await?;
     Ok(json!({
