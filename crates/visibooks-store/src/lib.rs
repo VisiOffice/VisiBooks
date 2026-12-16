@@ -17,6 +17,7 @@ pub mod opening_balances;
 pub mod periods;
 pub mod recurring;
 pub mod reports;
+pub mod search;
 pub mod segments;
 pub mod settings;
 

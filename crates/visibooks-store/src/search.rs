@@ -1,0 +1,162 @@
+//! Global search across company-scoped ledger records.
+//!
+//! Every query runs inside a company-scoped [`Tx`] protected by forced
+//! row-level security, and binds the escaped `ILIKE` pattern as a parameter
+//! with `ESCAPE '\'`. Each record type is one small query function so future
+//! phases (contacts, invoices, bills) can extend search cleanly.
+
+use chrono::NaiveDate;
+use sqlx::Row;
+use visibooks_domain::search::{
+    JOURNAL_MEMO_MAX_CHARS, MAX_LIMIT_PER_TYPE, SearchResult, SearchResultType, SearchResults, format_account_label,
+    is_searchable, like_substring_pattern, truncate_label,
+};
+
+use crate::Tx;
+
+/// Runs global search across every searchable record type for the current
+/// company, capping each type independently at `limit_per_type`.
+pub async fn query_all(tx: &mut Tx, trimmed_query: &str, limit_per_type: i64) -> Result<SearchResults, sqlx::Error> {
+    if !is_searchable(trimmed_query) {
+        return Ok(SearchResults::default());
+    }
+    let limit = limit_per_type.clamp(1, MAX_LIMIT_PER_TYPE);
+    let pattern = like_substring_pattern(trimmed_query);
+
+    Ok(SearchResults {
+        accounts: search_accounts(tx, &pattern, limit).await?,
+        journal_entries: search_journal_entries(tx, &pattern, limit).await?,
+        segments: search_segments(tx, &pattern, limit).await?,
+        segment_types: search_segment_types(tx, &pattern, limit).await?,
+        periods: search_periods(tx, &pattern, limit).await?,
+    })
+}
+
+async fn search_accounts(tx: &mut Tx, pattern: &str, limit: i64) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT id, number, name, account_type
+           FROM accounts
+           WHERE number ILIKE $1 ESCAPE '\' OR name ILIKE $1 ESCAPE '\'
+           ORDER BY number ASC, id ASC
+           LIMIT $2"#,
+    )
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let number: String = r.get("number");
+            let name: String = r.get("name");
+            SearchResult {
+                kind: SearchResultType::Account,
+                id: r.get("id"),
+                label: format_account_label(&number, &name),
+                sublabel: Some(r.get("account_type")),
+            }
+        })
+        .collect())
+}
+
+async fn search_journal_entries(tx: &mut Tx, pattern: &str, limit: i64) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT id, memo, entry_date
+           FROM journal_entries
+           WHERE memo ILIKE $1 ESCAPE '\'
+           ORDER BY entry_date DESC, created_at DESC, id DESC
+           LIMIT $2"#,
+    )
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let memo: String = r.get::<Option<String>, _>("memo").unwrap_or_default();
+            let entry_date: NaiveDate = r.get("entry_date");
+            SearchResult {
+                kind: SearchResultType::JournalEntry,
+                id: r.get("id"),
+                label: truncate_label(&memo, JOURNAL_MEMO_MAX_CHARS),
+                sublabel: Some(entry_date.to_string()),
+            }
+        })
+        .collect())
+}
+
+async fn search_segments(tx: &mut Tx, pattern: &str, limit: i64) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT s.id, s.name, st.name AS segment_type_name
+           FROM segments s
+           JOIN segment_types st ON st.id = s.segment_type_id
+           WHERE s.name ILIKE $1 ESCAPE '\'
+           ORDER BY s.name ASC, s.id ASC
+           LIMIT $2"#,
+    )
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| SearchResult {
+            kind: SearchResultType::Segment,
+            id: r.get("id"),
+            label: r.get("name"),
+            sublabel: Some(r.get("segment_type_name")),
+        })
+        .collect())
+}
+
+async fn search_segment_types(tx: &mut Tx, pattern: &str, limit: i64) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT id, name, code
+           FROM segment_types
+           WHERE name ILIKE $1 ESCAPE '\'
+           ORDER BY position ASC, name ASC, id ASC
+           LIMIT $2"#,
+    )
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| SearchResult {
+            kind: SearchResultType::SegmentType,
+            id: r.get("id"),
+            label: r.get("name"),
+            sublabel: Some(r.get("code")),
+        })
+        .collect())
+}
+
+async fn search_periods(tx: &mut Tx, pattern: &str, limit: i64) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT id, name, status
+           FROM periods
+           WHERE name ILIKE $1 ESCAPE '\'
+           ORDER BY start_date DESC, id DESC
+           LIMIT $2"#,
+    )
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| SearchResult {
+            kind: SearchResultType::Period,
+            id: r.get("id"),
+            label: r.get("name"),
+            sublabel: Some(r.get("status")),
+        })
+        .collect())
+}

@@ -20,6 +20,7 @@ mod opening_balance;
 mod period;
 mod recurring;
 mod report;
+mod search;
 mod segment;
 mod settings;
 mod setup;
@@ -65,6 +66,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     period::COMMANDS,
     recurring::COMMANDS,
     report::COMMANDS,
+    search::COMMANDS,
     segment::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
