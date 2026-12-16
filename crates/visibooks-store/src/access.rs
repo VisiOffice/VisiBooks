@@ -690,7 +690,12 @@ pub async fn agent_key_by_hash(tx: &mut Tx, key_hash: &[u8]) -> anyhow::Result<O
 
 /// Records the timestamp of a successful authentication using `key_id`.
 pub async fn touch_agent_key_last_used(tx: &mut Tx, key_id: Uuid, now: DateTime<Utc>) -> anyhow::Result<()> {
-    sqlx::query("UPDATE agent_keys SET last_used_at = $2 WHERE id = $1")
+    // At most one write per key per minute, so concurrent requests on one key
+    // do not serialize on its row.
+    sqlx::query(
+        "UPDATE agent_keys SET last_used_at = $2
+         WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $2 - interval '1 minute')",
+    )
         .bind(key_id)
         .bind(now)
         .execute(&mut **tx)
