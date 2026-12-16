@@ -16,6 +16,7 @@ pub mod import;
 pub mod journal;
 pub mod ledger_exports;
 pub mod lineage;
+pub mod loans;
 pub mod mutation_decisions;
 pub mod opening_balances;
 pub mod periods;

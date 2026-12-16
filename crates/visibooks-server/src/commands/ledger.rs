@@ -1,19 +1,23 @@
 use std::collections::HashSet;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
+use visibooks_domain::account::{self, AccountSubType, AccountType, NormalBalance};
 use visibooks_domain::ledger::{EntrySource, EntryStatus};
 use visibooks_domain::lineage::{
     self as domain_lineage, AuthorizationRecord, EvidenceEvent, LifecycleLink, LineAccounting, LineageEvidence,
     LineageLifecycle, LineageResolution, LineageSubject, OpeningBoundary, OriginRecord, RecordRef, RuleRecord,
 };
+use visibooks_domain::opening_balance::OPENING_EQUITY_ACCOUNT_NAME;
+use visibooks_store::accounts::{self, Account, NewAccount, WriteError as AccountWriteError};
 use visibooks_store::journal::{self, JournalEntryRow};
 use visibooks_store::lineage::{
     self as store_lineage, RAILS_TABLE_ACCOUNTS, RAILS_TABLE_AGENT_PROPOSALS, RAILS_TABLE_CSV_UPLOADS,
     RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES, RAILS_TABLE_OPENING_BALANCE_VERSIONS,
     RAILS_TABLE_RECURRING_ENTRIES, RAILS_TABLE_RULE_VERSIONS, RAILS_TABLE_SCHEDULED_ENTRIES,
 };
+use visibooks_store::opening_balances;
 use visibooks_store::{access, csv_uploads};
 
 use super::{CommandError, Cx, parse};
@@ -716,4 +720,90 @@ async fn resolve_journal_entry(
         rules,
         evidence,
     ))
+}
+
+/// Finds the company's opening-equity offset account, if one exists.
+///
+/// Single ledger-core entry point so features (opening balances, loan
+/// activation, etc.) never look up an account by the literal name
+/// `"Opening Equity"`.
+pub(crate) async fn find_opening_equity_account(cx: &mut Cx<'_>) -> Result<Option<Account>, CommandError> {
+    Ok(opening_balances::find_opening_equity_account(&mut cx.tx).await?)
+}
+
+/// Returns `existing` (requiring it to be active) or auto-creates the
+/// company's opening-equity offset account and emits `account.created`.
+pub(crate) async fn ensure_opening_equity_account(
+    cx: &mut Cx<'_>,
+    existing: Option<Account>,
+) -> Result<Account, CommandError> {
+    if let Some(acct) = existing {
+        if !acct.active {
+            return Err(CommandError::refused(
+                "account_inactive",
+                format!(
+                    "account {} ({}) is inactive and cannot receive opening balance offset",
+                    acct.number, acct.name
+                ),
+            ));
+        }
+        return Ok(acct);
+    }
+
+    let used_numbers = accounts::list_numbers(&mut cx.tx).await?;
+    let number = account::next_available_number(AccountType::Equity, used_numbers.iter().map(String::as_str))
+        .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    let created = accounts::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewAccount {
+            number: &number,
+            name: OPENING_EQUITY_ACCOUNT_NAME,
+            account_type: AccountType::Equity,
+            sub_type: Some(AccountSubType::OwnersEquity),
+            normal_balance: NormalBalance::Credit,
+            cash_flow_category: None,
+            is_1099_reportable: false,
+            parent_id: None,
+            counterparty_company_id: None,
+            faces_owner: false,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(|e| match e {
+        AccountWriteError::DuplicateNumber => {
+            CommandError::refused("duplicate_account_number", "account number already exists")
+        }
+        AccountWriteError::DuplicateAccountsPayable => CommandError::refused(
+            "duplicate_accounts_payable",
+            "company already has an accounts_payable account",
+        ),
+        AccountWriteError::Db(err) => CommandError::Internal(err),
+    })?;
+
+    cx.emit(
+        "account.created",
+        Some(created.id),
+        json!({
+            "account_id": created.id,
+            "number": created.number,
+            "name": created.name,
+            "account_type": created.account_type,
+            "sub_type": created.sub_type,
+            "auto_created": true,
+        }),
+    )
+    .await?;
+
+    Ok(created)
+}
+
+/// Resolves the company's active opening-equity offset account, creating it if
+/// missing. Single ledger-core resolver shared across opening balances and
+/// feature opening entries (such as existing-loan activation).
+pub(crate) async fn resolve_opening_equity_account(cx: &mut Cx<'_>) -> Result<Account, CommandError> {
+    let existing = find_opening_equity_account(cx).await?;
+    ensure_opening_equity_account(cx, existing).await
 }

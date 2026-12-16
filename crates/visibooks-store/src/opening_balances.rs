@@ -9,7 +9,9 @@ use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::ledger::{EntrySource, EntryStatus};
-use visibooks_domain::opening_balance::{END_REASON_REPLACED, OpeningBalanceSource, VersionLifecycleStatus};
+use visibooks_domain::opening_balance::{
+    END_REASON_REPLACED, OPENING_EQUITY_ACCOUNT_NAME, OpeningBalanceSource, VersionLifecycleStatus,
+};
 
 use crate::accounts::{self, Account};
 use crate::journal::{self, JournalEntryRow, NewJournalLine};
@@ -226,6 +228,15 @@ pub async fn find_account_by_name_ci(tx: &mut Tx, name: &str) -> anyhow::Result<
         Some(id) => accounts::get_by_id(tx, id).await,
         None => Ok(None),
     }
+}
+
+/// Finds the company's opening-equity offset account, if one exists.
+///
+/// Single store-layer entry point so features (opening balances, loan
+/// activation, etc.) never look up an account by the literal name
+/// `"Opening Equity"`.
+pub async fn find_opening_equity_account(tx: &mut Tx) -> anyhow::Result<Option<Account>> {
+    find_account_by_name_ci(tx, OPENING_EQUITY_ACCOUNT_NAME).await
 }
 
 /// Atomically replaces an unlocked opening journal entry's header and lines and

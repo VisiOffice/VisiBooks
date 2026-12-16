@@ -12,6 +12,7 @@ pub mod csv_uploads;
 pub mod events;
 pub mod grants;
 pub mod journal_entries;
+pub mod loans;
 pub mod opening_balance_versions;
 pub mod people;
 pub mod periods;
@@ -89,5 +90,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(agent_proposals::AgentProposalsImporter),
         Box::new(connections::ConnectionsImporter),
         Box::new(connections::FeedAccountsImporter),
+        Box::new(loans::LoansImporter),
+        Box::new(loans::LoanSchedulePeriodsImporter),
     ]
 }

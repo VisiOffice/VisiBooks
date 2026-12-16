@@ -21,9 +21,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 2 | 20 | 0 | no |
 | Phase 3 | 8 | 2 | no |
 | Phase 4 | 2 | 0 | no |
-| Phase 5 | 15 | 1 | no |
+| Phase 5 | 15 | 3 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **12** | |
+| **Total** | **60** | **14** | |
 
 ## Verb table
 
@@ -74,12 +74,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `review_document` | Not carried (Payvy) | `not_carried_payvy` | — | `direct` | yes | `agent:allocate` | `POST /api/v1/books/agent/review_document` |
 | `list_proposals` | 5 | `carried` | `proposal.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/proposals` |
 | `get_agent_activity` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/activity` |
-| `list_loans` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/loans` |
+| `list_loans` | 5 | `carried` | `loan.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/loans` |
 | `get_vendor` | 4 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/vendor` |
 | `find_contacts` | 3 | `carried` | `contact.duplicates` | `read` |  | `agent:read` | `GET /api/v1/books/agent/contacts` |
 | `merge_contacts` | 3 | `carried` | `contact.merge` | `direct` | yes | `agent:configure` | `POST /api/v1/books/agent/merge_contacts` |
 | `acknowledge_transactions` | 2 | `carried` | — | `direct` |  | `agent:categorize` | `POST /api/v1/books/agent/acknowledge_transactions` |
-| `get_loan` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/loan` |
+| `get_loan` | 5 | `carried` | `loan.get` | `read` |  | `agent:read` | `GET /api/v1/books/agent/loan` |
 | `scan_loan_payments` | 5 | `carried` | — | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/scan_loan_payments` |
 | `record_loan_payment` | 5 | `carried` | — | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/record_loan_payment` |
 | `list_owner_inbox` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/books/owner_ledger/inbox` (personal ledger) |

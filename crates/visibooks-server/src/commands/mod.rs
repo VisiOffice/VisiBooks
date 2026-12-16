@@ -18,6 +18,7 @@ mod csv_import;
 mod journal;
 mod ledger;
 mod ledger_export;
+mod loan;
 mod opening_balance;
 pub mod period;
 mod proposal;
@@ -674,6 +675,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,
         "ledger_export" => ledger_export::run(cx, name, input).await,
+        "loan" => loan::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "proposal" => proposal::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,
