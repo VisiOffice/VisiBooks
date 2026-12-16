@@ -1,15 +1,17 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::contact::{
-    self, ContactJournalLineInput, ContactType, ContactValidationError, MAX_EMAIL_CHARS, MAX_EXTERNAL_CHARS,
-    MAX_PHONE_CHARS, MAX_TAX_ID_CHARS,
+    self, ContactJournalLineInput, ContactType, ContactValidationError, DuplicateCandidate, MAX_EMAIL_CHARS,
+    MAX_EXTERNAL_CHARS, MAX_PHONE_CHARS, MAX_TAX_ID_CHARS, MergeProfile,
 };
 use visibooks_store::accounts;
-use visibooks_store::contacts::{self, Contact, ContactFilter, DeleteError, NewContact, UpdateContact, WriteError};
+use visibooks_store::contacts::{
+    self, Contact, ContactFilter, ContactMatch, DeleteError, NewContact, UpdateContact, WriteError,
+};
 
 use super::{CommandError, Cx, parse};
 
@@ -24,6 +26,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "contact.archive" => archive(cx, parse(input)?).await,
         "contact.unarchive" => unarchive(cx, parse(input)?).await,
         "contact.delete" => delete(cx, parse(input)?).await,
+        "contact.duplicates" => duplicates(cx, parse(input)?).await,
+        "contact.merge" => merge(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -190,15 +194,20 @@ struct ListInput {
 }
 
 async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> {
-    let rows = contacts::list(
-        &mut cx.tx,
-        ContactFilter {
-            contact_type: input.contact_type,
-            include_archived: input.include_archived,
-            query: input.query.as_deref(),
-        },
-    )
-    .await?;
+    let filter = ContactFilter {
+        contact_type: input.contact_type,
+        include_archived: input.include_archived,
+        query: input.query.as_deref(),
+    };
+    let rows: Vec<Contact> = if input.query.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+        contacts::search(&mut cx.tx, filter)
+            .await?
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
+    } else {
+        contacts::list(&mut cx.tx, filter).await?
+    };
     let contacts: Vec<ContactListItem> = rows.into_iter().map(ContactListItem::from).collect();
     Ok(json!({ "contacts": contacts }))
 }
@@ -538,6 +547,280 @@ async fn delete(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
     )
     .await?;
     Ok(json!({ "deleted": true, "id": before.id }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DuplicatesInput {
+    query: Option<String>,
+    #[serde(rename = "type")]
+    contact_type: Option<ContactType>,
+    #[serde(default)]
+    include_archived: bool,
+    limit: Option<i64>,
+}
+
+/// Contact projection returned by `contact.duplicates` (and MCP `find_contacts`).
+/// Intentionally omits `tax_id`.
+#[derive(Serialize)]
+struct DuplicateContactRow {
+    id: Uuid,
+    name: String,
+    contact_type: ContactType,
+    email: Option<String>,
+    phone: Option<String>,
+    source: Option<String>,
+    external_id: Option<String>,
+    archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "match")]
+    match_kind: Option<ContactMatch>,
+    counts: BTreeMap<&'static str, u64>,
+}
+
+fn to_duplicate_row(
+    c: &Contact,
+    match_kind: Option<ContactMatch>,
+    counts: BTreeMap<&'static str, u64>,
+) -> DuplicateContactRow {
+    DuplicateContactRow {
+        id: c.id,
+        name: c.name.clone(),
+        contact_type: c.contact_type,
+        email: c.email.clone(),
+        phone: c.phone.clone(),
+        source: c.source.clone(),
+        external_id: c.external_id.clone(),
+        archived: c.archived_at.is_some(),
+        match_kind,
+        counts,
+    }
+}
+
+async fn duplicates(cx: &mut Cx<'_>, input: DuplicatesInput) -> Result<Value, CommandError> {
+    let limit = match input.limit {
+        None => contact::DUPLICATES_DEFAULT_LIMIT,
+        Some(n) if (1..=contact::DUPLICATES_MAX_LIMIT as i64).contains(&n) => n as usize,
+        Some(_) => {
+            return Err(CommandError::Invalid(format!(
+                "limit must be between 1 and {}",
+                contact::DUPLICATES_MAX_LIMIT
+            )));
+        }
+    };
+
+    let trimmed_query = input.query.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(q) = trimmed_query {
+        let mut found = contacts::search(
+            &mut cx.tx,
+            ContactFilter {
+                contact_type: input.contact_type,
+                include_archived: input.include_archived,
+                query: Some(q),
+            },
+        )
+        .await?;
+        found.truncate(limit);
+
+        let ids: Vec<Uuid> = found.iter().map(|(c, _)| c.id).collect();
+        let mut counts_by_id = contacts::reference_counts_for_contacts(&mut cx.tx, &ids).await?;
+        let rows: Vec<DuplicateContactRow> = found
+            .iter()
+            .map(|(c, match_kind)| {
+                let counts = counts_by_id.remove(&c.id).unwrap_or_default();
+                to_duplicate_row(c, Some(*match_kind), counts)
+            })
+            .collect();
+
+        return Ok(json!({
+            "query": q,
+            "count": rows.len(),
+            "contacts": rows,
+        }));
+    }
+
+    let all = contacts::list(
+        &mut cx.tx,
+        ContactFilter {
+            contact_type: input.contact_type,
+            include_archived: input.include_archived,
+            query: None,
+        },
+    )
+    .await?;
+
+    let candidates: Vec<DuplicateCandidate<'_>> = all
+        .iter()
+        .map(|c| DuplicateCandidate {
+            id: c.id,
+            name: c.name.as_str(),
+        })
+        .collect();
+    let mut group_ids = contact::find_duplicate_groups(&candidates);
+    group_ids.truncate(limit);
+
+    let mut unique_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for group in &group_ids {
+        for &id in group {
+            if seen.insert(id) {
+                unique_ids.push(id);
+            }
+        }
+    }
+
+    let counts_by_id = contacts::reference_counts_for_contacts(&mut cx.tx, &unique_ids).await?;
+    let by_id: HashMap<Uuid, &Contact> = all.iter().map(|c| (c.id, c)).collect();
+
+    let groups: Vec<Vec<DuplicateContactRow>> = group_ids
+        .into_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .filter_map(|id| {
+                    let c = by_id.get(&id)?;
+                    let counts = counts_by_id.get(&id).cloned().unwrap_or_default();
+                    Some(to_duplicate_row(c, None, counts))
+                })
+                .collect()
+        })
+        .collect();
+
+    Ok(json!({
+        "count": groups.len(),
+        "duplicate_groups": groups,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeInput {
+    survivor_contact_id: Uuid,
+    merged_contact_id: Uuid,
+}
+
+fn format_external_label(source: Option<&str>, external_id: Option<&str>) -> String {
+    match (
+        source.map(str::trim).filter(|s| !s.is_empty()),
+        external_id.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(s), Some(ext)) => format!("{s}: {ext}"),
+        (Some(s), None) => s.to_owned(),
+        (None, Some(ext)) => ext.to_owned(),
+        (None, None) => "external".to_owned(),
+    }
+}
+
+async fn merge(cx: &mut Cx<'_>, input: MergeInput) -> Result<Value, CommandError> {
+    let ids = if input.survivor_contact_id == input.merged_contact_id {
+        vec![input.survivor_contact_id]
+    } else {
+        vec![input.survivor_contact_id, input.merged_contact_id]
+    };
+
+    let locked = contacts::get_many_for_update(&mut cx.tx, &ids).await?;
+    let by_id: HashMap<Uuid, Contact> = locked.into_iter().map(|c| (c.id, c)).collect();
+
+    let survivor = by_id
+        .get(&input.survivor_contact_id)
+        .cloned()
+        .ok_or(CommandError::NotFound("contact"))?;
+    let merged = by_id
+        .get(&input.merged_contact_id)
+        .cloned()
+        .ok_or(CommandError::NotFound("contact"))?;
+
+    if survivor.id == merged.id {
+        return Err(CommandError::refused(
+            "same_contact",
+            "cannot merge a contact into itself",
+        ));
+    }
+
+    if contact::is_externally_sourced(merged.source.as_deref(), merged.external_id.as_deref()) {
+        let ext_label = format_external_label(merged.source.as_deref(), merged.external_id.as_deref());
+        let hint = if contact::is_externally_sourced(survivor.source.as_deref(), survivor.external_id.as_deref()) {
+            "both contacts are externally sourced — they are two upstream records, not one; fix it upstream".to_owned()
+        } else {
+            format!(
+                "swap the direction: keep {} and merge {} into it",
+                merged.id, survivor.id
+            )
+        };
+        return Err(CommandError::refused(
+            "external_contact_would_be_destroyed",
+            format!(
+                "{} ({}) is an externally-sourced record ({}); the sync would recreate it and the books would split again. Hint: {}",
+                merged.name, merged.id, ext_label, hint
+            ),
+        ));
+    }
+
+    let move_summary = contacts::move_references(&mut cx.tx, survivor.id, merged.id, cx.now).await?;
+
+    let survivor_profile = MergeProfile {
+        email: survivor.email.clone(),
+        phone: survivor.phone.clone(),
+        tax_id: survivor.tax_id.clone(),
+        default_expense_account_id: survivor.default_expense_account_id,
+        billing_address: survivor.billing_address.clone(),
+        is_1099_eligible: survivor.is_1099_eligible,
+    };
+    let merged_profile = MergeProfile {
+        email: merged.email.clone(),
+        phone: merged.phone.clone(),
+        tax_id: merged.tax_id.clone(),
+        default_expense_account_id: merged.default_expense_account_id,
+        billing_address: merged.billing_address.clone(),
+        is_1099_eligible: merged.is_1099_eligible,
+    };
+    let fill_plan = contact::plan_merge_fills(&survivor_profile, &merged_profile);
+
+    let survivor_after = if fill_plan.fills.is_empty() {
+        survivor
+    } else {
+        contacts::apply_merge_fields(&mut cx.tx, survivor.id, &fill_plan.merged_profile, cx.now)
+            .await?
+            .ok_or(CommandError::NotFound("contact"))?
+    };
+
+    let deleted = contacts::delete(&mut cx.tx, merged.id).await.map_err(|e| match e {
+        DeleteError::InUse => CommandError::Internal(anyhow::anyhow!(
+            "merged contact {} still referenced after moving all CONTACT_REFERENCES tables",
+            merged.id
+        )),
+        DeleteError::Db(err) => CommandError::Internal(err),
+    })?;
+    if !deleted {
+        return Err(CommandError::NotFound("contact"));
+    }
+
+    // ContactView always masks tax_id (last 4 only), keeping raw tax_id out of
+    // both the command response and the append-only event log.
+    let survivor_view = ContactView::from(&survivor_after);
+    let merged_view = ContactView::from(&merged);
+    cx.emit(
+        "contact.merged",
+        Some(survivor_after.id),
+        json!({
+            "survivor_contact_id": survivor_after.id,
+            "merged_contact_id": merged.id,
+            "survivor": &survivor_view,
+            "merged": &merged_view,
+            "moves": &move_summary.moves,
+            "dropped_as_duplicate": &move_summary.dropped_as_duplicate,
+            "fills": &fill_plan.fills,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "survivor": survivor_view,
+        "merged": merged_view,
+        "moves": move_summary.moves,
+        "dropped_as_duplicate": move_summary.dropped_as_duplicate,
+        "fills": fill_plan.fills,
+    }))
 }
 
 fn record_change<T: PartialEq + Serialize>(changes: &mut Map<String, Value>, field: &str, before: &T, after: &T) {

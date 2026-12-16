@@ -1,6 +1,7 @@
 //! Contacts storage (shared customer and vendor records). Every query runs
 //! inside a company-scoped [`Tx`] protected by forced row-level security.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -10,7 +11,7 @@ use sqlx::{Acquire, PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::AccountType;
-use visibooks_domain::contact::ContactType;
+use visibooks_domain::contact::{self, ContactType, MergeProfile};
 use visibooks_domain::ledger::{EntryStatus, Side};
 use visibooks_domain::search::like_substring_pattern;
 
@@ -185,6 +186,71 @@ pub struct ContactJournalLine {
     pub posted_at: Option<DateTime<Utc>>,
 }
 
+/// How a referencing table resolves unique-key collisions when reassigning rows
+/// from a merged contact to the survivor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeCollisionStrategy {
+    /// Every referencing row can be reassigned directly.
+    ReassignAll,
+    /// At most one row per contact: if the survivor already has a row, drop the
+    /// merged contact's row rather than violating a unique constraint.
+    OnePerContact,
+    /// Unique on any listed non-null column per contact: drop merged rows whose
+    /// value collides with an existing row on the survivor before reassigning.
+    DropOnUniqueColumns(&'static [&'static str]),
+}
+
+/// One table/column referencing `contacts(id)` that must be reassigned during
+/// `contact.merge`.
+///
+/// Adding a future contact-referencing table is one line in
+/// [`CONTACT_REFERENCES`]. The schema guard test
+/// `every_contact_reference_is_handled_by_merge` fails if a migration adds a
+/// `contact_id` / `*_contact_id` column or FK to `contacts` missing here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContactReference {
+    pub table: &'static str,
+    pub column: &'static str,
+    pub has_updated_at: bool,
+    pub collision: MergeCollisionStrategy,
+}
+
+pub const CONTACT_REFERENCES: &[ContactReference] = &[
+    ContactReference {
+        table: "journal_entries",
+        column: "contact_id",
+        has_updated_at: true,
+        collision: MergeCollisionStrategy::ReassignAll,
+    },
+    ContactReference {
+        table: "journal_lines",
+        column: "contact_id",
+        has_updated_at: true,
+        collision: MergeCollisionStrategy::ReassignAll,
+    },
+    ContactReference {
+        table: "recurring_entry_lines",
+        column: "contact_id",
+        has_updated_at: true,
+        collision: MergeCollisionStrategy::ReassignAll,
+    },
+];
+
+/// How a search query matched a contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactMatch {
+    Literal,
+    Fuzzy,
+}
+
+/// Counts of rows moved or dropped per referencing table during `contact.merge`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MoveSummary {
+    pub moves: BTreeMap<&'static str, u64>,
+    pub dropped_as_duplicate: BTreeMap<&'static str, u64>,
+}
+
 /// Lists contacts in the current company ordered case-insensitively by name.
 pub async fn list(tx: &mut Tx, filter: ContactFilter<'_>) -> anyhow::Result<Vec<Contact>> {
     let pattern = filter
@@ -209,6 +275,50 @@ pub async fn list(tx: &mut Tx, filter: ContactFilter<'_>) -> anyhow::Result<Vec<
     rows.iter().map(from_row).collect()
 }
 
+/// Searches contacts by literal substring on name/email plus fuzzy squashed-name
+/// containment (when the squashed query has length >= 4), returning literal
+/// matches first and fuzzy matches second.
+pub async fn search(tx: &mut Tx, filter: ContactFilter<'_>) -> anyhow::Result<Vec<(Contact, ContactMatch)>> {
+    let trimmed = filter.query.map(str::trim).filter(|s| !s.is_empty());
+    let literal = list(
+        tx,
+        ContactFilter {
+            contact_type: filter.contact_type,
+            include_archived: filter.include_archived,
+            query: trimmed,
+        },
+    )
+    .await?;
+
+    let Some(q) = trimmed else {
+        return Ok(literal.into_iter().map(|c| (c, ContactMatch::Literal)).collect());
+    };
+
+    let squashed_q = contact::squash_contact_name(q);
+    if squashed_q.chars().count() < contact::MIN_SQUASH_EXACT_LEN {
+        return Ok(literal.into_iter().map(|c| (c, ContactMatch::Literal)).collect());
+    }
+
+    let literal_ids: HashSet<Uuid> = literal.iter().map(|c| c.id).collect();
+    let all_in_scope = list(
+        tx,
+        ContactFilter {
+            contact_type: filter.contact_type,
+            include_archived: filter.include_archived,
+            query: None,
+        },
+    )
+    .await?;
+
+    let mut out: Vec<(Contact, ContactMatch)> = literal.into_iter().map(|c| (c, ContactMatch::Literal)).collect();
+    for c in all_in_scope {
+        if !literal_ids.contains(&c.id) && contact::matches_fuzzy_query(&c.name, &squashed_q) {
+            out.push((c, ContactMatch::Fuzzy));
+        }
+    }
+    Ok(out)
+}
+
 pub async fn get_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Contact>> {
     get_by_id_on(tx, id).await
 }
@@ -227,6 +337,20 @@ pub async fn get_many_by_ids(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Co
         return Ok(Vec::new());
     }
     let sql = format!("SELECT {SELECT_COLS} FROM contacts WHERE id = ANY($1)");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(from_row).collect()
+}
+
+/// Locks the requested contacts in deterministic UUID order to prevent
+/// deadlocks between concurrent merges.
+pub async fn get_many_for_update(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Contact>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {SELECT_COLS} FROM contacts WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE");
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(ids)
         .fetch_all(&mut **tx)
@@ -327,20 +451,194 @@ pub async fn set_archived(
     row.as_ref().map(from_row).transpose()
 }
 
-/// True if any journal entry, journal line, or recurring entry line references
-/// this contact.
+/// True if any table in [`CONTACT_REFERENCES`] references this contact.
 pub async fn is_in_use(tx: &mut Tx, contact_id: Uuid) -> anyhow::Result<bool> {
-    let row = sqlx::query(
-        "SELECT ( \
-             EXISTS (SELECT 1 FROM journal_entries WHERE contact_id = $1) \
-             OR EXISTS (SELECT 1 FROM journal_lines WHERE contact_id = $1) \
-             OR EXISTS (SELECT 1 FROM recurring_entry_lines WHERE contact_id = $1) \
-         ) AS in_use",
-    )
-    .bind(contact_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    if CONTACT_REFERENCES.is_empty() {
+        return Ok(false);
+    }
+    let checks: Vec<String> = CONTACT_REFERENCES
+        .iter()
+        .map(|r| format!("EXISTS (SELECT 1 FROM {} WHERE {} = $1)", r.table, r.column))
+        .collect();
+    let sql = format!("SELECT ({}) AS in_use", checks.join(" OR "));
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(contact_id)
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(row.get("in_use"))
+}
+
+/// Counts referencing rows per table in [`CONTACT_REFERENCES`] for each contact id.
+pub async fn reference_counts_for_contacts(
+    tx: &mut Tx,
+    contact_ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, BTreeMap<&'static str, u64>>> {
+    let mut out: HashMap<Uuid, BTreeMap<&'static str, u64>> = HashMap::with_capacity(contact_ids.len());
+    if contact_ids.is_empty() {
+        return Ok(out);
+    }
+    for &id in contact_ids {
+        let mut counts = BTreeMap::new();
+        for r in CONTACT_REFERENCES {
+            counts.entry(r.table).or_insert(0);
+        }
+        out.insert(id, counts);
+    }
+
+    for r in CONTACT_REFERENCES {
+        let sql = format!(
+            "SELECT {col} AS contact_id, COUNT(*)::bigint AS n \
+             FROM {table} \
+             WHERE {col} = ANY($1) \
+             GROUP BY {col}",
+            table = r.table,
+            col = r.column,
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(contact_ids)
+            .fetch_all(&mut **tx)
+            .await?;
+        for row in rows {
+            let cid: Uuid = row.get("contact_id");
+            let count: i64 = row.get("n");
+            if let Some(entry) = out.get_mut(&cid) {
+                *entry.entry(r.table).or_insert(0) += u64::try_from(count).unwrap_or(0);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Reassigns every referencing row in [`CONTACT_REFERENCES`] from `merged_id` to
+/// `survivor_id`, dropping unique-key collisions when configured.
+pub async fn move_references(
+    tx: &mut Tx,
+    survivor_id: Uuid,
+    merged_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<MoveSummary> {
+    let mut summary = MoveSummary::default();
+
+    for r in CONTACT_REFERENCES {
+        let mut dropped = 0u64;
+        let mut skip_update = false;
+
+        match r.collision {
+            MergeCollisionStrategy::ReassignAll => {}
+            MergeCollisionStrategy::OnePerContact => {
+                let exists_sql = format!(
+                    "SELECT EXISTS (SELECT 1 FROM {table} WHERE {col} = $1) AS has_row",
+                    table = r.table,
+                    col = r.column,
+                );
+                let survivor_has: bool = sqlx::query(sqlx::AssertSqlSafe(exists_sql))
+                    .bind(survivor_id)
+                    .fetch_one(&mut **tx)
+                    .await?
+                    .get("has_row");
+                if survivor_has {
+                    let del_sql = format!("DELETE FROM {table} WHERE {col} = $1", table = r.table, col = r.column);
+                    dropped = sqlx::query(sqlx::AssertSqlSafe(del_sql))
+                        .bind(merged_id)
+                        .execute(&mut **tx)
+                        .await?
+                        .rows_affected();
+                    skip_update = true;
+                }
+            }
+            MergeCollisionStrategy::DropOnUniqueColumns(cols) if !cols.is_empty() => {
+                let preds: Vec<String> = cols
+                    .iter()
+                    .map(|k| format!("(m.{k} IS NOT NULL AND s.{k} = m.{k})"))
+                    .collect();
+                let del_sql = format!(
+                    "DELETE FROM {table} m \
+                     WHERE m.{col} = $2 \
+                       AND EXISTS ( \
+                           SELECT 1 FROM {table} s \
+                           WHERE s.{col} = $1 AND ({preds}) \
+                       )",
+                    table = r.table,
+                    col = r.column,
+                    preds = preds.join(" OR "),
+                );
+                dropped = sqlx::query(sqlx::AssertSqlSafe(del_sql))
+                    .bind(survivor_id)
+                    .bind(merged_id)
+                    .execute(&mut **tx)
+                    .await?
+                    .rows_affected();
+            }
+            MergeCollisionStrategy::DropOnUniqueColumns(_) => {}
+        }
+
+        let moved = if skip_update {
+            0
+        } else if r.has_updated_at {
+            let upd_sql = format!(
+                "UPDATE {table} SET {col} = $1, updated_at = $3 WHERE {col} = $2",
+                table = r.table,
+                col = r.column,
+            );
+            sqlx::query(sqlx::AssertSqlSafe(upd_sql))
+                .bind(survivor_id)
+                .bind(merged_id)
+                .bind(now)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+        } else {
+            let upd_sql = format!(
+                "UPDATE {table} SET {col} = $1 WHERE {col} = $2",
+                table = r.table,
+                col = r.column,
+            );
+            sqlx::query(sqlx::AssertSqlSafe(upd_sql))
+                .bind(survivor_id)
+                .bind(merged_id)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+        };
+
+        if moved > 0 {
+            *summary.moves.entry(r.table).or_insert(0) += moved;
+        }
+        if dropped > 0 {
+            *summary.dropped_as_duplicate.entry(r.table).or_insert(0) += dropped;
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Applies the filled profile fields to the surviving contact during `contact.merge`.
+pub async fn apply_merge_fields(
+    tx: &mut Tx,
+    survivor_id: Uuid,
+    profile: &MergeProfile,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Contact>> {
+    let sql = format!(
+        "UPDATE contacts \
+         SET email = $2, phone = $3, tax_id = $4, default_expense_account_id = $5, \
+             billing_address = $6, is_1099_eligible = $7, updated_at = $8 \
+         WHERE id = $1 \
+         RETURNING {SELECT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(survivor_id)
+        .bind(profile.email.as_deref())
+        .bind(profile.phone.as_deref())
+        .bind(profile.tax_id.as_deref())
+        .bind(profile.default_expense_account_id)
+        .bind(&profile.billing_address)
+        .bind(profile.is_1099_eligible)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
 }
 
 /// Permanently deletes a contact inside a savepoint so any foreign-key
