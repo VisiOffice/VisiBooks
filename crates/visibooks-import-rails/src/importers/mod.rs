@@ -73,8 +73,9 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(accounts::AccountsImporter),
         Box::new(contacts::ContactsImporter),
         // Keep after accounts (and tax_rates when #69 lands) and before invoices (#70).
-        Box::new(services::ServicesImporter),
+        // Tax rates first: services resolve default_tax_rate_id through their id map.
         Box::new(tax_rates::TaxRatesImporter),
+        Box::new(services::ServicesImporter),
         Box::new(periods::PeriodsImporter),
         Box::new(csv_importer),
         Box::new(journal_entries::JournalEntriesImporter),

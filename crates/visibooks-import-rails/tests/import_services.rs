@@ -473,6 +473,17 @@ async fn imports_services_flags_bad_rows_and_is_idempotent() {
     let mapped_tax_uuid = Uuid::now_v7();
     {
         let mut tx = db.store.begin(company_id).await.unwrap();
+        // The id map must point at a real tax rate: services.default_tax_rate_id has a foreign key.
+        sqlx::query(
+            "INSERT INTO tax_rates (id, company_id, name, rate_millipercent, kind, created_at, updated_at)
+             VALUES ($1, $2, 'Imported Sales Tax', 8250, 'sales', $3, $3)",
+        )
+        .bind(mapped_tax_uuid)
+        .bind(company_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         import::record_id(
             &mut tx,
             company_id,
