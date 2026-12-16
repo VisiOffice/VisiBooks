@@ -987,3 +987,140 @@ async fn stores_new_uploads_in_blob_store_skips_in_preview_and_reads_legacy_raw_
         "csv_file_missing"
     );
 }
+
+#[tokio::test]
+async fn csv_imported_entry_refuses_linked_adjustment_and_does_not_burn_idempotency_key() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let (owner, company, cash_id, rev_id, _) = setup_company_with_accounts(&app).await;
+
+    let jan = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "period.create",
+            json!({
+                "name": "January 2026",
+                "start_date": "2026-01-01",
+                "end_date": "2026-01-31",
+            }),
+        )
+        .await,
+    )["period"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let csv = "date,account,debit,credit,memo\n\
+               2026-01-12,1000,75.00,,CSV deposit\n\
+               2026-01-12,4000,,75.00,CSV deposit\n";
+
+    let prev = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "csv_import.preview",
+            json!({
+                "filename": "jan-csv.csv",
+                "content_base64": b64(csv),
+            }),
+        )
+        .await,
+    );
+    let upload_id = prev["csv_upload_id"].as_str().unwrap().to_owned();
+    let conf = TestApp::ok(
+        app.run(&owner, company, "csv_import.confirm", json!({ "id": upload_id }))
+            .await,
+    );
+    let csv_entry_id = conf["journal_entries"][0]["id"].as_str().unwrap().to_owned();
+
+    // Draft CSV-imported entry has source = "import", csv_upload_id set, and is not eligible.
+    let draft_detail = TestApp::ok(
+        app.run(&owner, company, "journal.get", json!({ "id": csv_entry_id }))
+            .await,
+    )["journal_entry"]
+        .clone();
+    assert_eq!(draft_detail["source"], "import");
+    assert_eq!(draft_detail["csv_upload_id"], upload_id);
+    assert_eq!(draft_detail["provenance"]["csv_upload_id"], upload_id);
+    assert_eq!(draft_detail["can_create_adjustment"], false);
+    assert_eq!(draft_detail["adjustment_unavailable_reason"], "entry_not_posted");
+
+    // Once posted, CSV provenance remains and linked adjustments are refused with `source_workflow_entry`.
+    let posted = TestApp::ok(
+        app.run(&owner, company, "journal.post", json!({ "id": csv_entry_id }))
+            .await,
+    )["journal_entry"]
+        .clone();
+    assert_eq!(posted["source"], "import");
+    assert_eq!(posted["csv_upload_id"], upload_id);
+    assert_eq!(posted["can_create_adjustment"], false);
+    assert_eq!(posted["adjustment_unavailable_reason"], "source_workflow_entry");
+
+    let req = json!({
+        "id": csv_entry_id,
+        "period_id": jan,
+        "entry_date": "2026-01-20",
+        "reason": "Correct imported amount",
+        "idempotency_key": "csv-adj-key-1",
+    });
+
+    // Both preview and commit refuse with `source_workflow_entry`.
+    assert_eq!(
+        code(
+            app.preview(&owner, company, "journal.create_adjustment", req.clone())
+                .await
+        ),
+        "source_workflow_entry"
+    );
+    let err = app
+        .run(&owner, company, "journal.create_adjustment", req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "source_workflow_entry");
+    assert_eq!(err.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // The failed request did not burn the idempotency key: a manual posted entry can use it.
+    let manual_draft = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "journal.create",
+            json!({
+                "period_id": jan,
+                "entry_date": "2026-01-14",
+                "memo": "Manual sale",
+                "lines": [
+                    { "account_id": cash_id, "side": "debit", "amount": 5_000 },
+                    { "account_id": rev_id, "side": "credit", "amount": 5_000 },
+                ]
+            }),
+        )
+        .await,
+    )["journal_entry"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    TestApp::ok(
+        app.run(&owner, company, "journal.post", json!({ "id": manual_draft }))
+            .await,
+    );
+
+    let adj = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "journal.create_adjustment",
+            json!({
+                "id": manual_draft,
+                "period_id": jan,
+                "entry_date": "2026-01-20",
+                "reason": "Correct manual amount",
+                "idempotency_key": "csv-adj-key-1",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(adj["journal_entry"]["adjusts_entry_id"], manual_draft);
+}

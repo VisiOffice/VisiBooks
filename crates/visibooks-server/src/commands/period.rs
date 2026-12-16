@@ -8,13 +8,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::close_readiness::{
     self, CODE_DRAFT_ENTRIES, CODE_INVARIANT_ERRORED, CODE_LEDGER_INVARIANT_FAILED, CODE_OVERDUE_SCHEDULED_ENTRIES,
-    CloseFinding, CloseReadinessPeriod, CloseReadinessReport, FindingSeverity,
+    CODE_PENDING_TRANSACTIONS, CloseFinding, CloseReadinessPeriod, CloseReadinessReport, FindingSeverity,
 };
 use visibooks_domain::invariants::InvariantReport;
 use visibooks_domain::period::{self, PeriodStatus};
 use visibooks_store::Tx;
 use visibooks_store::periods::{self, Period, PeriodError};
-use visibooks_store::{access, journal, recurring};
+use visibooks_store::{access, bank_transactions, journal, recurring};
 
 use super::{CommandError, Cx, parse};
 use crate::invariants::RegisteredCheck;
@@ -102,6 +102,61 @@ impl CloseCheck for LedgerInvariantsCheck {
             Ok(CloseCheckOutput {
                 findings,
                 invariant_report: Some(report),
+            })
+        })
+    }
+}
+
+/// Blocks period close while pending imported bank/card transactions are dated
+/// inside the period (`posted_on BETWEEN period.start_date AND period.end_date`).
+pub struct PendingTransactionsCheck;
+
+impl CloseCheck for PendingTransactionsCheck {
+    fn name(&self) -> &'static str {
+        "pending_transactions"
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        FindingSeverity::Blocking
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        _company_id: Uuid,
+        period: &'a Period,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let count = bank_transactions::count_pending_in_date_range(tx, period.start_date, period.end_date).await?;
+            if count == 0 {
+                return Ok(CloseCheckOutput::default());
+            }
+            let sample = bank_transactions::list_pending_in_date_range(
+                tx,
+                period.start_date,
+                period.end_date,
+                EVIDENCE_SAMPLE_LIMIT,
+            )
+            .await?;
+            let suffix = if count == 1 { "" } else { "s" };
+            Ok(CloseCheckOutput {
+                findings: vec![CloseFinding {
+                    code: Cow::Borrowed(CODE_PENDING_TRANSACTIONS),
+                    category: CODE_PENDING_TRANSACTIONS.to_owned(),
+                    severity: FindingSeverity::Blocking,
+                    title: format!("{count} pending transaction{suffix} in period"),
+                    count: usize::try_from(count).unwrap_or(usize::MAX),
+                    evidence: json!({
+                        "period_id": period.id,
+                        "count": count,
+                        "transactions": sample,
+                    }),
+                    fix_hint: "Categorize or match all pending transactions before closing.".to_owned(),
+                    resolve_path: Some("/accounts".to_owned()),
+                    fix_action: None,
+                }],
+                invariant_report: None,
             })
         })
     }
@@ -215,14 +270,18 @@ impl CloseCheck for OverdueScheduledEntriesCheck {
 /// and `period.close`.
 ///
 /// Ledger invariants always run first (books correctness before chores),
-/// followed by blocking period checks (draft journal entries), then warning
-/// checks (overdue scheduled recurring entries). Future phase checks
-/// (invalidated reconciliations, unreconciled accounts, pending bank
-/// transactions, out-of-sync fixed assets, unposted loan payments, overdue
-/// scheduled invoices, overdue bills) register here as their areas land.
+/// followed by blocking period checks in Rails close order (future #60
+/// reconciliation gates, then pending bank transactions, then draft journal
+/// entries), then warning checks (overdue scheduled recurring entries). Future
+/// phase checks (invalidated reconciliations, unreconciled accounts,
+/// out-of-sync fixed assets, unposted loan payments, overdue scheduled
+/// invoices, overdue bills) register here as their areas land.
 pub fn close_checks() -> Vec<Box<dyn CloseCheck>> {
     vec![
         Box::new(LedgerInvariantsCheck::default()),
+        // Seam for issue #60 (reconciliations): register reconciliation close
+        // gates here, before `PendingTransactionsCheck`, to match Rails order.
+        Box::new(PendingTransactionsCheck),
         Box::new(DraftEntriesCheck),
         Box::new(OverdueScheduledEntriesCheck),
     ]

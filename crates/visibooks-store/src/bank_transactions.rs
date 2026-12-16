@@ -1263,3 +1263,73 @@ pub async fn upsert_transaction_posting_for_import(
     sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
     Ok((id, UpsertOutcome::Inserted))
 }
+
+// ── Period close readiness queries ────────────────────────────────────────────
+
+/// Compact summary of a pending imported bank/card transaction for
+/// close-readiness evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingTransactionSummary {
+    pub id: Uuid,
+    pub feed_account_id: Uuid,
+    pub posted_on: NaiveDate,
+    pub description: Option<String>,
+    pub amount_cents: Cents,
+}
+
+/// Counts `pending` imported bank/card transactions whose `posted_on` falls
+/// within `[start_date, end_date]` (inclusive) for the current company.
+pub async fn count_pending_in_date_range(
+    tx: &mut Tx,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<i64> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM imported_transactions
+         WHERE status = 'pending'
+           AND posted_on >= $1
+           AND posted_on <= $2",
+    )
+    .bind(start_date)
+    .bind(end_date)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(n)
+}
+
+/// Lists up to `limit` `pending` imported bank/card transactions whose
+/// `posted_on` falls within `[start_date, end_date]` (inclusive), ordered by
+/// `posted_on ASC, id ASC`.
+pub async fn list_pending_in_date_range(
+    tx: &mut Tx,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    limit: i64,
+) -> anyhow::Result<Vec<PendingTransactionSummary>> {
+    let rows = sqlx::query(
+        "SELECT id, feed_account_id, posted_on, description, amount_cents
+         FROM imported_transactions
+         WHERE status = 'pending'
+           AND posted_on >= $1
+           AND posted_on <= $2
+         ORDER BY posted_on ASC, id ASC
+         LIMIT $3",
+    )
+    .bind(start_date)
+    .bind(end_date)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| PendingTransactionSummary {
+            id: r.get("id"),
+            feed_account_id: r.get("feed_account_id"),
+            posted_on: r.get("posted_on"),
+            description: r.get("description"),
+            amount_cents: Cents(r.get("amount_cents")),
+        })
+        .collect())
+}

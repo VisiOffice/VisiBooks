@@ -1,9 +1,12 @@
 //! Pure global-search rules: query trimming, minimum length, LIKE wildcard
 //! escaping, label formatting/truncation, and result types.
 
+use chrono::NaiveDate;
 use serde::Serialize;
 use thiserror::Error;
 use uuid::Uuid;
+
+use crate::Cents;
 
 /// Minimum trimmed query length (in Unicode scalar values) required to run
 /// search queries. Shorter queries return empty results rather than an error.
@@ -29,8 +32,10 @@ pub enum SearchError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchResultType {
+    Contact,
     Account,
     JournalEntry,
+    BankTransaction,
     Segment,
     SegmentType,
     Period,
@@ -39,8 +44,10 @@ pub enum SearchResultType {
 impl SearchResultType {
     pub fn as_str(self) -> &'static str {
         match self {
+            SearchResultType::Contact => "contact",
             SearchResultType::Account => "account",
             SearchResultType::JournalEntry => "journal_entry",
+            SearchResultType::BankTransaction => "bank_transaction",
             SearchResultType::Segment => "segment",
             SearchResultType::SegmentType => "segment_type",
             SearchResultType::Period => "period",
@@ -62,8 +69,10 @@ pub struct SearchResult {
 /// independently by `limit_per_type`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SearchResults {
+    pub contacts: Vec<SearchResult>,
     pub accounts: Vec<SearchResult>,
     pub journal_entries: Vec<SearchResult>,
+    pub bank_transactions: Vec<SearchResult>,
     pub segments: Vec<SearchResult>,
     pub segment_types: Vec<SearchResult>,
     pub periods: Vec<SearchResult>,
@@ -71,16 +80,20 @@ pub struct SearchResults {
 
 impl SearchResults {
     pub fn is_empty(&self) -> bool {
-        self.accounts.is_empty()
+        self.contacts.is_empty()
+            && self.accounts.is_empty()
             && self.journal_entries.is_empty()
+            && self.bank_transactions.is_empty()
             && self.segments.is_empty()
             && self.segment_types.is_empty()
             && self.periods.is_empty()
     }
 
     pub fn total_count(&self) -> usize {
-        self.accounts.len()
+        self.contacts.len()
+            + self.accounts.len()
             + self.journal_entries.len()
+            + self.bank_transactions.len()
             + self.segments.len()
             + self.segment_types.len()
             + self.periods.len()
@@ -150,6 +163,108 @@ pub fn truncate_label(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
+}
+
+/// Parsed dollar-amount filter derived from a free-text search query for
+/// matching `imported_transactions.amount_cents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmountSearch {
+    /// Unsigned query (e.g. `"45.99"`, `"$1,250.00"`, `"100"`): matches both
+    /// positive and negative transactions of this magnitude.
+    Magnitude(Cents),
+    /// Explicitly signed query (e.g. `"-45.99"`, `"-$45.99"`, `"+45.99"`):
+    /// matches only transactions with the exact signed amount.
+    Exact(Cents),
+}
+
+impl AmountSearch {
+    /// Returns up to two signed cent values that satisfy this amount filter.
+    pub fn match_cents(self) -> (i64, Option<i64>) {
+        match self {
+            AmountSearch::Magnitude(c) if c.0 == 0 => (0, None),
+            AmountSearch::Magnitude(c) => (c.0, Some(-c.0)),
+            AmountSearch::Exact(c) => (c.0, None),
+        }
+    }
+}
+
+/// Parses a search query as an optional dollar amount (exact integer cents, no
+/// floats, rejecting >2 decimal places). Accepts optional leading `+`/`-`,
+/// optional `$`, and `,` thousands separators (e.g. `"45.99"`, `"-45.99"`,
+/// `"-$45.99"`, `"$-45.99"`, `"$1,250.00"`, `"100"`).
+pub fn parse_amount_query(trimmed_query: &str) -> Option<AmountSearch> {
+    let s = trimmed_query.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    let (mut sign, rest) = if let Some(r) = s.strip_prefix('-') {
+        (Some(true), r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (Some(false), r)
+    } else {
+        (None, s)
+    };
+
+    let rest = rest.strip_prefix('$').unwrap_or(rest);
+
+    let rest = if sign.is_none() {
+        if let Some(r) = rest.strip_prefix('-') {
+            sign = Some(true);
+            r
+        } else if let Some(r) = rest.strip_prefix('+') {
+            sign = Some(false);
+            r
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+
+    if rest.is_empty()
+        || rest.starts_with('-')
+        || rest.starts_with('+')
+        || rest.chars().any(|c| c.is_whitespace())
+        || !rest.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let magnitude = rest.parse::<Cents>().ok()?;
+    debug_assert!(magnitude.0 >= 0);
+
+    match sign {
+        None => Some(AmountSearch::Magnitude(magnitude)),
+        Some(true) => Some(AmountSearch::Exact(Cents(-magnitude.0))),
+        Some(false) => Some(AmountSearch::Exact(magnitude)),
+    }
+}
+
+/// Formats integer cents as a signed USD string (e.g. `-$45.99`, `$1250.00`).
+pub fn format_cents_usd(amount: Cents) -> String {
+    let sign = if amount.0 < 0 { "-" } else { "" };
+    let abs = amount.0.unsigned_abs();
+    format!("{sign}${}.{:02}", abs / 100, abs % 100)
+}
+
+/// Formats a bank transaction search result label from its description, falling
+/// back to memo, then its formatted dollar amount, truncated to
+/// [`JOURNAL_MEMO_MAX_CHARS`].
+pub fn format_bank_transaction_label(description: Option<&str>, memo: Option<&str>, amount: Cents) -> String {
+    let text = description
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| memo.map(str::trim).filter(|s| !s.is_empty()));
+    match text {
+        Some(s) => truncate_label(s, JOURNAL_MEMO_MAX_CHARS),
+        None => format_cents_usd(amount),
+    }
+}
+
+/// Formats a bank transaction search result sublabel as `"YYYY-MM-DD · $12.34"`.
+pub fn format_bank_transaction_sublabel(posted_on: NaiveDate, amount: Cents) -> String {
+    format!("{posted_on} · {}", format_cents_usd(amount))
 }
 
 #[cfg(test)]
@@ -279,5 +394,63 @@ mod tests {
                 prop_assert_eq!(out.chars().count(), max_chars);
             }
         }
+
+        #[test]
+        fn parse_amount_query_round_trips_formatted_usd(v in -1_000_000_000_000i64..1_000_000_000_000i64) {
+            let formatted = format_cents_usd(Cents(v));
+            let parsed = parse_amount_query(&formatted).expect("formatted USD parses");
+            if v < 0 {
+                prop_assert_eq!(parsed, AmountSearch::Exact(Cents(v)));
+            } else {
+                prop_assert_eq!(parsed, AmountSearch::Magnitude(Cents(v)));
+            }
+        }
+    }
+
+    #[test]
+    fn parse_amount_query_handles_signed_unsigned_currency_and_rejections() {
+        assert_eq!(parse_amount_query("45.99"), Some(AmountSearch::Magnitude(Cents(4599))));
+        assert_eq!(
+            parse_amount_query("$1,250.00"),
+            Some(AmountSearch::Magnitude(Cents(125_000)))
+        );
+        assert_eq!(parse_amount_query("100"), Some(AmountSearch::Magnitude(Cents(10_000))));
+        assert_eq!(parse_amount_query(".50"), Some(AmountSearch::Magnitude(Cents(50))));
+        assert_eq!(parse_amount_query("0.00"), Some(AmountSearch::Magnitude(Cents(0))));
+        assert_eq!(parse_amount_query("-45.99"), Some(AmountSearch::Exact(Cents(-4599))));
+        assert_eq!(parse_amount_query("-$45.99"), Some(AmountSearch::Exact(Cents(-4599))));
+        assert_eq!(parse_amount_query("$-45.99"), Some(AmountSearch::Exact(Cents(-4599))));
+        assert_eq!(parse_amount_query("+45.99"), Some(AmountSearch::Exact(Cents(4599))));
+        assert_eq!(parse_amount_query("+$45.99"), Some(AmountSearch::Exact(Cents(4599))));
+        assert_eq!(parse_amount_query("$+45.99"), Some(AmountSearch::Exact(Cents(4599))));
+
+        assert_eq!(AmountSearch::Magnitude(Cents(4599)).match_cents(), (4599, Some(-4599)));
+        assert_eq!(AmountSearch::Magnitude(Cents(0)).match_cents(), (0, None));
+        assert_eq!(AmountSearch::Exact(Cents(-4599)).match_cents(), (-4599, None));
+
+        for non_amount in [
+            "", "  ", "$", "-", "+", ".", "--45.99", "-$ 45.99", "45.999", "50%", "coffee",
+        ] {
+            assert_eq!(parse_amount_query(non_amount), None, "expected None for {non_amount:?}");
+        }
+    }
+
+    #[test]
+    fn bank_transaction_label_and_sublabel_formatting() {
+        let d = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        assert_eq!(
+            format_bank_transaction_label(Some("Coffee Roasters"), Some("Team meeting"), Cents(-1250)),
+            "Coffee Roasters"
+        );
+        assert_eq!(
+            format_bank_transaction_label(Some("   "), Some("Fallback memo"), Cents(-1250)),
+            "Fallback memo"
+        );
+        assert_eq!(format_bank_transaction_label(None, None, Cents(-1250)), "-$12.50");
+        assert_eq!(
+            format_bank_transaction_sublabel(d, Cents(-1250)),
+            "2026-03-15 · -$12.50"
+        );
+        assert_eq!(format_bank_transaction_sublabel(d, Cents(5000)), "2026-03-15 · $50.00");
     }
 }

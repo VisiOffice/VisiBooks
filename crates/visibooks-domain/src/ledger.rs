@@ -3216,6 +3216,14 @@ mod tests {
             "source_workflow_entry"
         );
 
+        let mut csv_import = eligible_input(&ok_lines);
+        csv_import.source = EntrySource::Import;
+        csv_import.csv_upload_id = Some(acc(102));
+        assert_eq!(
+            check_adjustment_eligibility(&csv_import).unwrap_err().code(),
+            "source_workflow_entry"
+        );
+
         // No lines.
         assert_eq!(
             check_adjustment_eligibility(&eligible_input(&[])).unwrap_err().code(),

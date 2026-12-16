@@ -704,7 +704,8 @@ async fn pluggable_close_checks_run_in_order_and_block_on_blockers_only() {
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
 
-    // Default close checks register ledger invariants first, then draft entries, then overdue scheduled entries.
+    // Default close checks register ledger invariants first, then pending transactions,
+    // then draft entries, then overdue scheduled entries.
     let registered: Vec<(&str, FindingSeverity)> = close_checks()
         .iter()
         .map(|check| (check.name(), check.severity()))
@@ -713,6 +714,7 @@ async fn pluggable_close_checks_run_in_order_and_block_on_blockers_only() {
         registered,
         vec![
             ("ledger_invariants", FindingSeverity::Blocking),
+            ("pending_transactions", FindingSeverity::Blocking),
             ("draft_entries", FindingSeverity::Blocking),
             ("overdue_scheduled_entries", FindingSeverity::Warning),
         ]
@@ -1160,4 +1162,309 @@ async fn update_refuses_resize_leaving_draft_or_posted_entries_outside_range() {
         .await,
     );
     assert_eq!(renamed["period"]["name"], "Mar 2026 (Tight)");
+}
+
+#[tokio::test]
+async fn close_refuses_pending_bank_transactions_and_draft_entries_in_order() {
+    use visibooks_domain::Cents;
+    use visibooks_domain::bank_transaction::TransactionStatus;
+    use visibooks_domain::close_readiness::{CODE_DRAFT_ENTRIES, CODE_PENDING_TRANSACTIONS};
+    use visibooks_store::bank_transactions::{self, NewImportedTransaction, OpenPostingLink};
+    use visibooks_store::events::ActorKind;
+
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c1 = app.company(&owner).await;
+    let c2 = app.company(&owner).await;
+    app.open_books(&owner, c1, "2026-01-01").await;
+    app.open_books(&owner, c2, "2026-01-01").await;
+
+    let bank1 = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c1,
+                "account.create",
+                json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
+            )
+            .await,
+        )["account"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let exp1 = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c1,
+                "account.create",
+                json!({ "number": "6000", "name": "Supplies", "account_type": "expense" }),
+            )
+            .await,
+        )["account"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let conn1 = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [bank1] }),
+        )
+        .await,
+    );
+    let conn1_id = Uuid::parse_str(conn1["connection"]["id"].as_str().unwrap()).unwrap();
+    let feed1_id = Uuid::parse_str(conn1["connection"]["feed_accounts"][0]["id"].as_str().unwrap()).unwrap();
+
+    let bank2 = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c2,
+                "account.create",
+                json!({ "number": "1010", "name": "Checking C2", "account_type": "asset", "sub_type": "bank" }),
+            )
+            .await,
+        )["account"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let conn2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [bank2] }),
+        )
+        .await,
+    );
+    let conn2_id = Uuid::parse_str(conn2["connection"]["id"].as_str().unwrap()).unwrap();
+    let feed2_id = Uuid::parse_str(conn2["connection"]["feed_accounts"][0]["id"].as_str().unwrap()).unwrap();
+
+    let feb1 = create_period(&app, &owner, c1, "February 2026", "2026-02-01", "2026-02-28").await;
+    let mar1 = create_period(&app, &owner, c1, "March 2026", "2026-03-01", "2026-03-31").await;
+    let mar2 = create_period(&app, &owner, c2, "March 2026", "2026-03-01", "2026-03-31").await;
+    let feb1_id = feb1["period"]["id"].as_str().unwrap();
+    let mar1_id = mar1["period"]["id"].as_str().unwrap();
+    let mar2_id = mar2["period"]["id"].as_str().unwrap();
+
+    let insert_pending = |company: Uuid, conn_id: Uuid, feed_id: Uuid, ext: &str, date: NaiveDate, desc: &str| {
+        let store = app.store.clone();
+        let now = app.now();
+        let ext = ext.to_owned();
+        let desc = desc.to_owned();
+        async move {
+            let mut tx = store.begin(company).await.unwrap();
+            let out = bank_transactions::insert_imported(
+                &mut tx,
+                company,
+                &NewImportedTransaction {
+                    connection_id: conn_id,
+                    feed_account_id: feed_id,
+                    external_id: &ext,
+                    posted_on: date,
+                    description: Some(&desc),
+                    amount: Cents(-2_500),
+                    currency: "USD",
+                    raw_payload: &json!({}),
+                    memo: None,
+                    contact_id: None,
+                    batch_ref: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            out.into_transaction().id
+        }
+    };
+
+    // Pending txns in c1: one before March, two on March boundary dates, one after March.
+    let _tx_before = insert_pending(c1, conn1_id, feed1_id, "ext-feb", d(2026, 2, 28), "Feb Coffee").await;
+    let tx_start = insert_pending(c1, conn1_id, feed1_id, "ext-mar-1", d(2026, 3, 1), "Mar Start").await;
+    let tx_end = insert_pending(c1, conn1_id, feed1_id, "ext-mar-31", d(2026, 3, 31), "Mar End").await;
+    let _tx_after = insert_pending(c1, conn1_id, feed1_id, "ext-apr", d(2026, 4, 1), "Apr Coffee").await;
+
+    // Pending txn in c2 dated inside March must never affect c1 (RLS).
+    let _tx_c2 = insert_pending(c2, conn2_id, feed2_id, "ext-c2", d(2026, 3, 15), "C2 Item").await;
+
+    // Draft journal entry in c1 dated in March.
+    let draft = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "journal.create",
+            json!({
+                "period_id": mar1_id,
+                "entry_date": "2026-03-15",
+                "memo": "March accrual draft",
+                "lines": [
+                    { "account_id": exp1, "side": "debit", "amount": 5_000 },
+                    { "account_id": bank1, "side": "credit", "amount": 5_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let draft_id = draft["journal_entry"]["id"].as_str().unwrap();
+
+    // 1. Both pending_transactions and draft_entries appear in report.close_readiness,
+    //    with pending_transactions ordered before draft_entries.
+    let readiness = TestApp::ok(
+        app.run(&owner, c1, "report.close_readiness", json!({ "period_id": mar1_id }))
+            .await,
+    );
+    assert_eq!(readiness["ready"], false);
+    assert_eq!(readiness["books_ok"], true);
+    assert_eq!(readiness["readiness_score"], 50); // 100 - 25*2
+    let blockers = readiness["blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 2);
+    assert_eq!(blockers[0]["code"], CODE_PENDING_TRANSACTIONS);
+    assert_eq!(blockers[0]["category"], CODE_PENDING_TRANSACTIONS);
+    assert_eq!(blockers[0]["count"], 2);
+    assert_eq!(blockers[0]["title"], "2 pending transactions in period");
+    assert_eq!(blockers[0]["resolve_path"], "/accounts");
+    assert_eq!(blockers[0]["evidence"]["count"], 2);
+    let sample = blockers[0]["evidence"]["transactions"].as_array().unwrap();
+    assert_eq!(sample.len(), 2);
+    assert_eq!(sample[0]["id"], tx_start.to_string());
+    assert_eq!(sample[1]["id"], tx_end.to_string());
+    assert_eq!(blockers[1]["code"], CODE_DRAFT_ENTRIES);
+    assert_eq!(blockers[1]["count"], 1);
+
+    // Quick fixes include navigation fixes for both blockers.
+    let nav_paths: Vec<&str> = readiness["quick_fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["action"] == "navigate")
+        .filter_map(|f| f["resolve_path"].as_str())
+        .collect();
+    assert_eq!(nav_paths, vec!["/accounts", "/journal?status=draft"]);
+
+    // 2. period.close refuses with `pending_transactions` (first chore blocker)
+    //    and names BOTH pending_transactions and draft_entries in its message.
+    let err = app
+        .run(&owner, c1, "period.close", json!({ "id": mar1_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), CODE_PENDING_TRANSACTIONS);
+    assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let msg = err.to_string();
+    assert!(msg.contains(CODE_PENDING_TRANSACTIONS), "msg={msg}");
+    assert!(msg.contains(CODE_DRAFT_ENTRIES), "msg={msg}");
+
+    // 3. Ignoring one pending transaction drops pending count to 1 (still blocks).
+    TestApp::ok(
+        app.run(&owner, c1, "bank_transaction.ignore", json!({ "id": tx_start }))
+            .await,
+    );
+    let r_one = TestApp::ok(
+        app.run(&owner, c1, "report.close_readiness", json!({ "period_id": mar1_id }))
+            .await,
+    );
+    assert_eq!(r_one["blockers"][0]["code"], CODE_PENDING_TRANSACTIONS);
+    assert_eq!(r_one["blockers"][0]["count"], 1);
+    assert_eq!(r_one["blockers"][0]["title"], "1 pending transaction in period");
+    assert_eq!(
+        code(app.run(&owner, c1, "period.close", json!({ "id": mar1_id })).await),
+        CODE_PENDING_TRANSACTIONS
+    );
+
+    // 4. Categorizing/linking the remaining pending transaction clears pending_transactions;
+    //    now draft_entries is the sole blocker and refusal code.
+    let posted_je = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "journal.create",
+            json!({
+                "period_id": mar1_id,
+                "entry_date": "2026-03-31",
+                "memo": "Mar End categorized",
+                "lines": [
+                    { "account_id": exp1, "side": "debit", "amount": 2_500 },
+                    { "account_id": bank1, "side": "credit", "amount": 2_500 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let posted_je_id = Uuid::parse_str(posted_je["journal_entry"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c1, "journal.post", json!({ "id": posted_je_id })).await);
+    {
+        let mut tx = app.store.begin(c1).await.unwrap();
+        bank_transactions::link_to_journal_entry(
+            &mut tx,
+            c1,
+            tx_end,
+            TransactionStatus::Categorized,
+            posted_je_id,
+            &OpenPostingLink {
+                created_by_kind: Some(ActorKind::System),
+                created_by_id: None,
+                mutation_decision_id: None,
+                rule_type: None,
+                rule_id: None,
+                rule_version: None,
+                rule_version_id: None,
+                evidence: &json!({}),
+            },
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let r_draft_only = TestApp::ok(
+        app.run(&owner, c1, "report.close_readiness", json!({ "period_id": mar1_id }))
+            .await,
+    );
+    assert_eq!(r_draft_only["ready"], false);
+    assert_eq!(r_draft_only["books_ok"], true);
+    assert_eq!(r_draft_only["readiness_score"], 75);
+    assert_eq!(r_draft_only["blockers"].as_array().unwrap().len(), 1);
+    assert_eq!(r_draft_only["blockers"][0]["code"], CODE_DRAFT_ENTRIES);
+
+    let err2 = app
+        .run(&owner, c1, "period.close", json!({ "id": mar1_id }))
+        .await
+        .unwrap_err();
+    assert_eq!(err2.code(), CODE_DRAFT_ENTRIES);
+    assert_eq!(err2.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Posting the draft clears all blockers for March (pending txns in Feb/Apr
+    //    and in c2 do not affect March in c1).
+    TestApp::ok(app.run(&owner, c1, "journal.post", json!({ "id": draft_id })).await);
+    let r_ready = TestApp::ok(
+        app.run(&owner, c1, "report.close_readiness", json!({ "period_id": mar1_id }))
+            .await,
+    );
+    assert_eq!(r_ready["ready"], true);
+    assert_eq!(r_ready["books_ok"], true);
+    assert_eq!(r_ready["readiness_score"], 100);
+    assert_eq!(r_ready["blockers"], json!([]));
+
+    let closed = TestApp::ok(app.run(&owner, c1, "period.close", json!({ "id": mar1_id })).await);
+    assert_eq!(closed["period"]["status"], "closed");
+
+    // February in c1 (with tx_before on 2026-02-28) and March in c2 (with tx_c2)
+    // remain blocked by their own pending transactions.
+    assert_eq!(
+        code(app.run(&owner, c1, "period.close", json!({ "id": feb1_id })).await),
+        CODE_PENDING_TRANSACTIONS
+    );
+    assert_eq!(
+        code(app.run(&owner, c2, "period.close", json!({ "id": mar2_id })).await),
+        CODE_PENDING_TRANSACTIONS
+    );
 }

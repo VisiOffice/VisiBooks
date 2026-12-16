@@ -728,3 +728,11 @@ pub async fn upsert_feed_account_for_import(
     sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
     Ok((inserted, UpsertOutcome::Inserted))
 }
+
+/// True if the current company has at least one bank/card connection (any status or provider).
+pub async fn has_any(tx: &mut Tx) -> anyhow::Result<bool> {
+    let row = sqlx::query("SELECT EXISTS (SELECT 1 FROM connections) AS found")
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(row.get("found"))
+}
