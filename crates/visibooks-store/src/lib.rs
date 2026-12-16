@@ -13,6 +13,7 @@ pub mod events;
 pub mod import;
 pub mod journal;
 pub mod lineage;
+pub mod ledger_exports;
 pub mod mutation_decisions;
 pub mod opening_balances;
 pub mod periods;
@@ -51,6 +52,21 @@ impl Store {
     /// A transaction scoped to one company by row-level security.
     pub async fn begin(&self, company_id: Uuid) -> anyhow::Result<Tx> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+            .bind(company_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    /// A `REPEATABLE READ, READ ONLY` transaction scoped to one company by
+    /// row-level security, so every query inside sees one consistent MVCC
+    /// snapshot of the company's books.
+    pub async fn begin_repeatable_read_only(&self, company_id: Uuid) -> anyhow::Result<Tx> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
             .bind(company_id.to_string())
             .execute(&mut *tx)

@@ -35,6 +35,7 @@ getrandom.workspace = true
 subtle.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 visibooks-import-rails = { path = "../visibooks-import-rails" }

@@ -13,6 +13,7 @@ pub mod general_ledger;
 pub mod invariants;
 pub mod ledger;
 pub mod lineage;
+pub mod ledger_export;
 pub mod money;
 pub mod mutation_policy;
 pub mod opening_balance;

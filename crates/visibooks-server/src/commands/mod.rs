@@ -14,6 +14,7 @@ mod company;
 mod csv_import;
 mod journal;
 mod ledger;
+mod ledger_export;
 mod opening_balance;
 pub mod period;
 mod proposal;
@@ -39,7 +40,7 @@ use visibooks_domain::mutation_policy::{self, Decision};
 use visibooks_domain::permissions::{self, Role};
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
-use visibooks_store::{Tx, access};
+use visibooks_store::{Store, Tx, access};
 
 use crate::storage::BlobStore;
 use crate::{Actor, AppState};
@@ -173,6 +174,7 @@ pub enum Mode {
 /// What a running command can see and do.
 pub struct Cx<'a> {
     pub tx: Tx,
+    pub store: &'a Store,
     pub company_id: Uuid,
     pub actor: &'a Actor,
     /// The person's role, when the actor is a person.
@@ -556,6 +558,7 @@ where
 
     let mut cx = Cx {
         tx,
+        store: &state.store,
         company_id,
         actor,
         role,
@@ -660,6 +663,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "journal" => journal::run(cx, name, input).await,
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,
+        "ledger_export" => ledger_export::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "proposal" => proposal::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,
