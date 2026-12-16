@@ -1,12 +1,19 @@
 mod common;
 
+use std::collections::BTreeSet;
+
+use axum::body::Body;
+use axum::http::Request;
 use chrono::{TimeZone, Utc};
 use common::{TestApp, code, empty};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use sqlx::Row;
+use tower::ServiceExt;
 use uuid::Uuid;
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::Actor;
-use visibooks_store::contacts;
+use visibooks_store::contacts::{self, CONTACT_REFERENCES};
 
 fn id_of(val: &Value, key: &str) -> Uuid {
     val[key]["id"]
@@ -299,7 +306,7 @@ async fn external_id_uniqueness_is_scoped_by_company_and_source_and_blanks_are_n
         &app,
         &owner,
         c1,
-        json!({ "name": "Quarry 100", "contact_type": "vendor", "source": "quarry", "external_id": "100" }),
+        json!({ "name": "Quarry 100", "contact_type": "vendor", "source": "sync_erp", "external_id": "100" }),
     )
     .await;
 
@@ -1038,4 +1045,1165 @@ async fn permissions_allow_agents_to_prepare_contacts_but_only_people_may_delete
     // Owner (person) can delete.
     let del = TestApp::ok(app.confirm(&owner, c, "contact.delete", json!({ "id": cid })).await);
     assert_eq!(del["deleted"], true);
+}
+
+// ── Issue #67: Contact merge and duplicate detection ─────────────────────────
+
+async fn mcp(app: &TestApp, key: &str, body: Value) -> Value {
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = visibooks_server::router(app.state.clone()).oneshot(req).await.unwrap();
+    serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+fn parse_mcp_tool_error(res: &Value) -> Value {
+    assert_eq!(res["result"]["isError"], true, "expected MCP tool error, got: {res}");
+    let text = res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error content text");
+    serde_json::from_str(text).expect("tool error JSON")
+}
+
+type ContactColumn = (String, String);
+
+/// Checks a discovered set of `(table, column)` contact references against
+/// `CONTACT_REFERENCES`, returning any unhandled or stale entries.
+fn diff_contact_references(discovered: &BTreeSet<ContactColumn>) -> (Vec<ContactColumn>, Vec<ContactColumn>) {
+    let declared: BTreeSet<ContactColumn> = CONTACT_REFERENCES
+        .iter()
+        .map(|r| (r.table.to_owned(), r.column.to_owned()))
+        .collect();
+    let missing: Vec<ContactColumn> = discovered.difference(&declared).cloned().collect();
+    let stale: Vec<ContactColumn> = declared.difference(discovered).cloned().collect();
+    (missing, stale)
+}
+
+/// Schema guard: every table column named `contact_id` / `*_contact_id` AND
+/// every foreign key pointing to `contacts(id)` must appear in
+/// `visibooks_store::contacts::CONTACT_REFERENCES` so `contact.merge` can never
+/// miss a new referencing table.
+#[tokio::test]
+async fn every_contact_reference_is_handled_by_merge() {
+    let Some(app) = TestApp::new().await else { return };
+
+    let named_cols = sqlx::query(
+        "SELECT c.relname AS table_name, a.attname AS column_name
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_attribute a ON a.attrelid = c.oid
+         WHERE n.nspname = 'public'
+           AND c.relkind = 'r'
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+           AND (a.attname = 'contact_id' OR a.attname LIKE '%\\_contact\\_id' ESCAPE '\\')
+         ORDER BY c.relname, a.attname",
+    )
+    .fetch_all(app.store.pool())
+    .await
+    .unwrap();
+
+    let fk_cols = sqlx::query(
+        "SELECT src.relname AS table_name, src_att.attname AS column_name
+         FROM pg_constraint con
+         JOIN pg_class src ON src.oid = con.conrelid
+         JOIN pg_namespace src_ns ON src_ns.oid = src.relnamespace
+         JOIN pg_class dst ON dst.oid = con.confrelid
+         JOIN pg_namespace dst_ns ON dst_ns.oid = dst.relnamespace
+         JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(src_attnum, dst_attnum) ON true
+         JOIN pg_attribute src_att ON src_att.attrelid = src.oid AND src_att.attnum = cols.src_attnum
+         JOIN pg_attribute dst_att ON dst_att.attrelid = dst.oid AND dst_att.attnum = cols.dst_attnum
+         WHERE con.contype = 'f'
+           AND src_ns.nspname = 'public'
+           AND dst_ns.nspname = 'public'
+           AND dst.relname = 'contacts'
+           AND dst_att.attname = 'id'
+         ORDER BY src.relname, src_att.attname",
+    )
+    .fetch_all(app.store.pool())
+    .await
+    .unwrap();
+
+    let mut discovered = BTreeSet::new();
+    for r in named_cols.iter().chain(fk_cols.iter()) {
+        discovered.insert((r.get::<String, _>("table_name"), r.get::<String, _>("column_name")));
+    }
+
+    assert!(
+        discovered.contains(&("journal_entries".into(), "contact_id".into())),
+        "expected journal_entries.contact_id in schema"
+    );
+    assert!(
+        discovered.contains(&("journal_lines".into(), "contact_id".into())),
+        "expected journal_lines.contact_id in schema"
+    );
+    assert!(
+        discovered.contains(&("recurring_entry_lines".into(), "contact_id".into())),
+        "expected recurring_entry_lines.contact_id in schema"
+    );
+
+    let (missing, stale) = diff_contact_references(&discovered);
+    assert!(
+        missing.is_empty(),
+        "Schema has contact reference(s) missing from visibooks_store::contacts::CONTACT_REFERENCES: {missing:?}. Add one line per table to CONTACT_REFERENCES."
+    );
+    assert!(
+        stale.is_empty(),
+        "CONTACT_REFERENCES declares column(s) that do not exist in schema: {stale:?}"
+    );
+
+    // Self-check that an unmapped future column is caught.
+    let mut with_unhandled = discovered.clone();
+    with_unhandled.insert(("future_bills".into(), "contact_id".into()));
+    let (missing_check, _) = diff_contact_references(&with_unhandled);
+    assert_eq!(missing_check, vec![("future_bills".into(), "contact_id".into())]);
+}
+
+#[tokio::test]
+async fn merge_preview_and_commit_moves_all_references_fills_blanks_masks_tax_id_and_deletes_merged() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap());
+    let owner = app.person("Alice").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Checking", "number": "1010", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Disposal Expense", "number": "6100", "account_type": "expense", "sub_type": "other_expense" }),
+    )
+    .await;
+
+    // Survivor is externally sourced with email set; other fillable fields are blank.
+    let survivor = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Northwind Salvage",
+            "contact_type": "vendor",
+            "email": "orders@upstream.test",
+            "source": "sync_erp",
+            "external_id": "erp_vendor_35",
+        }),
+    )
+    .await;
+    let survivor_id: Uuid = survivor["id"].as_str().unwrap().parse().unwrap();
+
+    // Merged is a manual duplicate carrying phone, raw tax_id, default expense account,
+    // billing address, 1099 flag, and a conflicting email (which must NOT overwrite survivor's).
+    let merged = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Northwind Salvage / CopperWorks",
+            "contact_type": "vendor",
+            "email": "ignored@duplicate.example",
+            "phone": "555-010-2026",
+            "tax_id": "12-3456789",
+            "default_expense_account_id": exp,
+            "billing_address": { "line1": "100 Harbor Way", "city": "Portland" },
+            "is_1099_eligible": true,
+        }),
+    )
+    .await;
+    let merged_id: Uuid = merged["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Journal entry in Jan 2026 (posted, then period closed!) with entry-level AND line-level contact_id.
+    let closed_entry = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Jan haul",
+                "contact_id": merged_id,
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 10_000, "contact_id": merged_id },
+                    { "account_id": cash, "side": "credit", "amount": 10_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let closed_entry_id = id_of(&closed_entry, "journal_entry");
+    TestApp::ok(
+        app.run(&owner, c, "journal.post", json!({ "id": closed_entry_id }))
+            .await,
+    );
+    let periods = TestApp::ok(app.run(&owner, c, "period.list", empty()).await);
+    let jan_period_id: Uuid = periods["periods"][0]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_period_id })).await);
+
+    // 2. Posted entry in Feb 2026 that is later reversed (covers both reversed entry & reversal entry/lines).
+    let rev_orig = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-02-10",
+                "memo": "Feb haul reversed",
+                "contact_id": merged_id,
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 5_000, "contact_id": merged_id },
+                    { "account_id": cash, "side": "credit", "amount": 5_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let rev_orig_id = id_of(&rev_orig, "journal_entry");
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": rev_orig_id })).await);
+    TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": rev_orig_id }))
+            .await,
+    );
+
+    // 3. Draft journal entry with entry-level AND line-level contact_id.
+    let draft_entry = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-03-05",
+                "memo": "Draft haul",
+                "contact_id": merged_id,
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 2_500, "contact_id": merged_id },
+                    { "account_id": cash, "side": "credit", "amount": 2_500 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let draft_entry_id = id_of(&draft_entry, "journal_entry");
+
+    // 4. Recurring entry line referencing merged_id.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "recurring.create",
+            json!({
+                "name": "Monthly Recycling",
+                "frequency": "monthly",
+                "posting_day": 1,
+                "start_date": "2026-03-01",
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 7_500, "contact_id": merged_id },
+                    { "account_id": cash, "side": "credit", "amount": 7_500 },
+                ]
+            }),
+        )
+        .await,
+    );
+
+    let merge_input = json!({
+        "survivor_contact_id": survivor_id,
+        "merged_contact_id": merged_id,
+    });
+
+    // Direct commit without confirm_token is refused.
+    assert_eq!(
+        code(app.run(&owner, c, "contact.merge", merge_input.clone()).await),
+        "needs_confirmation"
+    );
+
+    // Preview returns the full report + confirm_token, masks tax_id, and touches nothing.
+    let preview = TestApp::ok(app.preview(&owner, c, "contact.merge", merge_input.clone()).await);
+    assert_eq!(preview["preview"], true);
+    let token = preview["confirm_token"]
+        .as_str()
+        .expect("preview returns confirm_token")
+        .to_owned();
+    assert_eq!(preview["survivor"]["id"], survivor_id.to_string());
+    assert_eq!(preview["survivor"]["email"], "orders@upstream.test");
+    assert_eq!(preview["survivor"]["phone"], "555-010-2026");
+    assert_eq!(preview["survivor"]["tax_id"], "****6789");
+    assert_eq!(preview["survivor"]["is_1099_eligible"], true);
+    assert_eq!(preview["merged"]["id"], merged_id.to_string());
+    assert_eq!(preview["merged"]["tax_id"], "****6789");
+    assert!(
+        !preview.to_string().contains("12-3456789"),
+        "preview must never expose raw tax_id: {preview}"
+    );
+    assert_eq!(
+        preview["fills"],
+        json!([
+            "phone",
+            "tax_id",
+            "default_expense_account_id",
+            "billing_address",
+            "is_1099_eligible"
+        ])
+    );
+    // closed_entry + rev_orig + draft_entry = 3 journal_entries (reversal entry has contact_id copied or not? check >= 3).
+    let expected_je_moves = preview["moves"]["journal_entries"].as_u64().unwrap();
+    let expected_jl_moves = preview["moves"]["journal_lines"].as_u64().unwrap();
+    assert!(expected_je_moves >= 3, "preview moves: {}", preview["moves"]);
+    assert!(expected_jl_moves >= 3, "preview moves: {}", preview["moves"]);
+    assert_eq!(preview["moves"]["recurring_entry_lines"], 1);
+    assert_eq!(preview["dropped_as_duplicate"], json!({}));
+
+    // Verify preview rolled back everything.
+    let still_merged = TestApp::ok(app.run(&owner, c, "contact.get", json!({ "id": merged_id })).await);
+    assert_eq!(still_merged["contact"]["id"], merged_id.to_string());
+    let still_survivor = TestApp::ok(app.run(&owner, c, "contact.get", json!({ "id": survivor_id })).await);
+    assert!(still_survivor["contact"]["phone"].is_null());
+    assert!(still_survivor["contact"]["tax_id"].is_null());
+    assert_eq!(still_survivor["contact"]["is_1099_eligible"], false);
+
+    // Commit with confirm_token.
+    let committed = TestApp::ok(
+        visibooks_server::commands::run(
+            &app.state,
+            &owner,
+            c,
+            "contact.merge",
+            merge_input,
+            visibooks_server::commands::Mode::Commit {
+                confirm_token: Some(token),
+            },
+        )
+        .await,
+    );
+    assert_eq!(committed["moves"], preview["moves"]);
+    assert_eq!(committed["fills"], preview["fills"]);
+    assert_eq!(committed["survivor"]["tax_id"], "****6789");
+    assert!(
+        !committed.to_string().contains("12-3456789"),
+        "commit response must never expose raw tax_id: {committed}"
+    );
+
+    // Merged contact is deleted.
+    assert_eq!(
+        code(app.run(&owner, c, "contact.get", json!({ "id": merged_id })).await),
+        "not_found"
+    );
+
+    // Survivor has filled fields, kept its own email, and stored raw tax_id (masked on read).
+    let after = TestApp::ok(app.run(&owner, c, "contact.get", json!({ "id": survivor_id })).await);
+    assert_eq!(after["contact"]["email"], "orders@upstream.test");
+    assert_eq!(after["contact"]["phone"], "555-010-2026");
+    assert_eq!(after["contact"]["tax_id"], "****6789");
+    assert_eq!(after["contact"]["default_expense_account_id"], exp.to_string());
+    assert_eq!(
+        after["contact"]["billing_address"],
+        json!({ "line1": "100 Harbor Way", "city": "Portland" })
+    );
+    assert_eq!(after["contact"]["is_1099_eligible"], true);
+    assert!(
+        after["summary"]["journal_entry_count"].as_u64().unwrap() >= 2,
+        "survivor should inherit posted/reversed entries: {}",
+        after["summary"]
+    );
+
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        let stored = contacts::get_by_id(&mut tx, survivor_id).await.unwrap().unwrap();
+        assert_eq!(stored.tax_id.as_deref(), Some("12-3456789"));
+        let counts = contacts::reference_counts_for_contacts(&mut tx, &[survivor_id])
+            .await
+            .unwrap();
+        assert_eq!(counts[&survivor_id]["journal_entries"], expected_je_moves);
+        assert_eq!(counts[&survivor_id]["journal_lines"], expected_jl_moves);
+        assert_eq!(counts[&survivor_id]["recurring_entry_lines"], 1);
+
+        // Verify draft entry also moved.
+        let draft_contact: Option<Uuid> = sqlx::query("SELECT contact_id FROM journal_entries WHERE id = $1")
+            .bind(draft_entry_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+            .get("contact_id");
+        assert_eq!(draft_contact, Some(survivor_id));
+
+        // Verify journal_lines immutability trigger STILL refuses non-contact edits on posted lines!
+        let err = sqlx::query("UPDATE journal_lines SET amount_cents = 99999 WHERE journal_entry_id = $1")
+            .bind(closed_entry_id)
+            .execute(&mut *tx)
+            .await
+            .expect_err("posted line amount must remain immutable");
+        assert!(
+            err.to_string()
+                .contains("cannot modify lines of a posted journal entry")
+        );
+        tx.rollback().await.ok();
+    }
+
+    // Verify contact.merged event exists and never leaks raw tax_id.
+    let events = TestApp::ok(app.run(&owner, c, "event.list", empty()).await);
+    let merge_events: Vec<&Value> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "contact.merged")
+        .collect();
+    assert_eq!(merge_events.len(), 1);
+    assert_eq!(
+        merge_events[0]["payload"]["survivor_contact_id"],
+        survivor_id.to_string()
+    );
+    assert_eq!(merge_events[0]["payload"]["merged_contact_id"], merged_id.to_string());
+    assert_eq!(merge_events[0]["payload"]["survivor"]["tax_id"], "****6789");
+    assert_eq!(merge_events[0]["payload"]["merged"]["tax_id"], "****6789");
+    assert!(
+        !merge_events[0].to_string().contains("12-3456789"),
+        "contact.merged event must never contain raw tax_id: {}",
+        merge_events[0]
+    );
+
+    // Ledger invariants remain healthy after contact merge.
+    let inv = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv["ok"], true);
+}
+
+#[tokio::test]
+async fn merge_refuses_self_external_sources_cross_company_and_unauthorized_callers() {
+    let Some(app) = TestApp::new().await else { return };
+    let alice = app.person("Alice").await;
+    let bob = app.person("Bob").await;
+    let viewer = app.person("Viewer").await;
+    let c1 = app.company(&alice).await;
+    let c2 = app.company(&bob).await;
+    app.grant(c1, &viewer, Role::Viewer).await;
+    let (read_agent, _) = app.agent(c1, &alice, &[Permission::Read]).await;
+    let (prep_agent, _) = app.agent(c1, &alice, &[Permission::Read, Permission::Prepare]).await;
+
+    let manual = create_contact(
+        &app,
+        &alice,
+        c1,
+        json!({ "name": "Northwind Salvage / CopperWorks", "contact_type": "vendor" }),
+    )
+    .await;
+    let manual_id: Uuid = manual["id"].as_str().unwrap().parse().unwrap();
+
+    let manual_2 = create_contact(
+        &app,
+        &alice,
+        c1,
+        json!({ "name": "Northwind Salvage Dup", "contact_type": "vendor" }),
+    )
+    .await;
+    let manual_2_id: Uuid = manual_2["id"].as_str().unwrap().parse().unwrap();
+
+    let synced = create_contact(
+        &app,
+        &alice,
+        c1,
+        json!({
+            "name": "Northwind Salvage",
+            "contact_type": "vendor",
+            "source": "sync_erp",
+            "external_id": "erp_vendor_35",
+        }),
+    )
+    .await;
+    let synced_id: Uuid = synced["id"].as_str().unwrap().parse().unwrap();
+
+    let synced_2 = create_contact(
+        &app,
+        &alice,
+        c1,
+        json!({
+            "name": "Northwind Salvage East",
+            "contact_type": "vendor",
+            "source": "jobber",
+            "external_id": "jobber_99",
+        }),
+    )
+    .await;
+    let synced_2_id: Uuid = synced_2["id"].as_str().unwrap().parse().unwrap();
+
+    let source_only = create_contact(
+        &app,
+        &alice,
+        c1,
+        json!({ "name": "Source Only Vendor", "contact_type": "vendor", "source": "sync_erp" }),
+    )
+    .await;
+    let source_only_id: Uuid = source_only["id"].as_str().unwrap().parse().unwrap();
+
+    let ext_id_only = create_contact(
+        &app,
+        &alice,
+        c1,
+        json!({ "name": "ExtId Only Vendor", "contact_type": "vendor", "external_id": "ext-42" }),
+    )
+    .await;
+    let ext_id_only_id: Uuid = ext_id_only["id"].as_str().unwrap().parse().unwrap();
+
+    let stranger = create_contact(
+        &app,
+        &bob,
+        c2,
+        json!({ "name": "Northwind Salvage", "contact_type": "vendor" }),
+    )
+    .await;
+    let stranger_id: Uuid = stranger["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Self-merge refused with same_contact.
+    assert_eq!(
+        code(
+            app.preview(
+                &alice,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": manual_id, "merged_contact_id": manual_id }),
+            )
+            .await
+        ),
+        "same_contact"
+    );
+
+    // 2. Destroying an externally-sourced contact is refused with swap-direction hint.
+    let err = app
+        .preview(
+            &alice,
+            c1,
+            "contact.merge",
+            json!({ "survivor_contact_id": manual_id, "merged_contact_id": synced_id }),
+        )
+        .await
+        .expect_err("must refuse destroying external contact");
+    assert_eq!(err.code(), "external_contact_would_be_destroyed");
+    assert!(
+        err.to_string().contains(&format!("keep {synced_id}")),
+        "hint should suggest keeping synced contact: {err}"
+    );
+    assert!(
+        err.to_string().contains(&format!("merge {manual_id}")),
+        "hint should suggest merging manual contact into synced: {err}"
+    );
+    // Synced contact still exists.
+    TestApp::ok(app.run(&alice, c1, "contact.get", json!({ "id": synced_id })).await);
+
+    // 3. Source-only or external_id-only on merged contact are also refused.
+    assert_eq!(
+        code(
+            app.preview(
+                &alice,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": manual_id, "merged_contact_id": source_only_id }),
+            )
+            .await
+        ),
+        "external_contact_would_be_destroyed"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &alice,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": manual_id, "merged_contact_id": ext_id_only_id }),
+            )
+            .await
+        ),
+        "external_contact_would_be_destroyed"
+    );
+
+    // 4. Both externally sourced -> refused with fix-upstream hint.
+    let both_err = app
+        .preview(
+            &alice,
+            c1,
+            "contact.merge",
+            json!({ "survivor_contact_id": synced_id, "merged_contact_id": synced_2_id }),
+        )
+        .await
+        .expect_err("must refuse when both are external");
+    assert_eq!(both_err.code(), "external_contact_would_be_destroyed");
+    assert!(
+        both_err.to_string().contains("both contacts are externally sourced"),
+        "expected both-external hint: {both_err}"
+    );
+    assert!(
+        both_err.to_string().contains("fix it upstream"),
+        "expected upstream hint: {both_err}"
+    );
+
+    // 5. Cross-company contact reads as not_found under RLS.
+    assert_eq!(
+        code(
+            app.preview(
+                &alice,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": synced_id, "merged_contact_id": stranger_id }),
+            )
+            .await
+        ),
+        "not_found"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &alice,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": stranger_id, "merged_contact_id": manual_id }),
+            )
+            .await
+        ),
+        "not_found"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &alice,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": synced_id, "merged_contact_id": Uuid::now_v7() }),
+            )
+            .await
+        ),
+        "not_found"
+    );
+
+    // 6. Permissions: Viewer and read-only agent cannot merge; Prepare agent CAN preview and commit.
+    assert_eq!(
+        code(
+            app.preview(
+                &viewer,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": synced_id, "merged_contact_id": manual_2_id }),
+            )
+            .await
+        ),
+        "forbidden"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &read_agent,
+                c1,
+                "contact.merge",
+                json!({ "survivor_contact_id": synced_id, "merged_contact_id": manual_2_id }),
+            )
+            .await
+        ),
+        "mutation_not_authorized"
+    );
+
+    let agent_res = TestApp::ok(
+        app.confirm(
+            &prep_agent,
+            c1,
+            "contact.merge",
+            json!({ "survivor_contact_id": synced_id, "merged_contact_id": manual_2_id }),
+        )
+        .await,
+    );
+    assert_eq!(agent_res["survivor"]["id"], synced_id.to_string());
+    assert_eq!(agent_res["merged"]["id"], manual_2_id.to_string());
+    assert!(agent_res["mutation_decision_id"].is_string());
+    assert_eq!(
+        code(app.run(&alice, c1, "contact.get", json!({ "id": manual_2_id })).await),
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn duplicates_and_fuzzy_list_match_rails_rules_and_include_reference_counts() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap());
+    let owner = app.person("Alice").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Checking", "number": "1010", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Disposal Expense", "number": "6100", "account_type": "expense", "sub_type": "other_expense" }),
+    )
+    .await;
+
+    let synced = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Northwind Salvage",
+            "contact_type": "vendor",
+            "email": "orders@upstream.test",
+            "tax_id": "12-3456789",
+            "source": "sync_erp",
+            "external_id": "erp_vendor_35",
+        }),
+    )
+    .await;
+    let synced_id: Uuid = synced["id"].as_str().unwrap().parse().unwrap();
+
+    let inbox_copy = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Northwind Salvage / CopperWorks",
+            "contact_type": "vendor",
+            "phone": "555-010-2026",
+        }),
+    )
+    .await;
+    let inbox_id: Uuid = inbox_copy["id"].as_str().unwrap().parse().unwrap();
+
+    let porta_1 = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cedar Storage", "contact_type": "vendor" }),
+    )
+    .await;
+    let porta_2 = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cedar-Storage", "contact_type": "vendor" }),
+    )
+    .await;
+
+    // Short names (< 4) and short containment (< 6) must NOT be grouped.
+    create_contact(&app, &owner, c, json!({ "name": "AB", "contact_type": "vendor" })).await;
+    create_contact(&app, &owner, c, json!({ "name": "A-B", "contact_type": "vendor" })).await;
+    create_contact(&app, &owner, c, json!({ "name": "Acme", "contact_type": "customer" })).await;
+    create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Acme Optical", "contact_type": "customer" }),
+    )
+    .await;
+
+    // Archived duplicate is excluded unless include_archived = true.
+    let archived_porta = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "CedarStorage", "contact_type": "vendor" }),
+    )
+    .await;
+    let archived_porta_id: Uuid = archived_porta["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(
+        app.run(&owner, c, "contact.archive", json!({ "id": archived_porta_id }))
+            .await,
+    );
+
+    // Attach references so counts are non-zero:
+    // - synced: 1 journal_entry + 1 recurring_entry_line
+    // - inbox_copy: 2 journal_lines
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-03-01",
+                "contact_id": synced_id,
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 1_000, "contact_id": inbox_id },
+                    { "account_id": cash, "side": "credit", "amount": 1_000, "contact_id": inbox_id },
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "recurring.create",
+            json!({
+                "name": "Monthly Synced",
+                "frequency": "monthly",
+                "posting_day": 1,
+                "start_date": "2026-03-01",
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 2_000, "contact_id": synced_id },
+                    { "account_id": cash, "side": "credit", "amount": 2_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+
+    // 1. No query -> duplicate groups with counts, never exposing tax_id.
+    let dupes = TestApp::ok(app.run(&owner, c, "contact.duplicates", empty()).await);
+    assert_eq!(dupes["count"], 2);
+    assert!(
+        !dupes.to_string().contains("12-3456789") && !dupes.to_string().contains("tax_id"),
+        "contact.duplicates must never return tax_id: {dupes}"
+    );
+    let groups: Vec<Vec<String>> = dupes["duplicate_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let mut names: Vec<String> = g
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            names
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            vec!["Cedar Storage".to_owned(), "Cedar-Storage".to_owned()],
+            vec![
+                "Northwind Salvage".to_owned(),
+                "Northwind Salvage / CopperWorks".to_owned()
+            ],
+        ]
+    );
+    let aaa_group = &dupes["duplicate_groups"][1];
+    assert_eq!(aaa_group[0]["id"], synced_id.to_string());
+    assert_eq!(aaa_group[0]["source"], "sync_erp");
+    assert_eq!(aaa_group[0]["counts"]["journal_entries"], 1);
+    assert_eq!(aaa_group[0]["counts"]["journal_lines"], 0);
+    assert_eq!(aaa_group[0]["counts"]["recurring_entry_lines"], 1);
+    assert_eq!(aaa_group[1]["id"], inbox_id.to_string());
+    assert_eq!(aaa_group[1]["counts"]["journal_entries"], 0);
+    assert_eq!(aaa_group[1]["counts"]["journal_lines"], 2);
+    assert_eq!(aaa_group[1]["counts"]["recurring_entry_lines"], 0);
+
+    // include_archived brings the archived PortaStor into the exact Porta group (size 3).
+    let with_arch = TestApp::ok(
+        app.run(&owner, c, "contact.duplicates", json!({ "include_archived": true }))
+            .await,
+    );
+    let porta_group = with_arch["duplicate_groups"][0].as_array().unwrap();
+    assert_eq!(porta_group.len(), 3);
+    assert!(porta_group.iter().any(|r| r["id"] == porta_1["id"]));
+    assert!(porta_group.iter().any(|r| r["id"] == porta_2["id"]));
+    assert!(
+        porta_group
+            .iter()
+            .any(|r| r["id"] == archived_porta_id.to_string() && r["archived"] == true)
+    );
+
+    // Filter by type: customer has no duplicate groups (Acme vs Acme Optical is < 6 chars).
+    let cust_dupes = TestApp::ok(
+        app.run(&owner, c, "contact.duplicates", json!({ "type": "customer" }))
+            .await,
+    );
+    assert_eq!(cust_dupes["count"], 0);
+
+    // 2. Query literal match returns both AAA records with counts and match="literal".
+    let lit = TestApp::ok(
+        app.run(&owner, c, "contact.duplicates", json!({ "query": "Northwind Salvage" }))
+            .await,
+    );
+    assert_eq!(lit["query"], "Northwind Salvage");
+    assert_eq!(lit["count"], 2);
+    let lit_rows = lit["contacts"].as_array().unwrap();
+    assert_eq!(lit_rows[0]["id"], synced_id.to_string());
+    assert_eq!(lit_rows[0]["match"], "literal");
+    assert_eq!(lit_rows[0]["counts"]["journal_entries"], 1);
+    assert_eq!(lit_rows[1]["id"], inbox_id.to_string());
+    assert_eq!(lit_rows[1]["match"], "literal");
+    assert_eq!(lit_rows[1]["counts"]["journal_lines"], 2);
+
+    // 3. Query fuzzy match reaches "Northwind Salvage / CopperWorks" from "Copper Works".
+    let fuzzy = TestApp::ok(
+        app.run(&owner, c, "contact.duplicates", json!({ "query": "Copper Works" }))
+            .await,
+    );
+    assert_eq!(fuzzy["count"], 1);
+    assert_eq!(fuzzy["contacts"][0]["id"], inbox_id.to_string());
+    assert_eq!(fuzzy["contacts"][0]["match"], "fuzzy");
+
+    // 4. contact.list query also finds the fuzzy containment match and omits tax_id.
+    let list_fuzzy = TestApp::ok(
+        app.run(&owner, c, "contact.list", json!({ "query": "Copper Works" }))
+            .await,
+    );
+    let list_rows = list_fuzzy["contacts"].as_array().unwrap();
+    assert_eq!(list_rows.len(), 1);
+    assert_eq!(list_rows[0]["id"], inbox_id.to_string());
+    assert!(list_rows[0].get("tax_id").is_none());
+
+    // 5. Limit bounds are validated.
+    let limited = TestApp::ok(app.run(&owner, c, "contact.duplicates", json!({ "limit": 1 })).await);
+    assert_eq!(limited["count"], 1);
+    assert_eq!(
+        code(app.run(&owner, c, "contact.duplicates", json!({ "limit": 0 })).await),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(app.run(&owner, c, "contact.duplicates", json!({ "limit": 101 })).await),
+        "invalid_input"
+    );
+}
+
+#[tokio::test]
+async fn mcp_find_contacts_and_merge_contacts_verbs() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap());
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Checking", "number": "1010", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Supplies", "number": "6200", "account_type": "expense", "sub_type": "other_expense" }),
+    )
+    .await;
+
+    let synced = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Northwind Salvage",
+            "contact_type": "vendor",
+            "email": "orders@upstream.test",
+            "source": "sync_erp",
+            "external_id": "erp_vendor_35",
+        }),
+    )
+    .await;
+    let synced_id: Uuid = synced["id"].as_str().unwrap().parse().unwrap();
+
+    let inbox_copy = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({
+            "name": "Northwind Salvage / CopperWorks",
+            "contact_type": "vendor",
+            "phone": "555-010-2026",
+        }),
+    )
+    .await;
+    let inbox_id: Uuid = inbox_copy["id"].as_str().unwrap().parse().unwrap();
+
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-03-01",
+                "contact_id": inbox_id,
+                "lines": [
+                    { "account_id": exp, "side": "debit", "amount": 4_000 },
+                    { "account_id": cash, "side": "credit", "amount": 4_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+
+    let (_, read_key) = app.agent(c, &owner, &[Permission::Read]).await;
+    let (_, prep_key) = app.agent(c, &owner, &[Permission::Read, Permission::Prepare]).await;
+
+    // Read agent sees find_contacts (read-only) and NOT merge_contacts.
+    let read_list = mcp(
+        &app,
+        &read_key,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let read_tools = read_list["result"]["tools"].as_array().unwrap();
+    let find_tool = read_tools
+        .iter()
+        .find(|t| t["name"] == "find_contacts")
+        .expect("find_contacts should be listed for read agent");
+    assert_eq!(find_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(find_tool["inputSchema"]["properties"]["entity"]["type"], "string");
+    assert!(find_tool["inputSchema"]["properties"]["q"].is_object());
+    assert!(
+        !read_tools.iter().any(|t| t["name"] == "merge_contacts"),
+        "read agent must not see merge_contacts"
+    );
+
+    // Prepare agent sees merge_contacts with dry_run default=true and confirm_token.
+    let prep_list = mcp(
+        &app,
+        &prep_key,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let prep_tools = prep_list["result"]["tools"].as_array().unwrap();
+    let merge_tool = prep_tools
+        .iter()
+        .find(|t| t["name"] == "merge_contacts")
+        .expect("merge_contacts should be listed for prepare agent");
+    assert_eq!(merge_tool["annotations"]["readOnlyHint"], false);
+    assert_eq!(merge_tool["inputSchema"]["properties"]["dry_run"]["default"], true);
+    assert_eq!(
+        merge_tool["inputSchema"]["properties"]["confirm_token"]["type"],
+        "string"
+    );
+
+    // 1. find_contacts with no q returns duplicate_groups (ignoring legacy entity param).
+    let found_groups = mcp(
+        &app,
+        &read_key,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "find_contacts", "arguments": { "entity": "Legacy Co" } }
+        }),
+    )
+    .await;
+    assert_eq!(found_groups["result"]["structuredContent"]["count"], 1);
+    assert_eq!(
+        found_groups["result"]["structuredContent"]["duplicate_groups"][0]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 2. find_contacts with Rails `q` and `contact_type` returns fuzzy match with counts.
+    let found_fuzzy = mcp(
+        &app,
+        &read_key,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "find_contacts",
+                "arguments": { "entity": "Legacy Co", "q": "Copper Works", "contact_type": "vendor" }
+            }
+        }),
+    )
+    .await;
+    let sc = &found_fuzzy["result"]["structuredContent"];
+    assert_eq!(sc["count"], 1);
+    assert_eq!(sc["contacts"][0]["id"], inbox_id.to_string());
+    assert_eq!(sc["contacts"][0]["match"], "fuzzy");
+    assert_eq!(sc["contacts"][0]["counts"]["journal_entries"], 1);
+
+    // 3. Read agent calling merge_contacts is refused.
+    let read_merge = mcp(
+        &app,
+        &read_key,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "merge_contacts",
+                "arguments": { "survivor_contact_id": synced_id, "merged_contact_id": inbox_id }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(parse_mcp_tool_error(&read_merge)["code"], "mutation_not_authorized");
+
+    // 4. merge_contacts dry-runs by default (no dry_run/preview arg): returns report + confirm_token, touches nothing.
+    let dry = mcp(
+        &app,
+        &prep_key,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "merge_contacts",
+                "arguments": {
+                    "entity": "Legacy Co",
+                    "survivor_contact_id": synced_id,
+                    "merged_contact_id": inbox_id
+                }
+            }
+        }),
+    )
+    .await;
+    let dry_sc = &dry["result"]["structuredContent"];
+    assert_eq!(dry_sc["preview"], true);
+    assert_eq!(dry_sc["moves"]["journal_entries"], 1);
+    assert_eq!(dry_sc["fills"], json!(["phone"]));
+    let token = dry_sc["confirm_token"]
+        .as_str()
+        .expect("dry run returns confirm_token")
+        .to_owned();
+    // Merged contact still exists after dry run.
+    TestApp::ok(app.run(&owner, c, "contact.get", json!({ "id": inbox_id })).await);
+
+    // 5. merge_contacts with dry_run=false but no confirm_token is refused with needs_confirmation.
+    let no_tok = mcp(
+        &app,
+        &prep_key,
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "merge_contacts",
+                "arguments": {
+                    "survivor_contact_id": synced_id,
+                    "merged_contact_id": inbox_id,
+                    "dry_run": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(parse_mcp_tool_error(&no_tok)["code"], "needs_confirmation");
+
+    // 6. merge_contacts with dry_run=false and confirm_token executes the merge.
+    let live = mcp(
+        &app,
+        &prep_key,
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "merge_contacts",
+                "arguments": {
+                    "entity": "Legacy Co",
+                    "survivor_contact_id": synced_id,
+                    "merged_contact_id": inbox_id,
+                    "dry_run": false,
+                    "confirm_token": token
+                }
+            }
+        }),
+    )
+    .await;
+    let live_sc = &live["result"]["structuredContent"];
+    assert!(live_sc.get("preview").is_none());
+    assert_eq!(live_sc["moves"]["journal_entries"], 1);
+    assert_eq!(live_sc["fills"], json!(["phone"]));
+    assert_eq!(live_sc["survivor"]["phone"], "555-010-2026");
+    assert_eq!(live_sc["survivor"]["email"], "orders@upstream.test");
+    assert!(live_sc["mutation_decision_id"].is_string());
+
+    // Merged contact is gone and survivor now holds the moved entry.
+    assert_eq!(
+        code(app.run(&owner, c, "contact.get", json!({ "id": inbox_id })).await),
+        "not_found"
+    );
 }

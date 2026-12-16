@@ -153,6 +153,39 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 }
             }
         }),
+        "find_contacts" => json!({
+            "type": "object",
+            "properties": {
+                "q": {
+                    "type": ["string", "null"],
+                    "description": "Name fragment for literal and fuzzy search (Rails style; alias for query). Omit to list likely duplicate groups."
+                },
+                "query": {
+                    "type": ["string", "null"],
+                    "description": "Name fragment for literal and fuzzy search (native style; alias for q). Omit to list likely duplicate groups."
+                },
+                "contact_type": {
+                    "type": ["string", "null"],
+                    "enum": ["customer", "vendor", "both", null],
+                    "description": "Filter by contact type (Rails style; alias for type)."
+                },
+                "type": {
+                    "type": ["string", "null"],
+                    "enum": ["customer", "vendor", "both", null],
+                    "description": "Filter by contact type (native style; alias for contact_type)."
+                },
+                "include_archived": {
+                    "type": "boolean",
+                    "description": "Include archived contacts. Defaults to false."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Maximum duplicate groups or contacts to return (default 25, max 100)."
+                }
+            }
+        }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
     }
 }
@@ -664,6 +697,57 @@ async fn adapt_propose_journal_entry(state: &AppState, company_id: Uuid, args: V
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindContactsInput {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    contact_type: Option<String>,
+    #[serde(default, rename = "type")]
+    r#type: Option<String>,
+    #[serde(default)]
+    include_archived: Option<bool>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+fn adapt_find_contacts(args: Value) -> Result<Value, CommandError> {
+    let input: FindContactsInput = crate::commands::parse(args)?;
+    let query = match (input.q, input.query) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid("provide either q or query, not both".into()));
+        }
+        (Some(q), None) | (None, Some(q)) => Some(q),
+        (None, None) => None,
+    };
+    let contact_type = match (input.contact_type, input.r#type) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either contact_type or type, not both".into(),
+            ));
+        }
+        (Some(t), None) | (None, Some(t)) => Some(t),
+        (None, None) => None,
+    };
+    let mut obj = Map::new();
+    if let Some(q) = query {
+        obj.insert("query".into(), json!(q));
+    }
+    if let Some(t) = contact_type {
+        obj.insert("type".into(), json!(t));
+    }
+    if let Some(inc) = input.include_archived {
+        obj.insert("include_archived".into(), json!(inc));
+    }
+    if let Some(limit) = input.limit {
+        obj.insert("limit".into(), json!(limit));
+    }
+    Ok(Value::Object(obj))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -674,6 +758,7 @@ async fn adapt_rails_verb_input(
         "propose_journal_entry" => adapt_propose_journal_entry(state, company_id, args).await,
         "propose_reversal" => adapt_propose_reversal(args),
         "propose_closing_entry" => adapt_propose_closing_entry(args),
+        "find_contacts" => adapt_find_contacts(args),
         _ => Ok(args),
     }
 }

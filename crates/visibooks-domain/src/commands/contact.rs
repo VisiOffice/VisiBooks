@@ -4,11 +4,11 @@ use crate::permissions::Permission;
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "contact.list",
-        summary: "List the company's contacts sorted by name, optionally filtered by type, archive status, or search query on name/email. Never returns tax_id.",
+        summary: "List the company's contacts sorted by name, optionally filtered by type, archive status, or search query (literal name/email substring plus fuzzy squashed-name containment). Never returns tax_id.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"type":{"type":"string","enum":["customer","vendor","both"]},"include_archived":{"type":"boolean","description":"Include archived contacts. Defaults to false."},"query":{"type":"string","description":"Case-insensitive substring search on contact name or email."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"type":{"type":"string","enum":["customer","vendor","both"]},"include_archived":{"type":"boolean","description":"Include archived contacts. Defaults to false."},"query":{"type":"string","description":"Case-insensitive substring search on contact name or email, plus fuzzy squashed-name containment."}}}"#,
     },
     CommandSpec {
         name: "contact.get",
@@ -57,5 +57,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: true,
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "contact.duplicates",
+        summary: "Find likely duplicate contact groups (exact squashed name matches of length >= 4 plus containment pairs of length >= 6) or search contacts with literal and fuzzy matching, returning reference counts per contact. Never returns tax_id.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","description":"Optional name fragment for literal and fuzzy search. Omit to list likely duplicate groups."},"type":{"type":"string","enum":["customer","vendor","both"]},"include_archived":{"type":"boolean","description":"Include archived contacts. Defaults to false."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum duplicate groups or contacts to return (default 25, max 100)."}}}"#,
+    },
+    CommandSpec {
+        name: "contact.merge",
+        summary: "Merge merged_contact_id into survivor_contact_id: reassign all referencing rows to the survivor, fill blank survivor fields from the merged contact, and delete the merged contact. Refuses self-merge and refuses destroying externally-sourced contacts.",
+        tier: RiskTier::Confirmed,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["survivor_contact_id","merged_contact_id"],"properties":{"survivor_contact_id":{"type":"string","format":"uuid","description":"The contact that stays."},"merged_contact_id":{"type":"string","format":"uuid","description":"The contact that is folded into the survivor and deleted."}}}"#,
     },
 ];
