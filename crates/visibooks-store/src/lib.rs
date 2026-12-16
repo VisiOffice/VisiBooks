@@ -28,6 +28,7 @@ pub mod search;
 pub mod segments;
 pub mod services;
 pub mod settings;
+pub mod tax_rates;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};

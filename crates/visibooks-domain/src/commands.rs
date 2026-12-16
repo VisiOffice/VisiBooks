@@ -32,6 +32,7 @@ mod segment;
 mod service;
 mod settings;
 mod setup;
+mod tax_rate;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -86,6 +87,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     service::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
+    tax_rate::COMMANDS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {
