@@ -5,7 +5,7 @@
 //!
 //! ## Rate representation
 //!
-//! `annual_rate_bps` follows the legacy Rails schema convention: thousandths of
+//! `annual_rate_millipercent` follows the legacy Rails schema convention: thousandths of
 //! a percent (`1 / 100_000`). For example, `6_500` represents `6.50%`
 //! (`6_500 / 100_000 = 0.065`) and `6_080` represents `6.08%`.
 //!
@@ -17,11 +17,11 @@
 //! - **Period interest** is computed as an exact rational in `i128` and rounded
 //!   **half away from zero** to the nearest cent (matching Ruby's `Float#round`
 //!   default used by Rails):
-//!   - `thirty_360`: `round(balance * annual_rate_bps / 1_200_000)`
-//!   - `actual_365`: `round(balance * annual_rate_bps * days / 36_500_000)`
-//!   - `actual_360`: `round(balance * annual_rate_bps * days / 36_000_000)`
+//!   - `thirty_360`: `round(balance * annual_rate_millipercent / 1_200_000)`
+//!   - `actual_365`: `round(balance * annual_rate_millipercent * days / 36_500_000)`
+//!   - `actual_360`: `round(balance * annual_rate_millipercent * days / 36_000_000)`
 //! - **Level amortizing payment (PMT)** uses the 30/360 monthly rate
-//!   `r = annual_rate_bps / 1_200_000` over `amortization_months` with Q96
+//!   `r = annual_rate_millipercent / 1_200_000` over `amortization_months` with Q96
 //!   fixed-point exponentiation of `(1 + r)^(-n)` (~28 decimal digits of
 //!   precision), rounded **half away from zero** to the nearest cent.
 //! - **Final period** absorbs any remaining balance (rounding drift or balloon)
@@ -52,7 +52,7 @@ pub const MAX_OVERRIDE_PERIODS: i32 = 600;
 /// Default look-ahead horizon (in days) for `loan.get` `unpaid_periods`.
 pub const DEFAULT_UNPAID_HORIZON_DAYS: u64 = 31;
 
-/// Denominator converting `annual_rate_bps` (thousandths of a percent) to a
+/// Denominator converting `annual_rate_millipercent` (thousandths of a percent) to a
 /// fractional annual rate.
 const RATE_SCALE: u128 = 100_000;
 
@@ -263,7 +263,7 @@ pub struct LoanTerms {
     pub direction: LoanDirection,
     pub day_count_convention: DayCountConvention,
     pub principal_minor: Cents,
-    pub annual_rate_bps: i32,
+    pub annual_rate_millipercent: i32,
     pub term_months: Option<i32>,
     pub interest_only_months: i32,
     pub amortization_months: Option<i32>,
@@ -353,8 +353,11 @@ pub fn validate_terms(terms: &LoanTerms) -> Result<(), LoanError> {
     if !terms.principal_minor.is_positive() {
         return Err(LoanError::new("invalid_principal", "principal_minor must be positive"));
     }
-    if terms.annual_rate_bps <= 0 {
-        return Err(LoanError::new("invalid_rate", "annual_rate_bps must be positive"));
+    if terms.annual_rate_millipercent <= 0 {
+        return Err(LoanError::new(
+            "invalid_rate",
+            "annual_rate_millipercent must be positive",
+        ));
     }
     if terms.first_payment_date <= terms.origination_date {
         return Err(LoanError::new(
@@ -637,7 +640,7 @@ fn pow_q96(mut base: u128, mut exp: u32) -> u128 {
 /// arithmetic, rounded half away from zero.
 pub fn period_interest_cents(
     balance: Cents,
-    annual_rate_bps: i32,
+    annual_rate_millipercent: i32,
     convention: DayCountConvention,
     period_start: NaiveDate,
     period_end: NaiveDate,
@@ -646,7 +649,7 @@ pub fn period_interest_cents(
         return Ok(Cents::ZERO);
     }
     let bal = balance.0 as u128;
-    let bps = annual_rate_bps as u128;
+    let bps = annual_rate_millipercent as u128;
     match convention {
         DayCountConvention::Thirty360 => {
             let num = bal
@@ -675,18 +678,21 @@ pub fn period_interest_cents(
 }
 
 /// Computes the level amortizing payment (PMT) in integer cents using the
-/// 30/360 monthly rate `r = annual_rate_bps / 1_200_000` over `months`,
+/// 30/360 monthly rate `r = annual_rate_millipercent / 1_200_000` over `months`,
 /// rounded half away from zero with zero floating-point arithmetic.
 pub fn amortizing_payment_cents(
     principal_after_deferral: Cents,
-    annual_rate_bps: i32,
+    annual_rate_millipercent: i32,
     months: i32,
 ) -> Result<Cents, LoanError> {
     if !principal_after_deferral.is_positive() {
         return Err(LoanError::new("invalid_principal", "principal must be positive"));
     }
-    if annual_rate_bps <= 0 {
-        return Err(LoanError::new("invalid_rate", "annual_rate_bps must be positive"));
+    if annual_rate_millipercent <= 0 {
+        return Err(LoanError::new(
+            "invalid_rate",
+            "annual_rate_millipercent must be positive",
+        ));
     }
     if months <= 0 {
         return Err(LoanError::new(
@@ -696,7 +702,7 @@ pub fn amortizing_payment_cents(
     }
 
     let p = principal_after_deferral.0 as u128;
-    let n_rate = annual_rate_bps as u128;
+    let n_rate = annual_rate_millipercent as u128;
 
     // Single-period payoff: PMT = P * (1 + r) = P + round(P * r).
     if months == 1 {
@@ -795,7 +801,7 @@ fn build_pmt_schedule(terms: &LoanTerms) -> Result<GeneratedSchedule, LoanError>
             let next_date = add_months(terms.origination_date, i + 1)?;
             let interest = period_interest_cents(
                 balance_after_deferral,
-                terms.annual_rate_bps,
+                terms.annual_rate_millipercent,
                 terms.day_count_convention,
                 current_date,
                 next_date,
@@ -835,7 +841,7 @@ fn build_pmt_schedule(terms: &LoanTerms) -> Result<GeneratedSchedule, LoanError>
         });
     }
 
-    let payment_cents = amortizing_payment_cents(balance_after_deferral, terms.annual_rate_bps, amort_months)?;
+    let payment_cents = amortizing_payment_cents(balance_after_deferral, terms.annual_rate_millipercent, amort_months)?;
 
     // Regular periods 1..=term.
     let mut beginning_balance = balance_after_deferral;
@@ -852,7 +858,7 @@ fn build_pmt_schedule(terms: &LoanTerms) -> Result<GeneratedSchedule, LoanError>
 
         let interest_cents = period_interest_cents(
             beginning_balance,
-            terms.annual_rate_bps,
+            terms.annual_rate_millipercent,
             terms.day_count_convention,
             prev_due_date,
             due_date,
@@ -915,7 +921,7 @@ fn build_override_schedule(terms: &LoanTerms) -> Result<GeneratedSchedule, LoanE
         period_number += 1;
         let interest_cents = period_interest_cents(
             beginning_balance,
-            terms.annual_rate_bps,
+            terms.annual_rate_millipercent,
             terms.day_count_convention,
             prev_due_date,
             due_date,
@@ -1252,7 +1258,7 @@ mod tests {
             direction: LoanDirection::Borrowed,
             day_count_convention: DayCountConvention::Thirty360,
             principal_minor: Cents(10_000_000),
-            annual_rate_bps: 6_500,
+            annual_rate_millipercent: 6_500,
             term_months: Some(60),
             interest_only_months: 0,
             amortization_months: None,
@@ -1277,7 +1283,7 @@ mod tests {
             direction: LoanDirection::Borrowed,
             day_count_convention: DayCountConvention::Thirty360,
             principal_minor: Cents(250_000_000), // $2,500,000
-            annual_rate_bps: 6_080,              // 6.08%
+            annual_rate_millipercent: 6_080,     // 6.08%
             term_months: Some(120),
             interest_only_months: 36,
             amortization_months: Some(360),
@@ -1302,7 +1308,7 @@ mod tests {
             direction: LoanDirection::Borrowed,
             day_count_convention: DayCountConvention::Thirty360,
             principal_minor: Cents(18_500_000), // $185,000 checkpoint balance
-            annual_rate_bps: 6_500,
+            annual_rate_millipercent: 6_500,
             term_months: Some(360),
             interest_only_months: 0,
             amortization_months: None,
@@ -1885,7 +1891,7 @@ mod tests {
             };
             let mut terms = golden_terms();
             terms.principal_minor = Cents(principal);
-            terms.annual_rate_bps = rate_bps;
+            terms.annual_rate_millipercent = rate_bps;
             terms.term_months = Some(term);
             terms.day_count_convention = conv;
 

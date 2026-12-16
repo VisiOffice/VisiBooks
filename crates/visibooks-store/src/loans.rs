@@ -24,7 +24,7 @@ pub struct LoanRow {
     pub status: LoanStatus,
     pub day_count_convention: DayCountConvention,
     pub principal_minor: Cents,
-    pub annual_rate_bps: i32,
+    pub annual_rate_millipercent: i32,
     pub term_months: Option<i32>,
     pub interest_only_months: i32,
     pub amortization_months: Option<i32>,
@@ -97,7 +97,7 @@ pub struct NewLoan<'a> {
     pub direction: LoanDirection,
     pub day_count_convention: DayCountConvention,
     pub principal_minor: Cents,
-    pub annual_rate_bps: i32,
+    pub annual_rate_millipercent: i32,
     pub term_months: Option<i32>,
     pub interest_only_months: i32,
     pub amortization_months: Option<i32>,
@@ -132,7 +132,7 @@ pub struct ImportLoan<'a> {
     pub status: LoanStatus,
     pub day_count_convention: DayCountConvention,
     pub principal_minor: Cents,
-    pub annual_rate_bps: i32,
+    pub annual_rate_millipercent: i32,
     pub term_months: Option<i32>,
     pub interest_only_months: i32,
     pub amortization_months: Option<i32>,
@@ -179,7 +179,7 @@ const SELECT_LOAN_SQL: &str = "
            l.status,
            l.day_count_convention,
            l.principal_cents,
-           l.annual_rate_bps,
+           l.annual_rate_millipercent,
            l.term_months,
            l.interest_only_months,
            l.amortization_months,
@@ -228,7 +228,7 @@ fn loan_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<LoanRow> {
         status,
         day_count_convention,
         principal_minor: Cents(r.get("principal_cents")),
-        annual_rate_bps: r.get("annual_rate_bps"),
+        annual_rate_millipercent: r.get("annual_rate_millipercent"),
         term_months: r.get("term_months"),
         interest_only_months: r.get("interest_only_months"),
         amortization_months: r.get("amortization_months"),
@@ -395,7 +395,7 @@ pub async fn create(
     sqlx::query(
         "INSERT INTO loans (
              id, company_id, name, lender_name, direction, status, day_count_convention,
-             principal_cents, annual_rate_bps, term_months, interest_only_months,
+             principal_cents, annual_rate_millipercent, term_months, interest_only_months,
              amortization_months, origination_date, first_payment_date, payment_cents,
              original_amount_cents, stub_interest_cents, stub_interest_date,
              payment_override_cents, checkpoint_date, monthly_escrow_cents,
@@ -422,7 +422,7 @@ pub async fn create(
     .bind(input.direction.as_str())
     .bind(input.day_count_convention.as_str())
     .bind(input.principal_minor.0)
-    .bind(input.annual_rate_bps)
+    .bind(input.annual_rate_millipercent)
     .bind(input.term_months)
     .bind(input.interest_only_months)
     .bind(input.amortization_months)
@@ -469,7 +469,7 @@ pub async fn update_draft(
              direction = $4,
              day_count_convention = $5,
              principal_cents = $6,
-             annual_rate_bps = $7,
+             annual_rate_millipercent = $7,
              term_months = $8,
              interest_only_months = $9,
              amortization_months = $10,
@@ -499,7 +499,7 @@ pub async fn update_draft(
     .bind(input.direction.as_str())
     .bind(input.day_count_convention.as_str())
     .bind(input.principal_minor.0)
-    .bind(input.annual_rate_bps)
+    .bind(input.annual_rate_millipercent)
     .bind(input.term_months)
     .bind(input.interest_only_months)
     .bind(input.amortization_months)
@@ -613,7 +613,7 @@ pub async fn import_upsert_loan(
             && before.status == row.status
             && before.day_count_convention == row.day_count_convention
             && before.principal_minor == row.principal_minor
-            && before.annual_rate_bps == row.annual_rate_bps
+            && before.annual_rate_millipercent == row.annual_rate_millipercent
             && before.term_months == row.term_months
             && before.interest_only_months == row.interest_only_months
             && before.amortization_months == row.amortization_months
@@ -649,7 +649,7 @@ pub async fn import_upsert_loan(
                  status = $5,
                  day_count_convention = $6,
                  principal_cents = $7,
-                 annual_rate_bps = $8,
+                 annual_rate_millipercent = $8,
                  term_months = $9,
                  interest_only_months = $10,
                  amortization_months = $11,
@@ -681,7 +681,7 @@ pub async fn import_upsert_loan(
         .bind(row.status.as_str())
         .bind(row.day_count_convention.as_str())
         .bind(row.principal_minor.0)
-        .bind(row.annual_rate_bps)
+        .bind(row.annual_rate_millipercent)
         .bind(row.term_months)
         .bind(row.interest_only_months)
         .bind(row.amortization_months)
@@ -719,7 +719,7 @@ pub async fn import_upsert_loan(
     sqlx::query(
         "INSERT INTO loans (
              id, company_id, name, lender_name, direction, status, day_count_convention,
-             principal_cents, annual_rate_bps, term_months, interest_only_months,
+             principal_cents, annual_rate_millipercent, term_months, interest_only_months,
              amortization_months, origination_date, first_payment_date, payment_cents,
              original_amount_cents, stub_interest_cents, stub_interest_date,
              payment_override_cents, checkpoint_date, monthly_escrow_cents,
@@ -747,7 +747,7 @@ pub async fn import_upsert_loan(
     .bind(row.status.as_str())
     .bind(row.day_count_convention.as_str())
     .bind(row.principal_minor.0)
-    .bind(row.annual_rate_bps)
+    .bind(row.annual_rate_millipercent)
     .bind(row.term_months)
     .bind(row.interest_only_months)
     .bind(row.amortization_months)

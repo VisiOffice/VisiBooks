@@ -14,7 +14,7 @@ CREATE TABLE loans (
     day_count_convention text NOT NULL DEFAULT 'thirty_360'
         CHECK (day_count_convention IN ('thirty_360', 'actual_365', 'actual_360')),
     principal_cents bigint NOT NULL CHECK (principal_cents > 0),
-    annual_rate_bps integer NOT NULL CHECK (annual_rate_bps > 0),
+    annual_rate_millipercent integer NOT NULL CHECK (annual_rate_millipercent > 0),
     term_months integer CHECK (
         (payment_override_cents IS NOT NULL AND (term_months IS NULL OR term_months >= 0))
         OR (payment_override_cents IS NULL AND term_months IS NOT NULL AND term_months > 0)

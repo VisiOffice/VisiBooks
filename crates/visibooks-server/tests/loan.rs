@@ -53,7 +53,7 @@ fn standard_loan_input(liability: Uuid, interest: Uuid, cash: Uuid) -> Value {
         "name": "EIDL Loan",
         "lender_name": "SBA",
         "principal_minor": 10_000_000,
-        "annual_rate_bps": 6_500,
+        "annual_rate_millipercent": 6_500,
         "term_months": 60,
         "origination_date": "2026-01-01",
         "first_payment_date": "2026-02-01",
@@ -107,7 +107,7 @@ async fn create_generates_schedule_and_refuses_bad_terms_atomically() {
             json!({
                 "name": "Bad Override Loan",
                 "principal_minor": 18_500_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "origination_date": "2013-03-01",
                 "first_payment_date": "2026-04-01",
                 "payment_override_minor": 1_000,
@@ -129,7 +129,7 @@ async fn create_generates_schedule_and_refuses_bad_terms_atomically() {
             json!({
                 "name": "Missing Stub Date",
                 "principal_minor": 10_000_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "term_months": 60,
                 "origination_date": "2026-01-01",
                 "first_payment_date": "2026-02-01",
@@ -165,7 +165,7 @@ async fn stub_interest_and_interest_only_balloon_round_trip() {
                 "name": "Stub Loan",
                 "principal_minor": 10_000_000,
                 "original_amount_minor": 10_500_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "term_months": 60,
                 "origination_date": "2026-01-01",
                 "first_payment_date": "2026-02-01",
@@ -197,7 +197,7 @@ async fn stub_interest_and_interest_only_balloon_round_trip() {
             json!({
                 "name": "Commercial Note",
                 "principal_minor": 250_000_000,
-                "annual_rate_bps": 6_080,
+                "annual_rate_millipercent": 6_080,
                 "term_months": 120,
                 "interest_only_months": 36,
                 "amortization_months": 360,
@@ -250,7 +250,7 @@ async fn direction_and_account_type_rules_enforced() {
                 "name": "Bad Lent",
                 "direction": "lent",
                 "principal_minor": 5_000_000,
-                "annual_rate_bps": 5_000,
+                "annual_rate_millipercent": 5_000,
                 "term_months": 24,
                 "origination_date": "2026-01-01",
                 "first_payment_date": "2026-02-01",
@@ -272,7 +272,7 @@ async fn direction_and_account_type_rules_enforced() {
                 "name": "Bad Lent 2",
                 "direction": "lent",
                 "principal_minor": 5_000_000,
-                "annual_rate_bps": 5_000,
+                "annual_rate_millipercent": 5_000,
                 "term_months": 24,
                 "origination_date": "2026-01-01",
                 "first_payment_date": "2026-02-01",
@@ -294,7 +294,7 @@ async fn direction_and_account_type_rules_enforced() {
                 "name": "Lent With Escrow",
                 "direction": "lent",
                 "principal_minor": 5_000_000,
-                "annual_rate_bps": 5_000,
+                "annual_rate_millipercent": 5_000,
                 "term_months": 24,
                 "origination_date": "2026-01-01",
                 "first_payment_date": "2026-02-01",
@@ -335,7 +335,7 @@ async fn direction_and_account_type_rules_enforced() {
                 "lender_name": "Maple Partners",
                 "direction": "lent",
                 "principal_minor": 12_540_400,
-                "annual_rate_bps": 3_750,
+                "annual_rate_millipercent": 3_750,
                 "term_months": 120,
                 "origination_date": "2026-03-01",
                 "first_payment_date": "2026-04-01",
@@ -524,7 +524,7 @@ async fn activation_posts_opening_entry_for_existing_loans_and_handles_skips() {
             json!({
                 "name": "Existing Mortgage",
                 "principal_minor": 10_000_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "origination_date": "2020-01-01",
                 "first_payment_date": "2026-02-01",
                 "payment_override_minor": 195_661,
@@ -592,7 +592,7 @@ async fn activation_posts_opening_entry_for_existing_loans_and_handles_skips() {
             json!({
                 "name": "Equipment Loan",
                 "principal_minor": 5_000_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "origination_date": "2022-01-01",
                 "first_payment_date": "2026-02-01",
                 "payment_override_minor": 120_000,
@@ -641,7 +641,7 @@ async fn activation_posts_opening_entry_for_existing_loans_and_handles_skips() {
                 "name": "Lent Note",
                 "direction": "lent",
                 "principal_minor": 4_000_000,
-                "annual_rate_bps": 5_000,
+                "annual_rate_millipercent": 5_000,
                 "origination_date": "2024-01-01",
                 "first_payment_date": "2026-02-01",
                 "payment_override_minor": 100_000,
@@ -693,7 +693,7 @@ async fn activation_posts_opening_entry_for_existing_loans_and_handles_skips() {
             json!({
                 "name": "Already Opened Loan",
                 "principal_minor": 10_000_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "origination_date": "2020-01-01",
                 "first_payment_date": "2026-02-01",
                 "payment_override_minor": 195_661,
@@ -721,7 +721,7 @@ async fn activation_posts_opening_entry_for_existing_loans_and_handles_skips() {
             json!({
                 "name": "Unopened Month Loan",
                 "principal_minor": 5_000_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "origination_date": "2020-01-01",
                 "first_payment_date": "2026-04-01",
                 "payment_override_minor": 120_000,
@@ -770,7 +770,7 @@ async fn activation_posts_opening_entry_for_existing_loans_and_handles_skips() {
             json!({
                 "name": "Unopened Books Loan",
                 "principal_minor": 5_000_000,
-                "annual_rate_bps": 6_500,
+                "annual_rate_millipercent": 6_500,
                 "origination_date": "2020-01-01",
                 "first_payment_date": "2026-02-01",
                 "payment_override_minor": 120_000,
@@ -899,6 +899,23 @@ async fn agent_summary_filters_tenant_isolation_and_mcp_verbs() {
     assert_eq!(unpaid[0]["expected_total_minor"], 195_661);
     assert_eq!(unpaid[0]["escrow_minor"], 0);
     assert_eq!(unpaid[3]["overdue"], false);
+
+    // Legacy Rails clients pass `loan_id`; the verb adapter maps it to `id`.
+    let legacy = mcp_call(
+        &app,
+        &read_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "get_loan", "arguments": { "loan_id": loan_id } }
+        }),
+    )
+    .await;
+    assert_eq!(
+        legacy["result"]["structuredContent"], detail["result"]["structuredContent"],
+        "get_loan with loan_id must match get_loan with id"
+    );
 
     // Tenant isolation: other company cannot read this loan.
     let err = app.run(&owner, other_c, "loan.get", json!({ "id": loan_id })).await;

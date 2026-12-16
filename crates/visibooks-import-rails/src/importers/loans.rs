@@ -80,7 +80,7 @@ impl TableImporter for LoansImporter {
                 let raw_status: i32 = row.get("status");
                 let raw_convention: i32 = row.get("day_count_convention");
                 let principal_minor = Cents(row.get::<i64, _>("principal_minor"));
-                let annual_rate_bps: i32 = row.get("annual_rate_bps");
+                let annual_rate_millipercent: i32 = row.get("annual_rate_bps");
                 let raw_term_months: Option<i32> = row.get("term_months");
                 let interest_only_months: i32 = row.get("interest_only_months");
                 let amortization_months: Option<i32> = row.get("amortization_months");
@@ -257,7 +257,7 @@ impl TableImporter for LoansImporter {
                     direction,
                     day_count_convention,
                     principal_minor,
-                    annual_rate_bps,
+                    annual_rate_millipercent,
                     term_months: raw_term_months,
                     interest_only_months,
                     amortization_months,
@@ -299,7 +299,7 @@ impl TableImporter for LoansImporter {
                         status,
                         day_count_convention,
                         principal_minor,
-                        annual_rate_bps,
+                        annual_rate_millipercent,
                         term_months: raw_term_months,
                         interest_only_months,
                         amortization_months,

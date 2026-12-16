@@ -78,7 +78,7 @@ struct CreateInput {
     #[serde(default)]
     day_count_convention: DayCountConvention,
     principal_minor: Cents,
-    annual_rate_bps: i32,
+    annual_rate_millipercent: i32,
     term_months: Option<i32>,
     #[serde(default)]
     interest_only_months: i32,
@@ -109,7 +109,7 @@ struct UpdateInput {
     direction: Option<LoanDirection>,
     day_count_convention: Option<DayCountConvention>,
     principal_minor: Option<Cents>,
-    annual_rate_bps: Option<i32>,
+    annual_rate_millipercent: Option<i32>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     term_months: Option<Option<i32>>,
     interest_only_months: Option<i32>,
@@ -160,8 +160,8 @@ impl UpdateInput {
         if self.principal_minor.is_some() {
             locked.push("principal_minor");
         }
-        if self.annual_rate_bps.is_some() {
-            locked.push("annual_rate_bps");
+        if self.annual_rate_millipercent.is_some() {
+            locked.push("annual_rate_millipercent");
         }
         if self.term_months.is_some() {
             locked.push("term_months");
@@ -266,7 +266,7 @@ struct SerializedLoan<'a> {
     status: LoanStatus,
     day_count_convention: DayCountConvention,
     principal_minor: Cents,
-    annual_rate_bps: i32,
+    annual_rate_millipercent: i32,
     term_months: Option<i32>,
     interest_only_months: i32,
     amortization_months: Option<i32>,
@@ -312,7 +312,7 @@ fn serialize_loan_with_summary(loan_row: &LoanRow, summary: &LoanSummary) -> Val
         status: loan_row.status,
         day_count_convention: loan_row.day_count_convention,
         principal_minor: loan_row.principal_minor,
-        annual_rate_bps: loan_row.annual_rate_bps,
+        annual_rate_millipercent: loan_row.annual_rate_millipercent,
         term_months: loan_row.term_months,
         interest_only_months: loan_row.interest_only_months,
         amortization_months: loan_row.amortization_months,
@@ -453,7 +453,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         direction: input.direction,
         day_count_convention: input.day_count_convention,
         principal_minor: input.principal_minor,
-        annual_rate_bps: input.annual_rate_bps,
+        annual_rate_millipercent: input.annual_rate_millipercent,
         term_months: input.term_months,
         interest_only_months: input.interest_only_months,
         amortization_months: input.amortization_months,
@@ -493,7 +493,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             direction: input.direction,
             day_count_convention: input.day_count_convention,
             principal_minor: input.principal_minor,
-            annual_rate_bps: input.annual_rate_bps,
+            annual_rate_millipercent: input.annual_rate_millipercent,
             term_months: input.term_months,
             interest_only_months: input.interest_only_months,
             amortization_months: input.amortization_months,
@@ -563,7 +563,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     let direction = input.direction.unwrap_or(before.direction);
     let day_count_convention = input.day_count_convention.unwrap_or(before.day_count_convention);
     let principal_minor = input.principal_minor.unwrap_or(before.principal_minor);
-    let annual_rate_bps = input.annual_rate_bps.unwrap_or(before.annual_rate_bps);
+    let annual_rate_millipercent = input
+        .annual_rate_millipercent
+        .unwrap_or(before.annual_rate_millipercent);
     let term_months = input.term_months.unwrap_or(before.term_months);
     let interest_only_months = input.interest_only_months.unwrap_or(before.interest_only_months);
     let amortization_months = input.amortization_months.unwrap_or(before.amortization_months);
@@ -603,9 +605,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     );
     record_change(
         &mut changes,
-        "annual_rate_bps",
-        &before.annual_rate_bps,
-        &annual_rate_bps,
+        "annual_rate_millipercent",
+        &before.annual_rate_millipercent,
+        &annual_rate_millipercent,
     );
     record_change(&mut changes, "term_months", &before.term_months, &term_months);
     record_change(
@@ -710,7 +712,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         direction,
         day_count_convention,
         principal_minor,
-        annual_rate_bps,
+        annual_rate_millipercent,
         term_months,
         interest_only_months,
         amortization_months,
@@ -749,7 +751,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             direction,
             day_count_convention,
             principal_minor,
-            annual_rate_bps,
+            annual_rate_millipercent,
             term_months,
             interest_only_months,
             amortization_months,
