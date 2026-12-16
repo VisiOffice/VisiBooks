@@ -26,6 +26,7 @@ mod journal;
 mod ledger;
 mod ledger_export;
 mod loan;
+mod merchant_mapping;
 mod opening_balance;
 mod period;
 mod proposal;
@@ -86,6 +87,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     ledger::COMMANDS,
     ledger_export::COMMANDS,
     loan::COMMANDS,
+    merchant_mapping::COMMANDS,
     opening_balance::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
