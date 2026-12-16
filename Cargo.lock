@@ -2841,6 +2841,7 @@ dependencies = [
  "url",
  "uuid",
  "visibooks-domain",
+ "visibooks-import-rails",
  "visibooks-store",
  "webauth",
 ]

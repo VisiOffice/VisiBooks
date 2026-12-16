@@ -712,6 +712,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             "memo": created.memo,
             "entry_type": created.entry_type,
             "source": created.source,
+            "kind": created.kind,
             "total_debits": totals.debits,
             "total_credits": totals.credits,
             "line_count": store_lines.len(),
@@ -1120,19 +1121,28 @@ async fn post(cx: &mut Cx<'_>, input: ConditionalIdInput) -> Result<Value, Comma
 
     let (posted, totals) = validate_and_post_draft(cx, &before, &period).await?;
 
-    cx.emit(
-        "journal.posted",
-        Some(posted.id),
-        json!({
-            "journal_entry_id": posted.id,
-            "period_id": posted.period_id,
-            "entry_date": posted.entry_date,
-            "memo": posted.memo,
-            "total_debits": totals.debits,
-            "total_credits": totals.credits,
-        }),
-    )
-    .await?;
+    let mut posted_payload = json!({
+        "journal_entry_id": posted.id,
+        "period_id": posted.period_id,
+        "entry_date": posted.entry_date,
+        "memo": posted.memo,
+        "entry_type": posted.entry_type,
+        "source": posted.source,
+        "kind": posted.kind,
+        "total_debits": totals.debits,
+        "total_credits": totals.credits,
+    });
+    if let Some(csv_upload_id) = posted.csv_upload_id {
+        posted_payload["csv_upload_id"] = json!(csv_upload_id);
+    }
+    if let Some(adjusts_entry_id) = posted.adjusts_entry_id {
+        posted_payload["adjusts_entry_id"] = json!(adjusts_entry_id);
+    }
+    if let Some(ref adjustment_reason) = posted.adjustment_reason {
+        posted_payload["adjustment_reason"] = json!(adjustment_reason);
+    }
+
+    cx.emit("journal.posted", Some(posted.id), posted_payload).await?;
 
     let detail = serialize_detail(cx, posted).await?;
     Ok(json!({ "journal_entry": detail }))
@@ -1229,6 +1239,8 @@ async fn duplicate(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandErr
             "entry_date": dup.entry_date,
             "memo": dup.memo,
             "entry_type": dup.entry_type,
+            "source": dup.source,
+            "kind": dup.kind,
             "total_debits": totals.debits,
             "total_credits": totals.credits,
         }),
@@ -1454,9 +1466,14 @@ pub(crate) async fn reverse_entry_in_tx(
     let mut payload = json!({
         "journal_entry_id": updated_orig.id,
         "reversal_id": reversal.id,
+        "reversal_of_id": updated_orig.id,
         "period_id": reversal.period_id,
         "entry_date": reversal.entry_date,
         "memo": reversal.memo,
+        "entry_type": reversal.entry_type,
+        "source": reversal.source,
+        "kind": reversal.kind,
+        "lineage_end_reason": lineage_end_reason,
     });
     if is_void {
         payload["void_reversal"] = json!(true);
@@ -1647,6 +1664,9 @@ async fn create_adjustment(cx: &mut Cx<'_>, input: CreateAdjustmentInput) -> Res
             "adjusts_entry_id": source.id,
             "period_id": draft.period_id,
             "entry_date": draft.entry_date,
+            "entry_type": draft.entry_type,
+            "source": draft.source,
+            "kind": draft.kind,
             "reason": trimmed_reason,
             "idempotency_key": key,
         }),
