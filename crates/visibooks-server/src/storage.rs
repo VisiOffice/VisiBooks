@@ -213,7 +213,7 @@ impl DownloadSigningKey {
             .map_err(|_| DownloadTokenError::Malformed)?;
         let claims: DownloadClaims = serde_json::from_slice(&raw).map_err(|_| DownloadTokenError::Malformed)?;
         validate_blob_key(&claims.k).map_err(|_| DownloadTokenError::Malformed)?;
-        if AllowedContentType::parse(&claims.ct).is_none() {
+        if AllowedContentType::parse(&claims.ct).is_none() && claims.ct != "application/zip" {
             return Err(DownloadTokenError::Malformed);
         }
         if now.timestamp() > claims.exp {
@@ -606,6 +606,30 @@ mod tests {
             key.verify("no-dot-here", now).unwrap_err(),
             DownloadTokenError::Malformed
         );
+
+        // ZIP ledger exports are permitted as signed downloads; unsafe types like text/html are not.
+        let zip_token = key
+            .issue(SignedDownloadRequest {
+                key: "companies/c1/ledger_exports/e1.zip",
+                filename: "visibooks-ledger-c1-2026-05-10.zip",
+                content_type: "application/zip",
+                now,
+                expires_in: Duration::from_secs(3600),
+            })
+            .unwrap();
+        let verified_zip = key.verify(&zip_token, now).unwrap();
+        assert_eq!(verified_zip.content_type, "application/zip");
+
+        let html_token = key
+            .issue(SignedDownloadRequest {
+                key: "companies/c1/bad.html",
+                filename: "bad.html",
+                content_type: "text/html",
+                now,
+                expires_in: Duration::from_secs(3600),
+            })
+            .unwrap();
+        assert_eq!(key.verify(&html_token, now).unwrap_err(), DownloadTokenError::Malformed);
 
         // Debug never exposes raw secret bytes.
         assert_eq!(format!("{key:?}"), "DownloadSigningKey(<redacted>)");

@@ -16,6 +16,7 @@ mod company;
 mod csv_import;
 mod journal;
 mod ledger;
+mod ledger_export;
 mod opening_balance;
 mod period;
 mod proposal;
@@ -63,6 +64,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     csv_import::COMMANDS,
     journal::COMMANDS,
     ledger::COMMANDS,
+    ledger_export::COMMANDS,
     opening_balance::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
