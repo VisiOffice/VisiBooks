@@ -130,7 +130,7 @@ async fn subject_validation_rejects_missing_ambiguous_and_bank_transaction_subje
             app.run(&owner, co, "ledger.lineage", json!({ "bank_transaction_id": a }))
                 .await
         ),
-        "invalid_lineage_subject"
+        "not_found"
     );
     assert_eq!(
         code(

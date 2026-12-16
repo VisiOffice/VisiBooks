@@ -30,6 +30,8 @@ pub const RAILS_TABLE_RECURRING_ENTRIES: &str = "books_recurring_journal_entries
 pub const RAILS_TABLE_RULE_VERSIONS: &str = "books_rule_versions";
 pub const RAILS_TABLE_SCHEDULED_ENTRIES: &str = "books_scheduled_entries";
 pub const RAILS_TABLE_AGENT_PROPOSALS: &str = "books_agent_proposals";
+pub const RAILS_TABLE_IMPORTED_TRANSACTIONS: &str = "books_imported_transactions";
+pub const RAILS_TABLE_TRANSACTION_POSTINGS: &str = "books_transaction_postings";
 
 /// Reverse lookup result from `import_id_map` for a VisiBooks UUID.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +196,47 @@ pub async fn events_for_journal_entry(
     .bind(&rails_str)
     .bind(&rails_num_arr)
     .bind(&rails_str_arr)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows.iter().map(event_from_row).collect())
+}
+
+/// Returns all events referencing `bank_transaction_id` (by `entity_id`, UUID
+/// payload links, or legacy Rails integer ID when imported), ordered
+/// chronologically.
+pub async fn events_for_bank_transaction(
+    tx: &mut Tx,
+    txn_id: Uuid,
+    rails_txn_id: Option<i64>,
+) -> anyhow::Result<Vec<Event>> {
+    let id_str = txn_id.to_string();
+    let rails_str = rails_txn_id.map(|id| id.to_string());
+
+    let rows = sqlx::query(
+        "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
+                COALESCE(NULLIF(btrim(p.name), ''), NULLIF(btrim(p.email), ''), ak.name) AS actor_name,
+                p.email AS actor_email,
+                e.command, e.mutation_decision_id, e.payload, e.created_at
+         FROM events e
+         LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
+         LEFT JOIN agent_keys ak ON e.actor_kind = 'agent' AND ak.id = e.actor_id
+         WHERE e.entity_id = $1
+            OR e.payload->>'bank_transaction_id' = $2
+            OR e.payload->>'imported_transaction_id' = $2
+            OR e.payload->>'transaction_id' = $2
+            OR (
+                $3::text IS NOT NULL AND (
+                    e.payload->>'bank_transaction_id' = $3
+                    OR e.payload->>'imported_transaction_id' = $3
+                    OR e.payload->>'transaction_id' = $3
+                )
+            )
+         ORDER BY e.created_at ASC, e.id ASC",
+    )
+    .bind(txn_id)
+    .bind(&id_str)
+    .bind(&rails_str)
     .fetch_all(&mut **tx)
     .await?;
 

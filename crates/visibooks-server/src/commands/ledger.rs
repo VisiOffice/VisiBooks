@@ -4,18 +4,23 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::account::{self, AccountSubType, AccountType, NormalBalance};
-use visibooks_domain::ledger::{EntrySource, EntryStatus};
+use visibooks_domain::bank_transaction::TransactionStatus;
+use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::lineage::{
-    self as domain_lineage, AuthorizationRecord, EvidenceEvent, LifecycleLink, LineAccounting, LineageEvidence,
-    LineageLifecycle, LineageResolution, LineageSubject, OpeningBoundary, OriginRecord, RecordRef, RuleRecord,
+    self as domain_lineage, AuthorizationRecord, EvidenceEvent, LifecycleLink, LifecycleState, LineAccounting,
+    LineageEvidence, LineageLifecycle, LineageResolution, LineageSubject, OpeningBoundary, OriginRecord, RecordRef,
+    RuleRecord,
 };
 use visibooks_domain::opening_balance::OPENING_EQUITY_ACCOUNT_NAME;
 use visibooks_store::accounts::{self, Account, NewAccount, WriteError as AccountWriteError};
+use visibooks_store::bank_transactions::{self, TransactionPosting};
+use visibooks_store::events::ActorKind;
 use visibooks_store::journal::{self, JournalEntryRow};
 use visibooks_store::lineage::{
     self as store_lineage, RAILS_TABLE_ACCOUNTS, RAILS_TABLE_AGENT_PROPOSALS, RAILS_TABLE_CSV_UPLOADS,
-    RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES, RAILS_TABLE_OPENING_BALANCE_VERSIONS,
-    RAILS_TABLE_RECURRING_ENTRIES, RAILS_TABLE_RULE_VERSIONS, RAILS_TABLE_SCHEDULED_ENTRIES,
+    RAILS_TABLE_IMPORTED_TRANSACTIONS, RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES,
+    RAILS_TABLE_OPENING_BALANCE_VERSIONS, RAILS_TABLE_RECURRING_ENTRIES, RAILS_TABLE_RULE_VERSIONS,
+    RAILS_TABLE_SCHEDULED_ENTRIES,
 };
 use visibooks_store::opening_balances;
 use visibooks_store::{access, csv_uploads};
@@ -96,6 +101,7 @@ async fn lineage(cx: &mut Cx<'_>, input: LineageInput) -> Result<Value, CommandE
             let accounting = LineAccounting::from_line(entry_ref, account_ref, line.side, line.amount, line.memo);
             resolve_journal_entry(cx, &entry, Some((line_ref, accounting))).await?
         }
+        LineageSubject::BankTransaction(txn_id) => resolve_bank_transaction(cx, txn_id).await?,
     };
 
     serde_json::to_value(resolution).map_err(|e| CommandError::Internal(e.into()))
@@ -165,8 +171,9 @@ async fn resolve_journal_entry(
         None => None,
     };
     let child_adjustments = store_lineage::adjustments_for_entry(&mut cx.tx, entry.id).await?;
+    let posting_links = bank_transactions::list_postings_for_journal_entry(&mut cx.tx, entry.id).await?;
 
-    // Collect mutation decision IDs and subject IDs from events and proposals.
+    // Collect mutation decision IDs and subject IDs from events, proposals, and posting links.
     let mut decision_id_set: HashSet<Uuid> = HashSet::new();
     for ev in &events {
         if let Some(did) = ev.mutation_decision_id {
@@ -180,6 +187,11 @@ async fn resolve_journal_entry(
     for p in &proposals {
         subject_ids.push(p.id);
         if let Some(did) = parse_uuid_field(&p.result, "mutation_decision_id") {
+            decision_id_set.insert(did);
+        }
+    }
+    for pl in &posting_links {
+        if let Some(did) = pl.mutation_decision_id {
             decision_id_set.insert(did);
         }
     }
@@ -302,6 +314,23 @@ async fn resolve_journal_entry(
         let mut o = OriginRecord::new(upload_ref, "imported_from");
         o.sha256 = Some(upload.sha256.clone());
         o.grouping_mode = Some(upload.grouping_mode.as_str().to_owned());
+        origins.push(o);
+        has_domain_origin = true;
+    }
+
+    for pl in &posting_links {
+        let txn_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("bank_transaction", pl.imported_transaction_id),
+            RAILS_TABLE_IMPORTED_TRANSACTIONS,
+            pl.imported_transaction_id,
+        )
+        .await?;
+        let mut o = OriginRecord::new(txn_ref, "bank_transaction_posting");
+        o.lifecycle_status = Some(pl.lifecycle_status.as_str().to_owned());
+        o.ended_at = pl.ended_at;
+        o.end_reason = pl.end_reason.clone();
+        o.rule_version = pl.rule_version;
         origins.push(o);
         has_domain_origin = true;
     }
@@ -500,6 +529,10 @@ async fn resolve_journal_entry(
         }
     }
 
+    for pl in &posting_links {
+        push_posting_actors(&mut actors, &mut seen_actors, pl);
+    }
+
     for ev in &events {
         match (ev.actor_kind.as_str(), ev.actor_id) {
             ("person", Some(id)) => {
@@ -669,9 +702,28 @@ async fn resolve_journal_entry(
         });
     }
 
+    for pl in &posting_links {
+        let txn_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("bank_transaction", pl.imported_transaction_id),
+            RAILS_TABLE_IMPORTED_TRANSACTIONS,
+            pl.imported_transaction_id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "bank_transaction_posting".to_owned(),
+            record: txn_ref,
+            lifecycle_status: pl.lifecycle_status.as_str().to_owned(),
+            version_number: pl.rule_version,
+            ended_at: pl.ended_at,
+            end_reason: pl.end_reason.clone(),
+        });
+    }
+
     let lifecycle = LineageLifecycle {
         status: domain_lineage::classify_lifecycle_state(entry.status, is_void_reversed),
-        entry_status: entry.status,
+        entry_status: Some(entry.status),
+        transaction_status: None,
         posted_at: entry.posted_at,
         reversal_of_id: entry.reversal_of_id,
         reversed_by_id: entry.reversed_by_id,
@@ -698,7 +750,10 @@ async fn resolve_journal_entry(
                 payload: ev.payload,
             })
             .collect(),
-        posting_links: Vec::new(),
+        posting_links: posting_links
+            .iter()
+            .map(serialize_posting_link)
+            .collect::<Result<Vec<_>, _>>()?,
     };
 
     let (subject, accounting) = match line_override {
@@ -806,4 +861,236 @@ pub(crate) async fn ensure_opening_equity_account(
 pub(crate) async fn resolve_opening_equity_account(cx: &mut Cx<'_>) -> Result<Account, CommandError> {
     let existing = find_opening_equity_account(cx).await?;
     ensure_opening_equity_account(cx, existing).await
+}
+
+fn push_posting_actors(
+    actors: &mut Vec<RecordRef>,
+    seen: &mut HashSet<(String, Option<Uuid>, Option<String>)>,
+    pl: &TransactionPosting,
+) {
+    match (pl.created_by_kind, pl.created_by_id) {
+        (Some(ActorKind::Person), Some(id)) => {
+            push_unique_actor(actors, seen, RecordRef::named("person", id, pl.created_by_name.clone()));
+        }
+        (Some(ActorKind::Agent), Some(id)) => {
+            push_unique_actor(
+                actors,
+                seen,
+                RecordRef::named("agent_key", id, pl.created_by_name.clone()),
+            );
+        }
+        (Some(ActorKind::System), _) => {
+            push_unique_actor(actors, seen, RecordRef::singleton("system"));
+        }
+        _ => {}
+    }
+    match (pl.ended_by_kind, pl.ended_by_id) {
+        (Some(ActorKind::Person), Some(id)) => {
+            push_unique_actor(actors, seen, RecordRef::named("person", id, pl.ended_by_name.clone()));
+        }
+        (Some(ActorKind::Agent), Some(id)) => {
+            push_unique_actor(
+                actors,
+                seen,
+                RecordRef::named("agent_key", id, pl.ended_by_name.clone()),
+            );
+        }
+        (Some(ActorKind::System), _) => {
+            push_unique_actor(actors, seen, RecordRef::singleton("system"));
+        }
+        _ => {}
+    }
+}
+
+fn serialize_posting_link(pl: &TransactionPosting) -> Result<Value, CommandError> {
+    serde_json::to_value(pl).map_err(|e| CommandError::Internal(e.into()))
+}
+
+async fn resolve_bank_transaction(cx: &mut Cx<'_>, txn_id: Uuid) -> Result<LineageResolution, CommandError> {
+    let txn = bank_transactions::get(&mut cx.tx, txn_id)
+        .await?
+        .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+    let import_origin =
+        store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_IMPORTED_TRANSACTIONS, txn.id).await?;
+    let rails_txn_id = import_origin.as_ref().map(|m| m.rails_id);
+
+    let mut subject = RecordRef::typed("bank_transaction", txn.id);
+    if let Some(ref m) = import_origin {
+        subject = subject.with_rails_origin(m.rails_table.clone(), m.rails_id);
+    }
+
+    let postings = bank_transactions::list_postings_for_transaction(&mut cx.tx, txn.id).await?;
+    let events = store_lineage::events_for_bank_transaction(&mut cx.tx, txn.id, rails_txn_id).await?;
+
+    let mut decision_id_set: HashSet<Uuid> = HashSet::new();
+    for ev in &events {
+        if let Some(did) = ev.mutation_decision_id {
+            decision_id_set.insert(did);
+        }
+        if let Some(did) = parse_uuid_field(&ev.payload, "mutation_decision_id") {
+            decision_id_set.insert(did);
+        }
+    }
+    for pl in &postings {
+        if let Some(did) = pl.mutation_decision_id {
+            decision_id_set.insert(did);
+        }
+    }
+    let decision_ids: Vec<Uuid> = decision_id_set.into_iter().collect();
+    let decisions = store_lineage::mutation_decisions_for(&mut cx.tx, &decision_ids, &[txn.id]).await?;
+
+    let mut origins = vec![OriginRecord::new(
+        RecordRef::named("feed_account", txn.feed_account_id, Some(txn.feed_account_name.clone())),
+        "imported_from_feed",
+    )];
+    if let Some(ref m) = import_origin {
+        let mut o = OriginRecord::new(
+            RecordRef::rails_import(m.rails_table.clone(), m.rails_id),
+            "imported_from_rails",
+        );
+        o.imported_at = Some(m.imported_at);
+        origins.push(o);
+    }
+
+    let mut authorizations = Vec::new();
+    for d in &decisions {
+        let initiator = match (d.record.initiator_kind.as_str(), d.record.initiator_id) {
+            ("person", Some(id)) => Some(RecordRef::named("person", id, d.initiator_name.clone())),
+            ("agent", Some(id)) => Some(RecordRef::named("agent_key", id, d.initiator_name.clone())),
+            ("system", _) => Some(RecordRef::singleton("system")),
+            _ => None,
+        };
+        authorizations.push(AuthorizationRecord::MutationDecision {
+            id: d.record.id,
+            policy_name: d.record.policy_name.clone(),
+            policy_version: d.record.policy_version,
+            policy_id: format!("{}_V{}", d.record.policy_name, d.record.policy_version),
+            action: d.record.action.clone(),
+            outcome: d.record.outcome.clone(),
+            reason: d.record.reason.clone(),
+            source: d.record.source.clone(),
+            initiator,
+            evidence: d.record.evidence.clone(),
+            created_at: d.record.created_at,
+        });
+    }
+
+    let mut actors = Vec::new();
+    let mut seen_actors = HashSet::new();
+    for pl in &postings {
+        push_posting_actors(&mut actors, &mut seen_actors, pl);
+    }
+    for ev in &events {
+        match (ev.actor_kind.as_str(), ev.actor_id) {
+            ("person", Some(id)) => {
+                push_unique_actor(
+                    &mut actors,
+                    &mut seen_actors,
+                    RecordRef::named("person", id, ev.actor_name.clone()),
+                );
+            }
+            ("agent", Some(id)) => {
+                push_unique_actor(
+                    &mut actors,
+                    &mut seen_actors,
+                    RecordRef::named("agent_key", id, ev.actor_name.clone()),
+                );
+            }
+            ("system", None) if ev.command.is_some() => {
+                push_unique_actor(
+                    &mut actors,
+                    &mut seen_actors,
+                    RecordRef {
+                        record_type: "system".to_owned(),
+                        id: None,
+                        name: ev.command.clone(),
+                        rails_table: None,
+                        rails_id: None,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut links = Vec::new();
+    for pl in &postings {
+        let je_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", pl.journal_entry_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            pl.journal_entry_id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "journal_entry_posting".to_owned(),
+            record: je_ref,
+            lifecycle_status: pl.lifecycle_status.as_str().to_owned(),
+            version_number: pl.rule_version,
+            ended_at: pl.ended_at,
+            end_reason: pl.end_reason.clone(),
+        });
+    }
+
+    let lifecycle_state = match txn.status {
+        TransactionStatus::Pending => LifecycleState::Pending,
+        TransactionStatus::Ignored => LifecycleState::Ignored,
+        TransactionStatus::Categorized | TransactionStatus::Matched | TransactionStatus::Resolved => {
+            LifecycleState::Active
+        }
+    };
+
+    let lifecycle = LineageLifecycle {
+        status: lifecycle_state,
+        entry_status: None,
+        transaction_status: Some(txn.status),
+        posted_at: None,
+        reversal_of_id: None,
+        reversed_by_id: None,
+        adjusts_entry_id: None,
+        links,
+    };
+
+    let policy_expected = events
+        .iter()
+        .any(|ev| domain_lineage::event_expects_authorization(&ev.kind, &ev.actor_kind))
+        || postings
+            .iter()
+            .any(|pl| pl.created_by_kind == Some(ActorKind::Agent) || pl.ended_by_kind == Some(ActorKind::Agent));
+
+    let evidence = LineageEvidence {
+        events: events
+            .into_iter()
+            .map(|ev| EvidenceEvent {
+                id: ev.id,
+                kind: ev.kind,
+                command: ev.command,
+                actor_kind: ev.actor_kind,
+                actor_id: ev.actor_id,
+                mutation_decision_id: ev.mutation_decision_id,
+                created_at: ev.at,
+                payload: ev.payload,
+            })
+            .collect(),
+        posting_links: postings
+            .iter()
+            .map(serialize_posting_link)
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+
+    Ok(domain_lineage::build_resolution(
+        subject,
+        lifecycle,
+        None,
+        EntrySource::Import,
+        EntryType::Standard,
+        false,
+        policy_expected,
+        origins,
+        authorizations,
+        actors,
+        Vec::new(),
+        evidence,
+    ))
 }

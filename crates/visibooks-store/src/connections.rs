@@ -306,10 +306,18 @@ pub async fn delete_connection(tx: &mut Tx, id: Uuid) -> anyhow::Result<bool> {
 }
 
 /// Whether this connection has any imported bank/card transactions.
-///
-/// TODO(#50): query `imported_transactions` once issue #50 adds the table.
-pub async fn has_imported_transactions(_tx: &mut Tx, _connection_id: Uuid) -> anyhow::Result<bool> {
-    Ok(false)
+pub async fn has_imported_transactions(tx: &mut Tx, connection_id: Uuid) -> anyhow::Result<bool> {
+    let row = sqlx::query(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM imported_transactions
+             WHERE connection_id = $1
+         ) AS found",
+    )
+    .bind(connection_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(row.get("found"))
 }
 
 // ── Encrypted credential blobs ────────────────────────────────────────────────
