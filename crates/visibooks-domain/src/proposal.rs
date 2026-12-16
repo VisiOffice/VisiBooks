@@ -102,6 +102,7 @@ pub enum ProposalKind {
     JournalEntry,
     Reversal,
     ClosingEntry,
+    Categorization,
 }
 
 impl ProposalKind {
@@ -110,6 +111,7 @@ impl ProposalKind {
             ProposalKind::JournalEntry => "journal_entry",
             ProposalKind::Reversal => "reversal",
             ProposalKind::ClosingEntry => "closing_entry",
+            ProposalKind::Categorization => "categorization",
         }
     }
 
@@ -118,6 +120,7 @@ impl ProposalKind {
             "journal_entry" => ProposalKind::JournalEntry,
             "reversal" => ProposalKind::Reversal,
             "closing_entry" => ProposalKind::ClosingEntry,
+            "categorization" => ProposalKind::Categorization,
             _ => return None,
         })
     }
@@ -337,6 +340,7 @@ mod tests {
             ProposalKind::JournalEntry,
             ProposalKind::Reversal,
             ProposalKind::ClosingEntry,
+            ProposalKind::Categorization,
         ] {
             assert_eq!(ProposalKind::from_str(k.as_str()).unwrap(), k);
         }

@@ -4,11 +4,11 @@ use crate::permissions::Permission;
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "proposal.create",
-        summary: "Queue an agent proposal (journal_entry, reversal, or closing_entry) for human review. Validates the payload and stores a computed preview; nothing posts until approved by a person.",
+        summary: "Queue an agent proposal (journal_entry, reversal, closing_entry, or categorization) for human review. Validates the payload and stores a computed preview; nothing posts until approved by a person.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Prepare,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["kind","rationale","payload"],"properties":{"kind":{"type":"string","enum":["journal_entry","reversal","closing_entry"]},"title":{"type":["string","null"],"description":"Optional short summary for review screens. Whitespace is collapsed and titles longer than 120 characters are trimmed, not rejected."},"rationale":{"type":"string","minLength":10,"maxLength":2000,"description":"Required explanation for the human reviewer (10-2000 characters after trimming)."},"payload":{"type":"object","description":"Kind-specific payload. For journal_entry: journal.create input (entry_type standard|adjusting). For reversal: {journal_entry_id}. For closing_entry: {close_date, entry_date?, memo?, splits: [{account_id|account_number, percent}]} where percent is a decimal string with at most 3 decimals summing to 100.000 across equity accounts; computed lines are stored and executed as a journal_entry with entry_type closing."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["kind","rationale","payload"],"properties":{"kind":{"type":"string","enum":["journal_entry","reversal","closing_entry","categorization"]},"title":{"type":["string","null"],"description":"Optional short summary for review screens. Whitespace is collapsed and titles longer than 120 characters are trimmed, not rejected."},"rationale":{"type":"string","minLength":10,"maxLength":2000,"description":"Required explanation for the human reviewer (10-2000 characters after trimming)."},"payload":{"type":"object","description":"Kind-specific payload. For journal_entry: journal.create input (entry_type standard|adjusting). For reversal: {journal_entry_id}. For closing_entry: {close_date, entry_date?, memo?, splits: [{account_id|account_number, percent}]}. For categorization: {items: [{transaction_id, account_id|account_number, memo?, contact_id?}]} (1-200 pending bank transactions, each validated and previewed with exact would_post lines)."}}}"#,
     },
     CommandSpec {
         name: "proposal.list",

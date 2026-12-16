@@ -880,7 +880,7 @@ async fn payvy_verbs_unimplemented_verbs_and_conflicting_dry_run_flags_are_refus
         &prep_key,
         json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": { "name": "categorize_transactions", "arguments": {} }
+            "params": { "name": "get_business_context", "arguments": {} }
         }),
     )
     .await;

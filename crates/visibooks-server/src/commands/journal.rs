@@ -1753,3 +1753,126 @@ async fn create_adjustment(cx: &mut Cx<'_>, input: CreateAdjustmentInput) -> Res
     let detail = serialize_detail(cx, draft).await?;
     Ok(json!({ "journal_entry": detail, "replayed": false }))
 }
+
+/// Parameters for creating and immediately posting a journal entry inside an
+/// existing transaction (used by bank categorization and other subledger flows).
+pub(crate) struct PostEntryParams {
+    pub(crate) period: Period,
+    pub(crate) entry_date: NaiveDate,
+    pub(crate) memo: Option<String>,
+    pub(crate) entry_type: EntryType,
+    pub(crate) source: EntrySource,
+    pub(crate) contact_id: Option<Uuid>,
+    pub(crate) lines: Vec<LineInput>,
+}
+
+/// Creates a balanced draft journal entry with the given `source` and
+/// immediately posts it through [`validate_and_post_draft`] in the caller's
+/// transaction, emitting both `journal.created` and `journal.posted`.
+///
+/// Callers must hold the `FOR UPDATE` lock on `params.period` before calling.
+pub(crate) async fn create_and_post_entry_in_tx(
+    cx: &mut Cx<'_>,
+    params: PostEntryParams,
+) -> Result<(JournalEntryRow, EntryTotals), CommandError> {
+    let memo = normalize_memo(params.memo.as_deref());
+    let (domain_lines, prepared_lines) = prepare_lines(&params.lines);
+
+    let domain_entry = JournalEntry::new(params.entry_date, memo.clone(), domain_lines);
+    let draft_totals = ledger::validate_draft(&domain_entry, period_window(&params.period)).map_err(ledger_err)?;
+    let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
+    validate_draft_line_segments(cx, &prepared_lines, &accounts_by_id, false).await?;
+    contact::ensure_active_contacts(
+        cx,
+        params
+            .contact_id
+            .into_iter()
+            .chain(prepared_lines.iter().filter_map(|l| l.contact_id)),
+    )
+    .await?;
+
+    let store_lines: Vec<NewJournalLine<'_>> = prepared_lines
+        .iter()
+        .map(|l| NewJournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.as_deref(),
+            contact_id: l.contact_id,
+            position: l.position,
+        })
+        .collect();
+
+    let (mut draft, line_ids) = journal::create_returning_line_ids(
+        &mut cx.tx,
+        cx.company_id,
+        NewJournalEntry {
+            period_id: params.period.id,
+            entry_date: params.entry_date,
+            memo: memo.as_deref(),
+            entry_type: params.entry_type,
+            source: params.source,
+            kind: EntryKind::Normal,
+            contact_id: params.contact_id,
+            csv_upload_id: None,
+            created_by: actor_person_id(cx.actor),
+        },
+        &store_lines,
+        cx.now,
+    )
+    .await?;
+
+    let mut inserted_any_segments = false;
+    for (line_id, prepared) in line_ids.iter().zip(prepared_lines.iter()) {
+        if !prepared.segments.is_empty() {
+            segments::insert_line_segments(&mut cx.tx, cx.company_id, *line_id, &prepared.segments, cx.now)
+                .await
+                .map_err(map_segment_write_err)?;
+            inserted_any_segments = true;
+        }
+    }
+    if inserted_any_segments {
+        draft = journal::get(&mut cx.tx, draft.id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+    }
+
+    cx.emit(
+        "journal.created",
+        Some(draft.id),
+        json!({
+            "journal_entry_id": draft.id,
+            "period_id": draft.period_id,
+            "entry_date": draft.entry_date,
+            "memo": draft.memo,
+            "entry_type": draft.entry_type,
+            "source": draft.source,
+            "kind": draft.kind,
+            "total_debits": draft_totals.debits,
+            "total_credits": draft_totals.credits,
+            "line_count": store_lines.len(),
+        }),
+    )
+    .await?;
+
+    let (posted, totals) = validate_and_post_draft(cx, &draft, &params.period).await?;
+
+    cx.emit(
+        "journal.posted",
+        Some(posted.id),
+        json!({
+            "journal_entry_id": posted.id,
+            "period_id": posted.period_id,
+            "entry_date": posted.entry_date,
+            "memo": posted.memo,
+            "entry_type": posted.entry_type,
+            "source": posted.source,
+            "kind": posted.kind,
+            "total_debits": totals.debits,
+            "total_credits": totals.credits,
+        }),
+    )
+    .await?;
+
+    Ok((posted, totals))
+}

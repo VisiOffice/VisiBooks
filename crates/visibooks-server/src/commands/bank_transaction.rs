@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -10,15 +10,21 @@ use visibooks_domain::bank_transaction::{
     IMPLEMENTED_SUGGESTION_ENGINES, MAX_LIST_LIMIT, PostingLifecycleStatus, SuggestionTransaction, TransactionStatus,
     TransactionSuggestions, UNIMPLEMENTED_SUGGESTION_ENGINES,
 };
+use visibooks_domain::categorization::{
+    self, BankRowInput, CategorizationAccount, CategorizationError, CategorizationSpec, SplitLineSpec,
+};
 use visibooks_domain::connection::Provider;
-use visibooks_domain::ledger::EntryStatus;
+use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
+use visibooks_domain::segment::LineSegmentAssignment;
+use visibooks_store::accounts::{self, Account};
 use visibooks_store::bank_transactions::{
-    self, ClosePostingLink, ImportedTransaction, ListFilter, TransactionPosting, WriteError,
+    self, ClosePostingLink, ImportedTransaction, ListFilter, OpenPostingLink, TransactionPosting, WriteError,
 };
 use visibooks_store::events::ActorKind;
-use visibooks_store::{connections, journal, periods};
+use visibooks_store::journal::JournalEntryRow;
+use visibooks_store::{connections, journal, periods, segments};
 
-use super::{CommandError, Cx, contact, journal as journal_cmd, parse};
+use super::{CommandError, Cx, contact, journal as journal_cmd, parse, period as period_cmd};
 use crate::Actor;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -36,6 +42,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "bank_transaction.bulk_invert" => bulk_invert(cx, parse(input)?).await,
         "bank_transaction.delete" => delete(cx, parse(input)?).await,
         "bank_transaction.bulk_delete" => bulk_delete(cx, parse(input)?).await,
+        "bank_transaction.categorize" => categorize(cx, parse(input)?).await,
+        "bank_transaction.bulk_categorize" => bulk_categorize(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -932,4 +940,515 @@ pub(crate) async fn detach_on_journal_reversal(
         cx.emit("bank_transaction.unlinked", Some(updated.id), payload).await?;
     }
     Ok(())
+}
+
+// ── Shared categorization engine (`categorize_row`) ───────────────────────────
+
+fn cat_err(e: CategorizationError) -> CommandError {
+    match e {
+        CategorizationError::MemoTooLong => CommandError::Invalid(e.to_string()),
+        other => CommandError::refused(other.code(), other.to_string()),
+    }
+}
+
+fn to_cat_account(a: &Account) -> CategorizationAccount {
+    CategorizationAccount {
+        id: a.id,
+        active: a.active,
+        sub_type: a.sub_type,
+    }
+}
+
+/// Target of a bank transaction categorization: one category account or >= 2
+/// split counter lines.
+#[derive(Debug, Clone)]
+pub(crate) enum CategorizationTarget {
+    Single { account_id: Uuid },
+    Splits(Vec<CategorizationSplit>),
+}
+
+/// One split counter line passed to [`categorize_row`].
+#[derive(Debug, Clone)]
+pub(crate) struct CategorizationSplit {
+    pub(crate) account_id: Uuid,
+    pub(crate) amount: Cents,
+    pub(crate) memo: Option<String>,
+    pub(crate) segments: Vec<LineSegmentAssignment>,
+}
+
+/// Full categorization parameters passed as data to [`categorize_row`].
+#[derive(Debug, Clone)]
+pub(crate) struct Categorization {
+    pub(crate) target: CategorizationTarget,
+    pub(crate) period_id: Option<Uuid>,
+    pub(crate) memo: Option<String>,
+    pub(crate) contact_id: Option<Uuid>,
+    pub(crate) segments: Vec<LineSegmentAssignment>,
+    pub(crate) source: EntrySource,
+    /// Seam flag for issue #53 (merchant memory learning).
+    pub(crate) learn_merchant_memory: bool,
+}
+
+/// Durable posting-link lineage metadata passed as data to [`categorize_row`]
+/// so manual, bulk, agent proposal, rule (#52), merchant-memory (#53), AI
+/// (#54), and matcher paths all share one posting function.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CategorizationLineage {
+    pub(crate) actor_kind: Option<ActorKind>,
+    pub(crate) actor_id: Option<Uuid>,
+    pub(crate) mutation_decision_id: Option<Uuid>,
+    pub(crate) rule_type: Option<String>,
+    pub(crate) rule_id: Option<Uuid>,
+    pub(crate) rule_version: Option<i32>,
+    pub(crate) rule_version_id: Option<Uuid>,
+    pub(crate) evidence: Value,
+}
+
+/// Result returned by [`categorize_row`].
+pub(crate) struct CategorizeOutcome {
+    pub(crate) transaction: ImportedTransaction,
+    pub(crate) journal_entry: JournalEntryRow,
+    pub(crate) posting: TransactionPosting,
+}
+
+/// Single posting path from a pending imported bank/card transaction to a
+/// posted journal entry with durable `transaction_postings` lineage.
+///
+/// Callers must hold a `FOR UPDATE` lock on `row` (via
+/// `bank_transactions::get_for_update`). Validates status, feed GL mapping,
+/// active non-AR/AP target accounts, non-self-posting, active contact, and
+/// open/auto-created period; creates and posts the entry through the existing
+/// journal pipeline; marks the row `categorized`; opens the active posting
+/// link; and emits `bank_transaction.categorized`.
+pub(crate) async fn categorize_row(
+    cx: &mut Cx<'_>,
+    row: &ImportedTransaction,
+    categorization: Categorization,
+    lineage: CategorizationLineage,
+) -> Result<CategorizeOutcome, CommandError> {
+    if row.status != TransactionStatus::Pending {
+        return Err(cat_err(CategorizationError::NotPending(row.status)));
+    }
+    let bank_gl_id = row
+        .feed_account_gl_account_id
+        .ok_or_else(|| cat_err(CategorizationError::FeedAccountUnmapped))?;
+
+    // Collect and load all referenced GL accounts (bank GL + target account(s)).
+    let mut acct_ids = vec![bank_gl_id];
+    match &categorization.target {
+        CategorizationTarget::Single { account_id } => acct_ids.push(*account_id),
+        CategorizationTarget::Splits(splits) => {
+            for s in splits {
+                acct_ids.push(s.account_id);
+            }
+        }
+    }
+    let unique_ids: Vec<Uuid> = acct_ids.into_iter().collect::<HashSet<_>>().into_iter().collect();
+    let loaded = accounts::get_many_by_ids(&mut cx.tx, &unique_ids).await?;
+    let by_id: HashMap<Uuid, Account> = loaded.into_iter().map(|a| (a.id, a)).collect();
+
+    let bank_acct = by_id
+        .get(&bank_gl_id)
+        .ok_or_else(|| CommandError::refused("account_not_found", format!("feed GL account {bank_gl_id} not found")))?;
+
+    let spec = match &categorization.target {
+        CategorizationTarget::Single { account_id } => {
+            let target = by_id
+                .get(account_id)
+                .ok_or_else(|| CommandError::refused("account_not_found", format!("account {account_id} not found")))?;
+            CategorizationSpec::Single {
+                account: to_cat_account(target),
+                segments: categorization.segments.clone(),
+            }
+        }
+        CategorizationTarget::Splits(splits) => {
+            let mut split_specs = Vec::with_capacity(splits.len());
+            for s in splits {
+                let target = by_id.get(&s.account_id).ok_or_else(|| {
+                    CommandError::refused("account_not_found", format!("account {} not found", s.account_id))
+                })?;
+                split_specs.push(SplitLineSpec {
+                    account: to_cat_account(target),
+                    amount: s.amount,
+                    memo: s.memo.as_deref(),
+                    segments: s.segments.clone(),
+                });
+            }
+            CategorizationSpec::Splits {
+                lines: split_specs,
+                default_segments: categorization.segments.clone(),
+            }
+        }
+    };
+
+    let bank_row = BankRowInput {
+        status: row.status,
+        amount: row.amount_cents,
+        feed_gl_account: Some(to_cat_account(bank_acct)),
+        description: row.description.as_deref(),
+    };
+    let built =
+        categorization::build_categorization(&bank_row, &spec, categorization.memo.as_deref()).map_err(cat_err)?;
+
+    if let Some(cid) = categorization.contact_id {
+        contact::ensure_active_contacts(cx, [cid]).await?;
+    }
+
+    let period = match categorization.period_id {
+        Some(pid) => {
+            let p = periods::get_for_update(&mut cx.tx, pid)
+                .await?
+                .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+            if !p.status.accepts_edits() {
+                return Err(CommandError::refused(
+                    "period_locked",
+                    format!("period '{}' ({} to {}) is closed", p.name, p.start_date, p.end_date),
+                ));
+            }
+            p
+        }
+        None => period_cmd::find_or_create_open_period_for_date(cx, row.posted_on).await?,
+    };
+
+    let line_count = built.lines.len();
+    let mode = match &categorization.target {
+        CategorizationTarget::Single { .. } => "single",
+        CategorizationTarget::Splits(_) => "split",
+    };
+    let line_inputs: Vec<journal_cmd::LineInput> = built
+        .lines
+        .into_iter()
+        .map(|l| journal_cmd::LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo,
+            contact_id: None,
+            position: Some(l.position),
+            segments: l
+                .segments
+                .into_iter()
+                .map(|s| journal_cmd::LineSegmentInput {
+                    segment_type_id: s.segment_type_id,
+                    segment_id: s.segment_id,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let (posted, _totals) = journal_cmd::create_and_post_entry_in_tx(
+        cx,
+        journal_cmd::PostEntryParams {
+            period,
+            entry_date: row.posted_on,
+            memo: built.memo,
+            entry_type: EntryType::Standard,
+            source: categorization.source,
+            contact_id: categorization.contact_id,
+            lines: line_inputs,
+        },
+    )
+    .await?;
+
+    if let Some(cid) = categorization.contact_id
+        && row.contact_id != Some(cid)
+    {
+        bank_transactions::update_metadata(&mut cx.tx, row.id, row.memo.as_deref(), Some(cid), cx.now)
+            .await
+            .map_err(write_err)?;
+    }
+
+    let (default_actor_kind, default_actor_id) = actor_identity(cx.actor);
+    let created_by_kind = lineage.actor_kind.or(default_actor_kind);
+    let created_by_id = if lineage.actor_kind.is_some() {
+        lineage.actor_id
+    } else {
+        lineage.actor_id.or(default_actor_id)
+    };
+    let mutation_decision_id = lineage.mutation_decision_id.or(cx.mutation_decision_id);
+    let evidence = if lineage.evidence.is_null() {
+        json!({})
+    } else {
+        lineage.evidence
+    };
+
+    let (updated, posting) = bank_transactions::link_to_journal_entry(
+        &mut cx.tx,
+        cx.company_id,
+        row.id,
+        TransactionStatus::Categorized,
+        posted.id,
+        &OpenPostingLink {
+            created_by_kind,
+            created_by_id,
+            mutation_decision_id,
+            rule_type: lineage.rule_type.as_deref(),
+            rule_id: lineage.rule_id,
+            rule_version: lineage.rule_version,
+            rule_version_id: lineage.rule_version_id,
+            evidence: &evidence,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    let mut event_payload = json!({
+        "bank_transaction_id": updated.id,
+        "feed_account_id": updated.feed_account_id,
+        "journal_entry_id": posted.id,
+        "posting_id": posting.id,
+        "period_id": posted.period_id,
+        "posted_on": updated.posted_on,
+        "amount_cents": updated.amount_cents,
+        "mode": mode,
+        "line_count": line_count,
+        "contact_id": categorization.contact_id,
+    });
+    if let Some(decision_id) = mutation_decision_id {
+        event_payload["mutation_decision_id"] = json!(decision_id);
+    }
+    if let Some(rule_id) = lineage.rule_id {
+        event_payload["rule_id"] = json!(rule_id);
+    }
+    if let Some(rule_version) = lineage.rule_version {
+        event_payload["rule_version"] = json!(rule_version);
+    }
+    cx.emit("bank_transaction.categorized", Some(updated.id), event_payload)
+        .await?;
+
+    // Seam for issue #53 (merchant memory learning): once merchant_mappings
+    // lands, invoke merchant memory learning here when
+    // `categorization.learn_merchant_memory && !cx.preview`, passing
+    // `row.description`, the single category account (if any), and
+    // `categorization.contact_id`.
+    let _ = categorization.learn_merchant_memory;
+
+    // Seam for issue #54 (AI suggestion outcomes): once ai_suggestions lands,
+    // record `accepted` if the chosen account matches the live pending
+    // suggestion, otherwise `edited`, when `!cx.preview`.
+
+    Ok(CategorizeOutcome {
+        transaction: updated,
+        journal_entry: posted,
+        posting,
+    })
+}
+
+// ── bank_transaction.categorize & bulk_categorize ─────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CategorizeSplitInput {
+    account_id: Uuid,
+    amount_cents: i64,
+    memo: Option<String>,
+    segment_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<journal_cmd::LineSegmentInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CategorizeInput {
+    id: Uuid,
+    account_id: Option<Uuid>,
+    splits: Option<Vec<CategorizeSplitInput>>,
+    period_id: Option<Uuid>,
+    memo: Option<String>,
+    contact_id: Option<Uuid>,
+    segment_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<journal_cmd::LineSegmentInput>,
+}
+
+async fn resolve_segment_inputs(
+    cx: &mut Cx<'_>,
+    segment_id: Option<Uuid>,
+    segments_input: Vec<journal_cmd::LineSegmentInput>,
+) -> Result<Vec<LineSegmentAssignment>, CommandError> {
+    if segment_id.is_some() && !segments_input.is_empty() {
+        return Err(CommandError::Invalid(
+            "provide either segment_id or segments, not both".into(),
+        ));
+    }
+    if let Some(sid) = segment_id {
+        let seg = segments::get_segment_by_id(&mut cx.tx, sid)
+            .await?
+            .ok_or_else(|| CommandError::refused("unknown_segment", format!("segment {sid} not found")))?;
+        return Ok(vec![LineSegmentAssignment {
+            segment_type_id: seg.segment_type_id,
+            segment_id: seg.id,
+        }]);
+    }
+    Ok(segments_input
+        .into_iter()
+        .map(|s| LineSegmentAssignment {
+            segment_type_id: s.segment_type_id,
+            segment_id: s.segment_id,
+        })
+        .collect())
+}
+
+async fn categorize(cx: &mut Cx<'_>, input: CategorizeInput) -> Result<Value, CommandError> {
+    let target = match (input.account_id, input.splits) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(CommandError::Invalid(
+                "provide either account_id or splits, not both".into(),
+            ));
+        }
+        (Some(account_id), None) => CategorizationTarget::Single { account_id },
+        (None, Some(raw_splits)) => {
+            let mut resolved_splits = Vec::with_capacity(raw_splits.len());
+            for s in raw_splits {
+                let segs = resolve_segment_inputs(cx, s.segment_id, s.segments).await?;
+                resolved_splits.push(CategorizationSplit {
+                    account_id: s.account_id,
+                    amount: Cents(s.amount_cents),
+                    memo: s.memo,
+                    segments: segs,
+                });
+            }
+            CategorizationTarget::Splits(resolved_splits)
+        }
+    };
+
+    let entry_segments = resolve_segment_inputs(cx, input.segment_id, input.segments).await?;
+
+    let row = bank_transactions::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+    let outcome = categorize_row(
+        cx,
+        &row,
+        Categorization {
+            target,
+            period_id: input.period_id,
+            memo: input.memo,
+            contact_id: input.contact_id,
+            segments: entry_segments,
+            source: EntrySource::Import,
+            learn_merchant_memory: true,
+        },
+        CategorizationLineage {
+            evidence: json!({ "source": "bank_transaction.categorize" }),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let journal_entry = journal_cmd::serialize_detail(cx, outcome.journal_entry).await?;
+    Ok(json!({
+        "transaction": BankTransactionView::from(outcome.transaction),
+        "journal_entry": journal_entry,
+        "posting": outcome.posting,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkCategorizeInput {
+    ids: Vec<Uuid>,
+    account_id: Uuid,
+    memo: Option<String>,
+    contact_id: Option<Uuid>,
+    segment_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<journal_cmd::LineSegmentInput>,
+}
+
+async fn bulk_categorize(cx: &mut Cx<'_>, input: BulkCategorizeInput) -> Result<Value, CommandError> {
+    if input.ids.is_empty() {
+        return Err(CommandError::Invalid("ids must not be empty".into()));
+    }
+    domain::validate_id_count(input.ids.len()).map_err(domain_err)?;
+    let ids = dedupe_ids(input.ids);
+
+    // Pre-validate shared target account, contact, memo, and segments before
+    // processing individual rows so batch-wide bad inputs fail fast with their
+    // exact refusal code.
+    let target_acct = accounts::get_by_id(&mut cx.tx, input.account_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("account_not_found", format!("account {} not found", input.account_id)))?;
+    if !target_acct.active {
+        return Err(cat_err(CategorizationError::AccountInactive));
+    }
+    if let Some(sub_type) = target_acct.sub_type
+        && categorization::is_ar_or_ap_sub_type(Some(sub_type))
+    {
+        return Err(cat_err(CategorizationError::ControlAccountNotAllowed { sub_type }));
+    }
+    if let Some(cid) = input.contact_id {
+        contact::ensure_active_contacts(cx, [cid]).await?;
+    }
+    categorization::resolve_entry_memo(input.memo.as_deref(), None).map_err(cat_err)?;
+    let entry_segments = resolve_segment_inputs(cx, input.segment_id, input.segments).await?;
+
+    let mut successes = Vec::new();
+    let mut journal_entry_ids = Vec::new();
+    let mut failures = Vec::new();
+
+    for id in ids {
+        let account_id = input.account_id;
+        let memo = input.memo.clone();
+        let contact_id = input.contact_id;
+        let segs = entry_segments.clone();
+
+        match cx
+            .in_savepoint("bank_txn_categorize", move |cx| {
+                Box::pin(async move {
+                    let row = bank_transactions::get_for_update(&mut cx.tx, id)
+                        .await?
+                        .ok_or(CommandError::NotFound("bank_transaction"))?;
+                    categorize_row(
+                        cx,
+                        &row,
+                        Categorization {
+                            target: CategorizationTarget::Single { account_id },
+                            period_id: None,
+                            memo,
+                            contact_id,
+                            segments: segs,
+                            source: EntrySource::Import,
+                            learn_merchant_memory: true,
+                        },
+                        CategorizationLineage {
+                            evidence: json!({ "source": "bank_transaction.bulk_categorize" }),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                })
+            })
+            .await
+        {
+            Ok(outcome) => {
+                successes.push(outcome.transaction.id);
+                journal_entry_ids.push(outcome.journal_entry.id);
+            }
+            Err(CommandError::Internal(err)) => return Err(CommandError::Internal(err)),
+            Err(err) => failures.push(BulkFailure {
+                id,
+                code: err.code(),
+                error: err.to_string(),
+            }),
+        }
+    }
+
+    if successes.is_empty() {
+        let mut extra = Map::new();
+        extra.insert("failures".into(), json!(failures));
+        return Err(CommandError::conflict_with(
+            "no_change",
+            "bank_transaction.bulk_categorize changed nothing",
+            extra,
+        ));
+    }
+
+    Ok(json!({
+        "successes": successes,
+        "journal_entry_ids": journal_entry_ids,
+        "failures": failures,
+    }))
 }

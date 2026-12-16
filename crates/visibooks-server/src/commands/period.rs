@@ -586,3 +586,62 @@ fn map_period_error(err: PeriodError) -> CommandError {
         PeriodError::Db(e) => CommandError::from(e),
     }
 }
+
+/// Finds the open period covering `date`, or race-safely creates the calendar-
+/// month open period (emitting `period.created` with `auto_created: true`) and
+/// returns it locked `FOR UPDATE`.
+///
+/// Refuses with `period_locked` if a closed period covers `date` and with
+/// `period_overlap` if a partial-month period overlaps the calendar month
+/// without covering `date`.
+pub(crate) async fn find_or_create_open_period_for_date(
+    cx: &mut Cx<'_>,
+    date: NaiveDate,
+) -> Result<Period, CommandError> {
+    let ensured = periods::ensure_open_period_for(&mut cx.tx, cx.company_id, date, cx.now)
+        .await
+        .map_err(|err| match err {
+            PeriodError::Closed(p) => CommandError::refused(
+                "period_locked",
+                format!("period '{}' ({} to {}) is closed", p.name, p.start_date, p.end_date),
+            ),
+            PeriodError::Overlap => CommandError::refused(
+                "period_overlap",
+                "cannot auto-create calendar-month period because a partial period overlaps it",
+            ),
+            PeriodError::Referenced => {
+                CommandError::refused("period_has_entries", "period is referenced by existing ledger records")
+            }
+            PeriodError::Db(e) => CommandError::from(e),
+        })?;
+
+    if ensured.created {
+        cx.emit(
+            "period.created",
+            Some(ensured.period.id),
+            json!({
+                "name": ensured.period.name,
+                "start_date": ensured.period.start_date,
+                "end_date": ensured.period.end_date,
+                "auto_created": true,
+            }),
+        )
+        .await?;
+    }
+
+    let locked = periods::get_for_update(&mut cx.tx, ensured.period.id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+
+    if !locked.status.accepts_edits() {
+        return Err(CommandError::refused(
+            "period_locked",
+            format!(
+                "period '{}' ({} to {}) is closed",
+                locked.name, locked.start_date, locked.end_date
+            ),
+        ));
+    }
+
+    Ok(locked)
+}

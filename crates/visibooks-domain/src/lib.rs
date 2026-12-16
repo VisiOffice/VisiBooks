@@ -5,6 +5,7 @@ pub mod account;
 pub mod attachment;
 pub mod bank_transaction;
 pub mod cash_flow;
+pub mod categorization;
 pub mod chart;
 pub mod close_readiness;
 pub mod closing_entry;

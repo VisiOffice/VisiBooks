@@ -10,7 +10,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 - **Tool names:** `tools/list` advertises every mapped command under its Rails verb name (for example `get_snapshot`). `tools/call` accepts both the Rails verb name and the generated `<area>_<verb>` command name (for example `report_snapshot`). Commands not in this table continue to appear under their generated `<area>_<verb>` name.
 - **`entity` argument:** In Rails, API keys could span multiple entities, so every tool accepted an `entity` parameter. In VisiBooks, every agent key is scoped to a single company; the MCP server accepts and ignores `entity` on mapped Rails verbs.
 - **Dry-run defaults:** Mutating verbs marked `yes` under **Dry run default** run in preview mode when neither `dry_run` nor `preview` is passed. Pass `dry_run: false` (or `preview: false`) to execute.
-- **Adapted inputs:** `propose_journal_entry`, `propose_reversal`, and `propose_closing_entry` adapt their flat Rails inputs into `proposal.create` (`journal_entry`, `reversal`, and `closing_entry` kinds). `get_close_readiness` requires `period_id` because close readiness is evaluated per accounting period in the rebuild.
+- **Adapted inputs:** `propose_journal_entry`, `propose_reversal`, `propose_closing_entry`, and `categorize_transactions` adapt their flat Rails inputs into `proposal.create` (`journal_entry`, `reversal`, `closing_entry`, and `categorization` kinds). `get_close_readiness` requires `period_id` because close readiness is evaluated per accounting period in the rebuild.
 
 ## Phase summary
 
@@ -18,12 +18,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---:|---:|---|
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
-| Phase 2 | 20 | 1 | no |
+| Phase 2 | 20 | 2 | no |
 | Phase 3 | 8 | 2 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 3 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **15** | |
+| **Total** | **60** | **16** | |
 
 ## Verb table
 
@@ -38,7 +38,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `list_invoice_documents` | Not carried (Payvy) | `not_carried_payvy` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/invoice_documents` |
 | `allocate_invoice_document` | Not carried (Payvy) | `not_carried_payvy` | — | `direct` |  | `agent:allocate` | `POST /api/v1/books/agent/allocate_invoice_document` |
 | `get_account_activity` | 1 | `carried` | `report.account_activity` | `read` |  | `agent:read` | `GET /api/v1/books/agent/account_activity` |
-| `categorize_transactions` | 2 | `carried` | — | `specialized` | yes | `agent:categorize` | `POST /api/v1/books/agent/categorize_transactions` |
+| `categorize_transactions` | 2 | `carried` | `proposal.create` (`categorization`) | `specialized` | yes | `agent:categorize` | `POST /api/v1/books/agent/categorize_transactions` |
 | `propose_automation` | 2 | `carried` | — | `proposal` |  | `agent:categorize` | `POST /api/v1/books/agent/propose_automation` |
 | `create_item` | 5 | `carried` | — | `direct` |  | `agent:configure` | `POST /api/v1/books/agent/create_item` |
 | `get_inventory_on_hand` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/inventory_on_hand` |

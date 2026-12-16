@@ -50,6 +50,22 @@ pub enum PeriodRuleError {
     AlreadyClosed,
     #[error("only closed periods can be reopened")]
     NotClosed,
+    #[error("period covering {date} is closed")]
+    PeriodLocked { date: NaiveDate },
+}
+
+impl PeriodRuleError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            PeriodRuleError::InvalidName => "invalid_period_name",
+            PeriodRuleError::EndBeforeStart => "end_before_start",
+            PeriodRuleError::CannotChangeDatesWhenClosed => "period_closed",
+            PeriodRuleError::CannotDeleteWhenClosed => "period_closed",
+            PeriodRuleError::AlreadyClosed => "period_already_closed",
+            PeriodRuleError::NotClosed => "period_not_closed",
+            PeriodRuleError::PeriodLocked { .. } => "period_locked",
+        }
+    }
 }
 
 /// Validates and trims a period name (1-200 characters).
@@ -136,6 +152,30 @@ pub fn calendar_month_for(date: NaiveDate) -> CalendarMonth {
         name,
         start_date,
         end_date,
+    }
+}
+
+/// Decision produced by [`resolve_period_for_date`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeriodResolution {
+    /// An open period already covers the date; use it as-is.
+    UseExisting,
+    /// No period covers the date; create this calendar-month open period.
+    CreateCalendarMonth(CalendarMonth),
+}
+
+/// Pure domain rule for "find or create the period for a date":
+/// - an open period covering `date` -> [`PeriodResolution::UseExisting`]
+/// - a closed period covering `date` -> `Err(PeriodRuleError::PeriodLocked)`
+/// - no period covering `date` -> [`PeriodResolution::CreateCalendarMonth`]
+pub fn resolve_period_for_date(
+    date: NaiveDate,
+    covering_status: Option<PeriodStatus>,
+) -> Result<PeriodResolution, PeriodRuleError> {
+    match covering_status {
+        Some(PeriodStatus::Open) => Ok(PeriodResolution::UseExisting),
+        Some(PeriodStatus::Closed) => Err(PeriodRuleError::PeriodLocked { date }),
+        None => Ok(PeriodResolution::CreateCalendarMonth(calendar_month_for(date))),
     }
 }
 
@@ -238,6 +278,27 @@ mod tests {
         assert_eq!(dec.name, "December 2026");
         assert_eq!(dec.start_date, d(2026, 12, 1));
         assert_eq!(dec.end_date, d(2026, 12, 31));
+    }
+
+    #[test]
+    fn resolve_period_for_date_covers_open_closed_and_missing() {
+        let date = d(2026, 3, 15);
+        assert_eq!(
+            resolve_period_for_date(date, Some(PeriodStatus::Open)),
+            Ok(PeriodResolution::UseExisting)
+        );
+        let locked = resolve_period_for_date(date, Some(PeriodStatus::Closed)).unwrap_err();
+        assert_eq!(locked, PeriodRuleError::PeriodLocked { date });
+        assert_eq!(locked.code(), "period_locked");
+
+        assert_eq!(
+            resolve_period_for_date(date, None),
+            Ok(PeriodResolution::CreateCalendarMonth(CalendarMonth {
+                name: "March 2026".to_owned(),
+                start_date: d(2026, 3, 1),
+                end_date: d(2026, 3, 31),
+            }))
+        );
     }
 
     fn arb_date() -> impl Strategy<Value = NaiveDate> {
