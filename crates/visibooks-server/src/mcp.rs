@@ -746,6 +746,8 @@ fn adapt_find_contacts(args: Value) -> Result<Value, CommandError> {
         obj.insert("limit".into(), json!(limit));
     }
     Ok(Value::Object(obj))
+}
+
 /// Rails `get_loan` took `loan_id`; the rebuild's `loan.get` takes `id`.
 fn adapt_get_loan(mut args: Value) -> Result<Value, CommandError> {
     if let Some(obj) = args.as_object_mut()
@@ -753,7 +755,9 @@ fn adapt_get_loan(mut args: Value) -> Result<Value, CommandError> {
     {
         if obj.contains_key("id") {
             return Err(CommandError::Invalid("pass either id or loan_id, not both".into()));
+        }
         obj.insert("id".into(), loan_id);
+    }
     Ok(args)
 }
 
