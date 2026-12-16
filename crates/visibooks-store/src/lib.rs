@@ -18,6 +18,7 @@ pub mod invoices;
 pub mod journal;
 pub mod ledger_exports;
 pub mod lineage;
+pub mod loan_payments;
 pub mod loans;
 pub mod mutation_decisions;
 pub mod opening_balances;

@@ -21,9 +21,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 2 | 20 | 2 | no |
 | Phase 3 | 8 | 3 | no |
 | Phase 4 | 2 | 0 | no |
-| Phase 5 | 15 | 3 | no |
+| Phase 5 | 15 | 5 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **17** | |
+| **Total** | **60** | **19** | |
 
 ## Verb table
 
@@ -80,8 +80,8 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `merge_contacts` | 3 | `carried` | `contact.merge` | `direct` | yes | `agent:configure` | `POST /api/v1/books/agent/merge_contacts` |
 | `acknowledge_transactions` | 2 | `carried` | — | `direct` |  | `agent:categorize` | `POST /api/v1/books/agent/acknowledge_transactions` |
 | `get_loan` | 5 | `carried` | `loan.get` | `read` |  | `agent:read` | `GET /api/v1/books/agent/loan` |
-| `scan_loan_payments` | 5 | `carried` | — | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/scan_loan_payments` |
-| `record_loan_payment` | 5 | `carried` | — | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/record_loan_payment` |
+| `scan_loan_payments` | 5 | `carried` | `loan.scan_payments` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/scan_loan_payments` |
+| `record_loan_payment` | 5 | `carried` | `loan.record_payment` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/record_loan_payment` |
 | `list_owner_inbox` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/books/owner_ledger/inbox` (personal ledger) |
 | `get_entity_balances` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/books/owner_ledger/entity_balances` (personal ledger) |
 | `get_owner_suggestion` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/books/transactions/:id/owner_suggestion` (personal ledger) |

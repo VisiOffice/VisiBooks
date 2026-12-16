@@ -258,6 +258,18 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
             }
         }),
+        "record_loan_payment" => json!({
+            "type": "object",
+            "required": ["loan_id"],
+            "properties": {
+                "loan_id": { "type": "string", "format": "uuid" },
+                "transaction_id": { "type": "string", "format": "uuid", "description": "Pending imported bank transaction ID (Rails alias for imported_transaction_id)." },
+                "imported_transaction_id": { "type": "string", "format": "uuid", "description": "Pending imported bank transaction ID (native style)." },
+                "period_number": { "type": ["integer", "null"], "description": "Target schedule period number (defaults to oldest unpaid when principal_only is false). Cannot be combined with principal_only=true." },
+                "principal_only": { "type": "boolean", "description": "When true, records a principal-only paydown that settles no period and recasts the schedule. Cannot be combined with period_number." },
+                "notes": { "type": ["string", "null"], "maxLength": 5000 }
+            }
+        }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
     }
 }
@@ -833,6 +845,22 @@ fn adapt_get_loan(mut args: Value) -> Result<Value, CommandError> {
     Ok(args)
 }
 
+/// Rails `record_loan_payment` took `transaction_id`; the rebuild's
+/// `loan.record_payment` takes `imported_transaction_id`.
+fn adapt_record_loan_payment(mut args: Value) -> Result<Value, CommandError> {
+    if let Some(obj) = args.as_object_mut()
+        && let Some(txn_id) = obj.remove("transaction_id")
+    {
+        if obj.contains_key("imported_transaction_id") {
+            return Err(CommandError::Invalid(
+                "pass either imported_transaction_id or transaction_id, not both".into(),
+            ));
+        }
+        obj.insert("imported_transaction_id".into(), txn_id);
+    }
+    Ok(args)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListPendingTransactionsInput {
@@ -1043,6 +1071,7 @@ async fn adapt_rails_verb_input(
         "find_contacts" => adapt_find_contacts(args),
         "get_loan" => adapt_get_loan(args),
         "list_customer_invoices" => adapt_list_customer_invoices(args),
+        "record_loan_payment" => adapt_record_loan_payment(args),
         _ => Ok(args),
     }
 }

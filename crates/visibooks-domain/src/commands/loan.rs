@@ -50,4 +50,28 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "loan.record_payment",
+        summary: "Record a pending imported bank transaction as a loan payment (for a schedule period, defaulting to oldest unpaid, or as a principal-only paydown). Posts the balanced journal entry (interest, principal, escrow, cash from the row's feed GL account; zero lines dropped; mirrored for lent loans), marks the bank row matched with durable lineage, recasts the schedule when extra principal is paid, and closes the loan at zero balance.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["loan_id","imported_transaction_id"],"properties":{"loan_id":{"type":"string","format":"uuid"},"imported_transaction_id":{"type":"string","format":"uuid","description":"Pending imported bank transaction to match and post."},"period_number":{"type":["integer","null"],"description":"Target schedule period number (defaults to oldest unpaid when principal_only is false). Cannot be combined with principal_only=true."},"principal_only":{"type":"boolean","description":"When true, records a principal-only paydown that settles no schedule period and recasts the remaining schedule. Cannot be combined with period_number."},"notes":{"type":["string","null"],"maxLength":5000}}}"#,
+    },
+    CommandSpec {
+        name: "loan.void_payment",
+        summary: "Void an active loan payment: reverses its posted journal entry (or void-reverses into an open period covering reversal_date when the original period is closed), returns linked bank rows to pending, marks the payment voided preserving lineage, reopens a closed loan if balance is owed again, and recasts the schedule when extra principal was paid. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["loan_id","payment_id"],"properties":{"loan_id":{"type":"string","format":"uuid"},"payment_id":{"type":"string","format":"uuid"},"reversal_date":{"type":["string","null"],"format":"date","description":"Date in an open accounting period for void-reversal when the original payment's period is closed (defaults to today)."}}}"#,
+    },
+    CommandSpec {
+        name: "loan.scan_payments",
+        summary: "Sweep pending bank rows on active loans' cash feeds and claim exact-tie scheduled payments (within 45 days early to 365 days late, oldest unpaid period first). Leaves non-exact rows pending. Omit loan_id to sweep all active loans.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"loan_id":{"type":["string","null"],"format":"uuid","description":"Restrict the sweep to one active loan; omit to sweep every active loan."},"exclude_transaction_ids":{"type":"array","items":{"type":"string","format":"uuid"},"description":"Optional imported transaction IDs to skip during the sweep."}}}"#,
+    },
 ];
