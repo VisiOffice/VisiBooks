@@ -20,7 +20,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "opening_balance.save",
-        summary: "Set the ledger start date and post (or replace/clear) the opening journal entry, plugging any difference to Opening Equity and recording a new immutable version. Pass empty lines to start fresh.",
+        summary: "Set the ledger start date and post (or correct/clear) the opening journal entry, plugging any difference to Opening Equity and recording a new immutable version. After other entries have posted, reverses the current opening entry and posts a linked replacement without editing any posted entry. Preview returns per-account balance changes. Pass empty lines to start fresh.",
         tier: RiskTier::Confirmed,
         person_only: true,
         permission: Permission::Post,

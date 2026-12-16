@@ -647,7 +647,8 @@ async fn lock_start_date_shift_guard_and_ledger_boundary_on_journal_post() {
     let get_before_post = TestApp::ok(app.run(&owner, c, "opening_balance.get", empty()).await);
     assert_eq!(get_before_post["locked"], false);
 
-    // Posting the normal entry on Jan 15 succeeds and locks opening balances.
+    // Posting the normal entry on Jan 15 succeeds; while Jan 2026 is open,
+    // opening balances remain editable via reversal + replacement (`locked == false`).
     TestApp::ok(
         app.run(
             &owner,
@@ -659,7 +660,7 @@ async fn lock_start_date_shift_guard_and_ledger_boundary_on_journal_post() {
     );
 
     let get_after_post = TestApp::ok(app.run(&owner, c, "opening_balance.get", empty()).await);
-    assert_eq!(get_after_post["locked"], true);
+    assert_eq!(get_after_post["locked"], false);
 
     // Moving start date forward to Feb 1 would orphan the Jan 15 posted entry -> refused!
     assert_eq!(
@@ -678,7 +679,7 @@ async fn lock_start_date_shift_guard_and_ledger_boundary_on_journal_post() {
         "start_date_shift_refused"
     );
 
-    // Editing opening balances on the same date (or start-fresh) is refused as opening_balance_locked.
+    // Saving identical balances on the same date is refused as no_change.
     assert_eq!(
         code(
             app.preview(
@@ -687,27 +688,12 @@ async fn lock_start_date_shift_guard_and_ledger_boundary_on_journal_post() {
                 "opening_balance.save",
                 json!({
                     "ledger_start_date": "2026-01-01",
-                    "lines": [{ "account_id": cash, "debit": 60_000, "credit": 0 }]
+                    "lines": [{ "account_id": cash, "debit": 50_000, "credit": 0 }]
                 })
             )
             .await
         ),
-        "opening_balance_locked"
-    );
-    assert_eq!(
-        code(
-            app.preview(
-                &owner,
-                c,
-                "opening_balance.save",
-                json!({
-                    "ledger_start_date": "2026-01-01",
-                    "lines": []
-                })
-            )
-            .await
-        ),
-        "opening_balance_locked"
+        "no_change"
     );
 }
 
@@ -931,4 +917,696 @@ async fn csv_import_matches_or_creates_accounts_and_records_csv_import_version()
     let oe_line = lines.iter().find(|l| l["account_name"] == "Opening Equity").unwrap();
     assert_eq!(oe_line["side"], "credit");
     assert_eq!(oe_line["amount"], 55_000);
+}
+
+fn tb_balance(tb: &Value, account_id: Uuid) -> i64 {
+    tb["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account_id"] == account_id.to_string())
+        .map(|a| a["balance"].as_i64().unwrap())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn correct_opening_balances_after_posting_reverses_replaces_previews_and_reports_agree() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cash", "number": "1010", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let ar = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Accounts Receivable", "number": "1100", "account_type": "asset", "sub_type": "accounts_receivable" }),
+    )
+    .await;
+    let ap = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Accounts Payable", "number": "2000", "account_type": "liability", "sub_type": "accounts_payable" }),
+    )
+    .await;
+    let revenue = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
+    )
+    .await;
+
+    // 1. Save initial opening balances (v1): Cash 50k, AR 12k, AP 8k -> OE 54k.
+    let v1_res = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({
+                "ledger_start_date": "2026-01-01",
+                "lines": [
+                    { "account_id": cash, "debit": 50_000, "credit": 0 },
+                    { "account_id": ar, "debit": 12_000, "credit": 0 },
+                    { "account_id": ap, "debit": 0, "credit": 8_000 }
+                ],
+                "evidence": { "note": "Initial balances" }
+            }),
+        )
+        .await,
+    );
+    let v1_entry_id = v1_res["opening_entry"]["id"].as_str().unwrap().to_owned();
+    let v1_ver_id = v1_res["active_version"]["id"].as_str().unwrap().to_owned();
+    let oe = Uuid::parse_str(
+        v1_res["opening_entry"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["account_name"] == "Opening Equity")
+            .unwrap()["account_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(v1_res["reversed_opening_entry"].is_null());
+    assert!(v1_res["reversal_entry"].is_null());
+
+    // 2. Post a normal journal entry on Jan 15: Cash Dr 10k, Revenue Cr 10k.
+    let sale_draft = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "January sale",
+                "lines": [
+                    { "account_id": cash, "side": "debit", "amount": 10_000 },
+                    { "account_id": revenue, "side": "credit", "amount": 10_000 }
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.post",
+            json!({ "id": sale_draft["journal_entry"]["id"] }),
+        )
+        .await,
+    );
+
+    // 3. Preview correction (Cash 50k -> 70k, AP 8k -> 5k, AR unchanged 12k -> OE 54k -> 77k).
+    let v2_input = json!({
+        "ledger_start_date": "2026-01-01",
+        "lines": [
+            { "account_id": cash, "debit": 70_000, "credit": 0 },
+            { "account_id": ar, "debit": 12_000, "credit": 0 },
+            { "account_id": ap, "debit": 0, "credit": 5_000 }
+        ],
+        "evidence": { "note": "First correction" }
+    });
+    let preview = TestApp::ok(app.preview(&owner, c, "opening_balance.save", v2_input.clone()).await);
+    assert_eq!(preview["preview"], true);
+    assert!(preview["confirm_token"].as_str().is_some());
+
+    let changes = preview["balance_changes"].as_array().unwrap();
+    // Only Cash, AP, and Opening Equity moved; AR and Revenue did not move and are omitted.
+    assert_eq!(changes.len(), 3);
+    assert_eq!(
+        changes[0],
+        json!({
+            "account_id": cash,
+            "account_number": "1010",
+            "account_name": "Cash",
+            "normal_balance": "debit",
+            "before": 60_000,
+            "after": 80_000,
+            "delta": 20_000,
+        })
+    );
+    assert_eq!(
+        changes[1],
+        json!({
+            "account_id": ap,
+            "account_number": "2000",
+            "account_name": "Accounts Payable",
+            "normal_balance": "credit",
+            "before": 8_000,
+            "after": 5_000,
+            "delta": -3_000,
+        })
+    );
+    assert_eq!(
+        changes[2],
+        json!({
+            "account_id": oe,
+            "account_number": "3010",
+            "account_name": "Opening Equity",
+            "normal_balance": "credit",
+            "before": 54_000,
+            "after": 77_000,
+            "delta": 23_000,
+        })
+    );
+
+    // Preview must leave nothing behind in the database.
+    let get_after_preview = TestApp::ok(app.run(&owner, c, "opening_balance.get", empty()).await);
+    assert_eq!(get_after_preview["opening_entry"]["id"], v1_entry_id);
+    assert_eq!(get_after_preview["opening_entry"]["status"], "posted");
+    assert_eq!(get_after_preview["active_version"]["version_number"], 1);
+    let versions_after_preview = TestApp::ok(app.run(&owner, c, "opening_balance.versions", empty()).await);
+    assert_eq!(versions_after_preview["versions"].as_array().unwrap().len(), 1);
+    let entries_after_preview = TestApp::ok(app.run(&owner, c, "journal.list", empty()).await);
+    assert_eq!(entries_after_preview["journal_entries"].as_array().unwrap().len(), 2);
+    let tb_after_preview = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(tb_balance(&tb_after_preview, cash), 60_000);
+
+    // 4. Commit first correction (v2).
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 20, 12, 0, 0).unwrap());
+    let v2_res = TestApp::ok(app.confirm(&owner, c, "opening_balance.save", v2_input.clone()).await);
+    let v2_entry_id = v2_res["opening_entry"]["id"].as_str().unwrap().to_owned();
+    let v2_ver_id = v2_res["active_version"]["id"].as_str().unwrap().to_owned();
+    let rev1_id = v2_res["reversal_entry"]["id"].as_str().unwrap().to_owned();
+
+    assert_ne!(v2_entry_id, v1_entry_id);
+    assert_eq!(v2_res["opening_entry"]["status"], "posted");
+    assert_eq!(v2_res["opening_entry"]["kind"], "opening");
+    assert_eq!(v2_res["opening_entry"]["entry_date"], "2026-01-01");
+    assert_eq!(v2_res["reversed_opening_entry"]["id"], v1_entry_id);
+    assert_eq!(v2_res["reversed_opening_entry"]["status"], "reversed");
+    assert_eq!(v2_res["reversed_opening_entry"]["reversed_by_id"], rev1_id);
+    assert_eq!(v2_res["reversal_entry"]["status"], "posted");
+    assert_eq!(v2_res["reversal_entry"]["entry_type"], "reversing");
+    assert_eq!(v2_res["reversal_entry"]["reversal_of_id"], v1_entry_id);
+    assert_eq!(v2_res["reversal_entry"]["entry_date"], "2026-01-01");
+    assert_eq!(v2_res["active_version"]["version_number"], 2);
+    assert_eq!(v2_res["active_version"]["supersedes_id"], v1_ver_id);
+    assert_eq!(v2_res["active_version"]["journal_entry_reference_id"], v2_entry_id);
+
+    // Verify reversal linkage through journal.get.
+    let v1_fetched = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": v1_entry_id })).await);
+    assert_eq!(v1_fetched["journal_entry"]["status"], "reversed");
+    assert_eq!(v1_fetched["journal_entry"]["reversed_by_id"], rev1_id);
+    let rev1_fetched = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": rev1_id })).await);
+    assert_eq!(rev1_fetched["journal_entry"]["status"], "posted");
+    assert_eq!(rev1_fetched["journal_entry"]["entry_type"], "reversing");
+    assert_eq!(rev1_fetched["journal_entry"]["reversal_of_id"], v1_entry_id);
+
+    // Saving identical balances again is refused as no_change.
+    assert_eq!(
+        code(app.preview(&owner, c, "opening_balance.save", v2_input).await),
+        "no_change"
+    );
+
+    // Version history has both v2 (active) and v1 (superseded).
+    let hist_v2 = TestApp::ok(app.run(&owner, c, "opening_balance.versions", empty()).await);
+    let vers_v2 = hist_v2["versions"].as_array().unwrap();
+    assert_eq!(vers_v2.len(), 2);
+    assert_eq!(vers_v2[0]["version_number"], 2);
+    assert_eq!(vers_v2[0]["lifecycle_status"], "active");
+    assert_eq!(vers_v2[0]["journal_entry_reference_id"], v2_entry_id);
+    assert_eq!(vers_v2[1]["version_number"], 1);
+    assert_eq!(vers_v2[1]["lifecycle_status"], "superseded");
+    assert_eq!(vers_v2[1]["journal_entry_reference_id"], v1_entry_id);
+
+    // Trial balance, balance sheet, and ledger invariants agree (old opening entry NOT counted twice).
+    let tb2 = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(tb2["in_balance"], true);
+    assert_eq!(tb2["difference"], 0);
+    assert_eq!(tb_balance(&tb2, cash), 80_000);
+    assert_eq!(tb_balance(&tb2, ar), 12_000);
+    assert_eq!(tb_balance(&tb2, ap), 5_000);
+    assert_eq!(tb_balance(&tb2, oe), 77_000);
+    assert_eq!(tb_balance(&tb2, revenue), 10_000);
+
+    let bs2 = TestApp::ok(
+        app.run(&owner, c, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(bs2["in_balance"], true);
+    assert_eq!(bs2["asset_total"], 92_000);
+    assert_eq!(bs2["liability_total"], 5_000);
+    assert_eq!(bs2["equity_total"], 77_000);
+    assert_eq!(bs2["current_earnings"], 10_000);
+    assert_eq!(bs2["liabilities_plus_equity"], 92_000);
+
+    let inv2 = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv2["ok"], true);
+    assert_eq!(inv2["clean"], true);
+    assert!(
+        inv2["passed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "trial_balance_ties")
+    );
+
+    // 5. Second correction (v3 -> three versions, two reversals):
+    // Cash 70k -> 65k, AR 12k -> 15k, AP unchanged 5k -> OE 77k -> 75k.
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 25, 12, 0, 0).unwrap());
+    let v3_res = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({
+                "ledger_start_date": "2026-01-01",
+                "lines": [
+                    { "account_id": cash, "debit": 65_000, "credit": 0 },
+                    { "account_id": ar, "debit": 15_000, "credit": 0 },
+                    { "account_id": ap, "debit": 0, "credit": 5_000 }
+                ],
+                "evidence": { "note": "Second correction" }
+            }),
+        )
+        .await,
+    );
+    let v3_entry_id = v3_res["opening_entry"]["id"].as_str().unwrap().to_owned();
+    let rev2_id = v3_res["reversal_entry"]["id"].as_str().unwrap().to_owned();
+
+    assert_ne!(v3_entry_id, v2_entry_id);
+    assert_ne!(v3_entry_id, v1_entry_id);
+    assert_eq!(v3_res["reversed_opening_entry"]["id"], v2_entry_id);
+    assert_eq!(v3_res["reversed_opening_entry"]["status"], "reversed");
+    assert_eq!(v3_res["reversed_opening_entry"]["reversed_by_id"], rev2_id);
+    assert_eq!(v3_res["reversal_entry"]["reversal_of_id"], v2_entry_id);
+    assert_eq!(v3_res["active_version"]["version_number"], 3);
+    assert_eq!(v3_res["active_version"]["supersedes_id"], v2_ver_id);
+
+    let v3_changes = v3_res["balance_changes"].as_array().unwrap();
+    assert_eq!(v3_changes.len(), 3);
+    assert_eq!(v3_changes[0]["account_id"], cash.to_string());
+    assert_eq!(v3_changes[0]["before"], 80_000);
+    assert_eq!(v3_changes[0]["after"], 75_000);
+    assert_eq!(v3_changes[0]["delta"], -5_000);
+    assert_eq!(v3_changes[1]["account_id"], ar.to_string());
+    assert_eq!(v3_changes[1]["before"], 12_000);
+    assert_eq!(v3_changes[1]["after"], 15_000);
+    assert_eq!(v3_changes[1]["delta"], 3_000);
+    assert_eq!(v3_changes[2]["account_id"], oe.to_string());
+    assert_eq!(v3_changes[2]["before"], 77_000);
+    assert_eq!(v3_changes[2]["after"], 75_000);
+    assert_eq!(v3_changes[2]["delta"], -2_000);
+
+    // Three versions in lineage; two reversals and three opening entries in journal.
+    let hist_v3 = TestApp::ok(app.run(&owner, c, "opening_balance.versions", empty()).await);
+    let vers_v3 = hist_v3["versions"].as_array().unwrap();
+    assert_eq!(vers_v3.len(), 3);
+    assert_eq!(vers_v3[0]["version_number"], 3);
+    assert_eq!(vers_v3[0]["lifecycle_status"], "active");
+    assert_eq!(vers_v3[1]["version_number"], 2);
+    assert_eq!(vers_v3[1]["lifecycle_status"], "superseded");
+    assert_eq!(vers_v3[2]["version_number"], 1);
+    assert_eq!(vers_v3[2]["lifecycle_status"], "superseded");
+
+    let all_entries = TestApp::ok(app.run(&owner, c, "journal.list", empty()).await);
+    let entries_arr = all_entries["journal_entries"].as_array().unwrap();
+    let reversing_count = entries_arr.iter().filter(|e| e["entry_type"] == "reversing").count();
+    let reversed_opening_count = entries_arr
+        .iter()
+        .filter(|e| e["kind"] == "opening" && e["status"] == "reversed")
+        .count();
+    let posted_opening_count = entries_arr
+        .iter()
+        .filter(|e| e["kind"] == "opening" && e["status"] == "posted")
+        .count();
+    assert_eq!(reversing_count, 2);
+    assert_eq!(reversed_opening_count, 2);
+    assert_eq!(posted_opening_count, 1);
+
+    // Reports and invariants still agree after two corrections.
+    let tb3 = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(tb3["in_balance"], true);
+    assert_eq!(tb_balance(&tb3, cash), 75_000);
+    assert_eq!(tb_balance(&tb3, ar), 15_000);
+    assert_eq!(tb_balance(&tb3, ap), 5_000);
+    assert_eq!(tb_balance(&tb3, oe), 75_000);
+    assert_eq!(tb_balance(&tb3, revenue), 10_000);
+
+    let bs3 = TestApp::ok(
+        app.run(&owner, c, "report.balance_sheet", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(bs3["in_balance"], true);
+    assert_eq!(bs3["asset_total"], 90_000);
+    assert_eq!(bs3["liability_total"], 5_000);
+    assert_eq!(bs3["equity_total"], 75_000);
+    assert_eq!(bs3["current_earnings"], 10_000);
+    assert_eq!(bs3["liabilities_plus_equity"], 90_000);
+
+    let inv3 = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv3["ok"], true);
+    assert_eq!(inv3["clean"], true);
+}
+
+#[tokio::test]
+async fn correct_opening_balances_refused_when_start_or_downstream_period_closed_and_accepted_after_reopen() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cash", "number": "1010", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let revenue = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
+    )
+    .await;
+
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({
+                "ledger_start_date": "2026-01-01",
+                "lines": [{ "account_id": cash, "debit": 50_000, "credit": 0 }]
+            }),
+        )
+        .await,
+    );
+
+    let sale = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Jan sale",
+                "lines": [
+                    { "account_id": cash, "side": "debit", "amount": 10_000 },
+                    { "account_id": revenue, "side": "credit", "amount": 10_000 }
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(&owner, c, "journal.post", json!({ "id": sale["journal_entry"]["id"] }))
+            .await,
+    );
+
+    // Find Jan 2026 period and also create Feb 2026 and Dec 2025.
+    let periods_res = TestApp::ok(app.run(&owner, c, "period.list", empty()).await);
+    let jan_id = periods_res["periods"][0]["id"].as_str().unwrap().to_owned();
+
+    let feb = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "period.create",
+            json!({ "name": "February 2026", "start_date": "2026-02-01", "end_date": "2026-02-28" }),
+        )
+        .await,
+    );
+    let feb_id = feb["period"]["id"].as_str().unwrap().to_owned();
+
+    let dec = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "period.create",
+            json!({ "name": "December 2025", "start_date": "2025-12-01", "end_date": "2025-12-31" }),
+        )
+        .await,
+    );
+    let dec_id = dec["period"]["id"].as_str().unwrap().to_owned();
+
+    // Close Jan 2026 -> opening_balance.get reports locked and save is refused with opening_balance_period_closed.
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_id })).await);
+    let get_jan_closed = TestApp::ok(app.run(&owner, c, "opening_balance.get", empty()).await);
+    assert_eq!(get_jan_closed["locked"], true);
+
+    let correction = json!({
+        "ledger_start_date": "2026-01-01",
+        "lines": [{ "account_id": cash, "debit": 65_000, "credit": 0 }]
+    });
+    assert_eq!(
+        code(app.preview(&owner, c, "opening_balance.save", correction.clone()).await),
+        "opening_balance_period_closed"
+    );
+
+    // Close Feb 2026, then reopen Jan 2026: Feb 2026 is still closed so balances in Feb 2026 would change -> refused!
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": feb_id })).await);
+    TestApp::ok(app.confirm(&owner, c, "period.reopen", json!({ "id": jan_id })).await);
+
+    let get_feb_closed = TestApp::ok(app.run(&owner, c, "opening_balance.get", empty()).await);
+    assert_eq!(get_feb_closed["locked"], true);
+    assert_eq!(
+        code(app.preview(&owner, c, "opening_balance.save", correction.clone()).await),
+        "opening_balance_period_closed"
+    );
+
+    // Reopen Feb 2026, and close Dec 2025 (before start date, so Dec 2025 balances are unaffected):
+    // opening_balance.get is unlocked and the correction succeeds!
+    TestApp::ok(app.confirm(&owner, c, "period.reopen", json!({ "id": feb_id })).await);
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": dec_id })).await);
+
+    let get_open = TestApp::ok(app.run(&owner, c, "opening_balance.get", empty()).await);
+    assert_eq!(get_open["locked"], false);
+
+    let saved = TestApp::ok(app.confirm(&owner, c, "opening_balance.save", correction).await);
+    assert_eq!(saved["active_version"]["version_number"], 2);
+    assert_eq!(saved["reversed_opening_entry"]["status"], "reversed");
+    assert_eq!(saved["opening_entry"]["status"], "posted");
+
+    let tb = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(tb["in_balance"], true);
+    assert_eq!(tb_balance(&tb, cash), 75_000);
+}
+
+#[tokio::test]
+async fn start_fresh_then_post_then_add_and_clear_opening_balances_via_reversal() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cash", "number": "1010", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let revenue = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
+    )
+    .await;
+
+    // 1. Open books starting fresh (no opening entry).
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({ "ledger_start_date": "2026-01-01", "lines": [] }),
+        )
+        .await,
+    );
+
+    // 2. Post a normal entry.
+    let sale = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Sale",
+                "lines": [
+                    { "account_id": cash, "side": "debit", "amount": 10_000 },
+                    { "account_id": revenue, "side": "credit", "amount": 10_000 }
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(&owner, c, "journal.post", json!({ "id": sale["journal_entry"]["id"] }))
+            .await,
+    );
+
+    // 3. Add opening balances after posting: posts opening entry (no prior entry to reverse).
+    let added = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({
+                "ledger_start_date": "2026-01-01",
+                "lines": [{ "account_id": cash, "debit": 50_000, "credit": 0 }]
+            }),
+        )
+        .await,
+    );
+    assert!(added["reversed_opening_entry"].is_null());
+    assert!(added["reversal_entry"].is_null());
+    assert_eq!(added["opening_entry"]["status"], "posted");
+    assert_eq!(added["active_version"]["version_number"], 2);
+    let added_entry_id = added["opening_entry"]["id"].as_str().unwrap().to_owned();
+    let cash_change = added["balance_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ch| ch["account_id"] == cash.to_string())
+        .unwrap();
+    assert_eq!(cash_change["before"], 10_000);
+    assert_eq!(cash_change["after"], 60_000);
+    assert_eq!(cash_change["delta"], 50_000);
+
+    // 4. Clear back to start fresh after posting: reverses the opening entry instead of deleting it.
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 20, 12, 0, 0).unwrap());
+    let cleared = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({ "ledger_start_date": "2026-01-01", "lines": [] }),
+        )
+        .await,
+    );
+    assert!(cleared["opening_entry"].is_null());
+    assert_eq!(cleared["reversed_opening_entry"]["id"], added_entry_id);
+    assert_eq!(cleared["reversed_opening_entry"]["status"], "reversed");
+    assert_eq!(cleared["reversal_entry"]["reversal_of_id"], added_entry_id);
+    assert_eq!(cleared["active_version"]["version_number"], 3);
+
+    let tb = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(tb["in_balance"], true);
+    assert_eq!(tb_balance(&tb, cash), 10_000);
+    let inv = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv["ok"], true);
+    assert_eq!(inv["clean"], true);
+}
+
+#[tokio::test]
+async fn agent_cannot_correct_opening_balances_after_posting() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cash", "number": "1010", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let revenue = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
+    )
+    .await;
+
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "opening_balance.save",
+            json!({
+                "ledger_start_date": "2026-01-01",
+                "lines": [{ "account_id": cash, "debit": 50_000, "credit": 0 }]
+            }),
+        )
+        .await,
+    );
+
+    let sale = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Sale",
+                "lines": [
+                    { "account_id": cash, "side": "debit", "amount": 10_000 },
+                    { "account_id": revenue, "side": "credit", "amount": 10_000 }
+                ]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(&owner, c, "journal.post", json!({ "id": sale["journal_entry"]["id"] }))
+            .await,
+    );
+
+    let (agent, _key) = app
+        .agent(c, &owner, &[Permission::Read, Permission::Prepare, Permission::Post])
+        .await;
+
+    let correction = json!({
+        "ledger_start_date": "2026-01-01",
+        "lines": [{ "account_id": cash, "debit": 70_000, "credit": 0 }]
+    });
+    assert_eq!(
+        code(app.preview(&agent, c, "opening_balance.save", correction.clone()).await),
+        "person_only"
+    );
+    assert_eq!(
+        code(app.run(&agent, c, "opening_balance.save", correction).await),
+        "person_only"
+    );
+    assert_eq!(
+        code(
+            app.preview(
+                &agent,
+                c,
+                "opening_balance.import",
+                json!({
+                    "ledger_start_date": "2026-01-01",
+                    "accounts": [{ "name": "Cash", "account_type": "asset", "amount": 70_000 }]
+                })
+            )
+            .await
+        ),
+        "person_only"
+    );
 }

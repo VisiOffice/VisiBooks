@@ -131,22 +131,26 @@ pub async fn lock_or_create_settings(
     Ok(date)
 }
 
-/// Returns the company's opening journal entry (`kind = 'opening'`), if any.
+/// Returns the company's current (non-reversed) opening journal entry
+/// (`kind = 'opening' AND status <> 'reversed'`), if any.
 pub async fn get_opening_entry(tx: &mut Tx) -> anyhow::Result<Option<JournalEntryRow>> {
-    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM journal_entries WHERE kind = 'opening'")
-        .fetch_optional(&mut **tx)
-        .await?;
+    let id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM journal_entries WHERE kind = 'opening' AND status <> 'reversed'")
+            .fetch_optional(&mut **tx)
+            .await?;
     match id {
         Some(id) => journal::get(tx, id).await,
         None => Ok(None),
     }
 }
 
-/// Locks (`FOR UPDATE`) and returns the company's opening journal entry, if any.
+/// Locks (`FOR UPDATE`) and returns the company's current (non-reversed)
+/// opening journal entry, if any.
 pub async fn get_opening_entry_for_update(tx: &mut Tx) -> anyhow::Result<Option<JournalEntryRow>> {
-    let id: Option<Uuid> = sqlx::query_scalar("SELECT id FROM journal_entries WHERE kind = 'opening' FOR UPDATE")
-        .fetch_optional(&mut **tx)
-        .await?;
+    let id: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM journal_entries WHERE kind = 'opening' AND status <> 'reversed' FOR UPDATE")
+            .fetch_optional(&mut **tx)
+            .await?;
     match id {
         Some(id) => journal::get(tx, id).await,
         None => Ok(None),
@@ -172,6 +176,10 @@ pub async fn has_other_posted_entries(tx: &mut Tx, opening_entry_id: Option<Uuid
 /// Counts posted (or reversed) normal journal entries dated in
 /// `[from_inclusive, to_exclusive)` that would be orphaned by moving
 /// `ledger_start_date` forward.
+///
+/// Reversing entries whose target is a `kind = 'opening'` entry are excluded:
+/// they cancel their superseded opening entry to zero on the prior start date
+/// rather than representing normal ledger activity before the new start date.
 pub async fn count_normal_posted_entries_in_range(
     tx: &mut Tx,
     from_inclusive: NaiveDate,
@@ -179,11 +187,20 @@ pub async fn count_normal_posted_entries_in_range(
 ) -> anyhow::Result<i64> {
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*)
-         FROM journal_entries
-         WHERE kind = 'normal'
-           AND status IN ('posted', 'reversed')
-           AND entry_date >= $1
-           AND entry_date < $2",
+         FROM journal_entries je
+         WHERE je.kind = 'normal'
+           AND je.status IN ('posted', 'reversed')
+           AND je.entry_date >= $1
+           AND je.entry_date < $2
+           AND NOT (
+               je.entry_type = 'reversing'
+               AND je.reversal_of_id IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM journal_entries orig
+                   WHERE orig.id = je.reversal_of_id
+                     AND orig.kind = 'opening'
+               )
+           )",
     )
     .bind(from_inclusive)
     .bind(to_exclusive)
