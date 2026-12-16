@@ -16,6 +16,7 @@ mod journal;
 mod ledger;
 mod opening_balance;
 pub mod period;
+mod proposal;
 mod recurring;
 mod report;
 mod search;
@@ -190,7 +191,7 @@ pub struct Cx<'a> {
     rollback_blob_deletes: Vec<String>,
 }
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
     /// Schedules a blob key to be deleted only after this command's transaction
     /// commits. Ignored in preview mode or when the transaction rolls back.
     pub fn defer_blob_delete_after_commit(&mut self, key: String) {
@@ -232,6 +233,138 @@ impl Cx<'_> {
         .await?;
         self.events.push(id);
         Ok(id)
+    }
+
+    /// Runs another registered command inside the current transaction under the
+    /// caller's actor, role, and locks. Enforces `person_only` and permissions.
+    ///
+    /// Returns a boxed future explicitly (rather than `async fn`) so recursive
+    /// dispatch from `proposal` through `execute` has an explicit `Send` bound.
+    pub(crate) fn run_subcommand<'b>(
+        &'b mut self,
+        name: &'static str,
+        input: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'b>> {
+        Box::pin(async move {
+            let spec = commands::find(name).ok_or_else(|| CommandError::Unknown(name.to_owned()))?;
+            if spec.person_only && !matches!(self.actor, Actor::Person { .. }) {
+                return Err(CommandError::PersonOnly(spec.name));
+            }
+            if !allowed(self.actor, self.role, spec) {
+                return Err(CommandError::Forbidden(format!(
+                    "{} needs the {} permission",
+                    spec.name,
+                    spec.permission.as_str()
+                )));
+            }
+            let prev_spec = self.spec;
+            self.spec = spec;
+            let res = execute(self, spec.name, input).await;
+            self.spec = prev_spec;
+            res
+        })
+    }
+
+    /// Runs `f` inside a Postgres savepoint on `self.tx`. On error, rolls back
+    /// the savepoint and discards any events or deferred blob deletes recorded
+    /// inside it so nothing partial is kept.
+    pub(crate) async fn in_savepoint<T, F>(&mut self, name: &'static str, f: F) -> Result<T, CommandError>
+    where
+        F: for<'b> FnOnce(&'b mut Cx<'a>) -> Pin<Box<dyn Future<Output = Result<T, CommandError>> + Send + 'b>>,
+    {
+        debug_assert!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid savepoint name"
+        );
+        let events_len = self.events.len();
+        let commit_blobs_len = self.commit_blob_deletes.len();
+        let rollback_blobs_len = self.rollback_blob_deletes.len();
+
+        sqlx::query(sqlx::AssertSqlSafe(format!("SAVEPOINT {name}")))
+            .execute(&mut *self.tx)
+            .await?;
+
+        match f(self).await {
+            Ok(v) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await?;
+                Ok(v)
+            }
+            Err(CommandError::Internal(err)) => {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK TO SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await;
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await;
+                self.events.truncate(events_len);
+                self.commit_blob_deletes.truncate(commit_blobs_len);
+                self.rollback_blob_deletes.truncate(rollback_blobs_len);
+                Err(CommandError::Internal(err))
+            }
+            Err(err) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK TO SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await?;
+                self.events.truncate(events_len);
+                self.commit_blob_deletes.truncate(commit_blobs_len);
+                self.rollback_blob_deletes.truncate(rollback_blobs_len);
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs `f` inside a Postgres savepoint with `self.preview = true` and
+    /// always rolls back the savepoint and discards recorded events afterwards.
+    pub(crate) async fn in_preview_savepoint<T, F>(&mut self, name: &'static str, f: F) -> Result<T, CommandError>
+    where
+        F: for<'b> FnOnce(&'b mut Cx<'a>) -> Pin<Box<dyn Future<Output = Result<T, CommandError>> + Send + 'b>>,
+    {
+        debug_assert!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid savepoint name"
+        );
+        let prev_preview = self.preview;
+        let events_len = self.events.len();
+        let commit_blobs_len = self.commit_blob_deletes.len();
+        let rollback_blobs_len = self.rollback_blob_deletes.len();
+
+        self.preview = true;
+        sqlx::query(sqlx::AssertSqlSafe(format!("SAVEPOINT {name}")))
+            .execute(&mut *self.tx)
+            .await?;
+
+        let res = f(self).await;
+
+        self.preview = prev_preview;
+        self.events.truncate(events_len);
+        self.commit_blob_deletes.truncate(commit_blobs_len);
+        self.rollback_blob_deletes.truncate(rollback_blobs_len);
+
+        match res {
+            Err(CommandError::Internal(err)) => {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK TO SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await;
+                let _ = sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await;
+                Err(CommandError::Internal(err))
+            }
+            other => {
+                sqlx::query(sqlx::AssertSqlSafe(format!("ROLLBACK TO SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!("RELEASE SAVEPOINT {name}")))
+                    .execute(&mut *self.tx)
+                    .await?;
+                other
+            }
+        }
     }
 }
 
@@ -518,6 +651,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
+        "proposal" => proposal::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" | "line_segment" => segment::run(cx, name, input).await,
         // Segment gap reports live with segments; every other report in report.rs.

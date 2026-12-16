@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod adjustment_requests;
+pub mod agent_proposals;
 pub mod attachments;
 pub mod csv_uploads;
 pub mod events;
@@ -60,5 +61,6 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(recurring::RecurringEntriesImporter),
         Box::new(recurring::RuleVersionsImporter),
         Box::new(recurring::ScheduledEntriesImporter),
+        Box::new(agent_proposals::AgentProposalsImporter),
     ]
 }

@@ -1,0 +1,45 @@
+use super::{CommandSpec, RiskTier};
+use crate::permissions::Permission;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "proposal.create",
+        summary: "Queue an agent proposal for human review. Validates the payload by running the target command in preview mode and stores the computed preview; nothing posts until approved by a person.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["kind","rationale","payload"],"properties":{"kind":{"type":"string","enum":["journal_entry"]},"title":{"type":["string","null"],"description":"Optional short summary for review screens. Whitespace is collapsed and titles longer than 120 characters are trimmed, not rejected."},"rationale":{"type":"string","minLength":10,"maxLength":2000,"description":"Required explanation for the human reviewer (10-2000 characters after trimming)."},"payload":{"type":"object","description":"Target command input stored verbatim and executed on approval. For journal_entry, this is the journal.create input."}}}"#,
+    },
+    CommandSpec {
+        name: "proposal.list",
+        summary: "List agent proposals newest first, optionally filtered by status and capped.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["pending","approved","rejected","failed"]},"limit":{"type":"integer","minimum":1,"maximum":100}}}"#,
+    },
+    CommandSpec {
+        name: "proposal.get",
+        summary: "Fetch one agent proposal of any status by id.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "proposal.approve",
+        summary: "Approve a pending proposal and execute its stored payload atomically as the approving person. Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "proposal.reject",
+        summary: "Reject a pending proposal with an optional reason. Records the reviewer and posts nothing. Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"reason":{"type":["string","null"],"maxLength":2000}}}"#,
+    },
+];

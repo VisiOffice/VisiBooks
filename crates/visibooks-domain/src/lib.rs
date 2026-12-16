@@ -14,6 +14,7 @@ pub mod mutation_policy;
 pub mod opening_balance;
 pub mod period;
 pub mod permissions;
+pub mod proposal;
 pub mod recurring;
 pub mod search;
 pub mod segment;
