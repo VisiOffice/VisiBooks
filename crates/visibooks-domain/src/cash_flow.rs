@@ -70,17 +70,38 @@ impl CashFlowAccount {
 /// Precedence:
 /// 1. Explicit `cash_flow_category` override on the account always wins.
 /// 2. `Revenue` or `Expense` account type -> `Operating`.
-/// 3. `FixedAsset` or `Intangible` sub-type -> `Investing`.
-/// 4. `Equity` account type, or `LongTermLoan`, `Contributions`, `Draws`,
-///    `OwnersEquity`, `RetainedEarnings` sub-type -> `Financing`.
-/// 5. Everything else (e.g. AR, AP, short-term loans, other assets/liabilities)
-///    -> `Other`.
+/// 3. Working-capital sub-types (`AccountsReceivable`, `Inventory`, `Prepaid`,
+///    `AccountsPayable`, `CreditCard`, `Payroll`, `TaxPayable`) -> `Operating`:
+///    under the direct method, collections from customers and payments to
+///    suppliers, card issuers, employees, and tax authorities are operating
+///    cash flows even when they settle an AR/AP balance.
+/// 4. `FixedAsset` or `Intangible` sub-type -> `Investing`.
+/// 5. `Equity` account type, or `ShortTermLoan`, `LongTermLoan`,
+///    `Contributions`, `Draws`, `OwnersEquity`, `RetainedEarnings` sub-type ->
+///    `Financing`.
+/// 6. Everything else (e.g. clearing, contra, other assets/liabilities) ->
+///    `Other`.
 pub fn classify_counterpart(account: &CashFlowAccount) -> CashFlowSection {
     if let Some(override_cat) = account.cash_flow_category {
         return override_cat.into();
     }
 
     if matches!(account.account_type, AccountType::Revenue | AccountType::Expense) {
+        return CashFlowSection::Operating;
+    }
+
+    if matches!(
+        account.sub_type,
+        Some(
+            AccountSubType::AccountsReceivable
+                | AccountSubType::Inventory
+                | AccountSubType::Prepaid
+                | AccountSubType::AccountsPayable
+                | AccountSubType::CreditCard
+                | AccountSubType::Payroll
+                | AccountSubType::TaxPayable
+        )
+    ) {
         return CashFlowSection::Operating;
     }
 
@@ -95,7 +116,8 @@ pub fn classify_counterpart(account: &CashFlowAccount) -> CashFlowSection {
         || matches!(
             account.sub_type,
             Some(
-                AccountSubType::LongTermLoan
+                AccountSubType::ShortTermLoan
+                    | AccountSubType::LongTermLoan
                     | AccountSubType::Contributions
                     | AccountSubType::Draws
                     | AccountSubType::OwnersEquity
@@ -753,9 +775,9 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(classify_counterpart(&ar), CashFlowSection::Other);
-        assert_eq!(classify_counterpart(&ap), CashFlowSection::Other);
-        assert_eq!(classify_counterpart(&stl), CashFlowSection::Other);
+        assert_eq!(classify_counterpart(&ar), CashFlowSection::Operating);
+        assert_eq!(classify_counterpart(&ap), CashFlowSection::Operating);
+        assert_eq!(classify_counterpart(&stl), CashFlowSection::Financing);
     }
 
     #[test]

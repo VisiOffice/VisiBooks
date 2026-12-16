@@ -406,7 +406,7 @@ async fn cash_flow_category_overrides_and_fallback() {
         json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
     )
     .await;
-    // AP normally falls into "other"; override to "operating".
+    // AP normally falls into "operating"; override to "financing".
     let ap = create_account(
         &app,
         &owner,
@@ -416,7 +416,7 @@ async fn cash_flow_category_overrides_and_fallback() {
             "name": "AP",
             "account_type": "liability",
             "sub_type": "accounts_payable",
-            "cash_flow_category": "operating"
+            "cash_flow_category": "financing"
         }),
     )
     .await;
@@ -492,7 +492,8 @@ async fn cash_flow_category_overrides_and_fallback() {
         .await,
     );
     assert_reconciles(&r);
-    assert_eq!(r["operating"]["outflows"], 70_000); // 50_000 AP + 20_000 Supplies
+    assert_eq!(r["operating"]["outflows"], 20_000); // 20_000 Supplies
+    assert_eq!(r["financing"]["outflows"], 50_000); // 50_000 AP (overridden)
     assert_eq!(r["investing"]["outflows"], 100_000); // 100_000 Equipment
     assert_eq!(r["other"]["net"], 0);
 
@@ -516,7 +517,8 @@ async fn cash_flow_category_overrides_and_fallback() {
         .await,
     );
     assert_reconciles(&r2);
-    assert_eq!(r2["operating"]["outflows"], 50_000);
+    assert_eq!(r2["operating"]["outflows"], 0);
+    assert_eq!(r2["financing"]["outflows"], 50_000);
     assert_eq!(r2["investing"]["outflows"], 120_000);
 }
 
