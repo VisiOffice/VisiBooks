@@ -1009,8 +1009,23 @@ async fn permissions_rest_mcp_and_zero_events() {
     )
     .await;
 
-    // Pause agents: Read commands must still succeed for read-scoped agents.
+    // Pause agents: agent reads are refused with `agents_paused`, while people still succeed.
     TestApp::ok(app.run(&owner, c, "agents.pause", empty()).await);
+    assert_eq!(
+        code(
+            app.run(&read_agent, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+                .await
+        ),
+        "agents_paused"
+    );
+    for actor in [&owner, &viewer] {
+        let tb = TestApp::ok(
+            app.run(actor, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+                .await,
+        );
+        assert_eq!(tb["total_debits"], 42_000);
+    }
+    TestApp::ok(app.run(&owner, c, "agents.resume", empty()).await);
 
     let events_before = TestApp::ok(app.run(&owner, c, "event.list", empty()).await)["events"]
         .as_array()
@@ -2230,8 +2245,18 @@ async fn snapshot_and_balance_sheet_workload_validation_permissions_rest_mcp_and
         "invalid_input"
     );
 
-    // Pause agents: Read commands must still succeed for read-scoped agents.
+    // Pause agents: agent reads are refused with `agents_paused`, while people still succeed.
     TestApp::ok(app.run(&owner, c, "agents.pause", empty()).await);
+    for cmd in ["report.balance_sheet", "report.snapshot"] {
+        assert_eq!(
+            code(app.run(&read_agent, c, cmd, json!({ "as_of": "2026-01-31" })).await),
+            "agents_paused"
+        );
+        for actor in [&owner, &viewer] {
+            TestApp::ok(app.run(actor, c, cmd, json!({ "as_of": "2026-01-31" })).await);
+        }
+    }
+    TestApp::ok(app.run(&owner, c, "agents.resume", empty()).await);
 
     let events_before = TestApp::ok(app.run(&owner, c, "event.list", empty()).await)["events"]
         .as_array()

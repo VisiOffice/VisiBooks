@@ -8,6 +8,7 @@
 
 mod access_control;
 mod account;
+mod agent;
 mod attachment;
 mod chart;
 mod company;
@@ -434,14 +435,6 @@ where
         ));
     }
     crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
-    if spec.person_only && !matches!(actor, Actor::Person { .. }) {
-        return Err(CommandError::PersonOnly(spec.name));
-    }
-    if let Actor::Agent { read_only: true, .. } = actor
-        && spec.tier != RiskTier::Read
-    {
-        return Err(CommandError::refused("read_only_key", "this agent key is read-only"));
-    }
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);
     let mut tx = state.store.begin(company_id).await?;
@@ -456,14 +449,19 @@ where
         }
         _ => None,
     };
-    if matches!(actor, Actor::Agent { .. })
-        && spec.tier != RiskTier::Read
-        && visibooks_store::settings::is_agents_paused(&mut tx, company_id).await?
-    {
+    if matches!(actor, Actor::Agent { .. }) && visibooks_store::settings::is_agents_paused(&mut tx, company_id).await? {
         return Err(CommandError::refused(
             "agents_paused",
             "agent access is paused for this company",
         ));
+    }
+    if spec.person_only && !matches!(actor, Actor::Person { .. }) {
+        return Err(CommandError::PersonOnly(spec.name));
+    }
+    if let Actor::Agent { read_only: true, .. } = actor
+        && spec.tier != RiskTier::Read
+    {
+        return Err(CommandError::refused("read_only_key", "this agent key is read-only"));
     }
 
     let pending_agent_decision = match actor {
@@ -656,6 +654,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
     let area = name.split_once('.').map(|(a, _)| a).unwrap_or(name);
     match area {
         "account" => account::run(cx, name, input).await,
+        "agent" => agent::run(cx, name, input).await,
         "attachment" => attachment::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,

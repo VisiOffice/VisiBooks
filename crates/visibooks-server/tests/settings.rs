@@ -336,11 +336,10 @@ async fn agents_pause_and_resume_records_audit_events_and_blocks_agent_writes() 
     .unwrap_err();
     assert_eq!(preview_err.code(), "agents_paused");
 
-    // Agent Read commands on company A still succeed while paused.
-    TestApp::ok(app.run(&agent_a, company_a, "settings.get", empty()).await);
-    TestApp::ok(app.run(&agent_a, company_a, "capabilities.get", empty()).await);
-    TestApp::ok(app.run(&agent_a, company_a, "company.get", empty()).await);
-    TestApp::ok(app.run(&agent_a, company_a, "inbox_address.get", empty()).await);
+    // Agent Read commands on company A are also refused with `agents_paused` while paused.
+    for cmd in ["settings.get", "capabilities.get", "company.get", "inbox_address.get"] {
+        assert_eq!(code(app.run(&agent_a, company_a, cmd, empty()).await), "agents_paused");
+    }
 
     // Person write commands on company A still succeed while agents are paused.
     TestApp::ok(
@@ -368,7 +367,10 @@ async fn agents_pause_and_resume_records_audit_events_and_blocks_agent_writes() 
     assert_eq!(resumed["settings"]["agents_paused_by_name"], Value::Null);
     assert_eq!(resumed["settings"]["agents_paused_at"], Value::Null);
 
-    // Agent write commands on company A are no longer refused with `agents_paused`.
+    // Agent Read and write commands on company A succeed again after resume.
+    for cmd in ["settings.get", "capabilities.get", "company.get", "inbox_address.get"] {
+        TestApp::ok(app.run(&agent_a, company_a, cmd, empty()).await);
+    }
     let after_resume = commands::run_spec(
         &app.state,
         &agent_a,

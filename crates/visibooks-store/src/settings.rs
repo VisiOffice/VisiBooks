@@ -152,7 +152,7 @@ pub async fn get_or_default(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<Com
     Ok(get(tx, company_id).await?.unwrap_or_default())
 }
 
-/// Returns whether agent writes are currently paused for `company_id`.
+/// Returns whether agents are currently paused for `company_id`.
 pub async fn is_agents_paused(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<bool> {
     let paused: Option<bool> = sqlx::query_scalar("SELECT agents_paused FROM company_settings WHERE company_id = $1")
         .bind(company_id)

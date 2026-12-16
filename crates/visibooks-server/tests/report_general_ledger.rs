@@ -1729,16 +1729,30 @@ async fn isolation_basis_permissions_rest_mcp_and_zero_events() {
             .await,
     );
 
-    // Pause agents: Read commands must still succeed for read-scoped agents.
+    // Pause agents: agent reads are refused with `agents_paused`, while people still succeed.
     TestApp::ok(app.run(&owner_a, co_a, "agents.pause", empty()).await);
+
+    let gl_input = json!({ "account_id": cash_a, "from": "2026-01-01", "to": "2026-01-31" });
+    let act_input = json!({ "account_number": "1010", "from": "2026-01-01", "to": "2026-01-31" });
+    for (cmd, input) in [
+        ("report.general_ledger", &gl_input),
+        ("report.account_activity", &act_input),
+    ] {
+        assert_eq!(
+            code(app.run(&read_agent, co_a, cmd, input.clone()).await),
+            "agents_paused"
+        );
+        for actor in [&owner_a, &viewer] {
+            TestApp::ok(app.run(actor, co_a, cmd, input.clone()).await);
+        }
+    }
+    TestApp::ok(app.run(&owner_a, co_a, "agents.resume", empty()).await);
 
     let events_before = TestApp::ok(app.run(&owner_a, co_a, "event.list", empty()).await)["events"]
         .as_array()
         .unwrap()
         .len();
 
-    let gl_input = json!({ "account_id": cash_a, "from": "2026-01-01", "to": "2026-01-31" });
-    let act_input = json!({ "account_number": "1010", "from": "2026-01-01", "to": "2026-01-31" });
     for (cmd, input) in [
         ("report.general_ledger", &gl_input),
         ("report.account_activity", &act_input),
