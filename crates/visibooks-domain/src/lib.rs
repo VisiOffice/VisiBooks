@@ -9,6 +9,7 @@ pub mod close_readiness;
 pub mod closing_entry;
 pub mod commands;
 pub mod contact;
+pub mod connection;
 pub mod csv_import;
 pub mod general_ledger;
 pub mod invariants;

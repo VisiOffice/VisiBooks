@@ -10,10 +10,10 @@ use serde::Serialize;
 
 mod access;
 mod account;
-pub mod agent;
 mod attachment;
 mod chart;
 mod company;
+mod connection;
 mod contact;
 mod csv_import;
 mod journal;
@@ -28,6 +28,7 @@ mod search;
 mod segment;
 mod settings;
 mod setup;
+pub mod agent;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -60,10 +61,10 @@ pub struct CommandSpec {
 pub const AREAS: &[&[CommandSpec]] = &[
     access::COMMANDS,
     account::COMMANDS,
-    agent::COMMANDS,
     attachment::COMMANDS,
     chart::COMMANDS,
     company::COMMANDS,
+    connection::COMMANDS,
     contact::COMMANDS,
     csv_import::COMMANDS,
     journal::COMMANDS,

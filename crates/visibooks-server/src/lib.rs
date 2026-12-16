@@ -4,9 +4,11 @@
 pub mod auth;
 pub mod commands;
 pub mod confirm;
+pub mod credentials;
 pub mod entitlement;
 pub mod invariants;
 pub mod mcp;
+pub mod provider;
 pub mod storage;
 
 use std::sync::Arc;
@@ -48,12 +50,18 @@ pub struct AppState {
     pub inbox_domain: String,
     /// Object storage for attachments and other binary blobs.
     pub blobs: Arc<dyn storage::BlobStore>,
+    /// AEAD cipher for bank connection credentials at rest.
+    pub credential_cipher: credentials::CredentialCipher,
+    /// Registry of bank/card provider adapters.
+    pub providers: Arc<provider::ProviderRegistry>,
 }
 
 impl AppState {
     pub fn new(store: Store, confirm: confirm::ConfirmKey) -> Self {
         let download_key =
             storage::DownloadSigningKey::from_subkey(confirm.derive_subkey(b"visibooks-blob-download-v1"));
+        let credential_cipher =
+            credentials::CredentialCipher::from_subkey(confirm.derive_subkey(credentials::CREDENTIALS_KEY_PURPOSE));
         let default_blob_dir = std::env::temp_dir().join(format!("visibooks-blobs-{}", std::process::id()));
         Self {
             store,
@@ -64,6 +72,8 @@ impl AppState {
             entitlement: Arc::new(entitlement::AlwaysEntitled),
             inbox_domain: visibooks_domain::settings::DEFAULT_INBOX_DOMAIN.to_owned(),
             blobs: Arc::new(storage::LocalBlobStore::new(default_blob_dir, download_key)),
+            credential_cipher,
+            providers: Arc::new(provider::ProviderRegistry::default()),
         }
     }
 }
