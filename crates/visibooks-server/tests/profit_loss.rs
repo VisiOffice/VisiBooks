@@ -1439,8 +1439,33 @@ async fn cash_basis_refusal_validation_permissions_rest_mcp_and_zero_events() {
         );
     }
 
-    // Pause agents: Read commands must still succeed for read-scoped agents.
+    // Pause agents: agent reads are refused with `agents_paused`, while people still succeed.
     TestApp::ok(app.run(&owner, c, "agents.pause", empty()).await);
+    assert_eq!(
+        code(
+            app.run(
+                &read_agent,
+                c,
+                "report.profit_loss",
+                json!({ "from": "2026-02-01", "to": "2026-02-28" }),
+            )
+            .await
+        ),
+        "agents_paused"
+    );
+    for actor in [&owner, &viewer] {
+        let r = TestApp::ok(
+            app.run(
+                actor,
+                c,
+                "report.profit_loss",
+                json!({ "from": "2026-02-01", "to": "2026-02-28" }),
+            )
+            .await,
+        );
+        assert_eq!(r["net_income"], 50_000);
+    }
+    TestApp::ok(app.run(&owner, c, "agents.resume", empty()).await);
 
     let events_before = TestApp::ok(app.run(&owner, c, "event.list", empty()).await)["events"]
         .as_array()

@@ -162,13 +162,24 @@ async fn pause_agents(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
 }
 
 async fn resume_agents(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
+    let Actor::Person { person_id } = *cx.actor else {
+        return Err(CommandError::PersonOnly("agents.resume"));
+    };
     let before = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
     if !before.agents_paused {
         return Err(CommandError::NoChange("agents.resume"));
     }
     let updated = settings::set_agents_paused(&mut cx.tx, cx.company_id, false, None, cx.now).await?;
-    cx.emit("agent.all_resumed", Some(cx.company_id), json!({ "paused": false }))
-        .await?;
+    cx.emit(
+        "agent.all_resumed",
+        Some(cx.company_id),
+        json!({
+            "paused": false,
+            "resumed_by": person_id,
+            "resumed_at": cx.now,
+        }),
+    )
+    .await?;
     Ok(json!({ "settings": updated }))
 }
 

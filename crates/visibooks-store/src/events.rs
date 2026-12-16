@@ -146,6 +146,91 @@ pub async fn list(tx: &mut Tx, filter: ListEventsFilter<'_>) -> anyhow::Result<E
     })
 }
 
+/// One item in `agent.activity`: an event from the shared `events` log whose
+/// actor is an agent (`actor_kind = 'agent'`), enriched with the agent key's name.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentActivityEvent {
+    pub id: i64,
+    pub kind: String,
+    pub entity_id: Option<Uuid>,
+    pub at: DateTime<Utc>,
+    pub command: Option<String>,
+    pub agent_key_id: Option<Uuid>,
+    pub agent_key_name: Option<String>,
+    pub mutation_decision_id: Option<Uuid>,
+    pub payload: serde_json::Value,
+}
+
+fn agent_activity_from_row(r: &sqlx::postgres::PgRow) -> AgentActivityEvent {
+    AgentActivityEvent {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        entity_id: r.get("entity_id"),
+        at: r.get("created_at"),
+        command: r.get("command"),
+        agent_key_id: r.get("agent_key_id"),
+        agent_key_name: r.get("agent_key_name"),
+        mutation_decision_id: r.get("mutation_decision_id"),
+        payload: r.get("payload"),
+    }
+}
+
+/// Filter and pagination options for [`list_agent_activity`].
+#[derive(Debug, Default, Clone)]
+pub struct AgentActivityFilter {
+    pub since: Option<DateTime<Utc>>,
+    pub before: Option<i64>,
+    pub agent_key_id: Option<Uuid>,
+    pub limit: Option<i64>,
+}
+
+/// One page of agent activity events returned by [`list_agent_activity`].
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentActivityPage {
+    pub events: Vec<AgentActivityEvent>,
+    pub has_more: bool,
+    pub next_before: Option<i64>,
+}
+
+/// Filtered view of the one `events` log where `actor_kind = 'agent'`, newest
+/// first. Never filters by event-kind prefix. `since` filters `created_at >= since`,
+/// `before` pages backwards by event id (`id < before`), `agent_key_id` filters
+/// to one agent key (`actor_id = agent_key_id`), and `limit` is clamped to
+/// `1..=200` (default `50`).
+pub async fn list_agent_activity(tx: &mut Tx, filter: AgentActivityFilter) -> anyhow::Result<AgentActivityPage> {
+    let limit = filter.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let rows = sqlx::query(
+        "SELECT e.id, e.kind, e.entity_id, e.created_at,
+                e.command, e.actor_id AS agent_key_id, ak.name AS agent_key_name,
+                e.mutation_decision_id, e.payload
+         FROM events e
+         LEFT JOIN agent_keys ak
+                ON ak.id = e.actor_id AND ak.company_id = e.company_id
+         WHERE e.actor_kind = 'agent'
+           AND ($1::bigint IS NULL OR e.id < $1)
+           AND ($2::timestamptz IS NULL OR e.created_at >= $2)
+           AND ($3::uuid IS NULL OR e.actor_id = $3)
+         ORDER BY e.id DESC
+         LIMIT $4",
+    )
+    .bind(filter.before)
+    .bind(filter.since)
+    .bind(filter.agent_key_id)
+    .bind(limit + 1)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let has_more = rows.len() > limit as usize;
+    let events: Vec<AgentActivityEvent> = rows.iter().take(limit as usize).map(agent_activity_from_row).collect();
+    let next_before = has_more.then(|| events.last().map(|e| e.id)).flatten();
+
+    Ok(AgentActivityPage {
+        events,
+        has_more,
+        next_before,
+    })
+}
+
 /// Events for one entity (for detail pages), newest first. `limit` is clamped
 /// to `1..=200`.
 pub async fn events_for_entity(tx: &mut Tx, entity_id: Uuid, limit: i64) -> anyhow::Result<Vec<Event>> {
