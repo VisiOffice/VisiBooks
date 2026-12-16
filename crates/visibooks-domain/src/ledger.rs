@@ -1177,75 +1177,17 @@ pub fn profit_loss_totals(
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<ProfitLossTotals, LedgerError> {
-    if to < from {
-        return Err(LedgerError::InvalidPeriodRange {
-            start_date: from,
-            end_date: to,
-        });
-    }
-
-    let account_by_id: HashMap<Uuid, &TrialBalanceAccount> = accounts.iter().map(|a| (a.id, a)).collect();
-
-    let mut rev_debits = Cents::ZERO;
-    let mut rev_credits = Cents::ZERO;
-    let mut exp_debits = Cents::ZERO;
-    let mut exp_credits = Cents::ZERO;
-
-    for (line_idx, line) in lines.iter().enumerate() {
-        if line.date < from || line.date > to {
-            continue;
-        }
-        if line.status == EntryStatus::Draft || line.entry_type == EntryType::Closing {
-            continue;
-        }
-        if line.amount.is_zero() {
-            return Err(LedgerError::ZeroAmount { line: line_idx });
-        }
-        if line.amount.is_negative() {
-            return Err(LedgerError::NegativeAmount {
-                line: line_idx,
-                amount: line.amount,
-            });
-        }
-        let acct = account_by_id.get(&line.account_id).ok_or(LedgerError::UnknownAccount {
-            account_id: line.account_id,
-        })?;
-
-        match acct.account_type {
-            AccountType::Revenue => match line.side {
-                Side::Debit => {
-                    rev_debits = rev_debits.checked_add(line.amount).ok_or(LedgerError::AmountOverflow)?;
-                }
-                Side::Credit => {
-                    rev_credits = rev_credits
-                        .checked_add(line.amount)
-                        .ok_or(LedgerError::AmountOverflow)?;
-                }
-            },
-            AccountType::Expense => match line.side {
-                Side::Debit => {
-                    exp_debits = exp_debits.checked_add(line.amount).ok_or(LedgerError::AmountOverflow)?;
-                }
-                Side::Credit => {
-                    exp_credits = exp_credits
-                        .checked_add(line.amount)
-                        .ok_or(LedgerError::AmountOverflow)?;
-                }
-            },
-            AccountType::Asset | AccountType::Liability | AccountType::Equity => {}
-        }
-    }
-
-    let revenue = rev_credits.checked_sub(rev_debits).ok_or(LedgerError::AmountOverflow)?;
-    let expenses = exp_debits.checked_sub(exp_credits).ok_or(LedgerError::AmountOverflow)?;
-    let net_income = revenue.checked_sub(expenses).ok_or(LedgerError::AmountOverflow)?;
-
+    let pl_accounts: Vec<crate::profit_loss::ProfitLossAccount> = accounts
+        .iter()
+        .map(crate::profit_loss::ProfitLossAccount::from)
+        .collect();
+    let report = crate::profit_loss::profit_loss(lines, &pl_accounts, from, to)?;
     Ok(ProfitLossTotals {
-        from,
-        to,
-        revenue,
-        expenses,
-        net_income,
+        from: report.from,
+        to: report.to,
+        revenue: report.revenue_total,
+        expenses: report.expense_total,
+        net_income: report.net_income,
     })
 }
 

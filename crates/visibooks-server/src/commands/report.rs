@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -7,8 +9,12 @@ use visibooks_domain::general_ledger::{
     GeneralLedgerError,
 };
 use visibooks_domain::ledger::{self, TrialBalanceAccount};
+use visibooks_domain::profit_loss::{
+    self, GroupedPostedLine, ProfitLoss, ProfitLossAccount, ProfitLossByContact, ProfitLossBySegment,
+    ProfitLossCompare, ProfitLossGroupBy, ProfitLossVariance,
+};
 use visibooks_domain::settings::AccountingBasis;
-use visibooks_store::reports::{RangeLineFilter, SegmentFilter};
+use visibooks_store::reports::{RangeLineFilter, ReportLineFilter, SegmentFilter};
 use visibooks_store::{accounts, periods, reports, segments, settings};
 
 use super::period as period_cmd;
@@ -20,6 +26,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
     match name {
         "report.trial_balance" => trial_balance(cx, parse(input)?).await,
         "report.balance_sheet" => balance_sheet(cx, parse(input)?).await,
+        "report.profit_loss" => profit_loss_command(cx, parse(input)?).await,
         "report.snapshot" => snapshot(cx, parse(input)?).await,
         "report.general_ledger" => general_ledger(cx, parse(input)?).await,
         "report.account_activity" => account_activity(cx, parse(input)?).await,
@@ -35,6 +42,20 @@ struct AsOfReportInput {
     basis: Option<AccountingBasis>,
     segment_type_id: Option<Uuid>,
     segment_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfitLossInput {
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    basis: Option<AccountingBasis>,
+    segment_type_id: Option<Uuid>,
+    segment_id: Option<Uuid>,
+    contact_id: Option<Uuid>,
+    group_by: Option<ProfitLossGroupBy>,
+    group_by_segment_type_id: Option<Uuid>,
+    compare: Option<ProfitLossCompare>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +146,24 @@ async fn load_report_accounts(cx: &mut Cx<'_>) -> Result<Vec<TrialBalanceAccount
         .collect())
 }
 
+async fn load_profit_loss_accounts(cx: &mut Cx<'_>) -> Result<Vec<ProfitLossAccount>, CommandError> {
+    // Load all accounts (active and inactive) so inactive accounts with
+    // activity in the period are included rather than silently dropped.
+    let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
+    Ok(all_accounts
+        .into_iter()
+        .map(|a| ProfitLossAccount {
+            id: a.id,
+            number: a.number,
+            name: a.name,
+            account_type: a.account_type,
+            sub_type: a.sub_type,
+            normal_balance: a.normal_balance,
+            active: a.active,
+        })
+        .collect())
+}
+
 fn as_of_meta(now: DateTime<Utc>, as_of: NaiveDate, basis: AccountingBasis, segment: Option<SegmentFilter>) -> Value {
     let mut params = Map::new();
     params.insert("as_of".into(), json!(as_of));
@@ -142,6 +181,105 @@ fn as_of_meta(now: DateTime<Utc>, as_of: NaiveDate, basis: AccountingBasis, segm
         "schema_version": REPORT_SCHEMA_VERSION,
         "params": params,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profit_loss_meta(
+    now: DateTime<Utc>,
+    from: NaiveDate,
+    to: NaiveDate,
+    basis: AccountingBasis,
+    filter: ReportLineFilter,
+    group_by: Option<ProfitLossGroupBy>,
+    group_by_segment_type_id: Option<Uuid>,
+    compare: Option<ProfitLossCompare>,
+    warnings: &[String],
+) -> Value {
+    let mut params = Map::new();
+    params.insert("from".into(), json!(from));
+    params.insert("to".into(), json!(to));
+    params.insert("basis".into(), json!(basis));
+    if let Some(type_id) = filter.segment_type_id {
+        params.insert("segment_type_id".into(), json!(type_id));
+    }
+    if let Some(seg_id) = filter.segment_id {
+        params.insert("segment_id".into(), json!(seg_id));
+    }
+    if let Some(contact_id) = filter.contact_id {
+        params.insert("contact_id".into(), json!(contact_id));
+    }
+    if let Some(g) = group_by {
+        params.insert("group_by".into(), json!(g));
+    }
+    if let Some(type_id) = group_by_segment_type_id {
+        params.insert("group_by_segment_type_id".into(), json!(type_id));
+    }
+    if let Some(c) = compare {
+        params.insert("compare".into(), json!(c));
+    }
+
+    let mut meta = Map::new();
+    meta.insert("generated_at".into(), json!(now));
+    meta.insert("schema_version".into(), json!(REPORT_SCHEMA_VERSION));
+    meta.insert("params".into(), Value::Object(params));
+    if !warnings.is_empty() {
+        meta.insert("warnings".into(), json!(warnings));
+    }
+    Value::Object(meta)
+}
+
+fn comparison_ungrouped_json(prior: &ProfitLoss, variance: ProfitLossVariance) -> Value {
+    json!({
+        "mode": ProfitLossCompare::PriorPeriod,
+        "from": prior.from,
+        "to": prior.to,
+        "revenue": prior.revenue,
+        "revenue_total": prior.revenue_total,
+        "expenses": prior.expenses,
+        "expense_total": prior.expense_total,
+        "net_income": prior.net_income,
+        "variance": variance,
+    })
+}
+
+fn comparison_by_segment_json(prior: &ProfitLossBySegment, variance: ProfitLossVariance) -> Value {
+    let mut obj = Map::new();
+    obj.insert("mode".into(), json!(ProfitLossCompare::PriorPeriod));
+    obj.insert("from".into(), json!(prior.from));
+    obj.insert("to".into(), json!(prior.to));
+    obj.insert("segment_summaries".into(), json!(prior.segment_summaries));
+    obj.insert("revenue".into(), json!(prior.revenue));
+    obj.insert("revenue_total".into(), json!(prior.revenue_total));
+    obj.insert("expenses".into(), json!(prior.expenses));
+    obj.insert("expense_total".into(), json!(prior.expense_total));
+    obj.insert("net_income".into(), json!(prior.net_income));
+    if prior.classification_incomplete {
+        obj.insert("classification_incomplete".into(), json!(true));
+        obj.insert("unassigned_count".into(), json!(prior.unassigned_count));
+    }
+    if !prior.warnings.is_empty() {
+        obj.insert("warnings".into(), json!(prior.warnings));
+    }
+    obj.insert("variance".into(), json!(variance));
+    Value::Object(obj)
+}
+
+fn comparison_by_contact_json(prior: &ProfitLossByContact, variance: ProfitLossVariance) -> Value {
+    let mut obj = Map::new();
+    obj.insert("mode".into(), json!(ProfitLossCompare::PriorPeriod));
+    obj.insert("from".into(), json!(prior.from));
+    obj.insert("to".into(), json!(prior.to));
+    obj.insert("contact_summaries".into(), json!(prior.contact_summaries));
+    obj.insert("revenue".into(), json!(prior.revenue));
+    obj.insert("revenue_total".into(), json!(prior.revenue_total));
+    obj.insert("expenses".into(), json!(prior.expenses));
+    obj.insert("expense_total".into(), json!(prior.expense_total));
+    obj.insert("net_income".into(), json!(prior.net_income));
+    if !prior.warnings.is_empty() {
+        obj.insert("warnings".into(), json!(prior.warnings));
+    }
+    obj.insert("variance".into(), json!(variance));
+    Value::Object(obj)
 }
 
 async fn trial_balance(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value, CommandError> {
@@ -191,6 +329,281 @@ async fn balance_sheet(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value,
         "in_balance": report.in_balance,
         "meta": as_of_meta(cx.now, report.as_of, basis, segment),
     }))
+}
+
+async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<Value, CommandError> {
+    let (default_from, default_to) = profit_loss::default_date_range(cx.now.date_naive());
+    let from = input.from.unwrap_or(default_from);
+    let to = input.to.unwrap_or(default_to);
+    if from > to {
+        return Err(CommandError::Invalid("from date must be on or before to date".into()));
+    }
+
+    let group_seg_type_id = match (input.group_by, input.group_by_segment_type_id) {
+        (Some(ProfitLossGroupBy::SegmentType), Some(id)) => Some(id),
+        (Some(ProfitLossGroupBy::SegmentType), None) => {
+            return Err(CommandError::Invalid(
+                "group_by_segment_type_id is required when group_by is segment_type".into(),
+            ));
+        }
+        (Some(ProfitLossGroupBy::Contact), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "group_by_segment_type_id is only valid when group_by is segment_type".into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(CommandError::Invalid(
+                "group_by_segment_type_id requires group_by=\"segment_type\"".into(),
+            ));
+        }
+        (Some(ProfitLossGroupBy::Contact), None) | (None, None) => None,
+    };
+
+    // Enforce basis BEFORE branching on grouping so grouped views never
+    // silently fall back to accrual when cash basis is requested or configured.
+    let basis = resolve_basis(cx, input.basis, "profit & loss").await?;
+    let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
+    let filter = ReportLineFilter {
+        segment_type_id: segment.and_then(|s| s.segment_type_id),
+        segment_id: segment.and_then(|s| s.segment_id),
+        contact_id: input.contact_id,
+    };
+
+    let prior_range = match input.compare {
+        Some(ProfitLossCompare::PriorPeriod) => Some(
+            profit_loss::prior_period_range(from, to)
+                .map_err(|e| CommandError::Invalid(format!("invalid comparison range: {e}")))?,
+        ),
+        None => None,
+    };
+    let earliest_from = prior_range.map_or(from, |(pf, _)| pf);
+
+    let pl_accounts = load_profit_loss_accounts(cx).await?;
+
+    match input.group_by {
+        None => {
+            let rows = reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, None).await?;
+            let lines: Vec<_> = rows.into_iter().map(|r| r.line).collect();
+            let report = profit_loss::profit_loss(&lines, &pl_accounts, from, to)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("profit & loss calculation failed: {e}")))?;
+
+            let mut out = Map::new();
+            out.insert("from".into(), json!(report.from));
+            out.insert("to".into(), json!(report.to));
+            out.insert("basis".into(), json!(basis));
+            out.insert("revenue".into(), json!(report.revenue));
+            out.insert("revenue_total".into(), json!(report.revenue_total));
+            out.insert("expenses".into(), json!(report.expenses));
+            out.insert("expense_total".into(), json!(report.expense_total));
+            out.insert("net_income".into(), json!(report.net_income));
+
+            if let Some((prior_from, prior_to)) = prior_range {
+                let prior = profit_loss::profit_loss(&lines, &pl_accounts, prior_from, prior_to)
+                    .map_err(|e| CommandError::Internal(anyhow::anyhow!("prior profit & loss failed: {e}")))?;
+                let variance = profit_loss::compute_variance(
+                    report.revenue_total,
+                    report.expense_total,
+                    report.net_income,
+                    prior.revenue_total,
+                    prior.expense_total,
+                    prior.net_income,
+                )
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("variance calculation failed: {e}")))?;
+                out.insert("comparison".into(), comparison_ungrouped_json(&prior, variance));
+            }
+
+            out.insert(
+                "meta".into(),
+                profit_loss_meta(cx.now, from, to, basis, filter, None, None, input.compare, &[]),
+            );
+            Ok(Value::Object(out))
+        }
+        Some(ProfitLossGroupBy::SegmentType) => {
+            let type_id = group_seg_type_id.expect("validated above");
+            // Company-scoped via RLS: foreign segment types return NotFound.
+            let seg_type = segments::get_type_by_id(&mut cx.tx, type_id)
+                .await?
+                .ok_or(CommandError::NotFound("segment_type"))?;
+            // Load both active and inactive segments so historical tagged lines
+            // retain their segment name rather than falling back to Unassigned.
+            let seg_rows = segments::list_segments(&mut cx.tx, Some(seg_type.id), None, None, false).await?;
+            let seg_names: HashMap<Uuid, String> = seg_rows.into_iter().map(|s| (s.id, s.name)).collect();
+            let require_full = settings::get_or_default(&mut cx.tx, cx.company_id)
+                .await?
+                .require_full_classification;
+
+            let rows =
+                reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, Some(seg_type.id))
+                    .await?;
+            let grouped: Vec<GroupedPostedLine> = rows
+                .into_iter()
+                .map(|r| GroupedPostedLine {
+                    line: r.line,
+                    group_id: r.group_segment_id,
+                })
+                .collect();
+
+            let report = profit_loss::profit_loss_by_segment(
+                &grouped,
+                &pl_accounts,
+                seg_type.id,
+                seg_type.name.clone(),
+                &seg_names,
+                require_full,
+                from,
+                to,
+            )
+            .map_err(|e| CommandError::Internal(anyhow::anyhow!("segment profit & loss calculation failed: {e}")))?;
+
+            if !report.warnings.is_empty() {
+                tracing::warn!(
+                    company_id = %cx.company_id,
+                    segment_type_id = %seg_type.id,
+                    warnings = ?report.warnings,
+                    "profit & loss segment reconciliation warning"
+                );
+            }
+
+            let mut out = Map::new();
+            out.insert("from".into(), json!(report.from));
+            out.insert("to".into(), json!(report.to));
+            out.insert("basis".into(), json!(basis));
+            out.insert(
+                "grouped_by".into(),
+                json!({
+                    "type": "segment_type",
+                    "segment_type_id": report.segment_type_id,
+                    "segment_type_name": report.segment_type_name,
+                }),
+            );
+            out.insert("segment_summaries".into(), json!(report.segment_summaries));
+            out.insert("revenue".into(), json!(report.revenue));
+            out.insert("revenue_total".into(), json!(report.revenue_total));
+            out.insert("expenses".into(), json!(report.expenses));
+            out.insert("expense_total".into(), json!(report.expense_total));
+            out.insert("net_income".into(), json!(report.net_income));
+            if report.classification_incomplete {
+                out.insert("classification_incomplete".into(), json!(true));
+                out.insert("unassigned_count".into(), json!(report.unassigned_count));
+            }
+
+            if let Some((prior_from, prior_to)) = prior_range {
+                let prior = profit_loss::profit_loss_by_segment(
+                    &grouped,
+                    &pl_accounts,
+                    seg_type.id,
+                    seg_type.name,
+                    &seg_names,
+                    require_full,
+                    prior_from,
+                    prior_to,
+                )
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("prior segment profit & loss failed: {e}")))?;
+                let variance = profit_loss::compute_variance(
+                    report.revenue_total,
+                    report.expense_total,
+                    report.net_income,
+                    prior.revenue_total,
+                    prior.expense_total,
+                    prior.net_income,
+                )
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("variance calculation failed: {e}")))?;
+                out.insert("comparison".into(), comparison_by_segment_json(&prior, variance));
+            }
+
+            out.insert(
+                "meta".into(),
+                profit_loss_meta(
+                    cx.now,
+                    from,
+                    to,
+                    basis,
+                    filter,
+                    input.group_by,
+                    Some(type_id),
+                    input.compare,
+                    &report.warnings,
+                ),
+            );
+            Ok(Value::Object(out))
+        }
+        Some(ProfitLossGroupBy::Contact) => {
+            let rows = reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, None).await?;
+            let grouped: Vec<GroupedPostedLine> = rows
+                .into_iter()
+                .map(|r| GroupedPostedLine {
+                    line: r.line,
+                    group_id: r.contact_id,
+                })
+                .collect();
+            // Seam for contacts issue: load company contact names from the
+            // `contacts` table once it exists. Until then, assigned contacts
+            // display their UUID string and unassigned entries display "Unassigned".
+            let contact_names: HashMap<Uuid, String> = HashMap::new();
+
+            let report = profit_loss::profit_loss_by_contact(&grouped, &pl_accounts, &contact_names, from, to)
+                .map_err(|e| {
+                    CommandError::Internal(anyhow::anyhow!("contact profit & loss calculation failed: {e}"))
+                })?;
+
+            if !report.warnings.is_empty() {
+                tracing::warn!(
+                    company_id = %cx.company_id,
+                    warnings = ?report.warnings,
+                    "profit & loss contact reconciliation warning"
+                );
+            }
+
+            let mut out = Map::new();
+            out.insert("from".into(), json!(report.from));
+            out.insert("to".into(), json!(report.to));
+            out.insert("basis".into(), json!(basis));
+            out.insert("grouped_by".into(), json!({ "type": "contact" }));
+            out.insert("contact_summaries".into(), json!(report.contact_summaries));
+            out.insert("revenue".into(), json!(report.revenue));
+            out.insert("revenue_total".into(), json!(report.revenue_total));
+            out.insert("expenses".into(), json!(report.expenses));
+            out.insert("expense_total".into(), json!(report.expense_total));
+            out.insert("net_income".into(), json!(report.net_income));
+
+            if let Some((prior_from, prior_to)) = prior_range {
+                let prior = profit_loss::profit_loss_by_contact(
+                    &grouped,
+                    &pl_accounts,
+                    &contact_names,
+                    prior_from,
+                    prior_to,
+                )
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("prior contact profit & loss failed: {e}")))?;
+                let variance = profit_loss::compute_variance(
+                    report.revenue_total,
+                    report.expense_total,
+                    report.net_income,
+                    prior.revenue_total,
+                    prior.expense_total,
+                    prior.net_income,
+                )
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("variance calculation failed: {e}")))?;
+                out.insert("comparison".into(), comparison_by_contact_json(&prior, variance));
+            }
+
+            out.insert(
+                "meta".into(),
+                profit_loss_meta(
+                    cx.now,
+                    from,
+                    to,
+                    basis,
+                    filter,
+                    input.group_by,
+                    None,
+                    input.compare,
+                    &report.warnings,
+                ),
+            );
+            Ok(Value::Object(out))
+        }
+    }
 }
 
 async fn snapshot(cx: &mut Cx<'_>, input: SnapshotInput) -> Result<Value, CommandError> {

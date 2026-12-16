@@ -54,6 +54,24 @@ impl SegmentFilter {
     }
 }
 
+/// Optional segment and contact filters for report line queries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReportLineFilter {
+    pub segment_type_id: Option<Uuid>,
+    pub segment_id: Option<Uuid>,
+    pub contact_id: Option<Uuid>,
+}
+
+/// A [`PostedLine`] paired with its entry-level `contact_id` and (when
+/// requested) the `segment_id` attached to the line for a specific grouping
+/// segment type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostedLineWithDimensions {
+    pub line: PostedLine,
+    pub contact_id: Option<Uuid>,
+    pub group_segment_id: Option<Uuid>,
+}
+
 /// Loads all posted and reversed journal lines dated on or before `as_of`
 /// (inclusive) for the current company, optionally restricted to lines matching
 /// `segment`.
@@ -68,7 +86,39 @@ pub async fn posted_lines_as_of(
     as_of: NaiveDate,
     segment: Option<SegmentFilter>,
 ) -> anyhow::Result<Vec<PostedLine>> {
-    let filter = segment.unwrap_or_default();
+    let seg = segment.unwrap_or_default();
+    let rows = posted_lines_with_dimensions(
+        tx,
+        None,
+        as_of,
+        ReportLineFilter {
+            segment_type_id: seg.segment_type_id,
+            segment_id: seg.segment_id,
+            contact_id: None,
+        },
+        None,
+    )
+    .await?;
+    Ok(rows.into_iter().map(|r| r.line).collect())
+}
+
+/// Loads posted and reversed journal lines dated in `[from, to]` (inclusive;
+/// unbounded below when `from` is `None`), optionally filtered by segment and
+/// entry `contact_id`, and optionally projecting each line's assignment for
+/// `group_by_segment_type_id`.
+///
+/// Single ledger-wide inclusion rule (`status IN ('posted', 'reversed')` across
+/// all entry types, excluding drafts). Because `line_segments` enforces
+/// `UNIQUE (company_id, journal_line_id, segment_type_id)`, the `LEFT JOIN` on
+/// `group_by_segment_type_id` yields at most one row per journal line and never
+/// duplicates line amounts.
+pub async fn posted_lines_with_dimensions(
+    tx: &mut Tx,
+    from: Option<NaiveDate>,
+    to: NaiveDate,
+    filter: ReportLineFilter,
+    group_by_segment_type_id: Option<Uuid>,
+) -> anyhow::Result<Vec<PostedLineWithDimensions>> {
     let seg_sql = segment_filter_sql(2, 3);
     let sql = format!(
         "SELECT
@@ -77,17 +127,27 @@ pub async fn posted_lines_as_of(
              jl.amount_cents,
              je.entry_date,
              je.status,
-             je.entry_type
+             je.entry_type,
+             je.contact_id,
+             gls.segment_id AS group_segment_id
          {POSTED_LINES_FROM}
+         LEFT JOIN line_segments gls
+             ON gls.journal_line_id = jl.id
+            AND gls.segment_type_id = $5
          WHERE {POSTED_LINES_INCLUSION_WHERE}
            AND je.entry_date <= $1
+           AND ($6::date IS NULL OR je.entry_date >= $6)
            AND {seg_sql}
+           AND ($4::uuid IS NULL OR je.contact_id = $4)
          ORDER BY je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(as_of)
+        .bind(to)
         .bind(filter.segment_type_id)
         .bind(filter.segment_id)
+        .bind(filter.contact_id)
+        .bind(group_by_segment_type_id)
+        .bind(from)
         .fetch_all(&mut **tx)
         .await?;
 
@@ -102,13 +162,17 @@ pub async fn posted_lines_as_of(
             let raw_type: &str = r.get("entry_type");
             let entry_type = EntryType::parse(raw_type)
                 .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
-            Ok(PostedLine {
-                account_id: r.get("account_id"),
-                side,
-                amount: Cents(r.get("amount_cents")),
-                date: r.get("entry_date"),
-                status,
-                entry_type,
+            Ok(PostedLineWithDimensions {
+                line: PostedLine {
+                    account_id: r.get("account_id"),
+                    side,
+                    amount: Cents(r.get("amount_cents")),
+                    date: r.get("entry_date"),
+                    status,
+                    entry_type,
+                },
+                contact_id: r.get("contact_id"),
+                group_segment_id: r.get("group_segment_id"),
             })
         })
         .collect()
