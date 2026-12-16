@@ -34,6 +34,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 mod segment;
 mod setup;
+mod tax_rate;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -692,6 +693,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         "setup" => setup::run(cx, name, input).await,
+        "tax_rate" => tax_rate::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
