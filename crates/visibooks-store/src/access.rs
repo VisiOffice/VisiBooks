@@ -696,9 +696,9 @@ pub async fn touch_agent_key_last_used(tx: &mut Tx, key_id: Uuid, now: DateTime<
         "UPDATE agent_keys SET last_used_at = $2
          WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $2 - interval '1 minute')",
     )
-        .bind(key_id)
-        .bind(now)
-        .execute(&mut **tx)
-        .await?;
+    .bind(key_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
