@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod attachment;
+pub mod cash_flow;
 pub mod chart;
 pub mod close_readiness;
 pub mod commands;

@@ -8,6 +8,7 @@ use chrono::NaiveDate;
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::cash_flow::CashFlowEntryLine;
 use visibooks_domain::general_ledger::{ActivityCursor, PostedDetailLine};
 use visibooks_domain::ledger::{AccountTotals, EntryStatus, EntryType, PostedLine, Side};
 
@@ -22,20 +23,25 @@ const POSTED_LINES_FROM: &str = "FROM journal_lines jl \
 const POSTED_LINES_INCLUSION_WHERE: &str = "je.status IN ('posted', 'reversed')";
 
 /// Shared optional segment filter predicate (`EXISTS` avoids row duplication
-/// when a line carries multiple segment assignments). `type_param` and
-/// `seg_param` are static `$N` placeholder numbers, never user input.
-fn segment_filter_sql(type_param: u32, seg_param: u32) -> String {
+/// when a line carries multiple segment assignments). `line_alias`,
+/// `type_param`, and `seg_param` are static SQL identifiers/placeholders, never
+/// user input.
+fn segment_filter_sql_for(line_alias: &str, type_param: u32, seg_param: u32) -> String {
     format!(
         "( \
             (${type_param}::uuid IS NULL AND ${seg_param}::uuid IS NULL) \
             OR EXISTS ( \
                 SELECT 1 FROM line_segments ls \
-                WHERE ls.journal_line_id = jl.id \
+                WHERE ls.journal_line_id = {line_alias}.id \
                   AND (${type_param}::uuid IS NULL OR ls.segment_type_id = ${type_param}) \
                   AND (${seg_param}::uuid IS NULL OR ls.segment_id = ${seg_param}) \
             ) \
         )"
     )
+}
+
+fn segment_filter_sql(type_param: u32, seg_param: u32) -> String {
+    segment_filter_sql_for("jl", type_param, seg_param)
 }
 
 /// Optional segment filter for report line queries.
@@ -341,6 +347,125 @@ pub async fn posted_detail_lines_in_range(
                 entry_memo: r.get("entry_memo"),
                 entry_contact_id: r.get("entry_contact_id"),
                 position: r.get("position"),
+            })
+        })
+        .collect()
+}
+
+/// Starting (through `from - 1`, i.e. `entry_date < from`) and ending (through
+/// `to`, i.e. `entry_date <= to`) combined debit-minus-credit balances for
+/// `cash_account_ids`, sharing [`posted_lines_as_of`]'s inclusion rule and
+/// optional segment filter.
+pub async fn posted_cash_balance_range(
+    tx: &mut Tx,
+    cash_account_ids: &[Uuid],
+    from: NaiveDate,
+    to: NaiveDate,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<(Cents, Cents)> {
+    if cash_account_ids.is_empty() {
+        return Ok((Cents::ZERO, Cents::ZERO));
+    }
+    let filter = segment.unwrap_or_default();
+    let seg_sql = segment_filter_sql(4, 5);
+    let sql = format!(
+        "SELECT
+             COALESCE(SUM(CASE WHEN je.entry_date < $2 THEN
+                 CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE -jl.amount_cents END
+             ELSE 0 END), 0)::bigint AS start_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE -jl.amount_cents END), 0)::bigint AS end_cents
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND jl.account_id = ANY($1)
+           AND je.entry_date <= $3
+           AND {seg_sql}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(cash_account_ids)
+        .bind(from)
+        .bind(to)
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    Ok((Cents(row.get("start_cents")), Cents(row.get("end_cents"))))
+}
+
+/// Loads every line of posted and reversed entries in `from..=to` (inclusive)
+/// that contain at least one cash line (in `cash_account_ids`) matching
+/// `segment`, sharing [`posted_lines_as_of`]'s inclusion rule and segment
+/// filter.
+///
+/// Each returned [`CashFlowEntryLine`] carries `matches_filter` indicating
+/// whether that individual line satisfies `segment`, so non-cash counterpart
+/// lines of the same entry remain available for category inference and pro-rata
+/// splitting even when only the cash line carries the segment tag.
+pub async fn posted_cash_flow_lines_in_range(
+    tx: &mut Tx,
+    cash_account_ids: &[Uuid],
+    from: NaiveDate,
+    to: NaiveDate,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<Vec<CashFlowEntryLine>> {
+    if cash_account_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = segment.unwrap_or_default();
+    let line_seg_sql = segment_filter_sql(4, 5);
+    let cash_seg_sql = segment_filter_sql_for("cjl", 4, 5);
+    let sql = format!(
+        "SELECT
+             jl.journal_entry_id,
+             jl.account_id,
+             je.entry_date,
+             jl.side,
+             jl.amount_cents,
+             je.status,
+             je.entry_type,
+             {line_seg_sql} AS matches_filter
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND je.entry_date >= $1
+           AND je.entry_date <= $2
+           AND EXISTS (
+               SELECT 1
+               FROM journal_lines cjl
+               WHERE cjl.journal_entry_id = je.id
+                 AND cjl.account_id = ANY($3)
+                 AND {cash_seg_sql}
+           )
+         ORDER BY je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(from)
+        .bind(to)
+        .bind(cash_account_ids)
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side =
+                Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+            let raw_status: &str = r.get("status");
+            let status = EntryStatus::parse(raw_status)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry status in db: {raw_status}"))?;
+            let raw_type: &str = r.get("entry_type");
+            let entry_type = EntryType::parse(raw_type)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+            Ok(CashFlowEntryLine {
+                journal_entry_id: r.get("journal_entry_id"),
+                account_id: r.get("account_id"),
+                side,
+                amount: Cents(r.get("amount_cents")),
+                date: r.get("entry_date"),
+                status,
+                entry_type,
+                matches_filter: r.get("matches_filter"),
             })
         })
         .collect()
