@@ -183,7 +183,7 @@ async fn mcp_lists_only_allowed_tools_and_runs_them() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"company_get"));
+    assert!(names.contains(&"list_entities"));
     assert!(
         !names.contains(&"company_rename"),
         "person-only tools are hidden from agents"

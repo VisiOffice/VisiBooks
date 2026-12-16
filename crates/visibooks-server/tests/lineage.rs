@@ -1082,7 +1082,7 @@ async fn enforces_company_isolation_and_allows_viewer_read_agent_and_mcp() {
     )
     .await;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|t| t["name"] == "ledger_lineage"));
+    assert!(tools.iter().any(|t| t["name"] == "get_lineage"));
 
     let call = mcp(
         &app,

@@ -926,8 +926,8 @@ async fn permissions_rls_and_mcp_visibility() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "report_close_readiness")
-        .expect("report_close_readiness exposed over MCP");
+        .find(|t| t["name"] == "get_close_readiness")
+        .expect("get_close_readiness exposed over MCP");
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     assert_eq!(tool["inputSchema"]["required"], json!(["period_id"]));
 

@@ -1804,7 +1804,7 @@ async fn isolation_basis_permissions_rest_mcp_and_zero_events() {
     )
     .await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    for tool_name in ["report_general_ledger", "report_account_activity"] {
+    for tool_name in ["report_general_ledger", "get_account_activity"] {
         let tool = tools
             .iter()
             .find(|t| t["name"] == tool_name)

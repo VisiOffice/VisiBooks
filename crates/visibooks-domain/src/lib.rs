@@ -27,5 +27,6 @@ pub mod recurring;
 pub mod search;
 pub mod segment;
 pub mod settings;
+pub mod verb_map;
 
 pub use money::Cents;

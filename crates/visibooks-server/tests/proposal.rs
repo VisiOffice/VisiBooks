@@ -835,8 +835,10 @@ async fn proposal_approve_and_reject_are_person_only_role_checked_and_rls_isolat
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(tool_names.contains(&"proposal_create"));
-    assert!(tool_names.contains(&"proposal_list"));
+    assert!(tool_names.contains(&"propose_journal_entry"));
+    assert!(tool_names.contains(&"propose_reversal"));
+    assert!(tool_names.contains(&"propose_closing_entry"));
+    assert!(tool_names.contains(&"list_proposals"));
     assert!(tool_names.contains(&"proposal_get"));
     assert!(!tool_names.contains(&"proposal_approve"));
     assert!(!tool_names.contains(&"proposal_reject"));
