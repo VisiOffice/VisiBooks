@@ -2288,7 +2288,7 @@ async fn snapshot_and_balance_sheet_workload_validation_permissions_rest_mcp_and
         assert_eq!(body[expected_key], expected_val);
     }
 
-    // MCP exposes report_balance_sheet and report_snapshot as readOnlyHint=true, and tools/call runs them.
+    // MCP exposes report_balance_sheet and get_snapshot as readOnlyHint=true, and tools/call runs them.
     let listed = mcp(
         &app,
         &read_key,
@@ -2296,7 +2296,7 @@ async fn snapshot_and_balance_sheet_workload_validation_permissions_rest_mcp_and
     )
     .await;
     let tools = listed["result"]["tools"].as_array().unwrap();
-    for tool_name in ["report_balance_sheet", "report_snapshot"] {
+    for tool_name in ["report_balance_sheet", "get_snapshot"] {
         let tool = tools
             .iter()
             .find(|t| t["name"] == tool_name)

@@ -1,30 +1,187 @@
 //! MCP over HTTP (JSON-RPC 2.0). Tools are generated from the command
-//! registry: an agent sees exactly the commands its key allows, and
-//! person-only commands never appear. A tool named `period_close` runs
-//! `period.close`.
+//! registry and named via [`visibooks_domain::verb_map`]: an agent sees
+//! exactly the commands its key allows, and person-only commands never appear.
+//!
+//! Mapped commands are advertised in `tools/list` under their legacy Rails
+//! verb name (e.g. `get_snapshot`), while `tools/call` accepts both the Rails
+//! verb name and the generated `<area>_<verb>` name (e.g. `report_snapshot`).
+//! Unmapped commands continue to use their generated `<area>_<verb>` name.
 
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
 use visibooks_domain::commands::{self, CommandSpec, RiskTier};
+use visibooks_domain::verb_map::{self, VerbMapping, VerbStatus};
+use visibooks_store::accounts;
 
 use crate::auth::Authenticated;
-use crate::commands::{Mode, allowed};
+use crate::commands::{CommandError, Mode, allowed};
 use crate::{Actor, AppState};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+const ENTITY_PROP_DESCRIPTION: &str =
+    "Optional legacy Rails parameter; accepted and ignored because API keys are scoped to a single company.";
 
 pub fn tool_name(spec: &CommandSpec) -> String {
     spec.name.replace('.', "_")
 }
 
-fn tool(spec: &CommandSpec) -> Value {
-    let mut schema: Value = serde_json::from_str(spec.input_schema).expect("registry schemas are tested");
-    let mut description = spec.summary.to_owned();
+fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
+    let base = match mapping.verb {
+        "propose_journal_entry" => {
+            "Queue a balanced journal entry for human review. Nothing posts until approved by a person."
+        }
+        "propose_reversal" => {
+            "Queue a reversal of a posted journal entry for human review. Nothing posts until approved by a person."
+        }
+        "propose_closing_entry" => {
+            "Compute and queue a year-end closing entry zeroing P&L accounts through close_date and allocating net income to equity splits summing to 100%. Nothing posts until approved by a person."
+        }
+        _ => spec.summary,
+    };
+    base.to_owned()
+}
+
+fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
+    match mapping.verb {
+        "propose_journal_entry" => json!({
+            "type": "object",
+            "required": ["entry_date", "rationale", "lines"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "entry_date": { "type": "string", "format": "date" },
+                "period_id": { "type": "string", "format": "uuid" },
+                "memo": { "type": ["string", "null"] },
+                "rationale": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Required explanation for the human reviewer (10-2000 characters)."
+                },
+                "entry_type": { "type": "string", "enum": ["standard", "adjusting"] },
+                "contact_id": { "type": ["string", "null"], "format": "uuid" },
+                "lines": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "account_number": { "type": "string", "description": "Account number (provide account_number or account_id)." },
+                            "account_id": { "type": "string", "format": "uuid", "description": "Account UUID (provide account_id or account_number)." },
+                            "debit_minor": { "type": "integer", "minimum": 0, "description": "Debit amount in integer cents (Rails style)." },
+                            "credit_minor": { "type": "integer", "minimum": 0, "description": "Credit amount in integer cents (Rails style)." },
+                            "side": { "type": "string", "enum": ["debit", "credit"], "description": "Line side (native style; pair with amount)." },
+                            "amount": { "type": "integer", "minimum": 1, "description": "Positive amount in integer cents (native style; pair with side)." },
+                            "memo": { "type": ["string", "null"] },
+                            "contact_id": { "type": ["string", "null"], "format": "uuid" },
+                            "position": { "type": "integer" },
+                            "segments": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["segment_type_id", "segment_id"],
+                                    "properties": {
+                                        "segment_type_id": { "type": "string", "format": "uuid" },
+                                        "segment_id": { "type": "string", "format": "uuid" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        "propose_reversal" => json!({
+            "type": "object",
+            "required": ["journal_entry_id", "rationale"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "journal_entry_id": { "type": "string", "format": "uuid" },
+                "rationale": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Required explanation for the human reviewer (10-2000 characters)."
+                }
+            }
+        }),
+        "propose_closing_entry" => json!({
+            "type": "object",
+            "required": ["close_date", "rationale", "splits"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "close_date": { "type": "string", "format": "date" },
+                "entry_date": { "type": "string", "format": "date" },
+                "memo": { "type": ["string", "null"] },
+                "rationale": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Required explanation for the human reviewer (10-2000 characters)."
+                },
+                "splits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["percent"],
+                        "properties": {
+                            "account_number": { "type": "string" },
+                            "account_id": { "type": "string", "format": "uuid" },
+                            "percent": {
+                                "oneOf": [{ "type": "string" }, { "type": "number" }],
+                                "description": "Equity allocation percentage (at most 3 decimal places); splits must sum to 100."
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
+    }
+}
+
+fn finalize_tool(
+    name: &str,
+    mut description: String,
+    mut schema: Value,
+    spec: &CommandSpec,
+    dry_run_default: bool,
+    include_entity_prop: bool,
+) -> Value {
+    if include_entity_prop {
+        schema["properties"]["entity"] = json!({
+            "type": "string",
+            "description": ENTITY_PROP_DESCRIPTION,
+        });
+    }
     if spec.tier != RiskTier::Read {
         schema["properties"]["preview"] =
             json!({ "type": "boolean", "description": "Run it, report the effect, and change nothing." });
+        if dry_run_default {
+            schema["properties"]["dry_run"] = json!({
+                "type": "boolean",
+                "default": true,
+                "description": "Defaults to true: run in preview mode and change nothing. Pass false to execute."
+            });
+            description.push_str(" Dry-run by default: pass dry_run=false (or preview=false) to execute.");
+        }
     }
     if spec.tier == RiskTier::Confirmed {
         schema["properties"]["confirm_token"] =
@@ -35,15 +192,509 @@ fn tool(spec: &CommandSpec) -> Value {
         obj.remove("additionalProperties");
     }
     json!({
-        "name": tool_name(spec),
+        "name": name,
         "description": description,
         "inputSchema": schema,
         "annotations": { "readOnlyHint": spec.tier == RiskTier::Read }
     })
 }
 
+fn tool_for_spec(spec: &CommandSpec) -> Value {
+    let schema: Value = serde_json::from_str(spec.input_schema).expect("registry schemas are tested");
+    finalize_tool(&tool_name(spec), spec.summary.to_owned(), schema, spec, false, false)
+}
+
+fn tool_for_verb(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
+    let schema = verb_base_schema(spec, mapping);
+    let description = verb_description(spec, mapping);
+    let include_entity = mapping.verb != "list_entities" && !mapping.personal;
+    finalize_tool(
+        mapping.verb,
+        description,
+        schema,
+        spec,
+        mapping.dry_run_default,
+        include_entity,
+    )
+}
+
 pub fn tools_for(actor: &Actor) -> Vec<Value> {
-    commands::all().filter(|s| allowed(actor, None, s)).map(tool).collect()
+    let mut out = Vec::new();
+    for spec in commands::all().filter(|s| allowed(actor, None, s)) {
+        let mut had_mapping = false;
+        for mapping in verb_map::for_command(spec.name) {
+            had_mapping = true;
+            out.push(tool_for_verb(spec, mapping));
+        }
+        if !had_mapping {
+            out.push(tool_for_spec(spec));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedTool {
+    RailsVerb {
+        spec: &'static CommandSpec,
+        mapping: &'static VerbMapping,
+    },
+    Command {
+        spec: &'static CommandSpec,
+        dry_run_default: bool,
+    },
+}
+
+impl ResolvedTool {
+    fn spec(self) -> &'static CommandSpec {
+        match self {
+            ResolvedTool::RailsVerb { spec, .. } | ResolvedTool::Command { spec, .. } => spec,
+        }
+    }
+
+    fn dry_run_default(self) -> bool {
+        match self {
+            ResolvedTool::RailsVerb { mapping, .. } => mapping.dry_run_default,
+            ResolvedTool::Command { dry_run_default, .. } => dry_run_default,
+        }
+    }
+
+    fn rails_verb(self) -> Option<&'static VerbMapping> {
+        match self {
+            ResolvedTool::RailsVerb { mapping, .. } => Some(mapping),
+            ResolvedTool::Command { .. } => None,
+        }
+    }
+}
+
+fn resolve_tool(name: &str) -> Result<ResolvedTool, String> {
+    if let Some(mapping) = verb_map::find_by_verb(name) {
+        if let Some(cmd_name) = mapping.command {
+            let spec =
+                commands::find(cmd_name).ok_or_else(|| format!("verb {name} maps to unknown command {cmd_name}"))?;
+            return Ok(ResolvedTool::RailsVerb { spec, mapping });
+        }
+        return match mapping.status {
+            VerbStatus::NotCarriedPayvy => Err(format!("tool {name} is not carried in VisiBooks (moved to Payvy)")),
+            VerbStatus::Carried => Err(format!("unknown tool {name}")),
+        };
+    }
+
+    let Some(spec) = commands::all().find(|s| tool_name(s) == name) else {
+        return Err(format!("unknown tool {name}"));
+    };
+    let mut mappings = verb_map::for_command(spec.name);
+    let single = match (mappings.next(), mappings.next()) {
+        (Some(m), None) if m.variant.is_none() => Some(m),
+        _ => None,
+    };
+    Ok(ResolvedTool::Command {
+        spec,
+        dry_run_default: single.is_some_and(|m| m.dry_run_default),
+    })
+}
+
+fn extract_optional_bool(obj: &mut Map<String, Value>, key: &str) -> Result<Option<bool>, CommandError> {
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(_) => Err(CommandError::Invalid(format!("{key} must be a boolean"))),
+    }
+}
+
+fn extract_optional_string(obj: &mut Map<String, Value>, key: &str) -> Result<Option<String>, CommandError> {
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(CommandError::Invalid(format!("{key} must be a string"))),
+    }
+}
+
+fn extract_call_control(
+    args: &mut Value,
+    tier: RiskTier,
+    dry_run_default: bool,
+    is_rails_verb: bool,
+) -> Result<Mode, CommandError> {
+    let mut preview_arg = None;
+    let mut dry_run_arg = None;
+    let mut confirm_token = None;
+
+    if let Some(obj) = args.as_object_mut() {
+        if is_rails_verb {
+            // Rails keys could span multiple entities; VisiBooks keys are per-company.
+            obj.remove("entity");
+        }
+        preview_arg = extract_optional_bool(obj, "preview")?;
+        if is_rails_verb || dry_run_default {
+            dry_run_arg = extract_optional_bool(obj, "dry_run")?;
+        }
+        confirm_token = extract_optional_string(obj, "confirm_token")?;
+    }
+
+    let preview = verb_map::resolve_preview_mode(tier, dry_run_default, preview_arg, dry_run_arg)
+        .map_err(|msg| CommandError::Invalid(msg.into()))?;
+
+    Ok(if preview {
+        Mode::Preview
+    } else {
+        Mode::Commit { confirm_token }
+    })
+}
+
+// ── Rails verb input adapters ─────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeReversalInput {
+    #[serde(default)]
+    title: Option<String>,
+    journal_entry_id: Uuid,
+    rationale: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PercentValue {
+    String(String),
+    Number(serde_json::Number),
+}
+
+impl PercentValue {
+    fn into_decimal_string(self) -> String {
+        match self {
+            PercentValue::String(s) => s,
+            PercentValue::Number(n) => n.to_string(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeClosingSplitInput {
+    #[serde(default)]
+    account_id: Option<Uuid>,
+    #[serde(default)]
+    account_number: Option<String>,
+    percent: PercentValue,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeClosingEntryInput {
+    #[serde(default)]
+    title: Option<String>,
+    close_date: String,
+    #[serde(default)]
+    entry_date: Option<String>,
+    #[serde(default)]
+    memo: Option<String>,
+    rationale: String,
+    splits: Vec<ProposeClosingSplitInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeJournalLineInput {
+    #[serde(default)]
+    account_id: Option<Uuid>,
+    #[serde(default)]
+    account_number: Option<String>,
+    #[serde(default)]
+    debit_minor: Option<i64>,
+    #[serde(default)]
+    credit_minor: Option<i64>,
+    #[serde(default)]
+    side: Option<String>,
+    #[serde(default)]
+    amount: Option<i64>,
+    #[serde(default)]
+    memo: Option<String>,
+    #[serde(default)]
+    contact_id: Option<Uuid>,
+    #[serde(default)]
+    position: Option<i32>,
+    #[serde(default)]
+    segments: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeJournalEntryInput {
+    #[serde(default)]
+    title: Option<String>,
+    entry_date: String,
+    #[serde(default)]
+    period_id: Option<Uuid>,
+    #[serde(default)]
+    memo: Option<String>,
+    #[serde(default)]
+    entry_type: Option<String>,
+    #[serde(default)]
+    contact_id: Option<Uuid>,
+    rationale: String,
+    lines: Vec<ProposeJournalLineInput>,
+}
+
+fn adapt_propose_reversal(args: Value) -> Result<Value, CommandError> {
+    let input: ProposeReversalInput = crate::commands::parse(args)?;
+    Ok(json!({
+        "kind": "reversal",
+        "title": input.title,
+        "rationale": input.rationale,
+        "payload": {
+            "journal_entry_id": input.journal_entry_id,
+        }
+    }))
+}
+
+fn adapt_propose_closing_entry(args: Value) -> Result<Value, CommandError> {
+    let input: ProposeClosingEntryInput = crate::commands::parse(args)?;
+    let mut splits = Vec::with_capacity(input.splits.len());
+    for s in input.splits {
+        let mut obj = Map::new();
+        if let Some(id) = s.account_id {
+            obj.insert("account_id".into(), json!(id));
+        }
+        if let Some(num) = s.account_number {
+            obj.insert("account_number".into(), json!(num));
+        }
+        obj.insert("percent".into(), json!(s.percent.into_decimal_string()));
+        splits.push(Value::Object(obj));
+    }
+
+    let mut payload = Map::new();
+    payload.insert("close_date".into(), json!(input.close_date));
+    if let Some(entry_date) = input.entry_date {
+        payload.insert("entry_date".into(), json!(entry_date));
+    }
+    if let Some(memo) = input.memo {
+        payload.insert("memo".into(), json!(memo));
+    }
+    payload.insert("splits".into(), Value::Array(splits));
+
+    Ok(json!({
+        "kind": "closing_entry",
+        "title": input.title,
+        "rationale": input.rationale,
+        "payload": Value::Object(payload),
+    }))
+}
+
+async fn adapt_propose_journal_entry(state: &AppState, company_id: Uuid, args: Value) -> Result<Value, CommandError> {
+    let input: ProposeJournalEntryInput = crate::commands::parse(args)?;
+    let needs_account_lookup = input
+        .lines
+        .iter()
+        .any(|l| l.account_id.is_none() && l.account_number.is_some());
+    let mut lookup_tx = if needs_account_lookup {
+        Some(state.store.begin(company_id).await?)
+    } else {
+        None
+    };
+
+    let mut adapted_lines = Vec::with_capacity(input.lines.len());
+    for (idx, line) in input.lines.into_iter().enumerate() {
+        let account_id = match (line.account_id, line.account_number.as_deref()) {
+            (Some(_), Some(_)) => {
+                if let Some(tx) = lookup_tx {
+                    tx.rollback().await.ok();
+                }
+                return Err(CommandError::Invalid(format!(
+                    "line {}: provide either account_id or account_number, not both",
+                    idx + 1
+                )));
+            }
+            (None, None) => {
+                if let Some(tx) = lookup_tx {
+                    tx.rollback().await.ok();
+                }
+                return Err(CommandError::Invalid(format!(
+                    "line {}: provide either account_id or account_number",
+                    idx + 1
+                )));
+            }
+            (Some(id), None) => id,
+            (None, Some(raw_num)) => {
+                let num = raw_num.trim();
+                if num.is_empty() {
+                    if let Some(tx) = lookup_tx {
+                        tx.rollback().await.ok();
+                    }
+                    return Err(CommandError::Invalid(format!(
+                        "line {}: account_number cannot be blank",
+                        idx + 1
+                    )));
+                }
+                let tx = lookup_tx.as_mut().expect("opened when account_number is present");
+                match accounts::get_by_number(tx, num).await {
+                    Ok(Some(acct)) => acct.id,
+                    Ok(None) => {
+                        if let Some(tx) = lookup_tx {
+                            tx.rollback().await.ok();
+                        }
+                        return Err(CommandError::refused(
+                            "account_not_found",
+                            format!("line {}: account {num} not found", idx + 1),
+                        ));
+                    }
+                    Err(e) => {
+                        if let Some(tx) = lookup_tx {
+                            tx.rollback().await.ok();
+                        }
+                        return Err(CommandError::from(e));
+                    }
+                }
+            }
+        };
+
+        let has_minor = line.debit_minor.is_some() || line.credit_minor.is_some();
+        let has_native = line.side.is_some() || line.amount.is_some();
+
+        let (side, amount) = if has_minor && has_native {
+            if let Some(tx) = lookup_tx {
+                tx.rollback().await.ok();
+            }
+            return Err(CommandError::Invalid(format!(
+                "line {}: cannot mix debit_minor/credit_minor with side/amount",
+                idx + 1
+            )));
+        } else if has_native {
+            match (line.side, line.amount) {
+                (Some(s), Some(a)) => (s, a),
+                _ => {
+                    if let Some(tx) = lookup_tx {
+                        tx.rollback().await.ok();
+                    }
+                    return Err(CommandError::Invalid(format!(
+                        "line {}: side and amount must both be provided",
+                        idx + 1
+                    )));
+                }
+            }
+        } else if has_minor {
+            let debit = line.debit_minor.unwrap_or(0);
+            let credit = line.credit_minor.unwrap_or(0);
+            if debit < 0 || credit < 0 {
+                if let Some(tx) = lookup_tx {
+                    tx.rollback().await.ok();
+                }
+                return Err(CommandError::Invalid(format!(
+                    "line {}: debit_minor and credit_minor must be non-negative",
+                    idx + 1
+                )));
+            }
+            if debit > 0 && credit > 0 {
+                if let Some(tx) = lookup_tx {
+                    tx.rollback().await.ok();
+                }
+                return Err(CommandError::Invalid(format!(
+                    "line {}: cannot set both debit_minor and credit_minor",
+                    idx + 1
+                )));
+            }
+            if debit == 0 && credit == 0 {
+                if let Some(tx) = lookup_tx {
+                    tx.rollback().await.ok();
+                }
+                return Err(CommandError::Invalid(format!(
+                    "line {}: debit_minor or credit_minor must be positive",
+                    idx + 1
+                )));
+            }
+            if debit > 0 {
+                ("debit".to_owned(), debit)
+            } else {
+                ("credit".to_owned(), credit)
+            }
+        } else {
+            if let Some(tx) = lookup_tx {
+                tx.rollback().await.ok();
+            }
+            return Err(CommandError::Invalid(format!(
+                "line {}: provide debit_minor/credit_minor or side/amount",
+                idx + 1
+            )));
+        };
+
+        let mut obj = Map::new();
+        obj.insert("account_id".into(), json!(account_id));
+        obj.insert("side".into(), json!(side));
+        obj.insert("amount".into(), json!(amount));
+        if let Some(memo) = line.memo {
+            obj.insert("memo".into(), json!(memo));
+        }
+        if let Some(contact_id) = line.contact_id {
+            obj.insert("contact_id".into(), json!(contact_id));
+        }
+        if let Some(position) = line.position {
+            obj.insert("position".into(), json!(position));
+        }
+        if let Some(segments) = line.segments {
+            obj.insert("segments".into(), segments);
+        }
+        adapted_lines.push(Value::Object(obj));
+    }
+
+    if let Some(tx) = lookup_tx {
+        tx.rollback().await.ok();
+    }
+
+    let mut payload = Map::new();
+    payload.insert("entry_date".into(), json!(input.entry_date));
+    if let Some(period_id) = input.period_id {
+        payload.insert("period_id".into(), json!(period_id));
+    }
+    if let Some(memo) = input.memo {
+        payload.insert("memo".into(), json!(memo));
+    }
+    if let Some(entry_type) = input.entry_type {
+        payload.insert("entry_type".into(), json!(entry_type));
+    }
+    if let Some(contact_id) = input.contact_id {
+        payload.insert("contact_id".into(), json!(contact_id));
+    }
+    payload.insert("lines".into(), Value::Array(adapted_lines));
+
+    Ok(json!({
+        "kind": "journal_entry",
+        "title": input.title,
+        "rationale": input.rationale,
+        "payload": Value::Object(payload),
+    }))
+}
+
+async fn adapt_rails_verb_input(
+    state: &AppState,
+    company_id: Uuid,
+    mapping: &VerbMapping,
+    args: Value,
+) -> Result<Value, CommandError> {
+    match mapping.verb {
+        "propose_journal_entry" => adapt_propose_journal_entry(state, company_id, args).await,
+        "propose_reversal" => adapt_propose_reversal(args),
+        "propose_closing_entry" => adapt_propose_closing_entry(args),
+        _ => Ok(args),
+    }
+}
+
+fn tool_error(e: &CommandError) -> Value {
+    let msg = match e {
+        CommandError::Internal(_) => "internal error".to_owned(),
+        other => other.to_string(),
+    };
+    let mut err = json!({ "code": e.code(), "message": msg });
+    if let Some(extra) = e.extra()
+        && let Some(obj) = err.as_object_mut()
+    {
+        for (k, v) in extra {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(decision) = e.decision() {
+        err["decision"] = json!(decision);
+    }
+    json!({ "isError": true, "content": [{ "type": "text", "text": err.to_string() }] })
 }
 
 pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(req): Json<Value>) -> Response {
@@ -64,49 +715,42 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
         "tools/list" => json!({ "tools": tools_for(&actor.0) }),
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");
-            let Some(spec) = commands::all().find(|s| tool_name(s) == name) else {
-                return rpc_error(id, -32602, &format!("unknown tool {name}"));
+            let resolved = match resolve_tool(name) {
+                Ok(r) => r,
+                Err(msg) => return rpc_error(id, -32602, &msg),
             };
+            let spec = resolved.spec();
             let mut args = req["params"]["arguments"].clone();
             if args.is_null() {
                 args = json!({});
             }
-            let preview = args
-                .as_object_mut()
-                .and_then(|m| m.remove("preview"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let token = args
-                .as_object_mut()
-                .and_then(|m| m.remove("confirm_token"))
-                .and_then(|v| v.as_str().map(str::to_owned));
-            let mode = if preview {
-                Mode::Preview
-            } else {
-                Mode::Commit { confirm_token: token }
+            let mode = match extract_call_control(
+                &mut args,
+                spec.tier,
+                resolved.dry_run_default(),
+                resolved.rails_verb().is_some(),
+            ) {
+                Ok(m) => m,
+                Err(e) => return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response(),
             };
+            // Only run Rails verb input adapters when the agent is permitted to
+            // run the target command; unauthorized/read-only calls go straight
+            // to `commands::run` for canonical refusal and audit recording.
+            if let Some(mapping) = resolved.rails_verb()
+                && allowed(&actor.0, None, spec)
+            {
+                args = match adapt_rails_verb_input(&state, company_id, mapping, args).await {
+                    Ok(adapted) => adapted,
+                    Err(e) => {
+                        return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response();
+                    }
+                };
+            }
             match crate::commands::run(&state, &actor.0, company_id, spec.name, args, mode).await {
                 Ok(v) => {
                     json!({ "content": [{ "type": "text", "text": v.to_string() }], "structuredContent": v })
                 }
-                Err(e) => {
-                    let msg = match &e {
-                        crate::commands::CommandError::Internal(_) => "internal error".to_owned(),
-                        other => other.to_string(),
-                    };
-                    let mut err = json!({ "code": e.code(), "message": msg });
-                    if let Some(extra) = e.extra()
-                        && let Some(obj) = err.as_object_mut()
-                    {
-                        for (k, v) in extra {
-                            obj.insert(k.clone(), v.clone());
-                        }
-                    }
-                    if let Some(decision) = e.decision() {
-                        err["decision"] = json!(decision);
-                    }
-                    json!({ "isError": true, "content": [{ "type": "text", "text": err.to_string() }] })
-                }
+                Err(e) => tool_error(&e),
             }
         }
         _ => return rpc_error(id, -32601, &format!("method not found: {method}")),
@@ -116,4 +760,141 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Response {
     Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use visibooks_domain::commands::NO_INPUT;
+    use visibooks_domain::permissions::Permission;
+    use visibooks_domain::verb_map::VerbMode;
+
+    const SYNTHETIC_WRITE_SPEC: CommandSpec = CommandSpec {
+        name: "synthetic.write",
+        summary: "Synthetic write command for dry-run default tests.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: NO_INPUT,
+    };
+
+    const SYNTHETIC_DRY_RUN_VERB: VerbMapping = VerbMapping {
+        verb: "synthetic_dry_run_verb",
+        phase: Some(2),
+        status: VerbStatus::Carried,
+        command: Some("synthetic.write"),
+        variant: None,
+        rails_route: "POST /api/v1/books/agent/synthetic_dry_run_verb",
+        rails_scope: "agent:categorize",
+        mode: VerbMode::Direct,
+        dry_run_default: true,
+        personal: false,
+    };
+
+    #[test]
+    fn dry_run_default_tool_schema_and_control_mode_honor_table_default() {
+        let tool = tool_for_verb(&SYNTHETIC_WRITE_SPEC, &SYNTHETIC_DRY_RUN_VERB);
+        assert_eq!(tool["name"], "synthetic_dry_run_verb");
+        assert_eq!(tool["inputSchema"]["properties"]["dry_run"]["default"], true);
+        assert_eq!(tool["inputSchema"]["properties"]["entity"]["type"], "string");
+        assert!(tool["description"].as_str().unwrap().contains("Dry-run by default"));
+
+        // Omitting dry_run/preview defaults to Preview mode, and entity is stripped.
+        let mut args = json!({ "entity": "Acme LLC" });
+        let mode = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap();
+        assert!(matches!(mode, Mode::Preview));
+        assert_eq!(args, json!({}));
+
+        // Explicit dry_run: false switches to Commit mode.
+        let mut args = json!({ "entity": "Acme LLC", "dry_run": false });
+        let mode = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap();
+        assert!(matches!(mode, Mode::Commit { confirm_token: None }));
+        assert_eq!(args, json!({}));
+
+        // Explicit preview: false also switches to Commit mode.
+        let mut args = json!({ "preview": false });
+        let mode = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap();
+        assert!(matches!(mode, Mode::Commit { confirm_token: None }));
+
+        // Conflicting preview and dry_run is rejected.
+        let mut args = json!({ "preview": true, "dry_run": false });
+        let err = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+
+        // Non-boolean dry_run is rejected.
+        let mut args = json!({ "dry_run": "false" });
+        let err = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+    }
+
+    #[test]
+    fn resolve_tool_rejects_payvy_verbs_with_clear_message() {
+        let err = resolve_tool("list_invoice_documents").unwrap_err();
+        assert!(err.contains("not carried"), "{err}");
+        assert!(err.contains("Payvy"), "{err}");
+    }
+
+    #[test]
+    fn tools_for_exposes_rails_verbs_without_duplicate_generated_names() {
+        let agent = Actor::Agent {
+            key_id: Uuid::now_v7(),
+            company_id: Uuid::now_v7(),
+            scopes: vec![Permission::Read, Permission::Prepare, Permission::Post],
+            read_only: false,
+        };
+        let tools = tools_for(&agent);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+
+        // All 10 mapped verbs appear under their Rails names.
+        for verb in [
+            "list_entities",
+            "get_snapshot",
+            "get_account_activity",
+            "propose_journal_entry",
+            "propose_reversal",
+            "propose_closing_entry",
+            "get_close_readiness",
+            "get_lineage",
+            "check_invariants",
+            "list_proposals",
+        ] {
+            assert!(names.contains(&verb), "expected Rails verb `{verb}` in tools/list");
+        }
+
+        // Their generated `<area>_<verb>` names are not duplicated in tools/list
+        // (they remain accepted on tools/call).
+        for generated in [
+            "company_get",
+            "report_snapshot",
+            "report_account_activity",
+            "proposal_create",
+            "report_close_readiness",
+            "ledger_lineage",
+            "ledger_check_invariants",
+            "proposal_list",
+        ] {
+            assert!(
+                !names.contains(&generated),
+                "mapped command `{generated}` should not duplicate its Rails verb in tools/list"
+            );
+            assert!(
+                resolve_tool(generated).is_ok(),
+                "generated name `{generated}` must still resolve on tools/call"
+            );
+        }
+
+        // Unmapped agent-accessible commands still appear under their generated names.
+        for unmapped in [
+            "account_list",
+            "report_trial_balance",
+            "report_balance_sheet",
+            "proposal_get",
+        ] {
+            assert!(names.contains(&unmapped), "unmapped command `{unmapped}` missing");
+        }
+
+        // No duplicate tool names in tools/list.
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "duplicate tool names in tools/list");
+    }
 }

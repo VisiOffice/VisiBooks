@@ -581,7 +581,7 @@ async fn agent_key_lifecycle_hashing_scopes_and_isolation() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(tool_names.contains(&"company_get"));
+    assert!(tool_names.contains(&"list_entities"));
     for hidden in [
         "grant_list",
         "grant_set",

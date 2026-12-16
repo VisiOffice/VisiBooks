@@ -542,11 +542,14 @@ async fn read_only_key_refuses_all_non_read_commands_and_hides_them_in_mcp() {
             t["name"]
         );
     }
-    assert!(tool_names.contains(&"company_get"));
+    assert!(tool_names.contains(&"list_entities"));
     assert!(tool_names.contains(&"account_list"));
     for blocked in [
         "journal_create",
         "proposal_create",
+        "propose_journal_entry",
+        "propose_reversal",
+        "propose_closing_entry",
         "csv_import_preview",
         "attachment_create",
         "journal_set_contact",
@@ -624,7 +627,9 @@ async fn read_only_key_refuses_all_non_read_commands_and_hides_them_in_mcp() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(rw_names.contains(&"proposal_create"));
+    assert!(rw_names.contains(&"propose_journal_entry"));
+    assert!(rw_names.contains(&"propose_reversal"));
+    assert!(rw_names.contains(&"propose_closing_entry"));
     assert!(rw_names.contains(&"journal_create"));
 
     let (s, created_prop) = rest_with_key(&app, &raw_key, c, "proposal.create", proposal_input, false).await;

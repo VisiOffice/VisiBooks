@@ -787,8 +787,8 @@ async fn permissions_rls_mcp_and_input_validation() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["name"] == "ledger_check_invariants")
-        .expect("ledger_check_invariants exposed over MCP");
+        .find(|t| t["name"] == "check_invariants")
+        .expect("check_invariants exposed over MCP");
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
 
     let call = mcp(
