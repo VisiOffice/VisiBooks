@@ -710,6 +710,30 @@ async fn owner_isolation_and_company_scoped_segment_type_grouping() {
         .as_str()
         .unwrap()
         .to_owned();
+    let foreign_seg = TestApp::ok(
+        app.run(
+            &owner_b,
+            co_b,
+            "segment.create",
+            json!({ "segment_type_id": foreign_seg_type, "name": "Secret Unit", "code": "secret_unit" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let foreign_contact = TestApp::ok(
+        app.run(
+            &owner_b,
+            co_b,
+            "contact.create",
+            json!({ "name": "Secret Customer", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let pl_a = TestApp::ok(
         app.run(
@@ -730,24 +754,41 @@ async fn owner_isolation_and_company_scoped_segment_type_grouping() {
     assert_eq!(pl_a["expense_total"], 20_000);
     assert_eq!(pl_a["net_income"], 30_000);
 
-    // Grouping Company A's P&L by Company B's segment type returns not_found.
-    assert_eq!(
-        code(
-            app.run(
-                &owner_a,
-                co_a,
-                "report.profit_loss",
-                json!({
-                    "from": "2026-01-01",
-                    "to": "2026-01-31",
-                    "group_by": "segment_type",
-                    "group_by_segment_type_id": foreign_seg_type,
-                }),
-            )
-            .await
-        ),
-        "not_found"
-    );
+    // Grouping or filtering Company A's P&L by Company B's segment type,
+    // segment, or contact (or an unknown contact) returns not_found via RLS.
+    for payload in [
+        json!({
+            "from": "2026-01-01",
+            "to": "2026-01-31",
+            "group_by": "segment_type",
+            "group_by_segment_type_id": foreign_seg_type,
+        }),
+        json!({
+            "from": "2026-01-01",
+            "to": "2026-01-31",
+            "segment_type_id": foreign_seg_type,
+        }),
+        json!({
+            "from": "2026-01-01",
+            "to": "2026-01-31",
+            "segment_id": foreign_seg,
+        }),
+        json!({
+            "from": "2026-01-01",
+            "to": "2026-01-31",
+            "contact_id": foreign_contact,
+        }),
+        json!({
+            "from": "2026-01-01",
+            "to": "2026-01-31",
+            "contact_id": Uuid::now_v7(),
+        }),
+    ] {
+        assert_eq!(
+            code(app.run(&owner_a, co_a, "report.profit_loss", payload).await),
+            "not_found"
+        );
+    }
 }
 
 /// Tests segment and contact filtering, segment-grouped and contact-grouped
@@ -851,12 +892,15 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
     )
     .await;
 
+    // Deliberately choose mixed-case names (`Zebra Co`, `acme Supply`) to prove
+    // case-insensitive alphabetical ordering (`acme Supply` before `Zebra Co`,
+    // `Unassigned` last) using resolved names from `contacts`.
     let contact_a: Uuid = TestApp::ok(
         app.run(
             &owner,
             c,
             "contact.create",
-            json!({ "name": "Contact A", "contact_type": "customer" }),
+            json!({ "name": "Zebra Co", "contact_type": "customer" }),
         )
         .await,
     )["contact"]["id"]
@@ -869,7 +913,20 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
             &owner,
             c,
             "contact.create",
-            json!({ "name": "Contact B", "contact_type": "vendor" }),
+            json!({ "name": "acme Supply", "contact_type": "vendor" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let line_only_contact: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Line Override Only", "contact_type": "vendor" }),
         )
         .await,
     )["contact"]["id"]
@@ -878,7 +935,10 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
         .parse()
         .unwrap();
 
-    // Entry 1: Contact A, Oak + Ops ($500 rev) — two segment types on same line (no double count!)
+    // Entry 1: Zebra Co, Oak + Ops ($500 rev) — two segment types on same line (no double count!)
+    // Line-level contact override (`line_only_contact`) is intentionally placed on the
+    // revenue line to verify P&L contact filtering & grouping key on the entry's contact
+    // (`journal_entries.contact_id`), matching Rails.
     post_entry_with_contact(
         &app,
         &owner,
@@ -895,6 +955,7 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
             },
             {
                 "account_id": rev, "side": "credit", "amount": 50_000,
+                "contact_id": line_only_contact,
                 "segments": [
                     { "segment_type_id": prop_type, "segment_id": oak },
                     { "segment_type_id": dept_type, "segment_id": ops },
@@ -904,7 +965,8 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
     )
     .await;
 
-    // Entry 2: Contact B, aspen ($200 exp); deactivate `aspen` afterward to ensure it keeps its name
+    // Entry 2: acme Supply, aspen ($200 exp); deactivate `aspen` AND archive `contact_b`
+    // afterward to verify historical reports retain both the segment name and contact name.
     post_entry_with_contact(
         &app,
         &owner,
@@ -927,6 +989,7 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
         app.run(&owner, c, "segment.update", json!({ "id": aspen, "active": false }))
             .await,
     );
+    TestApp::ok(app.run(&owner, c, "contact.archive", json!({ "id": contact_b })).await);
 
     // Entry 3: Unassigned contact & unassigned property ($100 rev, $30 exp -> 2 unassigned P&L lines + 1 unassigned Cash line)
     post_entry(
@@ -957,7 +1020,41 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
     assert_eq!(filtered_seg["net_income"], 50_000);
     assert_eq!(filtered_seg["meta"]["params"]["segment_id"], oak);
 
-    // Filter by contact_id = contact_b -> only $200 exp
+    // Filter by segment_type_id = prop_type -> Entry 1 ($500 rev) + Entry 2 ($200 exp) = $300 net
+    let filtered_type = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-02-01", "to": "2026-02-28", "segment_type_id": prop_type }),
+        )
+        .await,
+    );
+    assert_eq!(filtered_type["revenue_total"], 50_000);
+    assert_eq!(filtered_type["expense_total"], 20_000);
+    assert_eq!(filtered_type["net_income"], 30_000);
+    assert_eq!(filtered_type["meta"]["params"]["segment_type_id"], prop_type);
+
+    // Mismatched segment_type_id + segment_id refused with segment_wrong_type
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "report.profit_loss",
+                json!({
+                    "from": "2026-02-01",
+                    "to": "2026-02-28",
+                    "segment_type_id": dept_type,
+                    "segment_id": oak,
+                }),
+            )
+            .await
+        ),
+        "segment_wrong_type"
+    );
+
+    // Filter by archived contact_id = contact_b -> still works and returns $200 exp
     let filtered_contact = TestApp::ok(
         app.run(
             &owner,
@@ -971,6 +1068,34 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
     assert_eq!(filtered_contact["expense_total"], 20_000);
     assert_eq!(filtered_contact["net_income"], -20_000);
     assert_eq!(filtered_contact["meta"]["params"]["contact_id"], contact_b.to_string());
+
+    // Filter by contact_id = line_only_contact -> $0 because P&L filters by entry's contact, not line overrides
+    let filtered_line_only = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-02-01", "to": "2026-02-28", "contact_id": line_only_contact }),
+        )
+        .await,
+    );
+    assert_eq!(filtered_line_only["revenue_total"], 0);
+    assert_eq!(filtered_line_only["expense_total"], 0);
+    assert_eq!(filtered_line_only["net_income"], 0);
+
+    // Filter by contact_id = contact_a -> includes Entry 1 ($500 rev) even though line had override
+    let filtered_contact_a = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-02-01", "to": "2026-02-28", "contact_id": contact_a }),
+        )
+        .await,
+    );
+    assert_eq!(filtered_contact_a["revenue_total"], 50_000);
+    assert_eq!(filtered_contact_a["expense_total"], 0);
+    assert_eq!(filtered_contact_a["net_income"], 50_000);
 
     // Grouped by Property (require_full_classification = false)
     let by_prop = TestApp::ok(
@@ -1016,6 +1141,21 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
     assert_eq!(summaries[2]["revenue"], 10_000);
     assert_eq!(summaries[2]["expenses"], 3_000);
     assert_eq!(summaries[2]["net_income"], 7_000);
+
+    // Verify per-(account, segment) detail rows match summaries
+    let prop_rev_rows = by_prop["revenue"].as_array().unwrap();
+    assert_eq!(prop_rev_rows.len(), 2);
+    assert_eq!(prop_rev_rows[0]["segment_name"], "Oak");
+    assert_eq!(prop_rev_rows[0]["balance"], 50_000);
+    assert_eq!(prop_rev_rows[1]["segment_name"], "Unassigned");
+    assert!(prop_rev_rows[1]["segment_id"].is_null());
+    assert_eq!(prop_rev_rows[1]["balance"], 10_000);
+    let prop_exp_rows = by_prop["expenses"].as_array().unwrap();
+    assert_eq!(prop_exp_rows.len(), 2);
+    assert_eq!(prop_exp_rows[0]["segment_name"], "aspen");
+    assert_eq!(prop_exp_rows[0]["balance"], 20_000);
+    assert_eq!(prop_exp_rows[1]["segment_name"], "Unassigned");
+    assert_eq!(prop_exp_rows[1]["balance"], 3_000);
 
     // Combine filter (Department = Ops) + group_by (Property) -> only Oak ($500 rev), no unassigned!
     let filtered_grouped = TestApp::ok(
@@ -1105,27 +1245,89 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
 
     let c_summaries = by_contact["contact_summaries"].as_array().unwrap();
     assert_eq!(c_summaries.len(), 3);
-    // Unassigned must be last
+    // Resolved names from `contacts` (including archived `acme Supply`), sorted
+    // case-insensitively alphabetically with `Unassigned` last!
+    let contact_names: Vec<&str> = c_summaries
+        .iter()
+        .map(|s| s["contact_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(contact_names, vec!["acme Supply", "Zebra Co", "Unassigned"]);
+
+    assert_eq!(c_summaries[0]["contact_id"], contact_b.to_string());
+    assert_eq!(c_summaries[0]["revenue"], 0);
+    assert_eq!(c_summaries[0]["expenses"], 20_000);
+    assert_eq!(c_summaries[0]["net_income"], -20_000);
+
+    assert_eq!(c_summaries[1]["contact_id"], contact_a.to_string());
+    assert_eq!(c_summaries[1]["revenue"], 50_000);
+    assert_eq!(c_summaries[1]["expenses"], 0);
+    assert_eq!(c_summaries[1]["net_income"], 50_000);
+
     assert!(c_summaries[2]["contact_id"].is_null());
     assert_eq!(c_summaries[2]["contact_name"], "Unassigned");
     assert_eq!(c_summaries[2]["revenue"], 10_000);
     assert_eq!(c_summaries[2]["expenses"], 3_000);
     assert_eq!(c_summaries[2]["net_income"], 7_000);
-    // Assigned contacts have non-null contact_id and exact amounts
-    let ca_sum = c_summaries
-        .iter()
-        .find(|s| s["contact_id"] == contact_a.to_string())
-        .unwrap();
-    assert_eq!(ca_sum["revenue"], 50_000);
-    assert_eq!(ca_sum["expenses"], 0);
-    assert_eq!(ca_sum["net_income"], 50_000);
-    let cb_sum = c_summaries
-        .iter()
-        .find(|s| s["contact_id"] == contact_b.to_string())
-        .unwrap();
-    assert_eq!(cb_sum["revenue"], 0);
-    assert_eq!(cb_sum["expenses"], 20_000);
-    assert_eq!(cb_sum["net_income"], -20_000);
+
+    // Detail rows also carry resolved contact names (and line_only_contact never appears)
+    let c_rev_rows = by_contact["revenue"].as_array().unwrap();
+    assert_eq!(c_rev_rows.len(), 2);
+    assert_eq!(c_rev_rows[0]["contact_id"], contact_a.to_string());
+    assert_eq!(c_rev_rows[0]["contact_name"], "Zebra Co");
+    assert_eq!(c_rev_rows[0]["balance"], 50_000);
+    assert!(c_rev_rows[1]["contact_id"].is_null());
+    assert_eq!(c_rev_rows[1]["contact_name"], "Unassigned");
+    assert_eq!(c_rev_rows[1]["balance"], 10_000);
+
+    let c_exp_rows = by_contact["expenses"].as_array().unwrap();
+    assert_eq!(c_exp_rows.len(), 2);
+    assert_eq!(c_exp_rows[0]["contact_id"], contact_b.to_string());
+    assert_eq!(c_exp_rows[0]["contact_name"], "acme Supply");
+    assert_eq!(c_exp_rows[0]["balance"], 20_000);
+    assert!(c_exp_rows[1]["contact_id"].is_null());
+    assert_eq!(c_exp_rows[1]["contact_name"], "Unassigned");
+    assert_eq!(c_exp_rows[1]["balance"], 3_000);
+
+    // Combine contact_id filter + group_by: segment_type
+    let contact_and_seg = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({
+                "from": "2026-02-01",
+                "to": "2026-02-28",
+                "contact_id": contact_b,
+                "group_by": "segment_type",
+                "group_by_segment_type_id": prop_type,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(contact_and_seg["revenue_total"], 0);
+    assert_eq!(contact_and_seg["expense_total"], 20_000);
+    assert_eq!(contact_and_seg["segment_summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(contact_and_seg["segment_summaries"][0]["segment_name"], "aspen");
+    assert!(contact_and_seg.get("classification_incomplete").is_none());
+
+    // Empty date range returns empty arrays and zero totals cleanly across all views
+    for payload in [
+        json!({ "from": "2025-01-01", "to": "2025-01-31" }),
+        json!({
+            "from": "2025-01-01",
+            "to": "2025-01-31",
+            "group_by": "segment_type",
+            "group_by_segment_type_id": prop_type,
+        }),
+        json!({ "from": "2025-01-01", "to": "2025-01-31", "group_by": "contact" }),
+    ] {
+        let empty_rep = TestApp::ok(app.run(&owner, c, "report.profit_loss", payload).await);
+        assert_eq!(empty_rep["revenue_total"], 0);
+        assert_eq!(empty_rep["expense_total"], 0);
+        assert_eq!(empty_rep["net_income"], 0);
+        assert!(empty_rep["revenue"].as_array().unwrap().is_empty());
+        assert!(empty_rep["expenses"].as_array().unwrap().is_empty());
+    }
 }
 
 /// Tests server-side `compare: "prior_period"` across ungrouped, segment-grouped,
@@ -1203,6 +1405,19 @@ async fn server_side_prior_period_comparison() {
         .unwrap()
         .parse()
         .unwrap();
+    let contact_prior_only: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Alpha Prior", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
 
     // Current range: 2026-02-01..=2026-02-28 (28 days)
     // Prior range:   2026-01-04..=2026-01-31 (28 days)
@@ -1257,6 +1472,26 @@ async fn server_side_prior_period_comparison() {
         ]),
     )
     .await;
+    // Prior-period-only contact (2026-01-10): $50 rev (Oak, contact_prior_only)
+    // Verifies contact names are resolved across BOTH current and prior ranges.
+    post_entry_with_contact(
+        &app,
+        &owner,
+        c,
+        "2026-01-10",
+        Some(contact_prior_only),
+        json!([
+            {
+                "account_id": cash, "side": "debit", "amount": 5_000,
+                "segments": [{ "segment_type_id": prop_type, "segment_id": oak }]
+            },
+            {
+                "account_id": rev, "side": "credit", "amount": 5_000,
+                "segments": [{ "segment_type_id": prop_type, "segment_id": oak }]
+            },
+        ]),
+    )
+    .await;
 
     // Current period (2026-02-15): $650 rev, $100 exp (Oak, contact_a)
     post_entry_with_contact(
@@ -1302,12 +1537,12 @@ async fn server_side_prior_period_comparison() {
     assert_eq!(rep["comparison"]["mode"], "prior_period");
     assert_eq!(rep["comparison"]["from"], "2026-01-04");
     assert_eq!(rep["comparison"]["to"], "2026-01-31");
-    assert_eq!(rep["comparison"]["revenue_total"], 40_000);
+    assert_eq!(rep["comparison"]["revenue_total"], 45_000);
     assert_eq!(rep["comparison"]["expense_total"], 15_000);
-    assert_eq!(rep["comparison"]["net_income"], 25_000);
+    assert_eq!(rep["comparison"]["net_income"], 30_000);
     assert_eq!(
         rep["comparison"]["variance"],
-        json!({ "revenue": 25_000, "expenses": -5_000, "net_income": 30_000 })
+        json!({ "revenue": 20_000, "expenses": -5_000, "net_income": 25_000 })
     );
     assert_eq!(rep["meta"]["params"]["compare"], "prior_period");
 
@@ -1330,10 +1565,10 @@ async fn server_side_prior_period_comparison() {
     assert_eq!(seg_rep["comparison"]["from"], "2026-01-04");
     assert_eq!(seg_rep["comparison"]["to"], "2026-01-31");
     assert_eq!(seg_rep["comparison"]["segment_summaries"][0]["segment_name"], "Oak");
-    assert_eq!(seg_rep["comparison"]["segment_summaries"][0]["net_income"], 25_000);
-    assert_eq!(seg_rep["comparison"]["variance"]["net_income"], 30_000);
+    assert_eq!(seg_rep["comparison"]["segment_summaries"][0]["net_income"], 30_000);
+    assert_eq!(seg_rep["comparison"]["variance"]["net_income"], 25_000);
 
-    // Contact-grouped comparison
+    // Contact-grouped comparison: resolves names in BOTH current and prior ranges
     let contact_rep = TestApp::ok(
         app.run(
             &owner,
@@ -1348,12 +1583,18 @@ async fn server_side_prior_period_comparison() {
         )
         .await,
     );
-    assert_eq!(
-        contact_rep["comparison"]["contact_summaries"][0]["contact_id"],
-        contact_a.to_string()
-    );
-    assert_eq!(contact_rep["comparison"]["contact_summaries"][0]["net_income"], 25_000);
-    assert_eq!(contact_rep["comparison"]["variance"]["net_income"], 30_000);
+    assert_eq!(contact_rep["contact_summaries"][0]["contact_id"], contact_a.to_string());
+    assert_eq!(contact_rep["contact_summaries"][0]["contact_name"], "Contact A");
+    let prior_c = contact_rep["comparison"]["contact_summaries"].as_array().unwrap();
+    assert_eq!(prior_c.len(), 2);
+    assert_eq!(prior_c[0]["contact_id"], contact_prior_only.to_string());
+    assert_eq!(prior_c[0]["contact_name"], "Alpha Prior");
+    assert_eq!(prior_c[0]["revenue"], 5_000);
+    assert_eq!(prior_c[0]["net_income"], 5_000);
+    assert_eq!(prior_c[1]["contact_id"], contact_a.to_string());
+    assert_eq!(prior_c[1]["contact_name"], "Contact A");
+    assert_eq!(prior_c[1]["net_income"], 25_000);
+    assert_eq!(contact_rep["comparison"]["variance"]["net_income"], 25_000);
 }
 
 /// Tests cash-basis refusal across ungrouped AND grouped views (Don't carry over:

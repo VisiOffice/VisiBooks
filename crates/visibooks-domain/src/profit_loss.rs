@@ -806,6 +806,21 @@ mod tests {
             prior_period_range(d(2026, 2, 1), d(2026, 2, 28)).unwrap(),
             (d(2026, 1, 4), d(2026, 1, 31))
         );
+        // 31-day Mar 2026 -> Jan 29..=Feb 28 (31 days)
+        assert_eq!(
+            prior_period_range(d(2026, 3, 1), d(2026, 3, 31)).unwrap(),
+            (d(2026, 1, 29), d(2026, 2, 28))
+        );
+        // Leap year 31-day Mar 2024 -> Jan 30..=Feb 29 (31 days)
+        assert_eq!(
+            prior_period_range(d(2024, 3, 1), d(2024, 3, 31)).unwrap(),
+            (d(2024, 1, 30), d(2024, 2, 29))
+        );
+        // Year boundary Jan 2026 (31 days) -> Dec 1..=Dec 31 2025 (31 days)
+        assert_eq!(
+            prior_period_range(d(2026, 1, 1), d(2026, 1, 31)).unwrap(),
+            (d(2025, 12, 1), d(2025, 12, 31))
+        );
         // Single day -> previous day
         assert_eq!(
             prior_period_range(d(2026, 3, 15), d(2026, 3, 15)).unwrap(),
@@ -1078,6 +1093,57 @@ mod tests {
         .unwrap();
         assert!(!rep_relaxed.classification_incomplete);
         assert_eq!(rep_relaxed.unassigned_count, 0);
+    }
+
+    #[test]
+    fn segment_grouping_zero_net_unassigned_reversal_is_not_incomplete() {
+        let accounts = vec![make_acct(
+            2,
+            "4010",
+            "Rent Income",
+            AccountType::Revenue,
+            Some(AccountSubType::Income),
+            NormalBalance::Credit,
+            true,
+        )];
+        let seg_type = uid(100);
+        let seg_oak = uid(101);
+        let seg_names = HashMap::from([(seg_oak, "Oak".to_owned())]);
+
+        let mut orig_reversed = pl_line(2, Side::Credit, 15_000, d(2026, 2, 10));
+        orig_reversed.status = EntryStatus::Reversed;
+        let mut reversing = pl_line(2, Side::Debit, 15_000, d(2026, 2, 10));
+        reversing.entry_type = EntryType::Reversing;
+
+        let lines = vec![
+            GroupedPostedLine {
+                line: pl_line(2, Side::Credit, 50_000, d(2026, 2, 5)),
+                group_id: Some(seg_oak),
+            },
+            GroupedPostedLine {
+                line: orig_reversed,
+                group_id: None,
+            },
+            GroupedPostedLine {
+                line: reversing,
+                group_id: None,
+            },
+        ];
+
+        let rep = profit_loss_by_segment(
+            &lines,
+            &accounts,
+            seg_type,
+            "Property".to_owned(),
+            &seg_names,
+            true,
+            d(2026, 2, 1),
+            d(2026, 2, 28),
+        )
+        .unwrap();
+        assert_eq!(rep.revenue_total, Cents(50_000));
+        assert!(!rep.classification_incomplete);
+        assert_eq!(rep.unassigned_count, 0);
     }
 
     #[test]
