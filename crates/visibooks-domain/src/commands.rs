@@ -14,6 +14,7 @@ pub mod agent;
 mod attachment;
 mod chart;
 mod company;
+mod contact;
 mod csv_import;
 mod journal;
 mod ledger;
@@ -63,6 +64,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     attachment::COMMANDS,
     chart::COMMANDS,
     company::COMMANDS,
+    contact::COMMANDS,
     csv_import::COMMANDS,
     journal::COMMANDS,
     ledger::COMMANDS,

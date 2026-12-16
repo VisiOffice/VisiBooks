@@ -851,8 +851,32 @@ async fn segment_and_contact_filters_grouping_and_require_full_classification() 
     )
     .await;
 
-    let contact_a = Uuid::now_v7();
-    let contact_b = Uuid::now_v7();
+    let contact_a: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Contact A", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let contact_b: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Contact B", "contact_type": "vendor" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
 
     // Entry 1: Contact A, Oak + Ops ($500 rev) — two segment types on same line (no double count!)
     post_entry_with_contact(
@@ -1166,7 +1190,19 @@ async fn server_side_prior_period_comparison() {
     )
     .await;
 
-    let contact_a = Uuid::now_v7();
+    let contact_a: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Contact A", "contact_type": "both" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
 
     // Current range: 2026-02-01..=2026-02-28 (28 days)
     // Prior range:   2026-01-04..=2026-01-31 (28 days)

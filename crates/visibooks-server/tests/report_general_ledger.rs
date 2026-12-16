@@ -859,7 +859,19 @@ async fn all_accounts_gl_returns_flat_lines_with_contact_and_enforces_cap() {
     )
     .await;
 
-    let contact_id = visibooks_store::new_id();
+    let contact_id: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "GL Customer", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     let jan_id = post_entry(
         &app,
         &owner,
@@ -1892,7 +1904,19 @@ async fn inactive_account_history_default_dates_and_set_contact() {
     TestApp::ok(app.run(&owner, c, "account.deactivate", json!({ "id": petty })).await);
 
     // Assign contact after posting via journal.set_contact.
-    let contact_id = visibooks_store::new_id();
+    let contact_id: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "GL Vendor", "contact_type": "vendor" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     TestApp::ok(
         app.run(
             &owner,

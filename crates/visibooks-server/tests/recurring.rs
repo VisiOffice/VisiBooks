@@ -451,8 +451,32 @@ async fn line_contacts_are_copied_onto_posted_entry_and_default_memo_is_used() {
 
     let rent = create_account(&app, &owner, company, "6200", "Rent Expense", "expense").await;
     let cash = create_account(&app, &owner, company, "1000", "Cash", "asset").await;
-    let landlord = Uuid::new_v4();
-    let other_contact = Uuid::new_v4();
+    let landlord: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "contact.create",
+            json!({ "name": "Landlord LLC", "contact_type": "vendor" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let other_contact: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "contact.create",
+            json!({ "name": "Other Partner", "contact_type": "both" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
 
     // Case 1: single contact on one line, no memo -> default memo "Recurring: <name>" + line & entry contact copied.
     let single = TestApp::ok(

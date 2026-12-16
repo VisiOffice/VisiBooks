@@ -12,6 +12,7 @@ mod agent;
 mod attachment;
 mod chart;
 mod company;
+mod contact;
 mod csv_import;
 mod journal;
 mod ledger;
@@ -658,6 +659,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "attachment" => attachment::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
+        "contact" => contact::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "opening_balance" => opening_balance::run(cx, name, input).await,
