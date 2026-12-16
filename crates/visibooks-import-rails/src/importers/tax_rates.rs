@@ -5,13 +5,12 @@
 //! Runs after `books_accounts` so `collected_account_id` and
 //! `reclaimable_account_id` resolve through `import_id_map`.
 //!
-//! ## Unit conversion
+//! ## Unit
 //!
-//! Legacy Rails stored `rate_bps` with `1% = 1000` (`8.25% = 8250`), whereas
-//! VisiBooks stores truthful basis points (`1% = 100`, `8.25% = 825`). Each row
-//! is divided by 10 via [`visibooks_domain::tax_rate::convert_rails_rate_bps`];
-//! any value not divisible by 10 is flagged (`indivisible_rate_bps`) and
-//! skipped so sub-basis-point rates are never silently rounded.
+//! Rails stored the rate in `rate_bps` with `1% = 1000` (`8.25% = 8250`,
+//! `8.875% = 8875`): thousandths of a percent despite the name. VisiBooks
+//! stores the same scale as `rate_millipercent`, so the value is copied
+//! unchanged; only negative values are flagged and skipped.
 //!
 //! ## Defaults and archive status
 //!
@@ -23,10 +22,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::Row;
-use visibooks_domain::tax_rate::{
-    MAX_EXTERNAL_CHARS, MAX_NAME_CHARS, RailsRateConversionError, TaxRateKind, convert_rails_rate_bps,
-    normalize_optional_text,
-};
+use visibooks_domain::tax_rate::{MAX_EXTERNAL_CHARS, MAX_NAME_CHARS, TaxRateKind, normalize_optional_text};
 use visibooks_store::tax_rates::{self, ImportTaxRate, WriteError};
 
 use crate::ImportContext;
@@ -98,7 +94,7 @@ impl TableImporter for TaxRatesImporter {
             for row in rows {
                 let rails_id: i64 = row.get("id");
                 let raw_name: Option<String> = row.get("name");
-                let raw_rate_bps: i32 = row.get("rate_bps");
+                let rails_rate: i32 = row.get("rate_bps");
                 let raw_kind: Option<String> = row.get("kind");
                 let recoverable: bool = row.get("recoverable");
                 let rails_collected_acct_id: Option<i64> = row.get("collected_account_id");
@@ -131,30 +127,17 @@ impl TableImporter for TaxRatesImporter {
                     continue;
                 }
 
-                let rate_bps = match convert_rails_rate_bps(raw_rate_bps) {
-                    Ok(bps) => bps,
-                    Err(RailsRateConversionError::Negative(v)) => {
-                        outcome.record_skipped();
-                        outcome.flag(
-                            rails_id,
-                            "negative_rate_bps",
-                            format!("Rails tax rate {rails_id} has negative rate_bps {v}; skipped"),
-                        );
-                        continue;
-                    }
-                    Err(RailsRateConversionError::NotDivisibleByTen(v)) => {
-                        outcome.record_skipped();
-                        outcome.flag(
-                            rails_id,
-                            "indivisible_rate_bps",
-                            format!(
-                                "Rails tax rate {rails_id} has rate_bps {v} (1% = 1000) which is not \
-                                 divisible by 10 and cannot be converted losslessly to basis points; skipped"
-                            ),
-                        );
-                        continue;
-                    }
-                };
+                // Rails `rate_bps` is already thousandths of a percent.
+                if rails_rate < 0 {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "negative_rate",
+                        format!("Rails tax rate {rails_id} has negative rate {rails_rate}; skipped"),
+                    );
+                    continue;
+                }
+                let rate_millipercent = rails_rate;
 
                 let raw_kind_trimmed = raw_kind.as_deref().unwrap_or("").trim();
                 let Some(kind) = TaxRateKind::parse(raw_kind_trimmed) else {
@@ -270,7 +253,7 @@ impl TableImporter for TaxRatesImporter {
                     existing_id,
                     ImportTaxRate {
                         name,
-                        rate_bps,
+                        rate_millipercent,
                         kind,
                         recoverable,
                         collected_account_id,
@@ -302,7 +285,7 @@ impl TableImporter for TaxRatesImporter {
                         existing_id,
                         ImportTaxRate {
                             name,
-                            rate_bps,
+                            rate_millipercent,
                             kind,
                             recoverable,
                             collected_account_id,
@@ -329,7 +312,7 @@ impl TableImporter for TaxRatesImporter {
                             rails_id,
                             "duplicate_name_rate",
                             format!(
-                                "Rails tax rate {rails_id} collides on (name={name:?}, rate_bps={rate_bps}) \
+                                "Rails tax rate {rails_id} collides on (name={name:?}, rate_millipercent={rate_millipercent}) \
                                  with another tax rate in this company; skipped"
                             ),
                         );

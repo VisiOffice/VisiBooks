@@ -49,9 +49,15 @@ async fn create_defaults_sides_and_recoverable_rules() {
     .await;
 
     // Plain sales rate defaults to kind="sales", recoverable=false, is_default=false.
-    let plain = create_rate(&app, &owner, c, json!({ "name": "  Sales Tax  ", "rate_bps": 825 })).await;
+    let plain = create_rate(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "  Sales Tax  ", "rate_millipercent": 8250 }),
+    )
+    .await;
     assert_eq!(plain["name"], "Sales Tax");
-    assert_eq!(plain["rate_bps"], 825);
+    assert_eq!(plain["rate_millipercent"], 8250);
     assert_eq!(plain["kind"], "sales");
     assert_eq!(plain["recoverable"], false);
     assert_eq!(plain["is_default"], false);
@@ -59,15 +65,26 @@ async fn create_defaults_sides_and_recoverable_rules() {
     assert!(plain["collected_account_id"].is_null());
     assert!(plain["reclaimable_account_id"].is_null());
 
-    // Zero rate and high rate (> 10_000 bps / 100%) are accepted; negative is refused.
-    let zero = create_rate(&app, &owner, c, json!({ "name": "Exempt", "rate_bps": 0 })).await;
-    assert_eq!(zero["rate_bps"], 0);
-    let high = create_rate(&app, &owner, c, json!({ "name": "High Fee", "rate_bps": 10_001 })).await;
-    assert_eq!(high["rate_bps"], 10_001);
+    // Zero rate and high rate (> 100_000 / 100%) are accepted; negative is refused.
+    let zero = create_rate(&app, &owner, c, json!({ "name": "Exempt", "rate_millipercent": 0 })).await;
+    assert_eq!(zero["rate_millipercent"], 0);
+    let high = create_rate(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "High Fee", "rate_millipercent": 100_010 }),
+    )
+    .await;
+    assert_eq!(high["rate_millipercent"], 100_010);
     assert_eq!(
         code(
-            app.run(&owner, c, "tax_rate.create", json!({ "name": "Neg", "rate_bps": -1 }))
-                .await
+            app.run(
+                &owner,
+                c,
+                "tax_rate.create",
+                json!({ "name": "Neg", "rate_millipercent": -1 })
+            )
+            .await
         ),
         "invalid_input"
     );
@@ -75,8 +92,13 @@ async fn create_defaults_sides_and_recoverable_rules() {
     // Blank name or invalid kind is refused.
     assert_eq!(
         code(
-            app.run(&owner, c, "tax_rate.create", json!({ "name": "   ", "rate_bps": 500 }))
-                .await
+            app.run(
+                &owner,
+                c,
+                "tax_rate.create",
+                json!({ "name": "   ", "rate_millipercent": 5000 })
+            )
+            .await
         ),
         "invalid_input"
     );
@@ -86,7 +108,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Bad Kind", "rate_bps": 500, "kind": "vat" })
+                json!({ "name": "Bad Kind", "rate_millipercent": 5000, "kind": "vat" })
             )
             .await
         ),
@@ -102,7 +124,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
                 "tax_rate.create",
                 json!({
                     "name": "Nonsense",
-                    "rate_bps": 2000,
+                    "rate_millipercent": 20_000,
                     "kind": "sales",
                     "recoverable": true,
                     "reclaimable_account_id": input_vat,
@@ -122,7 +144,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
                 "tax_rate.create",
                 json!({
                     "name": "Missing Reclaimable",
-                    "rate_bps": 2000,
+                    "rate_millipercent": 20_000,
                     "kind": "purchase",
                     "recoverable": true,
                 })
@@ -139,7 +161,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
                 "tax_rate.create",
                 json!({
                     "name": "Missing Reclaimable Both",
-                    "rate_bps": 2000,
+                    "rate_millipercent": 20_000,
                     "kind": "both",
                     "recoverable": true,
                 })
@@ -156,7 +178,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
         c,
         json!({
             "name": "VAT Purchases 20%",
-            "rate_bps": 2000,
+            "rate_millipercent": 20_000,
             "kind": "purchase",
             "recoverable": true,
             "reclaimable_account_id": input_vat,
@@ -174,7 +196,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
         c,
         json!({
             "name": "US Purchase Tax",
-            "rate_bps": 825,
+            "rate_millipercent": 8250,
             "kind": "purchase",
             "recoverable": false,
         }),
@@ -190,7 +212,7 @@ async fn create_defaults_sides_and_recoverable_rules() {
         c,
         json!({
             "name": "VAT Standard",
-            "rate_bps": 2000,
+            "rate_millipercent": 20_000,
             "kind": "both",
             "recoverable": true,
             "collected_account_id": liability,
@@ -252,7 +274,7 @@ async fn refuses_accounts_belonging_to_another_company() {
                 "tax_rate.create",
                 json!({
                     "name": "Leaky Collected",
-                    "rate_bps": 2000,
+                    "rate_millipercent": 20_000,
                     "collected_account_id": stranger_liability,
                 })
             )
@@ -270,7 +292,7 @@ async fn refuses_accounts_belonging_to_another_company() {
                 "tax_rate.create",
                 json!({
                     "name": "Leaky Reclaimable",
-                    "rate_bps": 2000,
+                    "rate_millipercent": 20_000,
                     "kind": "purchase",
                     "recoverable": true,
                     "reclaimable_account_id": stranger_liability,
@@ -288,7 +310,7 @@ async fn refuses_accounts_belonging_to_another_company() {
         company_a,
         json!({
             "name": "Own VAT",
-            "rate_bps": 2000,
+            "rate_millipercent": 20_000,
             "kind": "purchase",
             "recoverable": true,
             "reclaimable_account_id": own_asset,
@@ -334,21 +356,21 @@ async fn list_filters_by_side_and_archive_status() {
         &app,
         &owner,
         c,
-        json!({ "name": "VAT Sales", "rate_bps": 2000, "kind": "sales" }),
+        json!({ "name": "VAT Sales", "rate_millipercent": 20_000, "kind": "sales" }),
     )
     .await;
     create_rate(
         &app,
         &owner,
         c,
-        json!({ "name": "VAT Purchases", "rate_bps": 2000, "kind": "purchase" }),
+        json!({ "name": "VAT Purchases", "rate_millipercent": 20_000, "kind": "purchase" }),
     )
     .await;
     create_rate(
         &app,
         &owner,
         c,
-        json!({ "name": "Reduced", "rate_bps": 500, "kind": "both" }),
+        json!({ "name": "Reduced", "rate_millipercent": 5000, "kind": "both" }),
     )
     .await;
 
@@ -440,14 +462,14 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
         &app,
         &owner,
         c,
-        json!({ "name": "Sales Default", "rate_bps": 825, "kind": "sales", "is_default": true }),
+        json!({ "name": "Sales Default", "rate_millipercent": 8250, "kind": "sales", "is_default": true }),
     )
     .await;
     let def_purchase = create_rate(
         &app,
         &owner,
         c,
-        json!({ "name": "Purchase Default", "rate_bps": 700, "kind": "purchase", "is_default": true }),
+        json!({ "name": "Purchase Default", "rate_millipercent": 7000, "kind": "purchase", "is_default": true }),
     )
     .await;
 
@@ -458,7 +480,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Sales 2", "rate_bps": 900, "kind": "sales", "is_default": true })
+                json!({ "name": "Sales 2", "rate_millipercent": 9000, "kind": "sales", "is_default": true })
             )
             .await
         ),
@@ -472,7 +494,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Purchase 2", "rate_bps": 600, "kind": "purchase", "is_default": true })
+                json!({ "name": "Purchase 2", "rate_millipercent": 6000, "kind": "purchase", "is_default": true })
             )
             .await
         ),
@@ -486,7 +508,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Both Default", "rate_bps": 500, "kind": "both", "is_default": true })
+                json!({ "name": "Both Default", "rate_millipercent": 5000, "kind": "both", "is_default": true })
             )
             .await
         ),
@@ -538,7 +560,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Both Default", "rate_bps": 500, "kind": "both", "is_default": true })
+                json!({ "name": "Both Default", "rate_millipercent": 5000, "kind": "both", "is_default": true })
             )
             .await
         ),
@@ -559,7 +581,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
         &app,
         &owner,
         c,
-        json!({ "name": "Unified Default", "rate_bps": 1000, "kind": "both", "is_default": true }),
+        json!({ "name": "Unified Default", "rate_millipercent": 10_000, "kind": "both", "is_default": true }),
     )
     .await;
     let def_both_uuid: Uuid = def_both["id"].as_str().unwrap().parse().unwrap();
@@ -590,7 +612,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Sales Competing", "rate_bps": 500, "kind": "sales", "is_default": true })
+                json!({ "name": "Sales Competing", "rate_millipercent": 5000, "kind": "sales", "is_default": true })
             )
             .await
         ),
@@ -602,7 +624,7 @@ async fn default_uniqueness_per_side_with_both_and_archive_clearing() {
                 &owner,
                 c,
                 "tax_rate.create",
-                json!({ "name": "Purchase Competing", "rate_bps": 500, "kind": "purchase", "is_default": true })
+                json!({ "name": "Purchase Competing", "rate_millipercent": 5000, "kind": "purchase", "is_default": true })
             )
             .await
         ),
@@ -647,7 +669,7 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
             &owner,
             c1,
             "tax_rate.create",
-            json!({ "name": "Preview Only", "rate_bps": 500 }),
+            json!({ "name": "Preview Only", "rate_millipercent": 5000 }),
         )
         .await,
     );
@@ -667,7 +689,7 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
         c1,
         json!({
             "name": "Standard",
-            "rate_bps": 825,
+            "rate_millipercent": 8250,
             "collected_account_id": collected,
             "source": "xero",
             "external_id": "TAX001",
@@ -679,25 +701,37 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
     let fetched = TestApp::ok(app.run(&owner, c1, "tax_rate.get", json!({ "id": rate_id })).await);
     assert_eq!(fetched["tax_rate"], created);
 
-    // Duplicate (name, rate_bps) in same company is refused.
+    // Duplicate (name, rate_millipercent) in same company is refused.
     assert_eq!(
         code(
             app.run(
                 &owner,
                 c1,
                 "tax_rate.create",
-                json!({ "name": "Standard", "rate_bps": 825 })
+                json!({ "name": "Standard", "rate_millipercent": 8250 })
             )
             .await
         ),
         "duplicate_tax_rate"
     );
 
-    // Same name with a DIFFERENT rate_bps is allowed.
-    create_rate(&app, &owner, c1, json!({ "name": "Standard", "rate_bps": 900 })).await;
+    // Same name with a DIFFERENT rate_millipercent is allowed.
+    create_rate(
+        &app,
+        &owner,
+        c1,
+        json!({ "name": "Standard", "rate_millipercent": 9000 }),
+    )
+    .await;
 
-    // Same (name, rate_bps) in another company is allowed.
-    create_rate(&app, &owner, c2, json!({ "name": "Standard", "rate_bps": 825 })).await;
+    // Same (name, rate_millipercent) in another company is allowed.
+    create_rate(
+        &app,
+        &owner,
+        c2,
+        json!({ "name": "Standard", "rate_millipercent": 8250 }),
+    )
+    .await;
 
     // External identity uniqueness: same (source, external_id) refused; different source allowed.
     assert_eq!(
@@ -706,7 +740,7 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
                 &owner,
                 c1,
                 "tax_rate.create",
-                json!({ "name": "Dup Ext", "rate_bps": 100, "source": "xero", "external_id": "TAX001" })
+                json!({ "name": "Dup Ext", "rate_millipercent": 1000, "source": "xero", "external_id": "TAX001" })
             )
             .await
         ),
@@ -716,7 +750,7 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
         &app,
         &owner,
         c1,
-        json!({ "name": "Other Source", "rate_bps": 100, "source": "qbo", "external_id": "TAX001" }),
+        json!({ "name": "Other Source", "rate_millipercent": 1000, "source": "qbo", "external_id": "TAX001" }),
     )
     .await;
 
@@ -743,7 +777,7 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
             json!({
                 "id": rate_id,
                 "name": "Standard VAT",
-                "rate_bps": 2000,
+                "rate_millipercent": 20_000,
                 "kind": "both",
                 "recoverable": true,
                 "collected_account_id": null,
@@ -755,7 +789,7 @@ async fn uniqueness_update_patches_events_preview_and_no_delete() {
         .await,
     );
     assert_eq!(updated["tax_rate"]["name"], "Standard VAT");
-    assert_eq!(updated["tax_rate"]["rate_bps"], 2000);
+    assert_eq!(updated["tax_rate"]["rate_millipercent"], 20_000);
     assert_eq!(updated["tax_rate"]["kind"], "both");
     assert_eq!(updated["tax_rate"]["recoverable"], true);
     assert!(updated["tax_rate"]["collected_account_id"].is_null());
@@ -844,12 +878,23 @@ async fn permissions_agents_and_rls_isolation() {
     // Viewer cannot create; Accountant can.
     assert_eq!(
         code(
-            app.run(&viewer, c1, "tax_rate.create", json!({ "name": "No", "rate_bps": 500 }))
-                .await
+            app.run(
+                &viewer,
+                c1,
+                "tax_rate.create",
+                json!({ "name": "No", "rate_millipercent": 5000 })
+            )
+            .await
         ),
         "forbidden"
     );
-    let rate = create_rate(&app, &accountant, c1, json!({ "name": "State Tax", "rate_bps": 650 })).await;
+    let rate = create_rate(
+        &app,
+        &accountant,
+        c1,
+        json!({ "name": "State Tax", "rate_millipercent": 6500 }),
+    )
+    .await;
     let rate_id = rate["id"].as_str().unwrap();
 
     // Viewer can read (list & get), cannot update/archive.
@@ -876,7 +921,7 @@ async fn permissions_agents_and_rls_isolation() {
                 &read_agent,
                 c1,
                 "tax_rate.create",
-                json!({ "name": "Agent Denied", "rate_bps": 100 })
+                json!({ "name": "Agent Denied", "rate_millipercent": 1000 })
             )
             .await
         ),
@@ -888,7 +933,7 @@ async fn permissions_agents_and_rls_isolation() {
         &app,
         &prepare_agent,
         c1,
-        json!({ "name": "Agent Rate", "rate_bps": 725 }),
+        json!({ "name": "Agent Rate", "rate_millipercent": 7250 }),
     )
     .await;
     let agent_rate_id = agent_rate["id"].as_str().unwrap();
@@ -897,7 +942,7 @@ async fn permissions_agents_and_rls_isolation() {
             &prepare_agent,
             c1,
             "tax_rate.update",
-            json!({ "id": agent_rate_id, "rate_bps": 750 }),
+            json!({ "id": agent_rate_id, "rate_millipercent": 7500 }),
         )
         .await,
     );

@@ -96,7 +96,7 @@ async fn get(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
 #[serde(deny_unknown_fields)]
 struct CreateInput {
     name: String,
-    rate_bps: i32,
+    rate_millipercent: i32,
     #[serde(default)]
     kind: TaxRateKind,
     #[serde(default)]
@@ -125,7 +125,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     let name = tax_rate::normalize_name(&input.name).map_err(rule_err)?;
     tax_rate::validate_tax_rate(
         input.kind,
-        input.rate_bps,
+        input.rate_millipercent,
         input.recoverable,
         input.reclaimable_account_id,
     )
@@ -144,7 +144,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         cx.company_id,
         NewTaxRate {
             name,
-            rate_bps: input.rate_bps,
+            rate_millipercent: input.rate_millipercent,
             kind: input.kind,
             recoverable: input.recoverable,
             collected_account_id: input.collected_account_id,
@@ -168,7 +168,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 struct UpdateInput {
     id: Uuid,
     name: Option<String>,
-    rate_bps: Option<i32>,
+    rate_millipercent: Option<i32>,
     kind: Option<TaxRateKind>,
     recoverable: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_patch")]
@@ -191,7 +191,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         Some(ref raw) => tax_rate::normalize_name(raw).map_err(rule_err)?,
         None => before.name.as_str(),
     };
-    let rate_bps = input.rate_bps.unwrap_or(before.rate_bps);
+    let rate_millipercent = input.rate_millipercent.unwrap_or(before.rate_millipercent);
     let kind = input.kind.unwrap_or(before.kind);
     let recoverable = input.recoverable.unwrap_or(before.recoverable);
     let collected_account_id = input.collected_account_id.unwrap_or(before.collected_account_id);
@@ -210,7 +210,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         None => before.external_id.clone(),
     };
 
-    tax_rate::validate_tax_rate(kind, rate_bps, recoverable, reclaimable_account_id).map_err(rule_err)?;
+    tax_rate::validate_tax_rate(kind, rate_millipercent, recoverable, reclaimable_account_id).map_err(rule_err)?;
 
     if before.is_archived() && is_default {
         return Err(CommandError::refused(
@@ -228,7 +228,12 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
 
     let mut changes = Map::new();
     record_change(&mut changes, "name", &before.name, &name.to_owned());
-    record_change(&mut changes, "rate_bps", &before.rate_bps, &rate_bps);
+    record_change(
+        &mut changes,
+        "rate_millipercent",
+        &before.rate_millipercent,
+        &rate_millipercent,
+    );
     record_change(&mut changes, "kind", &before.kind, &kind);
     record_change(&mut changes, "recoverable", &before.recoverable, &recoverable);
     record_change(
@@ -256,7 +261,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         before.id,
         UpdateTaxRate {
             name,
-            rate_bps,
+            rate_millipercent,
             kind,
             recoverable,
             collected_account_id,

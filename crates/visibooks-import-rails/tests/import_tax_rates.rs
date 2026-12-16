@@ -1,7 +1,8 @@
 //! Integration tests for importing Rails `books_tax_rates` via
 //! `visibooks-import-rails`, verifying:
-//! - truthful basis-point unit conversion (Rails 1% = 1000 -> VisiBooks 1% = 100;
-//!   8250 -> 825), and flagging/skipping values not divisible by 10 (e.g. 8875),
+//! - the rate unit: Rails `rate_bps` is already thousandths of a percent
+//!   (1% = 1000), so it is copied unchanged into `rate_millipercent`, including
+//!   three-decimal rates such as 8.875% = 8875,
 //! - mapping `collected_account_id` and `reclaimable_account_id` through
 //!   `import_id_map`,
 //! - flagging invalid rows (blank name, negative rate, unknown kind,
@@ -245,7 +246,7 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
         .unwrap();
     }
 
-    // 1. Sales default: 8.25% (Rails 8250 -> VisiBooks 825), with collected_account_id and external identity.
+    // 1. Sales default: 8.25% (8250, copied unchanged), with collected_account_id and external identity.
     let tr_sales = next_id();
     sqlx::query(
         "INSERT INTO rails.books_tax_rates (
@@ -263,7 +264,7 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
     .await
     .unwrap();
 
-    // 2. Purchase default (recoverable VAT): 20% (Rails 20000 -> VisiBooks 2000), with reclaimable_account_id.
+    // 2. Purchase default (recoverable VAT): 20% (20000), with reclaimable_account_id.
     let tr_vat_purchase = next_id();
     sqlx::query(
         "INSERT INTO rails.books_tax_rates (
@@ -282,7 +283,7 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
 
     // 3. Competing sales default (kind='both', is_default=true) + unmapped collected_account_id:
     //    imports with is_default cleared (duplicate_default_cleared) and collected_account cleared
-    //    (missing_collected_account), 5% (Rails 5000 -> VisiBooks 500).
+    //    (missing_collected_account), 5% (5000).
     let tr_competing_default = next_id();
     sqlx::query(
         "INSERT INTO rails.books_tax_rates (
@@ -316,21 +317,21 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
     .await
     .unwrap();
 
-    // 5. Bad row: rate_bps not divisible by 10 (8.875% = 8875) -> skipped & flagged indivisible_rate_bps.
-    let tr_indivisible = next_id();
+    // 5. Three-decimal rate (8.875% = 8875) imports unchanged; basis points could not hold it.
+    let tr_three_decimals = next_id();
     sqlx::query(
         "INSERT INTO rails.books_tax_rates (
              id, owner_type, owner_id, name, rate_bps, kind, recoverable, created_at, updated_at
          ) VALUES ($1, 'Team', $2, 'NYC 8.875%', 8875, 'sales', false, $3, $3)",
     )
-    .bind(tr_indivisible)
+    .bind(tr_three_decimals)
     .bind(team_id)
     .bind(now.naive_utc())
     .execute(&db.pool)
     .await
     .unwrap();
 
-    // 6. Bad row: negative rate_bps -> skipped & flagged negative_rate_bps.
+    // 6. Bad row: negative rate -> skipped & flagged negative_rate.
     let tr_negative = next_id();
     sqlx::query(
         "INSERT INTO rails.books_tax_rates (
@@ -437,17 +438,17 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
         .await
         .unwrap();
     let dry_tr = dry.table(RAILS_TABLE_TAX_RATES).unwrap();
-    assert_eq!(dry_tr.imported, 4);
-    assert_eq!(dry_tr.skipped, 7);
+    assert_eq!(dry_tr.imported, 5);
+    assert_eq!(dry_tr.skipped, 6);
 
     // Real import.
     let first = run_import_on_pools(&db.pool, &db.store, &opts_for(&db, team_id, false), default_importers())
         .await
         .unwrap();
     let t1 = first.table(RAILS_TABLE_TAX_RATES).unwrap();
-    assert_eq!(t1.imported, 4);
+    assert_eq!(t1.imported, 5);
     assert_eq!(t1.updated, 0);
-    assert_eq!(t1.skipped, 7);
+    assert_eq!(t1.skipped, 6);
 
     let has_flag = |report: &visibooks_import_rails::ImportReport, rails_id: i64, code: &str| {
         report
@@ -455,8 +456,13 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
             .iter()
             .any(|f| f.table == RAILS_TABLE_TAX_RATES && f.rails_id == rails_id && f.code == code)
     };
-    assert!(has_flag(&first, tr_indivisible, "indivisible_rate_bps"));
-    assert!(has_flag(&first, tr_negative, "negative_rate_bps"));
+    assert!(
+        !first
+            .flagged
+            .iter()
+            .any(|f| f.table == RAILS_TABLE_TAX_RATES && f.rails_id == tr_three_decimals)
+    );
+    assert!(has_flag(&first, tr_negative, "negative_rate"));
     assert!(has_flag(&first, tr_bad_recov_sales, "recoverable_on_sales_only"));
     assert!(has_flag(&first, tr_missing_reclaimable, "missing_reclaimable_account"));
     assert!(has_flag(&first, tr_bad_kind, "unknown_kind"));
@@ -481,6 +487,11 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
             .await
             .unwrap()
             .expect("competing rate mapped");
+        let three_decimals_uuid =
+            import::lookup_id(&mut tx, first.company_id, RAILS_TABLE_TAX_RATES, tr_three_decimals)
+                .await
+                .unwrap()
+                .expect("three-decimal rate mapped");
         let archived_uuid = import::lookup_id(&mut tx, first.company_id, RAILS_TABLE_TAX_RATES, tr_archived)
             .await
             .unwrap()
@@ -496,7 +507,7 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
 
         let sales = tax_rates::get_by_id(&mut tx, sales_uuid).await.unwrap().unwrap();
         assert_eq!(sales.name, "CA Sales Tax");
-        assert_eq!(sales.rate_bps, 825); // 8250 / 10
+        assert_eq!(sales.rate_millipercent, 8250);
         assert_eq!(sales.kind, TaxRateKind::Sales);
         assert!(!sales.recoverable);
         assert!(sales.is_default);
@@ -507,7 +518,7 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
 
         let vat = tax_rates::get_by_id(&mut tx, vat_uuid).await.unwrap().unwrap();
         assert_eq!(vat.name, "UK VAT Purchases");
-        assert_eq!(vat.rate_bps, 2000); // 20000 / 10
+        assert_eq!(vat.rate_millipercent, 20_000);
         assert_eq!(vat.kind, TaxRateKind::Purchase);
         assert!(vat.recoverable);
         assert!(vat.is_default);
@@ -515,19 +526,26 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
 
         let competing = tax_rates::get_by_id(&mut tx, competing_uuid).await.unwrap().unwrap();
         assert_eq!(competing.name, "Reduced Rate");
-        assert_eq!(competing.rate_bps, 500); // 5000 / 10
+        assert_eq!(competing.rate_millipercent, 5000);
         assert_eq!(competing.kind, TaxRateKind::Both);
         assert!(!competing.is_default);
         assert_eq!(competing.collected_account_id, None);
 
         let archived = tax_rates::get_by_id(&mut tx, archived_uuid).await.unwrap().unwrap();
         assert_eq!(archived.name, "Old Zero Tax");
-        assert_eq!(archived.rate_bps, 0);
+        assert_eq!(archived.rate_millipercent, 0);
+
+        let three_decimals = tax_rates::get_by_id(&mut tx, three_decimals_uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(three_decimals.name, "NYC 8.875%");
+        assert_eq!(three_decimals.rate_millipercent, 8875);
         assert!(!archived.is_default);
         assert_eq!(archived.archived_at, Some(archived_ts));
     }
 
-    // Idempotent re-run: 0 imported, 0 updated, 11 skipped (4 unchanged + 7 invalid).
+    // Idempotent re-run: 0 imported, 0 updated, 11 skipped (5 unchanged + 6 invalid).
     let second = run_import_on_pools(&db.pool, &db.store, &opts_for(&db, team_id, false), default_importers())
         .await
         .unwrap();
@@ -536,7 +554,7 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
     assert_eq!(t2.updated, 0);
     assert_eq!(t2.skipped, 11);
 
-    // Incremental update in Rails updates the existing row in place (8.50% = 8500 -> 850 bps).
+    // Incremental update in Rails updates the existing row in place (8.50% = 8500).
     sqlx::query("UPDATE rails.books_tax_rates SET name = 'CA Sales Tax Updated', rate_bps = 8500 WHERE id = $1")
         .bind(tr_sales)
         .execute(&db.pool)
@@ -558,5 +576,5 @@ async fn imports_tax_rates_converts_units_flags_bad_rows_and_is_idempotent() {
         .unwrap();
     let sales = tax_rates::get_by_id(&mut tx, sales_uuid).await.unwrap().unwrap();
     assert_eq!(sales.name, "CA Sales Tax Updated");
-    assert_eq!(sales.rate_bps, 850);
+    assert_eq!(sales.rate_millipercent, 8500);
 }

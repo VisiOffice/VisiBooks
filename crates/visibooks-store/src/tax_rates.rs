@@ -16,7 +16,7 @@ use crate::{Tx, new_id};
 pub struct TaxRate {
     pub id: Uuid,
     pub name: String,
-    pub rate_bps: i32,
+    pub rate_millipercent: i32,
     pub kind: TaxRateKind,
     pub recoverable: bool,
     pub collected_account_id: Option<Uuid>,
@@ -50,7 +50,7 @@ impl TaxRate {
     }
 }
 
-const SELECT_COLS: &str = "id, name, rate_bps, kind, recoverable, \
+const SELECT_COLS: &str = "id, name, rate_millipercent, kind, recoverable, \
      collected_account_id, reclaimable_account_id, is_default, \
      archived_at, source, external_id, created_at, updated_at";
 
@@ -62,7 +62,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<TaxRate> {
     Ok(TaxRate {
         id: r.get("id"),
         name: r.get("name"),
-        rate_bps: r.get("rate_bps"),
+        rate_millipercent: r.get("rate_millipercent"),
         kind,
         recoverable: r.get("recoverable"),
         collected_account_id: r.get("collected_account_id"),
@@ -87,7 +87,9 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WriteError::DuplicateNameRate => f.write_str("a tax rate with this name and rate_bps already exists"),
+            WriteError::DuplicateNameRate => {
+                f.write_str("a tax rate with this name and rate_millipercent already exists")
+            }
             WriteError::DefaultAlreadySet(side) => {
                 write!(f, "another active tax rate is already the default for {side}")
             }
@@ -124,7 +126,7 @@ pub struct TaxRateFilter {
 
 pub struct NewTaxRate<'a> {
     pub name: &'a str,
-    pub rate_bps: i32,
+    pub rate_millipercent: i32,
     pub kind: TaxRateKind,
     pub recoverable: bool,
     pub collected_account_id: Option<Uuid>,
@@ -136,7 +138,7 @@ pub struct NewTaxRate<'a> {
 
 pub struct UpdateTaxRate<'a> {
     pub name: &'a str,
-    pub rate_bps: i32,
+    pub rate_millipercent: i32,
     pub kind: TaxRateKind,
     pub recoverable: bool,
     pub collected_account_id: Option<Uuid>,
@@ -148,7 +150,7 @@ pub struct UpdateTaxRate<'a> {
 
 pub struct ImportTaxRate<'a> {
     pub name: &'a str,
-    pub rate_bps: i32,
+    pub rate_millipercent: i32,
     pub kind: TaxRateKind,
     pub recoverable: bool,
     pub collected_account_id: Option<Uuid>,
@@ -171,7 +173,7 @@ pub async fn list(tx: &mut Tx, filter: TaxRateFilter) -> anyhow::Result<Vec<TaxR
                OR ($2 = 'sales' AND kind IN ('sales', 'both')) \
                OR ($2 = 'purchase' AND kind IN ('purchase', 'both')) \
            ) \
-         ORDER BY lower(name) ASC, name ASC, rate_bps ASC, id ASC"
+         ORDER BY lower(name) ASC, name ASC, rate_millipercent ASC, id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(filter.include_archived)
@@ -220,7 +222,7 @@ pub async fn create(
     let id = new_id();
     let sql = format!(
         "INSERT INTO tax_rates ( \
-             id, company_id, name, rate_bps, kind, recoverable, \
+             id, company_id, name, rate_millipercent, kind, recoverable, \
              collected_account_id, reclaimable_account_id, is_default, \
              archived_at, source, external_id, created_at, updated_at \
          ) VALUES ( \
@@ -231,7 +233,7 @@ pub async fn create(
         .bind(id)
         .bind(company_id)
         .bind(new.name)
-        .bind(new.rate_bps)
+        .bind(new.rate_millipercent)
         .bind(new.kind.as_str())
         .bind(new.recoverable)
         .bind(new.collected_account_id)
@@ -254,7 +256,7 @@ pub async fn update(
 ) -> Result<Option<TaxRate>, WriteError> {
     let sql = format!(
         "UPDATE tax_rates \
-         SET name = $2, rate_bps = $3, kind = $4, recoverable = $5, \
+         SET name = $2, rate_millipercent = $3, kind = $4, recoverable = $5, \
              collected_account_id = $6, reclaimable_account_id = $7, is_default = $8, \
              source = $9, external_id = $10, updated_at = $11 \
          WHERE id = $1 \
@@ -263,7 +265,7 @@ pub async fn update(
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(upd.name)
-        .bind(upd.rate_bps)
+        .bind(upd.rate_millipercent)
         .bind(upd.kind.as_str())
         .bind(upd.recoverable)
         .bind(upd.collected_account_id)
@@ -325,7 +327,7 @@ pub async fn import_upsert_in_savepoint(
         && let Some(current) = get_by_id_on(&mut sp, id).await.map_err(WriteError::Db)?
     {
         let unchanged = current.name == input.name
-            && current.rate_bps == input.rate_bps
+            && current.rate_millipercent == input.rate_millipercent
             && current.kind == input.kind
             && current.recoverable == input.recoverable
             && current.collected_account_id == input.collected_account_id
@@ -341,7 +343,7 @@ pub async fn import_upsert_in_savepoint(
 
         let sql = format!(
             "UPDATE tax_rates \
-             SET name = $2, rate_bps = $3, kind = $4, recoverable = $5, \
+             SET name = $2, rate_millipercent = $3, kind = $4, recoverable = $5, \
                  collected_account_id = $6, reclaimable_account_id = $7, is_default = $8, \
                  archived_at = $9, source = $10, external_id = $11, updated_at = $12 \
              WHERE id = $1 \
@@ -350,7 +352,7 @@ pub async fn import_upsert_in_savepoint(
         let res = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .bind(input.name)
-            .bind(input.rate_bps)
+            .bind(input.rate_millipercent)
             .bind(input.kind.as_str())
             .bind(input.recoverable)
             .bind(input.collected_account_id)
@@ -378,7 +380,7 @@ pub async fn import_upsert_in_savepoint(
     let id = existing_id.unwrap_or_else(new_id);
     let sql = format!(
         "INSERT INTO tax_rates ( \
-             id, company_id, name, rate_bps, kind, recoverable, \
+             id, company_id, name, rate_millipercent, kind, recoverable, \
              collected_account_id, reclaimable_account_id, is_default, \
              archived_at, source, external_id, created_at, updated_at \
          ) VALUES ( \
@@ -389,7 +391,7 @@ pub async fn import_upsert_in_savepoint(
         .bind(id)
         .bind(company_id)
         .bind(input.name)
-        .bind(input.rate_bps)
+        .bind(input.rate_millipercent)
         .bind(input.kind.as_str())
         .bind(input.recoverable)
         .bind(input.collected_account_id)

@@ -1,18 +1,19 @@
-//! Pure tax rate rules: truthful basis-point math, round-half-up line tax
+//! Pure tax rate rules: millipercent rate math, round-half-up line tax
 //! calculation, side/recoverability validation, posting account resolution,
-//! label formatting, and Rails unit conversion.
+//! and label formatting.
 //!
 //! No I/O, no clock, no database.
 //!
 //! ## Unit
 //!
-//! `rate_bps` is stored in real basis points: 1% = 100 bps, 0.01% = 1 bp,
-//! 8.25% = 825 bps, 100% = 10_000 bps. Values above 10_000 bps are allowed
-//! because external systems occasionally model flat/high surcharges as rates.
+//! `rate_millipercent` is the rate in thousandths of a percent: 1% = 1000,
+//! 8.25% = 8250, 8.875% = 8875, 100% = 100_000. Three decimals of a percent
+//! are needed for real combined sales tax rates (8.875% is common), which basis
+//! points cannot represent. Values above 100_000 are allowed because external
+//! systems occasionally model flat/high surcharges as rates.
 //!
-//! Legacy Rails stored 1% as 1000 (`8.25%` as `8250`, 10x real basis points).
-//! [`convert_rails_rate_bps`] divides by 10 and refuses any value not divisible
-//! by 10 so importers flag precision loss instead of silently rounding.
+//! Legacy Rails stored the same scale under the misleading column name
+//! `rate_bps`, so the importer copies the value unchanged.
 //!
 //! ## Rounding rule
 //!
@@ -22,13 +23,13 @@
 //! credit lines cancel identically):
 //!
 //! ```text
-//! abs_tax = (|amount_cents| * rate_bps + 5_000) / 10_000
+//! abs_tax = (|amount_cents| * rate_millipercent + 50_000) / 100_000
 //! ```
 //!
-//! Exact half-cent remainders (`5_000 / 10_000`, e.g., $2.00 at 8.25% = 16.5
-//! cents) always round up (`17` cents). This eliminates the legacy Rails
-//! inconsistency where line-level tax truncated via integer division while
-//! document-level tax rounded via floating-point `.round`.
+//! Exact half-cent remainders (e.g., $2.00 at 8.25% = 16.5 cents) always round
+//! up (`17` cents). This eliminates the legacy Rails inconsistency where
+//! line-level tax truncated via integer division while document-level tax
+//! rounded via floating-point `.round`.
 
 use std::fmt;
 use std::str::FromStr;
@@ -43,15 +44,11 @@ use crate::account::ParseEnumError;
 pub const MAX_NAME_CHARS: usize = 200;
 pub const MAX_EXTERNAL_CHARS: usize = 200;
 
-/// Real basis points per 1% (1% = 100 bps, 100% = 10_000 bps).
-pub const BPS_PER_PERCENT: i32 = 100;
+/// Thousandths of a percent per 1% (1% = 1000, 100% = 100_000).
+pub const MILLIPERCENT_PER_PERCENT: i32 = 1000;
 
-/// Denominator for basis point arithmetic (`100% = 10_000 bps`).
-pub const BPS_DENOMINATOR: i128 = 10_000;
-
-/// Scale factor between legacy Rails `rate_bps` (1% = 1000) and real basis
-/// points (1% = 100).
-pub const RAILS_BPS_SCALE: i32 = 10;
+/// Denominator for millipercent arithmetic (`100% = 100_000`).
+pub const MILLIPERCENT_DENOMINATOR: i128 = 100_000;
 
 /// Which side(s) of the books a tax rate may be charged on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -170,7 +167,7 @@ pub enum TaxRateRuleError {
     InvalidName,
     #[error("{field} must be at most {max_chars} characters")]
     FieldTooLong { field: &'static str, max_chars: usize },
-    #[error("rate_bps must be non-negative")]
+    #[error("rate_millipercent must be non-negative")]
     NegativeRate,
     #[error("recoverable only applies to a rate charged on purchases")]
     RecoverableOnSalesOnly,
@@ -225,15 +222,15 @@ pub fn normalize_optional_text(
     Ok(Some(trimmed.to_owned()))
 }
 
-/// Validates a tax rate in real basis points (`rate_bps >= 0`).
+/// Validates a tax rate in thousandths of a percent (`rate_millipercent >= 0`).
 ///
-/// Rates above `10_000` (100%) are permitted because external systems
+/// Rates above `100_000` (100%) are permitted because external systems
 /// occasionally represent high fees or surcharges using tax rate fields.
-pub fn validate_rate_bps(rate_bps: i32) -> Result<i32, TaxRateRuleError> {
-    if rate_bps < 0 {
+pub fn validate_rate_millipercent(rate_millipercent: i32) -> Result<i32, TaxRateRuleError> {
+    if rate_millipercent < 0 {
         return Err(TaxRateRuleError::NegativeRate);
     }
-    Ok(rate_bps)
+    Ok(rate_millipercent)
 }
 
 /// Validates the core invariants of a tax rate: non-negative rate, recoverable
@@ -241,11 +238,11 @@ pub fn validate_rate_bps(rate_bps: i32) -> Result<i32, TaxRateRuleError> {
 /// recoverable is true.
 pub fn validate_tax_rate(
     kind: TaxRateKind,
-    rate_bps: i32,
+    rate_millipercent: i32,
     recoverable: bool,
     reclaimable_account_id: Option<Uuid>,
 ) -> Result<(), TaxRateRuleError> {
-    validate_rate_bps(rate_bps)?;
+    validate_rate_millipercent(rate_millipercent)?;
     if recoverable && !kind.charged_on_purchases() {
         return Err(TaxRateRuleError::RecoverableOnSalesOnly);
     }
@@ -262,98 +259,71 @@ pub fn is_reclaimable(kind: TaxRateKind, recoverable: bool) -> bool {
     recoverable && kind.charged_on_purchases()
 }
 
-/// Errors returned when converting a legacy Rails `books_tax_rates.rate_bps`
-/// value (where 1% = 1000) to real basis points (where 1% = 100).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum RailsRateConversionError {
-    #[error("Rails rate_bps {0} is negative")]
-    Negative(i32),
-    #[error("Rails rate_bps {0} is not divisible by 10 and cannot be converted losslessly to basis points")]
-    NotDivisibleByTen(i32),
-}
-
-/// Converts a legacy Rails `rate_bps` (1% = 1000, e.g. 8.25% = 8250) into real
-/// basis points (1% = 100, e.g. 8.25% = 825).
-///
-/// Refuses negative values and any value not divisible by 10 so importers flag
-/// sub-basis-point rates instead of silently rounding or truncating them.
-pub fn convert_rails_rate_bps(rails_rate_bps: i32) -> Result<i32, RailsRateConversionError> {
-    if rails_rate_bps < 0 {
-        return Err(RailsRateConversionError::Negative(rails_rate_bps));
-    }
-    if rails_rate_bps % RAILS_BPS_SCALE != 0 {
-        return Err(RailsRateConversionError::NotDivisibleByTen(rails_rate_bps));
-    }
-    Ok(rails_rate_bps / RAILS_BPS_SCALE)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum TaxCalculationError {
-    #[error("rate_bps must be non-negative")]
+    #[error("rate_millipercent must be non-negative")]
     NegativeRate,
     #[error("tax calculation overflowed Cents range")]
     Overflow,
 }
 
-/// Computes tax on a single line amount at `rate_bps` (real basis points:
-/// 1% = 100, 8.25% = 825) using exact integer arithmetic, **rounding half up**
-/// (half away from zero for negative amounts so `tax(-a, r) == -tax(a, r)`).
+/// Computes tax on a single line amount at `rate_millipercent` (thousandths of
+/// a percent: 1% = 1000, 8.25% = 8250) using exact integer arithmetic,
+/// **rounding half up** (half away from zero for negative amounts so
+/// `tax(-a, r) == -tax(a, r)`).
 ///
 /// Examples:
-/// - `$1.00` (`Cents(100)`) at `825` bps (8.25%) -> `8.25` cents -> `Cents(8)`
-/// - `$2.00` (`Cents(200)`) at `825` bps (8.25%) -> `16.5` cents -> `Cents(17)` (exact half rounds up)
-/// - `$10.00` (`Cents(1000)`) at `825` bps (8.25%) -> `82.5` cents -> `Cents(83)` (exact half rounds up)
-/// - `-$2.00` (`Cents(-200)`) at `825` bps (8.25%) -> `-16.5` cents -> `Cents(-17)`
-pub fn calculate_tax(amount: Cents, rate_bps: i32) -> Result<Cents, TaxCalculationError> {
-    if rate_bps < 0 {
+/// - `$1.00` (`Cents(100)`) at `8250` (8.25%) -> `8.25` cents -> `Cents(8)`
+/// - `$2.00` (`Cents(200)`) at `8250` (8.25%) -> `16.5` cents -> `Cents(17)` (exact half rounds up)
+/// - `$10.00` (`Cents(1000)`) at `8875` (8.875%) -> `88.75` cents -> `Cents(89)`
+/// - `-$2.00` (`Cents(-200)`) at `8250` (8.25%) -> `-16.5` cents -> `Cents(-17)`
+pub fn calculate_tax(amount: Cents, rate_millipercent: i32) -> Result<Cents, TaxCalculationError> {
+    if rate_millipercent < 0 {
         return Err(TaxCalculationError::NegativeRate);
     }
-    if amount.0 == 0 || rate_bps == 0 {
+    if amount.0 == 0 || rate_millipercent == 0 {
         return Ok(Cents::ZERO);
     }
     let abs_amount = i128::from(amount.0).abs();
-    let num = abs_amount * i128::from(rate_bps);
-    let rounded = (num + BPS_DENOMINATOR / 2) / BPS_DENOMINATOR;
+    let num = abs_amount * i128::from(rate_millipercent);
+    let rounded = (num + MILLIPERCENT_DENOMINATOR / 2) / MILLIPERCENT_DENOMINATOR;
     let signed = if amount.0 < 0 { -rounded } else { rounded };
     let cents = i64::try_from(signed).map_err(|_| TaxCalculationError::Overflow)?;
     Ok(Cents(cents))
 }
 
-/// Sums per-line rounded tax across a sequence of `(line_amount, rate_bps)`
-/// pairs. Each line is rounded half up individually before summing.
+/// Sums per-line rounded tax across a sequence of `(line_amount,
+/// rate_millipercent)` pairs. Each line is rounded half up individually before
+/// summing.
 pub fn calculate_lines_tax(lines: &[(Cents, i32)]) -> Result<Cents, TaxCalculationError> {
     let mut total = Cents::ZERO;
-    for &(amount, rate_bps) in lines {
-        let line_tax = calculate_tax(amount, rate_bps)?;
+    for &(amount, rate_millipercent) in lines {
+        let line_tax = calculate_tax(amount, rate_millipercent)?;
         total = total.checked_add(line_tax).ok_or(TaxCalculationError::Overflow)?;
     }
     Ok(total)
 }
 
-/// Formats a basis-point rate as a human-readable percentage label without
-/// using floating-point arithmetic.
-///
-/// - Whole percentages omit decimals (`1000` -> `"10%"`, `0` -> `"0%"`).
-/// - Tenths of a percent keep one decimal (`750` -> `"7.5%"`).
-/// - Hundredths of a percent keep two decimals (`825` -> `"8.25%"`, `5` -> `"0.05%"`).
-pub fn format_rate_label(rate_bps: i32) -> String {
-    let sign = if rate_bps < 0 { "-" } else { "" };
-    let abs = rate_bps.unsigned_abs();
-    let whole = abs / 100;
-    let frac = abs % 100;
+/// Formats a millipercent rate as a human-readable percentage label without
+/// using floating-point arithmetic, keeping up to three decimals and trimming
+/// trailing zeros (`10_000` -> `"10%"`, `7_500` -> `"7.5%"`, `8_250` ->
+/// `"8.25%"`, `8_875` -> `"8.875%"`, `50` -> `"0.05%"`).
+pub fn format_rate_label(rate_millipercent: i32) -> String {
+    let sign = if rate_millipercent < 0 { "-" } else { "" };
+    let abs = rate_millipercent.unsigned_abs();
+    let whole = abs / 1000;
+    let frac = abs % 1000;
     if frac == 0 {
-        format!("{sign}{whole}%")
-    } else if frac.is_multiple_of(10) {
-        format!("{sign}{whole}.{}%", frac / 10)
-    } else {
-        format!("{sign}{whole}.{frac:02}%")
+        return format!("{sign}{whole}%");
     }
+    let digits = format!("{frac:03}");
+    format!("{sign}{whole}.{}%", digits.trim_end_matches('0'))
 }
 
-/// Formats an optional basis-point rate as a label, returning `None` when
+/// Formats an optional millipercent rate as a label, returning `None` when
 /// absent.
-pub fn format_optional_rate_label(rate_bps: Option<i32>) -> Option<String> {
-    rate_bps.map(format_rate_label)
+pub fn format_optional_rate_label(rate_millipercent: Option<i32>) -> Option<String> {
+    rate_millipercent.map(format_rate_label)
 }
 
 /// Minimal tax rate attributes needed to decide which GL account receives tax
@@ -501,10 +471,10 @@ mod tests {
         let acct = Uuid::from_u128(1);
 
         // Plain sales rate (non-recoverable) is valid without accounts.
-        assert!(validate_tax_rate(TaxRateKind::Sales, 825, false, None).is_ok());
+        assert!(validate_tax_rate(TaxRateKind::Sales, 8250, false, None).is_ok());
         assert!(validate_tax_rate(TaxRateKind::Sales, 0, false, None).is_ok());
         // High rate > 100% is accepted (ported from invoice_tax_rate_spec.rb).
-        assert!(validate_tax_rate(TaxRateKind::Sales, 10_001, false, None).is_ok());
+        assert!(validate_tax_rate(TaxRateKind::Sales, 100_010, false, None).is_ok());
         // Negative rate is refused.
         assert_eq!(
             validate_tax_rate(TaxRateKind::Sales, -1, false, None),
@@ -513,28 +483,28 @@ mod tests {
 
         // Recoverable on sales-only is refused.
         assert_eq!(
-            validate_tax_rate(TaxRateKind::Sales, 2000, true, Some(acct)),
+            validate_tax_rate(TaxRateKind::Sales, 20_000, true, Some(acct)),
             Err(TaxRateRuleError::RecoverableOnSalesOnly)
         );
         assert_eq!(
-            validate_tax_rate(TaxRateKind::Sales, 2000, true, None),
+            validate_tax_rate(TaxRateKind::Sales, 20_000, true, None),
             Err(TaxRateRuleError::RecoverableOnSalesOnly)
         );
 
         // Recoverable on purchase/both requires reclaimable_account_id.
         assert_eq!(
-            validate_tax_rate(TaxRateKind::Purchase, 2000, true, None),
+            validate_tax_rate(TaxRateKind::Purchase, 20_000, true, None),
             Err(TaxRateRuleError::ReclaimableAccountRequired)
         );
         assert_eq!(
-            validate_tax_rate(TaxRateKind::Both, 2000, true, None),
+            validate_tax_rate(TaxRateKind::Both, 20_000, true, None),
             Err(TaxRateRuleError::ReclaimableAccountRequired)
         );
-        assert!(validate_tax_rate(TaxRateKind::Purchase, 2000, true, Some(acct)).is_ok());
-        assert!(validate_tax_rate(TaxRateKind::Both, 2000, true, Some(acct)).is_ok());
+        assert!(validate_tax_rate(TaxRateKind::Purchase, 20_000, true, Some(acct)).is_ok());
+        assert!(validate_tax_rate(TaxRateKind::Both, 20_000, true, Some(acct)).is_ok());
 
         // Non-recoverable purchase rate (US sales tax) does not require reclaimable account.
-        assert!(validate_tax_rate(TaxRateKind::Purchase, 825, false, None).is_ok());
+        assert!(validate_tax_rate(TaxRateKind::Purchase, 8250, false, None).is_ok());
         assert!(!is_reclaimable(TaxRateKind::Purchase, false));
         assert!(is_reclaimable(TaxRateKind::Purchase, true));
         assert!(is_reclaimable(TaxRateKind::Both, true));
@@ -550,71 +520,52 @@ mod tests {
     }
 
     #[test]
-    fn rails_unit_conversion_divides_by_ten_and_flags_indivisible_values() {
-        assert_eq!(convert_rails_rate_bps(0), Ok(0));
-        assert_eq!(convert_rails_rate_bps(8_250), Ok(825));
-        assert_eq!(convert_rails_rate_bps(20_000), Ok(2_000));
-        assert_eq!(convert_rails_rate_bps(5_000), Ok(500));
-        assert_eq!(convert_rails_rate_bps(100_000), Ok(10_000));
-        assert_eq!(convert_rails_rate_bps(100_010), Ok(10_001));
-
-        assert_eq!(
-            convert_rails_rate_bps(8_875),
-            Err(RailsRateConversionError::NotDivisibleByTen(8_875))
-        );
-        assert_eq!(
-            convert_rails_rate_bps(20_001),
-            Err(RailsRateConversionError::NotDivisibleByTen(20_001))
-        );
-        assert_eq!(
-            convert_rails_rate_bps(-10),
-            Err(RailsRateConversionError::Negative(-10))
-        );
-        assert_eq!(convert_rails_rate_bps(-1), Err(RailsRateConversionError::Negative(-1)));
-    }
-
-    #[test]
     fn calculate_tax_rounds_half_up_including_rails_truncation_edge_cases() {
         // Zero cases.
-        assert_eq!(calculate_tax(Cents(0), 825), Ok(Cents(0)));
+        assert_eq!(calculate_tax(Cents(0), 8250), Ok(Cents(0)));
         assert_eq!(calculate_tax(Cents(10_000), 0), Ok(Cents(0)));
 
         // Below half: rounds down.
         // $1.00 * 8.25% = 8.25 cents -> 8 cents.
-        assert_eq!(calculate_tax(Cents(100), 825), Ok(Cents(8)));
+        assert_eq!(calculate_tax(Cents(100), 8250), Ok(Cents(8)));
         // $0.01 * 49.99% = 0.4999 cents -> 0 cents.
-        assert_eq!(calculate_tax(Cents(1), 4_999), Ok(Cents(0)));
+        assert_eq!(calculate_tax(Cents(1), 49_990), Ok(Cents(0)));
         // $1.00 * 8.49% = 8.49 cents -> 8 cents.
-        assert_eq!(calculate_tax(Cents(100), 849), Ok(Cents(8)));
+        assert_eq!(calculate_tax(Cents(100), 8490), Ok(Cents(8)));
 
         // Exact half (0.5 cents): rounds UP!
         // Legacy Rails truncated line tax via integer division (16 and 82) while
         // rounding invoice-level tax (17 and 83). VisiBooks always rounds half up per line.
         // $2.00 * 8.25% = 16.5 cents -> 17 cents (Rails line tax gave 16!).
-        assert_eq!(calculate_tax(Cents(200), 825), Ok(Cents(17)));
+        assert_eq!(calculate_tax(Cents(200), 8250), Ok(Cents(17)));
         // $10.00 * 8.25% = 82.5 cents -> 83 cents (Rails line tax gave 82!).
-        assert_eq!(calculate_tax(Cents(1_000), 825), Ok(Cents(83)));
+        assert_eq!(calculate_tax(Cents(1_000), 8250), Ok(Cents(83)));
         // $0.01 * 50% = 0.5 cents -> 1 cent (Rails line tax gave 0!).
-        assert_eq!(calculate_tax(Cents(1), 5_000), Ok(Cents(1)));
+        assert_eq!(calculate_tax(Cents(1), 50_000), Ok(Cents(1)));
         // $0.03 * 50% = 1.5 cents -> 2 cents (half up, not half-to-even!).
-        assert_eq!(calculate_tax(Cents(3), 5_000), Ok(Cents(2)));
+        assert_eq!(calculate_tax(Cents(3), 50_000), Ok(Cents(2)));
         // $0.05 * 50% = 2.5 cents -> 3 cents (even-vs-odd tie check: both 1.5 and 2.5 round up).
-        assert_eq!(calculate_tax(Cents(5), 5_000), Ok(Cents(3)));
+        assert_eq!(calculate_tax(Cents(5), 50_000), Ok(Cents(3)));
         // $0.01 * 50.01% = 0.5001 cents -> 1 cent.
-        assert_eq!(calculate_tax(Cents(1), 5_001), Ok(Cents(1)));
+        assert_eq!(calculate_tax(Cents(1), 50_010), Ok(Cents(1)));
 
-        // High fee rate > 100% (100.01% = 10_001 bps).
-        assert_eq!(calculate_tax(Cents(10_000), 10_001), Ok(Cents(10_001)));
+        // High fee rate > 100% (100.01% = 100_010).
+        assert_eq!(calculate_tax(Cents(10_000), 100_010), Ok(Cents(10_001)));
+
+        // Three-decimal rates: $10.00 * 8.875% = 88.75 cents -> 89 cents;
+        // $2.00 * 8.875% = 17.75 cents -> 18 cents.
+        assert_eq!(calculate_tax(Cents(1_000), 8_875), Ok(Cents(89)));
+        assert_eq!(calculate_tax(Cents(200), 8_875), Ok(Cents(18)));
 
         // Negative amounts preserve sign symmetry (half away from zero).
-        assert_eq!(calculate_tax(Cents(-200), 825), Ok(Cents(-17)));
-        assert_eq!(calculate_tax(Cents(-1_000), 825), Ok(Cents(-83)));
-        assert_eq!(calculate_tax(Cents(-100), 825), Ok(Cents(-8)));
+        assert_eq!(calculate_tax(Cents(-200), 8250), Ok(Cents(-17)));
+        assert_eq!(calculate_tax(Cents(-1_000), 8250), Ok(Cents(-83)));
+        assert_eq!(calculate_tax(Cents(-100), 8250), Ok(Cents(-8)));
 
         // Per-line rounding sums line taxes rather than rounding only the combined sum:
         // Two $2.00 lines at 8.25% -> 17 + 17 = 34 cents (whereas $4.00 * 8.25% = 33 cents).
         assert_eq!(
-            calculate_lines_tax(&[(Cents(200), 825), (Cents(200), 825)]),
+            calculate_lines_tax(&[(Cents(200), 8250), (Cents(200), 8250)]),
             Ok(Cents(34))
         );
 
@@ -625,15 +576,19 @@ mod tests {
     #[test]
     fn format_rate_label_matches_invoice_tax_rate_spec() {
         assert_eq!(format_optional_rate_label(None), None);
-        assert_eq!(format_optional_rate_label(Some(1_000)), Some("10%".to_owned()));
+        assert_eq!(format_optional_rate_label(Some(10_000)), Some("10%".to_owned()));
         assert_eq!(format_rate_label(0), "0%");
-        assert_eq!(format_rate_label(1_000), "10%");
-        assert_eq!(format_rate_label(2_000), "20%");
-        assert_eq!(format_rate_label(10_000), "100%");
-        assert_eq!(format_rate_label(750), "7.5%");
-        assert_eq!(format_rate_label(825), "8.25%");
-        assert_eq!(format_rate_label(5), "0.05%");
-        assert_eq!(format_rate_label(10_001), "100.01%");
+        assert_eq!(format_rate_label(10_000), "10%");
+        assert_eq!(format_rate_label(20_000), "20%");
+        assert_eq!(format_rate_label(100_000), "100%");
+        assert_eq!(format_rate_label(7500), "7.5%");
+        assert_eq!(format_rate_label(8250), "8.25%");
+        assert_eq!(format_rate_label(50), "0.05%");
+        assert_eq!(format_rate_label(100_010), "100.01%");
+        // Three decimals are representable (combined sales tax rates like 8.875%).
+        assert_eq!(format_rate_label(8_875), "8.875%");
+        assert_eq!(format_rate_label(7), "0.007%");
+        assert_eq!(format_rate_label(9_250), "9.25%");
     }
 
     #[test]
@@ -736,30 +691,19 @@ mod tests {
         #[test]
         fn calculate_tax_is_sign_symmetric_and_monotonic(
             amount in 0i64..1_000_000_000_000i64,
-            rate_bps in 0i32..50_000i32,
+            rate_millipercent in 0i32..500_000i32,
         ) {
-            let pos = calculate_tax(Cents(amount), rate_bps).unwrap();
-            let neg = calculate_tax(Cents(-amount), rate_bps).unwrap();
+            let pos = calculate_tax(Cents(amount), rate_millipercent).unwrap();
+            let neg = calculate_tax(Cents(-amount), rate_millipercent).unwrap();
             prop_assert_eq!(pos, -neg);
             prop_assert!(pos.0 >= 0);
 
-            // Rounding error relative to exact rational (amount * rate_bps / 10_000)
+            // Rounding error relative to exact rational (amount * rate_millipercent / 100_000)
             // is strictly within [-0.5, +0.5] cents, and exact 0.5 rounds up.
-            let exact_scaled = i128::from(amount) * i128::from(rate_bps);
-            let rounded_scaled = i128::from(pos.0) * BPS_DENOMINATOR;
+            let exact_scaled = i128::from(amount) * i128::from(rate_millipercent);
+            let rounded_scaled = i128::from(pos.0) * MILLIPERCENT_DENOMINATOR;
             let diff = rounded_scaled - exact_scaled;
-            prop_assert!(diff > -5_000 && diff <= 5_000);
-        }
-
-        #[test]
-        fn convert_rails_rate_bps_round_trips_multiples_of_ten(bps in 0i32..100_000i32) {
-            prop_assert_eq!(convert_rails_rate_bps(bps * 10), Ok(bps));
-            for rem in 1..10 {
-                prop_assert_eq!(
-                    convert_rails_rate_bps(bps * 10 + rem),
-                    Err(RailsRateConversionError::NotDivisibleByTen(bps * 10 + rem))
-                );
-            }
+            prop_assert!(diff > -50_000 && diff <= 50_000);
         }
     }
 }

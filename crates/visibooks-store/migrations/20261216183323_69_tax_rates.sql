@@ -2,9 +2,10 @@
 --
 -- Company-scoped tax rates isolated by forced RLS.
 --
--- Unit: `rate_bps` stores real basis points (1% = 100, 8.25% = 825, 100% = 10_000).
--- Legacy Rails stored 1% as 1000 (8.25% = 8250); `visibooks-import-rails` divides
--- by 10 on import and flags any value not divisible by 10.
+-- Unit: `rate_millipercent` is thousandths of a percent (1% = 1000, 8.25% = 8250,
+-- 8.875% = 8875, 100% = 100_000); basis points cannot hold three-decimal rates.
+-- Legacy Rails used the same scale under the misleading name `rate_bps`;
+-- `visibooks-import-rails` copies the value unchanged.
 --
 -- Defaults: at most one active default per company per side (`sales` and `purchase`).
 -- A rate with `kind = 'both'` applies to both sides and therefore occupies BOTH
@@ -15,7 +16,7 @@ CREATE TABLE tax_rates (
     id uuid PRIMARY KEY,
     company_id uuid NOT NULL REFERENCES companies(id),
     name text NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 200),
-    rate_bps integer NOT NULL CHECK (rate_bps >= 0),
+    rate_millipercent integer NOT NULL CHECK (rate_millipercent >= 0),
     kind text NOT NULL DEFAULT 'sales' CHECK (kind IN ('sales', 'purchase', 'both')),
     recoverable boolean NOT NULL DEFAULT false,
     collected_account_id uuid,
@@ -28,7 +29,7 @@ CREATE TABLE tax_rates (
     updated_at timestamptz NOT NULL,
 
     CONSTRAINT tax_rates_company_id_unique UNIQUE (company_id, id),
-    CONSTRAINT tax_rates_company_name_rate_unique UNIQUE (company_id, name, rate_bps),
+    CONSTRAINT tax_rates_company_name_rate_unique UNIQUE (company_id, name, rate_millipercent),
     CONSTRAINT tax_rates_recoverable_purchase_only CHECK (
         NOT recoverable OR kind IN ('purchase', 'both')
     ),
@@ -47,7 +48,7 @@ CREATE TABLE tax_rates (
 );
 
 CREATE INDEX tax_rates_company_name
-    ON tax_rates (company_id, lower(name), name, rate_bps, id);
+    ON tax_rates (company_id, lower(name), name, rate_millipercent, id);
 
 CREATE INDEX tax_rates_company_kind_active
     ON tax_rates (company_id, kind)
