@@ -10,6 +10,7 @@ use serde::Serialize;
 
 mod access;
 mod account;
+pub mod agent;
 mod attachment;
 mod chart;
 mod company;
@@ -28,7 +29,6 @@ mod search;
 mod segment;
 mod settings;
 mod setup;
-pub mod agent;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
