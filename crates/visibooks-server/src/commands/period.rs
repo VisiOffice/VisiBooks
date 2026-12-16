@@ -1,35 +1,49 @@
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use visibooks_domain::invariants::Severity;
+use visibooks_domain::close_readiness::{
+    self, CODE_DRAFT_ENTRIES, CODE_INVARIANT_ERRORED, CODE_LEDGER_INVARIANT_FAILED, CODE_OVERDUE_SCHEDULED_ENTRIES,
+    CloseFinding, CloseReadinessPeriod, CloseReadinessReport, FindingSeverity,
+};
+use visibooks_domain::invariants::InvariantReport;
 use visibooks_domain::period::{self, PeriodStatus};
 use visibooks_store::Tx;
 use visibooks_store::periods::{self, Period, PeriodError};
-use visibooks_store::{access, journal};
+use visibooks_store::{access, journal, recurring};
 
 use super::{CommandError, Cx, parse};
+use crate::invariants::RegisteredCheck;
 
-/// A blocker returned by a [`CloseCheck`] that refuses closing a period.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CloseBlocker {
-    /// Stable error code (e.g. `"reconciliation_incomplete"`, `"pending_transactions"`,
-    /// `"draft_entries"`, `"ledger_invariant_failed"`).
-    pub code: &'static str,
-    /// Human-readable explanation of why the period cannot be closed.
-    pub detail: String,
+const EVIDENCE_SAMPLE_LIMIT: i64 = 5;
+
+/// Output returned by a [`CloseCheck`].
+#[derive(Debug, Clone, Default)]
+pub struct CloseCheckOutput {
+    /// Findings emitted by this check (blockers and/or warnings).
+    pub findings: Vec<CloseFinding>,
+    /// Populated by [`LedgerInvariantsCheck`] so [`CloseReadinessReport`] can
+    /// expose `books_ok` and invariant summary counts separately from chores.
+    pub invariant_report: Option<InvariantReport>,
 }
 
-/// A gate checked before `period.close` transitions a period to `closed`.
+/// A check evaluated by both `report.close_readiness` and `period.close`.
 ///
-/// Future areas that depend on features not built yet (reconciliations, bank
-/// feeds, draft journal entries, ledger invariants) implement this trait and
+/// Future areas that depend on features not built yet (invalidated
+/// reconciliations, unreconciled accounts, pending bank transactions,
+/// out-of-sync fixed assets, unposted loan payments, overdue scheduled
+/// invoices, overdue bills) implement this trait with their severity and
 /// register themselves in [`close_checks`].
 pub trait CloseCheck: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Primary severity of this check (`Blocking` prevents `period.close`;
+    /// `Warning` reduces `readiness_score` without blocking close).
+    fn severity(&self) -> FindingSeverity;
 
     fn check<'a>(
         &'a self,
@@ -37,16 +51,37 @@ pub trait CloseCheck: Send + Sync {
         company_id: Uuid,
         period: &'a Period,
         now: DateTime<Utc>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>>;
 }
 
-/// Refuses period close when any critical ledger invariant fails (or errors).
-/// Warning-level invariant findings do not block close.
-struct LedgerInvariantsCheck;
+/// Evaluates ledger invariants: critical failures become blockers, warning
+/// failures become warnings, and errored checks surface as `invariant_errored`
+/// warnings while marking `books_ok = false` (blocking close).
+pub struct LedgerInvariantsCheck {
+    checks: &'static [RegisteredCheck],
+}
+
+impl Default for LedgerInvariantsCheck {
+    fn default() -> Self {
+        Self {
+            checks: crate::invariants::DEFAULT_CHECKS,
+        }
+    }
+}
+
+impl LedgerInvariantsCheck {
+    pub const fn with_checks(checks: &'static [RegisteredCheck]) -> Self {
+        Self { checks }
+    }
+}
 
 impl CloseCheck for LedgerInvariantsCheck {
     fn name(&self) -> &'static str {
         "ledger_invariants"
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        FindingSeverity::Blocking
     }
 
     fn check<'a>(
@@ -55,47 +90,33 @@ impl CloseCheck for LedgerInvariantsCheck {
         company_id: Uuid,
         _period: &'a Period,
         now: DateTime<Utc>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
+        let checks = self.checks;
         Box::pin(async move {
             let entity_name = access::get_company(tx, company_id)
                 .await?
                 .map(|c| c.name)
                 .unwrap_or_default();
-            let report = crate::invariants::run_default_checks(tx, company_id, entity_name, now).await?;
-            let critical: Vec<String> = report
-                .failures
-                .iter()
-                .filter(|f| f.severity == Severity::Critical)
-                .map(|f| format!("{}: {}", f.check, f.summary))
-                .collect();
-            if !critical.is_empty() {
-                return Ok(Some(CloseBlocker {
-                    code: "ledger_invariant_failed",
-                    detail: format!("ledger invariant check(s) failed: {}", critical.join("; ")),
-                }));
-            }
-            if !report.errored.is_empty() {
-                let errored: Vec<String> = report
-                    .errored
-                    .iter()
-                    .map(|e| format!("{}: {}", e.check, e.error))
-                    .collect();
-                return Ok(Some(CloseBlocker {
-                    code: "ledger_invariant_failed",
-                    detail: format!("ledger invariant check(s) could not run: {}", errored.join("; ")),
-                }));
-            }
-            Ok(None)
+            let report = crate::invariants::run_checks(tx, company_id, entity_name, now, checks).await?;
+            let findings = close_readiness::findings_from_invariants(&report);
+            Ok(CloseCheckOutput {
+                findings,
+                invariant_report: Some(report),
+            })
         })
     }
 }
 
-/// Refuses period close while draft journal entries remain in the period.
-struct DraftEntriesCheck;
+/// Blocks period close while draft journal entries remain in the period.
+pub struct DraftEntriesCheck;
 
 impl CloseCheck for DraftEntriesCheck {
     fn name(&self) -> &'static str {
         "draft_entries"
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        FindingSeverity::Blocking
     }
 
     fn check<'a>(
@@ -104,34 +125,150 @@ impl CloseCheck for DraftEntriesCheck {
         _company_id: Uuid,
         period: &'a Period,
         _now: DateTime<Utc>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
         Box::pin(async move {
             let count = journal::count_drafts_in_period(tx, period.id, period.start_date, period.end_date).await?;
-            if count > 0 {
-                let noun = if count == 1 { "entry" } else { "entries" };
-                return Ok(Some(CloseBlocker {
-                    code: "draft_entries",
-                    detail: format!(
-                        "{count} draft journal {noun} in period '{}' must be posted or deleted before closing",
-                        period.name
-                    ),
-                }));
+            if count == 0 {
+                return Ok(CloseCheckOutput::default());
             }
-            Ok(None)
+            let sample = journal::list_drafts_in_period(
+                tx,
+                period.id,
+                period.start_date,
+                period.end_date,
+                EVIDENCE_SAMPLE_LIMIT,
+            )
+            .await?;
+            let noun = if count == 1 { "entry" } else { "entries" };
+            Ok(CloseCheckOutput {
+                findings: vec![CloseFinding {
+                    code: Cow::Borrowed(CODE_DRAFT_ENTRIES),
+                    category: CODE_DRAFT_ENTRIES.to_owned(),
+                    severity: FindingSeverity::Blocking,
+                    title: format!("{count} draft journal {noun} in period"),
+                    count: usize::try_from(count).unwrap_or(usize::MAX),
+                    evidence: json!({
+                        "period_id": period.id,
+                        "count": count,
+                        "entries": sample,
+                    }),
+                    fix_hint: "Post or delete draft entries before closing.".to_owned(),
+                    resolve_path: Some("/journal?status=draft".to_owned()),
+                    fix_action: None,
+                }],
+                invariant_report: None,
+            })
         })
     }
 }
 
-/// Ordered list of close gates run by `period.close`.
-///
-/// Ledger invariants run first (books correctness before chores), followed by
-/// open draft journal entries in the period. Reconciliations (#60) and pending
-/// transactions (#50) will register here as they land.
-pub fn close_checks() -> Vec<Box<dyn CloseCheck>> {
-    vec![Box::new(LedgerInvariantsCheck), Box::new(DraftEntriesCheck)]
+/// Warns when active recurring journal templates have pending scheduled
+/// entries due on or before the period's end date.
+pub struct OverdueScheduledEntriesCheck;
+
+impl CloseCheck for OverdueScheduledEntriesCheck {
+    fn name(&self) -> &'static str {
+        "overdue_scheduled_entries"
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        FindingSeverity::Warning
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        _company_id: Uuid,
+        period: &'a Period,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let (count, sample) =
+                recurring::overdue_scheduled_as_of(tx, period.end_date, EVIDENCE_SAMPLE_LIMIT).await?;
+            if count == 0 {
+                return Ok(CloseCheckOutput::default());
+            }
+            let noun = if count == 1 { "entry" } else { "entries" };
+            Ok(CloseCheckOutput {
+                findings: vec![CloseFinding {
+                    code: Cow::Borrowed(CODE_OVERDUE_SCHEDULED_ENTRIES),
+                    category: CODE_OVERDUE_SCHEDULED_ENTRIES.to_owned(),
+                    severity: FindingSeverity::Warning,
+                    title: format!("{count} overdue scheduled {noun}"),
+                    count: usize::try_from(count).unwrap_or(usize::MAX),
+                    evidence: json!({
+                        "as_of": period.end_date,
+                        "count": count,
+                        "entries": sample,
+                    }),
+                    fix_hint: "Post or skip overdue scheduled entries.".to_owned(),
+                    resolve_path: Some("/recurring-entries".to_owned()),
+                    fix_action: Some("recurring.post_due".to_owned()),
+                }],
+                invariant_report: None,
+            })
+        })
+    }
 }
 
-/// Runs `checks` in order and returns the first refusal, if any.
+/// Ordered list of close checks evaluated by both `report.close_readiness`
+/// and `period.close`.
+///
+/// Ledger invariants always run first (books correctness before chores),
+/// followed by blocking period checks (draft journal entries), then warning
+/// checks (overdue scheduled recurring entries). Future phase checks
+/// (invalidated reconciliations, unreconciled accounts, pending bank
+/// transactions, out-of-sync fixed assets, unposted loan payments, overdue
+/// scheduled invoices, overdue bills) register here as their areas land.
+pub fn close_checks() -> Vec<Box<dyn CloseCheck>> {
+    vec![
+        Box::new(LedgerInvariantsCheck::default()),
+        Box::new(DraftEntriesCheck),
+        Box::new(OverdueScheduledEntriesCheck),
+    ]
+}
+
+/// Evaluates `checks` in order and produces the canonical [`CloseReadinessReport`].
+///
+/// Both `report.close_readiness` and `period.close` call this function so they
+/// can never disagree on whether an open period is ready to close.
+pub async fn evaluate_close_readiness(
+    checks: &[Box<dyn CloseCheck>],
+    tx: &mut Tx,
+    company_id: Uuid,
+    period: &Period,
+    now: DateTime<Utc>,
+) -> Result<CloseReadinessReport, anyhow::Error> {
+    let mut findings = Vec::new();
+    let mut invariant_report: Option<InvariantReport> = None;
+
+    for check in checks {
+        let mut out = check.check(tx, company_id, period, now).await?;
+        findings.append(&mut out.findings);
+        if let Some(inv) = out.invariant_report {
+            invariant_report = Some(inv);
+        }
+    }
+
+    let period_info = CloseReadinessPeriod {
+        id: period.id,
+        name: period.name.clone(),
+        start_date: period.start_date,
+        end_date: period.end_date,
+        status: period.status,
+    };
+
+    Ok(CloseReadinessReport::build(
+        period_info,
+        invariant_report.as_ref(),
+        findings,
+        now,
+    ))
+}
+
+/// Evaluates `checks` via [`evaluate_close_readiness`] and refuses whenever the
+/// report says `ready: false`, naming every blocker (and any errored invariant)
+/// in the refusal detail.
 pub async fn run_close_checks(
     checks: &[Box<dyn CloseCheck>],
     tx: &mut Tx,
@@ -139,12 +276,42 @@ pub async fn run_close_checks(
     period: &Period,
     now: DateTime<Utc>,
 ) -> Result<(), CommandError> {
-    for check in checks {
-        if let Some(blocker) = check.check(tx, company_id, period, now).await? {
-            return Err(CommandError::refused(blocker.code, blocker.detail));
-        }
+    let report = evaluate_close_readiness(checks, tx, company_id, period, now).await?;
+    if report.ready {
+        return Ok(());
     }
-    Ok(())
+    if report.already_closed {
+        return Err(CommandError::Conflict("period is already closed".into()));
+    }
+
+    let errored: Vec<String> = report
+        .warnings
+        .iter()
+        .filter(|w| w.code == CODE_INVARIANT_ERRORED)
+        .map(|w| format!("{} [{}]", w.title, w.category))
+        .collect();
+
+    if let Some(first) = report.blockers.first() {
+        let mut reasons: Vec<String> = report
+            .blockers
+            .iter()
+            .map(|b| format!("{} [{}]", b.title, b.category))
+            .collect();
+        reasons.extend(errored);
+        return Err(CommandError::refused(
+            first.static_code(),
+            format!("cannot close period '{}': {}", period.name, reasons.join("; ")),
+        ));
+    }
+
+    Err(CommandError::refused(
+        CODE_LEDGER_INVARIANT_FAILED,
+        format!(
+            "cannot close period '{}': ledger invariant check(s) could not run: {}",
+            period.name,
+            errored.join("; ")
+        ),
+    ))
 }
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {

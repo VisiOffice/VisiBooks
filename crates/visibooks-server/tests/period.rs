@@ -1,5 +1,6 @@
 mod common;
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -11,9 +12,10 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
+use visibooks_domain::close_readiness::{CloseFinding, FindingSeverity};
 use visibooks_domain::period::PeriodStatus;
 use visibooks_domain::permissions::{Permission, Role};
-use visibooks_server::commands::period::{CloseBlocker, CloseCheck, close_checks, run_close_checks};
+use visibooks_server::commands::period::{CloseCheck, CloseCheckOutput, close_checks, run_close_checks};
 use visibooks_store::Tx;
 use visibooks_store::periods::{self, Period, PeriodError};
 
@@ -618,12 +620,63 @@ async fn rls_isolates_periods_across_companies() {
 
 struct StubCheck {
     name: &'static str,
-    blocker: Option<CloseBlocker>,
+    severity: FindingSeverity,
+    finding: Option<CloseFinding>,
+}
+
+impl StubCheck {
+    fn blocker(name: &'static str, code: &'static str, title: &str) -> Self {
+        Self {
+            name,
+            severity: FindingSeverity::Blocking,
+            finding: Some(CloseFinding {
+                code: Cow::Borrowed(code),
+                category: code.to_owned(),
+                severity: FindingSeverity::Blocking,
+                title: title.to_owned(),
+                count: 1,
+                evidence: json!({}),
+                fix_hint: "Fix it.".to_owned(),
+                resolve_path: None,
+                fix_action: None,
+            }),
+        }
+    }
+
+    fn warning(name: &'static str, code: &'static str, title: &str) -> Self {
+        Self {
+            name,
+            severity: FindingSeverity::Warning,
+            finding: Some(CloseFinding {
+                code: Cow::Borrowed(code),
+                category: code.to_owned(),
+                severity: FindingSeverity::Warning,
+                title: title.to_owned(),
+                count: 1,
+                evidence: json!({}),
+                fix_hint: "Review it.".to_owned(),
+                resolve_path: None,
+                fix_action: None,
+            }),
+        }
+    }
+
+    fn passing(name: &'static str) -> Self {
+        Self {
+            name,
+            severity: FindingSeverity::Blocking,
+            finding: None,
+        }
+    }
 }
 
 impl CloseCheck for StubCheck {
     fn name(&self) -> &'static str {
         self.name
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        self.severity
     }
 
     fn check<'a>(
@@ -632,74 +685,88 @@ impl CloseCheck for StubCheck {
         _company_id: Uuid,
         _period: &'a Period,
         _now: DateTime<Utc>,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<CloseBlocker>, anyhow::Error>> + Send + 'a>> {
-        let blocker = self.blocker.clone();
-        Box::pin(async move { Ok(blocker) })
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
+        let findings = self.finding.clone().into_iter().collect();
+        Box::pin(async move {
+            Ok(CloseCheckOutput {
+                findings,
+                invariant_report: None,
+            })
+        })
     }
 }
 
 #[tokio::test]
-async fn pluggable_close_checks_run_in_order_and_block_on_first_failure() {
+async fn pluggable_close_checks_run_in_order_and_block_on_blockers_only() {
     let Some(app) = TestApp::new().await else {
         return;
     };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
 
-    // Default close checks register ledger invariants first, then draft entries.
-    let registered_names: Vec<&str> = close_checks().iter().map(|check| check.name()).collect();
-    assert_eq!(registered_names, vec!["ledger_invariants", "draft_entries"]);
+    // Default close checks register ledger invariants first, then draft entries, then overdue scheduled entries.
+    let registered: Vec<(&str, FindingSeverity)> = close_checks()
+        .iter()
+        .map(|check| (check.name(), check.severity()))
+        .collect();
+    assert_eq!(
+        registered,
+        vec![
+            ("ledger_invariants", FindingSeverity::Blocking),
+            ("draft_entries", FindingSeverity::Blocking),
+            ("overdue_scheduled_entries", FindingSeverity::Warning),
+        ]
+    );
 
     let mut tx = app.store.begin(c).await.unwrap();
     let period = periods::create(&mut tx, c, "January 2026", d(2026, 1, 1), d(2026, 1, 31), app.now())
         .await
         .unwrap();
 
-    // All passing checks allow close.
-    let passing: Vec<Box<dyn CloseCheck>> = vec![Box::new(StubCheck {
-        name: "pass",
-        blocker: None,
-    })];
-    run_close_checks(&passing, &mut tx, c, &period, app.now())
+    // Passing checks and warning-only checks allow close.
+    let passing_and_warning: Vec<Box<dyn CloseCheck>> = vec![
+        Box::new(StubCheck::passing("pass")),
+        Box::new(StubCheck::warning(
+            "overdue_bills",
+            "overdue_bills",
+            "2 unpaid bills due in period",
+        )),
+    ];
+    run_close_checks(&passing_and_warning, &mut tx, c, &period, app.now())
         .await
         .unwrap();
 
-    // Ordered gates: reconciliation check runs before pending transactions check.
+    // Ordered gates: reconciliation check runs before pending transactions check,
+    // and the refusal names BOTH blockers while using the first blocker's code.
     let both_failing: Vec<Box<dyn CloseCheck>> = vec![
-        Box::new(StubCheck {
-            name: "reconciliation",
-            blocker: Some(CloseBlocker {
-                code: "reconciliation_incomplete",
-                detail: "Checking account has uncleared lines".into(),
-            }),
-        }),
-        Box::new(StubCheck {
-            name: "pending_transactions",
-            blocker: Some(CloseBlocker {
-                code: "pending_transactions",
-                detail: "3 pending bank transactions in period".into(),
-            }),
-        }),
+        Box::new(StubCheck::blocker(
+            "reconciliation",
+            "reconciliation_incomplete",
+            "Checking account has uncleared lines",
+        )),
+        Box::new(StubCheck::blocker(
+            "pending_transactions",
+            "pending_transactions",
+            "3 pending bank transactions in period",
+        )),
     ];
     let err = run_close_checks(&both_failing, &mut tx, c, &period, app.now())
         .await
         .unwrap_err();
     assert_eq!(err.code(), "reconciliation_incomplete");
     assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let msg = err.to_string();
+    assert!(msg.contains("reconciliation_incomplete"), "msg={msg}");
+    assert!(msg.contains("pending_transactions"), "msg={msg}");
 
     // When the first gate passes, the second gate blocks.
     let second_failing: Vec<Box<dyn CloseCheck>> = vec![
-        Box::new(StubCheck {
-            name: "reconciliation",
-            blocker: None,
-        }),
-        Box::new(StubCheck {
-            name: "pending_transactions",
-            blocker: Some(CloseBlocker {
-                code: "pending_transactions",
-                detail: "3 pending bank transactions in period".into(),
-            }),
-        }),
+        Box::new(StubCheck::passing("reconciliation")),
+        Box::new(StubCheck::blocker(
+            "pending_transactions",
+            "pending_transactions",
+            "3 pending bank transactions in period",
+        )),
     ];
     let err = run_close_checks(&second_failing, &mut tx, c, &period, app.now())
         .await
