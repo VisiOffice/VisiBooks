@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use visibooks_domain::profit_loss::{
 };
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::reports::{RangeLineFilter, ReportLineFilter, SegmentFilter};
-use visibooks_store::{accounts, periods, reports, segments, settings};
+use visibooks_store::{accounts, contacts, periods, reports, segments, settings};
 
 use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
@@ -139,6 +139,18 @@ async fn resolve_segment_filter(
         segment_type_id,
         segment_id,
     }))
+}
+
+async fn resolve_contact_filter(cx: &mut Cx<'_>, contact_id: Option<Uuid>) -> Result<Option<Uuid>, CommandError> {
+    let Some(id) = contact_id else {
+        return Ok(None);
+    };
+    // Company-scoped via RLS; includes archived contacts so historical reports
+    // can still filter by archived contacts while foreign/unknown IDs return NotFound.
+    if contacts::get_by_id(&mut cx.tx, id).await?.is_none() {
+        return Err(CommandError::NotFound("contact"));
+    }
+    Ok(Some(id))
 }
 
 async fn load_report_accounts(cx: &mut Cx<'_>) -> Result<Vec<TrialBalanceAccount>, CommandError> {
@@ -375,10 +387,11 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
     // silently fall back to accrual when cash basis is requested or configured.
     let basis = resolve_basis(cx, input.basis, "profit & loss").await?;
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
+    let contact_id = resolve_contact_filter(cx, input.contact_id).await?;
     let filter = ReportLineFilter {
         segment_type_id: segment.and_then(|s| s.segment_type_id),
         segment_id: segment.and_then(|s| s.segment_id),
-        contact_id: input.contact_id,
+        contact_id,
     };
 
     let prior_range = match input.compare {
@@ -511,6 +524,14 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
                     prior_to,
                 )
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("prior segment profit & loss failed: {e}")))?;
+                if !prior.warnings.is_empty() {
+                    tracing::warn!(
+                        company_id = %cx.company_id,
+                        segment_type_id = %seg_type.id,
+                        warnings = ?prior.warnings,
+                        "prior profit & loss segment reconciliation warning"
+                    );
+                }
                 let variance = profit_loss::compute_variance(
                     report.revenue_total,
                     report.expense_total,
@@ -548,10 +569,20 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
                     group_id: r.contact_id,
                 })
                 .collect();
-            // Seam for contacts issue: load company contact names from the
-            // `contacts` table once it exists. Until then, assigned contacts
-            // display their UUID string and unassigned entries display "Unassigned".
-            let contact_names: HashMap<Uuid, String> = HashMap::new();
+            // Load company contact names (including archived contacts so
+            // historical entries keep their name) for every contact referenced
+            // across the current and optional prior comparison ranges.
+            let contact_ids: Vec<Uuid> = grouped
+                .iter()
+                .filter_map(|r| r.group_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let contact_names: HashMap<Uuid, String> = contacts::get_many_by_ids(&mut cx.tx, &contact_ids)
+                .await?
+                .into_iter()
+                .map(|c| (c.id, c.name))
+                .collect();
 
             let report = profit_loss::profit_loss_by_contact(&grouped, &pl_accounts, &contact_names, from, to)
                 .map_err(|e| {
@@ -587,6 +618,13 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
                     prior_to,
                 )
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("prior contact profit & loss failed: {e}")))?;
+                if !prior.warnings.is_empty() {
+                    tracing::warn!(
+                        company_id = %cx.company_id,
+                        warnings = ?prior.warnings,
+                        "prior profit & loss contact reconciliation warning"
+                    );
+                }
                 let variance = profit_loss::compute_variance(
                     report.revenue_total,
                     report.expense_total,
