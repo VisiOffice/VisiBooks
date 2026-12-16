@@ -29,6 +29,7 @@ pub mod period;
 mod proposal;
 mod recurring;
 mod report;
+pub mod rule;
 mod search;
 mod service;
 mod settings;
@@ -696,6 +697,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
             segment::run(cx, name, input).await
         }
         "report" => report::run(cx, name, input).await,
+        "rule" => rule::run(cx, name, input).await,
         "search" => search::run(cx, name, input).await,
         "service" => service::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,

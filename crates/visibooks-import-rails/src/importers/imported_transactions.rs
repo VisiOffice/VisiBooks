@@ -26,6 +26,7 @@ use crate::importers::contacts::RAILS_TABLE_CONTACTS;
 use crate::importers::journal_entries::RAILS_TABLE_JOURNAL_ENTRIES;
 use crate::importers::people::RAILS_TABLE_USERS;
 use crate::importers::recurring::{RAILS_TABLE_RECURRING_ENTRIES, RAILS_TABLE_RULE_VERSIONS};
+use crate::importers::rules::RAILS_TABLE_CATEGORIZATION_RULES;
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
 
@@ -409,6 +410,7 @@ impl TableImporter for TransactionPostingsImporter {
             let decision_map = cx.load_id_map(RAILS_TABLE_MUTATION_DECISIONS).await?;
             let rule_versions_map = cx.load_id_map(RAILS_TABLE_RULE_VERSIONS).await?;
             let recurring_map = cx.load_id_map(RAILS_TABLE_RECURRING_ENTRIES).await?;
+            let categorization_rules_map = cx.load_id_map(RAILS_TABLE_CATEGORIZATION_RULES).await?;
             let existing_map = cx.load_id_map(RAILS_TABLE_TRANSACTION_POSTINGS).await?;
 
             for row in &rows {
@@ -522,6 +524,7 @@ impl TableImporter for TransactionPostingsImporter {
                 let rule_type = trim_non_empty(raw_rule_type);
                 let rule_id = match (rule_type.as_deref(), rails_rule_id) {
                     (Some("Books::RecurringJournalEntry"), Some(rid)) => recurring_map.get(&rid).copied(),
+                    (Some("Books::CategorizationRule"), Some(rid)) => categorization_rules_map.get(&rid).copied(),
                     _ => None,
                 };
                 let rule_version = raw_rule_version.filter(|&v| v >= 1);

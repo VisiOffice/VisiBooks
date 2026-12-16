@@ -22,6 +22,7 @@ pub mod opening_balance_versions;
 pub mod people;
 pub mod periods;
 pub mod recurring;
+pub mod rules;
 pub mod segments;
 pub mod services;
 pub mod settings;
@@ -106,6 +107,8 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(agent_proposals::AgentProposalsImporter),
         Box::new(connections::ConnectionsImporter),
         Box::new(connections::FeedAccountsImporter),
+        Box::new(rules::CategorizationRulesImporter),
+        Box::new(rules::CategorizationRuleVersionsImporter),
         Box::new(loans::LoansImporter),
         Box::new(loans::LoanSchedulePeriodsImporter),
         Box::new(imported_transactions::ImportedTransactionsImporter),

@@ -31,6 +31,7 @@ pub mod permissions;
 pub mod profit_loss;
 pub mod proposal;
 pub mod recurring;
+pub mod rule;
 pub mod search;
 pub mod segment;
 pub mod service;

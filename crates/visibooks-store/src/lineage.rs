@@ -32,6 +32,7 @@ pub const RAILS_TABLE_SCHEDULED_ENTRIES: &str = "books_scheduled_entries";
 pub const RAILS_TABLE_AGENT_PROPOSALS: &str = "books_agent_proposals";
 pub const RAILS_TABLE_IMPORTED_TRANSACTIONS: &str = "books_imported_transactions";
 pub const RAILS_TABLE_TRANSACTION_POSTINGS: &str = "books_transaction_postings";
+pub const RAILS_TABLE_CATEGORIZATION_RULES: &str = "books_categorization_rules";
 
 /// Reverse lookup result from `import_id_map` for a VisiBooks UUID.
 #[derive(Debug, Clone, PartialEq, Eq)]

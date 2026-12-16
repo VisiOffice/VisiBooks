@@ -47,6 +47,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "categorize_transactions" => {
             "Propose categorizations for 1-200 pending bank transactions (each pairing transaction_id with account_number or account_id, plus optional memo/contact_id). Validates every item and previews exact would_post journal lines; passing dry_run=false with a rationale queues a categorization proposal for human approval (nothing posts until approved)."
         }
+        "propose_automation" => {
+            "Propose a deterministic categorization rule (categorize or ignore) for human review. Validates the rule, previews current pending matches, and queues it in Review; approval activates the exact rule with auto_apply enabled."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -268,6 +271,72 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "period_number": { "type": ["integer", "null"], "description": "Target schedule period number (defaults to oldest unpaid when principal_only is false). Cannot be combined with principal_only=true." },
                 "principal_only": { "type": "boolean", "description": "When true, records a principal-only paydown that settles no period and recasts the schedule. Cannot be combined with period_number." },
                 "notes": { "type": ["string", "null"], "maxLength": 5000 }
+            }
+        }),
+        "propose_automation" => json!({
+            "type": "object",
+            "required": ["name", "description_pattern", "rationale"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+                "description_pattern": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 120,
+                    "description": "Case-insensitive literal substring to match against transaction description."
+                },
+                "rule_action": {
+                    "type": "string",
+                    "enum": ["categorize", "ignore"],
+                    "description": "Action to apply (defaults to categorize)."
+                },
+                "automation_action": {
+                    "type": "string",
+                    "enum": ["categorize", "ignore"],
+                    "description": "Rails alias for rule_action (defaults to categorize)."
+                },
+                "category_account_number": {
+                    "type": "string",
+                    "description": "Required for categorize unless category_account_id is supplied."
+                },
+                "category_account_id": { "type": "string", "format": "uuid" },
+                "feed_account_id": { "type": "string", "format": "uuid" },
+                "contact_id": { "type": "string", "format": "uuid" },
+                "amount_match": {
+                    "type": "string",
+                    "enum": ["any", "equals", "between"],
+                    "description": "Defaults to any."
+                },
+                "amount_value_cents": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Required for equals; lower bound for between (native style)."
+                },
+                "amount_value_minor": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Rails alias for amount_value_cents."
+                },
+                "amount_max_cents": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Upper bound for between (native style)."
+                },
+                "amount_max_minor": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Rails alias for amount_max_cents."
+                },
+                "rationale": {
+                    "type": "string",
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Evidence from prior confirmed decisions; shown to the reviewer."
+                }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -1055,6 +1124,115 @@ fn adapt_list_customer_invoices(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposeAutomationInput {
+    #[serde(default)]
+    title: Option<String>,
+    name: String,
+    description_pattern: String,
+    #[serde(default)]
+    rule_action: Option<String>,
+    #[serde(default)]
+    automation_action: Option<String>,
+    #[serde(default)]
+    category_account_id: Option<Uuid>,
+    #[serde(default)]
+    category_account_number: Option<String>,
+    #[serde(default)]
+    feed_account_id: Option<Uuid>,
+    #[serde(default)]
+    contact_id: Option<Uuid>,
+    #[serde(default)]
+    amount_match: Option<String>,
+    #[serde(default)]
+    amount_value_cents: Option<i64>,
+    #[serde(default)]
+    amount_value_minor: Option<i64>,
+    #[serde(default)]
+    amount_max_cents: Option<i64>,
+    #[serde(default)]
+    amount_max_minor: Option<i64>,
+    rationale: String,
+}
+
+fn adapt_propose_automation(args: Value) -> Result<Value, CommandError> {
+    let input: ProposeAutomationInput = crate::commands::parse(args)?;
+
+    let rule_action = match (input.rule_action, input.automation_action) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either rule_action or automation_action, not both".into(),
+            ));
+        }
+        (Some(a), None) | (None, Some(a)) => {
+            if a == "assign" {
+                return Err(CommandError::refused(
+                    "invalid_rule_action",
+                    "assign automations belong on a personal ledger and are not supported on company ledgers",
+                ));
+            }
+            Some(a)
+        }
+        (None, None) => None,
+    };
+
+    let amount_value_cents = match (input.amount_value_cents, input.amount_value_minor) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either amount_value_cents or amount_value_minor, not both".into(),
+            ));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    let amount_max_cents = match (input.amount_max_cents, input.amount_max_minor) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either amount_max_cents or amount_max_minor, not both".into(),
+            ));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    let mut payload = Map::new();
+    payload.insert("name".into(), json!(input.name));
+    payload.insert("description_pattern".into(), json!(input.description_pattern));
+    if let Some(a) = rule_action {
+        payload.insert("rule_action".into(), json!(a));
+    }
+    if let Some(id) = input.category_account_id {
+        payload.insert("category_account_id".into(), json!(id));
+    }
+    if let Some(num) = input.category_account_number {
+        payload.insert("category_account_number".into(), json!(num));
+    }
+    if let Some(id) = input.feed_account_id {
+        payload.insert("feed_account_id".into(), json!(id));
+    }
+    if let Some(id) = input.contact_id {
+        payload.insert("contact_id".into(), json!(id));
+    }
+    if let Some(m) = input.amount_match {
+        payload.insert("amount_match".into(), json!(m));
+    }
+    if let Some(v) = amount_value_cents {
+        payload.insert("amount_value_cents".into(), json!(v));
+    }
+    if let Some(v) = amount_max_cents {
+        payload.insert("amount_max_cents".into(), json!(v));
+    }
+
+    Ok(json!({
+        "kind": "automation",
+        "title": input.title,
+        "rationale": input.rationale,
+        "payload": Value::Object(payload),
+    }))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1068,6 +1246,7 @@ async fn adapt_rails_verb_input(
         "propose_journal_entry" => adapt_propose_journal_entry(state, company_id, args).await,
         "propose_reversal" => adapt_propose_reversal(args),
         "propose_closing_entry" => adapt_propose_closing_entry(args),
+        "propose_automation" => adapt_propose_automation(args),
         "find_contacts" => adapt_find_contacts(args),
         "get_loan" => adapt_get_loan(args),
         "list_customer_invoices" => adapt_list_customer_invoices(args),

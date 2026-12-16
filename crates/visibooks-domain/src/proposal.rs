@@ -103,6 +103,7 @@ pub enum ProposalKind {
     Reversal,
     ClosingEntry,
     Categorization,
+    Automation,
 }
 
 impl ProposalKind {
@@ -112,6 +113,7 @@ impl ProposalKind {
             ProposalKind::Reversal => "reversal",
             ProposalKind::ClosingEntry => "closing_entry",
             ProposalKind::Categorization => "categorization",
+            ProposalKind::Automation => "automation",
         }
     }
 
@@ -121,6 +123,7 @@ impl ProposalKind {
             "reversal" => ProposalKind::Reversal,
             "closing_entry" => ProposalKind::ClosingEntry,
             "categorization" => ProposalKind::Categorization,
+            "automation" => ProposalKind::Automation,
             _ => return None,
         })
     }
@@ -341,10 +344,11 @@ mod tests {
             ProposalKind::Reversal,
             ProposalKind::ClosingEntry,
             ProposalKind::Categorization,
+            ProposalKind::Automation,
         ] {
             assert_eq!(ProposalKind::from_str(k.as_str()).unwrap(), k);
         }
-        assert!(ProposalKind::parse("automation").is_none());
+        assert!(ProposalKind::parse("vendor_workflow").is_none());
         assert!(is_valid_kind_name("journal_entry"));
         assert!(is_valid_kind_name("vendor_workflow"));
         assert!(!is_valid_kind_name(""));
