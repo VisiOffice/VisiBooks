@@ -19,6 +19,7 @@ mod csv_import;
 mod escrow_change;
 mod fixed_asset;
 mod invoice;
+mod feed_csv_upload;
 mod journal;
 mod ledger;
 mod ledger_export;
@@ -680,6 +681,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "invoice" => invoice::run(cx, name, input).await,
         "escrow_change" => escrow_change::run(cx, name, input).await,
         "fixed_asset" => fixed_asset::run(cx, name, input).await,
+        "feed_csv_upload" => feed_csv_upload::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,

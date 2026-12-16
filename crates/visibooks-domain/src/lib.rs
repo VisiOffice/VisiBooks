@@ -14,6 +14,7 @@ pub mod connection;
 pub mod contact;
 pub mod csv_import;
 pub mod fixed_asset;
+pub mod feed_csv;
 pub mod general_ledger;
 pub mod invariants;
 pub mod invoice;
