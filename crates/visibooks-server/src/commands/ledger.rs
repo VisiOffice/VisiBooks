@@ -1,6 +1,20 @@
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::Value;
-use visibooks_store::access;
+use uuid::Uuid;
+use visibooks_domain::ledger::{EntrySource, EntryStatus};
+use visibooks_domain::lineage::{
+    self as domain_lineage, AuthorizationRecord, EvidenceEvent, LifecycleLink, LineAccounting, LineageEvidence,
+    LineageLifecycle, LineageResolution, LineageSubject, OpeningBoundary, OriginRecord, RecordRef, RuleRecord,
+};
+use visibooks_store::journal::{self, JournalEntryRow};
+use visibooks_store::lineage::{
+    self as store_lineage, RAILS_TABLE_ACCOUNTS, RAILS_TABLE_AGENT_PROPOSALS, RAILS_TABLE_CSV_UPLOADS,
+    RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES, RAILS_TABLE_OPENING_BALANCE_VERSIONS,
+    RAILS_TABLE_RECURRING_ENTRIES, RAILS_TABLE_RULE_VERSIONS, RAILS_TABLE_SCHEDULED_ENTRIES,
+};
+use visibooks_store::{access, csv_uploads};
 
 use super::{CommandError, Cx, parse};
 
@@ -10,6 +24,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
             let _: Empty = parse(input)?;
             check_invariants(cx).await
         }
+        "ledger.lineage" => lineage(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -18,10 +33,687 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LineageInput {
+    journal_entry_id: Option<Uuid>,
+    journal_line_id: Option<Uuid>,
+    bank_transaction_id: Option<Uuid>,
+}
+
 async fn check_invariants(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let company = access::get_company(&mut cx.tx, cx.company_id)
         .await?
         .ok_or(CommandError::NotFound("company"))?;
     let report = crate::invariants::run_default_checks(&mut cx.tx, cx.company_id, company.name, cx.now).await?;
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
+}
+
+async fn lineage(cx: &mut Cx<'_>, input: LineageInput) -> Result<Value, CommandError> {
+    let subject =
+        domain_lineage::select_subject(input.journal_entry_id, input.journal_line_id, input.bank_transaction_id)
+            .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    let resolution = match subject {
+        LineageSubject::JournalEntry(entry_id) => {
+            let entry = journal::get(&mut cx.tx, entry_id)
+                .await?
+                .ok_or(CommandError::NotFound("journal_entry"))?;
+            resolve_journal_entry(cx, &entry, None).await?
+        }
+        LineageSubject::JournalLine(line_id) => {
+            let line = store_lineage::get_journal_line(&mut cx.tx, line_id)
+                .await?
+                .ok_or(CommandError::NotFound("journal_line"))?;
+            let entry = journal::get(&mut cx.tx, line.journal_entry_id)
+                .await?
+                .ok_or(CommandError::NotFound("journal_entry"))?;
+
+            let mut line_ref = RecordRef::typed("journal_line", line.id);
+            if let Some(m) = store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_LINES, line.id).await?
+            {
+                line_ref = line_ref.with_rails_origin(m.rails_table, m.rails_id);
+            }
+
+            let mut entry_ref = RecordRef::typed("journal_entry", entry.id);
+            if let Some(m) =
+                store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_ENTRIES, entry.id).await?
+            {
+                entry_ref = entry_ref.with_rails_origin(m.rails_table, m.rails_id);
+            }
+
+            let mut account_ref = RecordRef::named("account", line.account_id, Some(line.account_name.clone()));
+            if let Some(m) =
+                store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_ACCOUNTS, line.account_id).await?
+            {
+                account_ref = account_ref.with_rails_origin(m.rails_table, m.rails_id);
+            }
+
+            let accounting = LineAccounting::from_line(entry_ref, account_ref, line.side, line.amount, line.memo);
+            resolve_journal_entry(cx, &entry, Some((line_ref, accounting))).await?
+        }
+    };
+
+    serde_json::to_value(resolution).map_err(|e| CommandError::Internal(e.into()))
+}
+
+async fn attach_rails_origin(
+    cx: &mut Cx<'_>,
+    r: RecordRef,
+    rails_table: &str,
+    id: Uuid,
+) -> Result<RecordRef, CommandError> {
+    if let Some(m) = store_lineage::lookup_import_origin(&mut cx.tx, rails_table, id).await? {
+        Ok(r.with_rails_origin(m.rails_table, m.rails_id))
+    } else {
+        Ok(r)
+    }
+}
+
+fn push_unique_actor(
+    actors: &mut Vec<RecordRef>,
+    seen: &mut HashSet<(String, Option<Uuid>, Option<String>)>,
+    r: RecordRef,
+) {
+    let key = (
+        r.record_type.clone(),
+        r.id,
+        r.id.is_none().then(|| r.name.clone()).flatten(),
+    );
+    if seen.insert(key) {
+        actors.push(r);
+    }
+}
+
+fn parse_uuid_field(v: &Value, field: &str) -> Option<Uuid> {
+    v.get(field)
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+async fn resolve_journal_entry(
+    cx: &mut Cx<'_>,
+    entry: &JournalEntryRow,
+    line_override: Option<(RecordRef, LineAccounting)>,
+) -> Result<LineageResolution, CommandError> {
+    let import_origin = store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_ENTRIES, entry.id).await?;
+    let rails_entry_id = import_origin.as_ref().map(|m| m.rails_id);
+
+    let mut entry_subject = RecordRef::typed("journal_entry", entry.id);
+    if let Some(ref m) = import_origin {
+        entry_subject = entry_subject.with_rails_origin(m.rails_table.clone(), m.rails_id);
+    }
+
+    let events = store_lineage::events_for_journal_entry(&mut cx.tx, entry.id, rails_entry_id).await?;
+    let ob_versions = store_lineage::opening_balance_versions_for_entry(&mut cx.tx, entry.id).await?;
+    let scheduled = store_lineage::scheduled_entries_for_journal_entry(&mut cx.tx, entry.id).await?;
+    let proposals = store_lineage::proposals_for_journal_entry(&mut cx.tx, entry.id, rails_entry_id).await?;
+    let csv_upload = match entry.csv_upload_id {
+        Some(upload_id) => csv_uploads::get(&mut cx.tx, upload_id).await?,
+        None => None,
+    };
+    let reversed_by_summary = match entry.reversed_by_id {
+        Some(rev_id) => store_lineage::get_entry_summary(&mut cx.tx, rev_id).await?,
+        None => None,
+    };
+    let reversal_of_summary = match entry.reversal_of_id {
+        Some(orig_id) => store_lineage::get_entry_summary(&mut cx.tx, orig_id).await?,
+        None => None,
+    };
+    let child_adjustments = store_lineage::adjustments_for_entry(&mut cx.tx, entry.id).await?;
+
+    // Collect mutation decision IDs and subject IDs from events and proposals.
+    let mut decision_id_set: HashSet<Uuid> = HashSet::new();
+    for ev in &events {
+        if let Some(did) = ev.mutation_decision_id {
+            decision_id_set.insert(did);
+        }
+        if let Some(did) = parse_uuid_field(&ev.payload, "mutation_decision_id") {
+            decision_id_set.insert(did);
+        }
+    }
+    let mut subject_ids = vec![entry.id];
+    for p in &proposals {
+        subject_ids.push(p.id);
+        if let Some(did) = parse_uuid_field(&p.result, "mutation_decision_id") {
+            decision_id_set.insert(did);
+        }
+    }
+    let decision_ids: Vec<Uuid> = decision_id_set.into_iter().collect();
+    let decisions = store_lineage::mutation_decisions_for(&mut cx.tx, &decision_ids, &subject_ids).await?;
+
+    // Determine whether this entry was void-reversed (when reversed) and
+    // whether this entry is itself a void reversal (when reversal_of_id is set).
+    let entry_id_str = entry.id.to_string();
+    let is_void_reversed = entry.status == EntryStatus::Reversed
+        && (events.iter().any(|ev| {
+            ev.kind == "journal.reversed"
+                && (ev.entity_id == Some(entry.id)
+                    || ev.payload.get("journal_entry_id").and_then(Value::as_str) == Some(entry_id_str.as_str()))
+                && ev.payload.get("void_reversal").and_then(Value::as_bool) == Some(true)
+        }) || reversed_by_summary
+            .as_ref()
+            .is_some_and(|rev| rev.entry_date != entry.entry_date));
+
+    let is_self_void_reversal = entry.reversal_of_id.is_some()
+        && (events.iter().any(|ev| {
+            ev.kind == "journal.reversed"
+                && ev.payload.get("reversal_id").and_then(Value::as_str) == Some(entry_id_str.as_str())
+                && ev.payload.get("void_reversal").and_then(Value::as_bool) == Some(true)
+        }) || reversal_of_summary
+            .as_ref()
+            .is_some_and(|orig| orig.entry_date != entry.entry_date));
+
+    // Assemble persisted origins.
+    let mut origins: Vec<OriginRecord> = Vec::new();
+    let mut has_domain_origin = false;
+
+    for v in &ob_versions {
+        let rec_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("opening_balance_version", v.id),
+            RAILS_TABLE_OPENING_BALANCE_VERSIONS,
+            v.id,
+        )
+        .await?;
+        let mut o = OriginRecord::new(rec_ref, "opening_boundary");
+        o.lifecycle_status = Some(v.lifecycle_status.as_str().to_owned());
+        o.ended_at = v.ended_at;
+        o.end_reason = v.end_reason.clone();
+        o.boundary = Some(OpeningBoundary {
+            version_number: v.version_number,
+            ledger_start_date: v.ledger_start_date,
+            source: v.source.as_str().to_owned(),
+            supersedes_id: v.supersedes_id,
+            snapshot: v.snapshot.clone(),
+            evidence: v.evidence.clone(),
+        });
+        origins.push(o);
+        has_domain_origin = true;
+    }
+
+    let mut rules: Vec<RuleRecord> = Vec::new();
+    for s in &scheduled {
+        let se_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("scheduled_entry", s.scheduled_entry_id),
+            RAILS_TABLE_SCHEDULED_ENTRIES,
+            s.scheduled_entry_id,
+        )
+        .await?;
+        let re_ref = attach_rails_origin(
+            cx,
+            RecordRef::named(
+                "recurring_journal_entry",
+                s.recurring_entry_id,
+                Some(s.recurring_name.clone()),
+            ),
+            RAILS_TABLE_RECURRING_ENTRIES,
+            s.recurring_entry_id,
+        )
+        .await?;
+        let version_record = match s.rule_version_id {
+            Some(rv_id) => Some(
+                attach_rails_origin(
+                    cx,
+                    RecordRef::typed("recurring_rule_version", rv_id),
+                    RAILS_TABLE_RULE_VERSIONS,
+                    rv_id,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+
+        let mut o = OriginRecord::new(se_ref, "posted_as");
+        o.lifecycle_status = Some(if entry.status == EntryStatus::Reversed {
+            "reversed".to_owned()
+        } else {
+            "active".to_owned()
+        });
+        o.scheduled_date = Some(s.scheduled_date);
+        o.recurring_entry = Some(re_ref.clone());
+        o.rule_version = s.version_number;
+        origins.push(o);
+        has_domain_origin = true;
+
+        rules.push(RuleRecord {
+            record: re_ref,
+            relationship: "scheduled_by".to_owned(),
+            version: s.version_number,
+            version_record,
+            definition_sha256: s.definition_sha256.clone(),
+            snapshot: s.snapshot.clone(),
+        });
+    }
+
+    if let Some(ref upload) = csv_upload {
+        let upload_ref = attach_rails_origin(
+            cx,
+            RecordRef::named("csv_upload", upload.id, Some(upload.filename.clone())),
+            RAILS_TABLE_CSV_UPLOADS,
+            upload.id,
+        )
+        .await?;
+        let mut o = OriginRecord::new(upload_ref, "imported_from");
+        o.sha256 = Some(upload.sha256.clone());
+        o.grouping_mode = Some(upload.grouping_mode.as_str().to_owned());
+        origins.push(o);
+        has_domain_origin = true;
+    }
+
+    for p in &proposals {
+        let prop_ref = attach_rails_origin(
+            cx,
+            RecordRef::named("agent_proposal", p.id, p.title.clone()),
+            RAILS_TABLE_AGENT_PROPOSALS,
+            p.id,
+        )
+        .await?;
+        let mut o = OriginRecord::new(prop_ref, "approved_from_proposal");
+        o.proposal_kind = Some(p.kind.clone());
+        o.rationale = Some(p.rationale.clone());
+        o.proposed_by = p
+            .proposed_by
+            .map(|id| RecordRef::named("agent_key", id, p.proposed_by_name.clone()));
+        o.reviewed_by = p
+            .reviewed_by
+            .map(|id| RecordRef::named("person", id, p.reviewed_by_name.clone()));
+        o.reviewed_at = p.reviewed_at;
+        o.executed_at = p.executed_at;
+        origins.push(o);
+        has_domain_origin = true;
+    }
+
+    if let Some(adjusts_id) = entry.adjusts_entry_id {
+        let target_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", adjusts_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            adjusts_id,
+        )
+        .await?;
+        let mut o = OriginRecord::new(target_ref, "adjustment_of");
+        o.adjustment_reason = entry.adjustment_reason.clone();
+        origins.push(o);
+        has_domain_origin = true;
+    }
+
+    if let Some(orig_id) = entry.reversal_of_id {
+        let orig_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", orig_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            orig_id,
+        )
+        .await?;
+        let mut o = OriginRecord::new(orig_ref, "reversal_of");
+        if is_self_void_reversal {
+            o.void_reversal = Some(true);
+        }
+        origins.push(o);
+        has_domain_origin = true;
+    }
+
+    if !has_domain_origin
+        && let Some(dup_from_id) = events
+            .iter()
+            .find(|ev| ev.kind == "journal.duplicated")
+            .and_then(|ev| parse_uuid_field(&ev.payload, "duplicated_from_id"))
+    {
+        let dup_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", dup_from_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            dup_from_id,
+        )
+        .await?;
+        origins.push(OriginRecord::new(dup_ref, "duplicated_from"));
+        has_domain_origin = true;
+    }
+
+    if !has_domain_origin && entry.source == EntrySource::Manual {
+        origins.push(OriginRecord::new(
+            RecordRef::singleton("manual_entry"),
+            "entered_manually",
+        ));
+    }
+
+    if let Some(ref m) = import_origin {
+        let mut o = OriginRecord::new(
+            RecordRef::rails_import(m.rails_table.clone(), m.rails_id),
+            "imported_from_rails",
+        );
+        o.imported_at = Some(m.imported_at);
+        origins.push(o);
+    }
+
+    // Assemble persisted authorizations.
+    let mut authorizations: Vec<AuthorizationRecord> = Vec::new();
+    let mut covered_proposal_ids: HashSet<Uuid> = HashSet::new();
+
+    for d in &decisions {
+        if let Some(sid) = d.record.subject_id {
+            covered_proposal_ids.insert(sid);
+        }
+        if let Some(pid) = parse_uuid_field(&d.record.evidence, "proposal_id") {
+            covered_proposal_ids.insert(pid);
+        }
+
+        let initiator = match (d.record.initiator_kind.as_str(), d.record.initiator_id) {
+            ("person", Some(id)) => Some(RecordRef::named("person", id, d.initiator_name.clone())),
+            ("agent", Some(id)) => Some(RecordRef::named("agent_key", id, d.initiator_name.clone())),
+            ("system", _) => Some(RecordRef::singleton("system")),
+            _ => None,
+        };
+
+        authorizations.push(AuthorizationRecord::MutationDecision {
+            id: d.record.id,
+            policy_name: d.record.policy_name.clone(),
+            policy_version: d.record.policy_version,
+            policy_id: format!("{}_V{}", d.record.policy_name, d.record.policy_version),
+            action: d.record.action.clone(),
+            outcome: d.record.outcome.clone(),
+            reason: d.record.reason.clone(),
+            source: d.record.source.clone(),
+            initiator,
+            evidence: d.record.evidence.clone(),
+            created_at: d.record.created_at,
+        });
+    }
+
+    for p in &proposals {
+        if !covered_proposal_ids.contains(&p.id)
+            && let Some(reviewer_id) = p.reviewed_by
+        {
+            let prop_ref = attach_rails_origin(
+                cx,
+                RecordRef::named("agent_proposal", p.id, p.title.clone()),
+                RAILS_TABLE_AGENT_PROPOSALS,
+                p.id,
+            )
+            .await?;
+            authorizations.push(AuthorizationRecord::ProposalApproval {
+                proposal: prop_ref,
+                approved_by: RecordRef::named("person", reviewer_id, p.reviewed_by_name.clone()),
+                reviewed_at: p.reviewed_at,
+                executed_at: p.executed_at,
+            });
+        }
+    }
+
+    // Assemble persisted actors.
+    let mut actors: Vec<RecordRef> = Vec::new();
+    let mut seen_actors: HashSet<(String, Option<Uuid>, Option<String>)> = HashSet::new();
+
+    if let Some(created_by) = entry.created_by {
+        let name = store_lineage::get_person_display_name(&mut cx.tx, created_by).await?;
+        push_unique_actor(
+            &mut actors,
+            &mut seen_actors,
+            RecordRef::named("person", created_by, name),
+        );
+    }
+
+    for v in &ob_versions {
+        if let Some(cb) = v.created_by {
+            push_unique_actor(
+                &mut actors,
+                &mut seen_actors,
+                RecordRef::named("person", cb, v.created_by_name.clone()),
+            );
+        }
+        if let Some(eb) = v.ended_by {
+            push_unique_actor(
+                &mut actors,
+                &mut seen_actors,
+                RecordRef::named("person", eb, v.ended_by_name.clone()),
+            );
+        }
+    }
+
+    if let Some(ref upload) = csv_upload
+        && let Some(cb) = upload.created_by
+    {
+        let name = store_lineage::get_person_display_name(&mut cx.tx, cb).await?;
+        push_unique_actor(&mut actors, &mut seen_actors, RecordRef::named("person", cb, name));
+    }
+
+    for p in &proposals {
+        if let Some(agent_id) = p.proposed_by {
+            push_unique_actor(
+                &mut actors,
+                &mut seen_actors,
+                RecordRef::named("agent_key", agent_id, p.proposed_by_name.clone()),
+            );
+        }
+        if let Some(reviewer_id) = p.reviewed_by {
+            push_unique_actor(
+                &mut actors,
+                &mut seen_actors,
+                RecordRef::named("person", reviewer_id, p.reviewed_by_name.clone()),
+            );
+        }
+    }
+
+    for ev in &events {
+        match (ev.actor_kind.as_str(), ev.actor_id) {
+            ("person", Some(id)) => {
+                push_unique_actor(
+                    &mut actors,
+                    &mut seen_actors,
+                    RecordRef::named("person", id, ev.actor_name.clone()),
+                );
+            }
+            ("agent", Some(id)) => {
+                push_unique_actor(
+                    &mut actors,
+                    &mut seen_actors,
+                    RecordRef::named("agent_key", id, ev.actor_name.clone()),
+                );
+            }
+            ("system", None) if ev.command.is_some() => {
+                push_unique_actor(
+                    &mut actors,
+                    &mut seen_actors,
+                    RecordRef {
+                        record_type: "system".to_owned(),
+                        id: None,
+                        name: ev.command.clone(),
+                        rails_table: None,
+                        rails_id: None,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Build durable lifecycle link history.
+    let mut links: Vec<LifecycleLink> = Vec::new();
+
+    for v in &ob_versions {
+        let rec_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("opening_balance_version", v.id),
+            RAILS_TABLE_OPENING_BALANCE_VERSIONS,
+            v.id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "opening_boundary".to_owned(),
+            record: rec_ref,
+            lifecycle_status: v.lifecycle_status.as_str().to_owned(),
+            version_number: Some(v.version_number),
+            ended_at: v.ended_at,
+            end_reason: v.end_reason.clone(),
+        });
+    }
+
+    for s in &scheduled {
+        let se_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("scheduled_entry", s.scheduled_entry_id),
+            RAILS_TABLE_SCHEDULED_ENTRIES,
+            s.scheduled_entry_id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "scheduled_entry".to_owned(),
+            record: se_ref,
+            lifecycle_status: if entry.status == EntryStatus::Reversed {
+                "reversed".to_owned()
+            } else {
+                "active".to_owned()
+            },
+            version_number: s.version_number,
+            ended_at: reversed_by_summary.as_ref().and_then(|r| r.posted_at),
+            end_reason: if entry.status == EntryStatus::Reversed {
+                Some(if is_void_reversed {
+                    "journal_entry_void_reversed".to_owned()
+                } else {
+                    "journal_entry_reversed".to_owned()
+                })
+            } else {
+                None
+            },
+        });
+    }
+
+    if let Some(orig_id) = entry.reversal_of_id {
+        let orig_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", orig_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            orig_id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "reversal_of".to_owned(),
+            record: orig_ref,
+            lifecycle_status: "active".to_owned(),
+            version_number: None,
+            ended_at: None,
+            end_reason: None,
+        });
+    }
+
+    if let Some(rev_id) = entry.reversed_by_id {
+        let rev_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", rev_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            rev_id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "reversed_by".to_owned(),
+            record: rev_ref,
+            lifecycle_status: if is_void_reversed {
+                "voided".to_owned()
+            } else {
+                "reversed".to_owned()
+            },
+            version_number: None,
+            ended_at: reversed_by_summary.as_ref().and_then(|r| r.posted_at),
+            end_reason: Some(if is_void_reversed {
+                "journal_entry_void_reversed".to_owned()
+            } else {
+                "journal_entry_reversed".to_owned()
+            }),
+        });
+    }
+
+    if let Some(adjusts_id) = entry.adjusts_entry_id {
+        let target_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", adjusts_id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            adjusts_id,
+        )
+        .await?;
+        links.push(LifecycleLink {
+            relationship: "adjusts".to_owned(),
+            record: target_ref,
+            lifecycle_status: "active".to_owned(),
+            version_number: None,
+            ended_at: None,
+            end_reason: None,
+        });
+    }
+
+    for adj in &child_adjustments {
+        let adj_ref = attach_rails_origin(
+            cx,
+            RecordRef::typed("journal_entry", adj.id),
+            RAILS_TABLE_JOURNAL_ENTRIES,
+            adj.id,
+        )
+        .await?;
+        let status_str = match adj.status {
+            EntryStatus::Draft => "draft",
+            EntryStatus::Posted => "active",
+            EntryStatus::Reversed => "reversed",
+        };
+        links.push(LifecycleLink {
+            relationship: "adjusted_by".to_owned(),
+            record: adj_ref,
+            lifecycle_status: status_str.to_owned(),
+            version_number: None,
+            ended_at: None,
+            end_reason: None,
+        });
+    }
+
+    let lifecycle = LineageLifecycle {
+        status: domain_lineage::classify_lifecycle_state(entry.status, is_void_reversed),
+        entry_status: entry.status,
+        posted_at: entry.posted_at,
+        reversal_of_id: entry.reversal_of_id,
+        reversed_by_id: entry.reversed_by_id,
+        adjusts_entry_id: entry.adjusts_entry_id,
+        links,
+    };
+
+    let policy_expected = events
+        .iter()
+        .any(|ev| domain_lineage::event_expects_authorization(&ev.kind, &ev.actor_kind))
+        || !proposals.is_empty();
+
+    let evidence = LineageEvidence {
+        events: events
+            .into_iter()
+            .map(|ev| EvidenceEvent {
+                id: ev.id,
+                kind: ev.kind,
+                command: ev.command,
+                actor_kind: ev.actor_kind,
+                actor_id: ev.actor_id,
+                mutation_decision_id: ev.mutation_decision_id,
+                created_at: ev.at,
+                payload: ev.payload,
+            })
+            .collect(),
+        posting_links: Vec::new(),
+    };
+
+    let (subject, accounting) = match line_override {
+        Some((line_ref, acc)) => (line_ref, Some(acc)),
+        None => (entry_subject, None),
+    };
+
+    Ok(domain_lineage::build_resolution(
+        subject,
+        lifecycle,
+        accounting,
+        entry.source,
+        entry.entry_type,
+        entry.reversal_of_id.is_some(),
+        policy_expected,
+        origins,
+        authorizations,
+        actors,
+        rules,
+        evidence,
+    ))
 }
