@@ -1625,11 +1625,12 @@ async fn copy_segments_by_position(
 ///   entry or by the document behind it (e.g., bills #87, debit notes #90)
 ///   with `occurred_on = reversal.entry_date`.
 async fn apply_reversal_side_effects(
-    _cx: &mut Cx<'_>,
-    _original: &JournalEntryRow,
-    _reversal: &JournalEntryRow,
-    _lineage_end_reason: &'static str,
+    cx: &mut Cx<'_>,
+    original: &JournalEntryRow,
+    reversal: &JournalEntryRow,
+    lineage_end_reason: &'static str,
 ) -> Result<(), CommandError> {
+    super::bank_transaction::detach_on_journal_reversal(cx, original.id, reversal.id, lineage_end_reason).await?;
     Ok(())
 }
 

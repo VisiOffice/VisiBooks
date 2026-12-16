@@ -15,33 +15,30 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::Cents;
+use crate::bank_transaction::TransactionStatus;
 use crate::ledger::{EntrySource, EntryStatus, EntryType, Side};
 
 /// Validation error for lineage subject selection.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LineageError {
-    #[error("provide exactly one lineage subject: journal_entry_id or journal_line_id")]
+    #[error("provide exactly one lineage subject: journal_entry_id, journal_line_id, or bank_transaction_id")]
     InvalidSubject,
-    #[error("bank_transaction_id is not supported yet; provide journal_entry_id or journal_line_id")]
-    BankTransactionUnsupported,
 }
 
 impl LineageError {
     pub const fn code(&self) -> &'static str {
         match self {
-            LineageError::InvalidSubject | LineageError::BankTransactionUnsupported => "invalid_lineage_subject",
+            LineageError::InvalidSubject => "invalid_lineage_subject",
         }
     }
 }
 
 /// Validated lineage subject.
-///
-/// `bank_transaction_id` is reserved in the command input shape and refused
-/// with `invalid_lineage_subject` until bank feeds land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineageSubject {
     JournalEntry(Uuid),
     JournalLine(Uuid),
+    BankTransaction(Uuid),
 }
 
 /// Validates that the caller supplied exactly one supported lineage subject.
@@ -60,8 +57,10 @@ pub fn select_subject(
         Ok(LineageSubject::JournalEntry(id))
     } else if let Some(id) = journal_line_id {
         Ok(LineageSubject::JournalLine(id))
+    } else if let Some(id) = bank_transaction_id {
+        Ok(LineageSubject::BankTransaction(id))
     } else {
-        Err(LineageError::BankTransactionUnsupported)
+        Err(LineageError::InvalidSubject)
     }
 }
 
@@ -84,7 +83,7 @@ pub enum ComponentStatus {
     NotApplicable,
 }
 
-/// Lifecycle state of a journal entry in lineage responses.
+/// Lifecycle state of a journal entry or bank transaction in lineage responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleState {
@@ -92,6 +91,8 @@ pub enum LifecycleState {
     Active,
     Reversed,
     Voided,
+    Pending,
+    Ignored,
 }
 
 /// Classifies a journal entry's lifecycle state from its persisted ledger
@@ -343,11 +344,14 @@ pub struct LifecycleLink {
     pub end_reason: Option<String>,
 }
 
-/// Lifecycle state and durable link history of a journal entry.
+/// Lifecycle state and durable link history of a journal entry or bank transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LineageLifecycle {
     pub status: LifecycleState,
-    pub entry_status: EntryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_status: Option<EntryStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction_status: Option<TransactionStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub posted_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -626,9 +630,10 @@ mod tests {
         assert_eq!(err_all, LineageError::InvalidSubject);
         assert_eq!(err_all.code(), "invalid_lineage_subject");
 
-        let err_bank = select_subject(None, None, Some(c)).unwrap_err();
-        assert_eq!(err_bank, LineageError::BankTransactionUnsupported);
-        assert_eq!(err_bank.code(), "invalid_lineage_subject");
+        assert_eq!(
+            select_subject(None, None, Some(c)),
+            Ok(LineageSubject::BankTransaction(c))
+        );
     }
 
     #[test]

@@ -12,10 +12,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "ledger.lineage",
-        summary: "Trace persisted accounting provenance for exactly one journal entry or journal line. Returns origin, authorization, actor, rule/version, lifecycle, evidence, and explicit missing fields. Never infers links.",
+        summary: "Trace persisted accounting provenance for exactly one journal entry, journal line, or bank transaction. Returns origin, authorization, actor, rule/version, lifecycle, evidence, and explicit missing fields. Never infers links.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"journal_entry_id":{"type":"string","format":"uuid"},"journal_line_id":{"type":"string","format":"uuid"},"bank_transaction_id":{"type":"string","format":"uuid","description":"Reserved for bank transactions (not yet supported)."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"journal_entry_id":{"type":"string","format":"uuid"},"journal_line_id":{"type":"string","format":"uuid"},"bank_transaction_id":{"type":"string","format":"uuid"}}}"#,
     },
 ];

@@ -32,6 +32,9 @@ pub fn tool_name(spec: &CommandSpec) -> String {
 
 fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
     let base = match mapping.verb {
+        "list_pending_transactions" => {
+            "The categorization inbox: pending imported bank/card transactions not yet posted to the ledger. Filter by feed_account_id, account_id, date range (since/until or from/to), exact amount_minor/amount_cents, or q/query (description search). Negative amounts are money out."
+        }
         "propose_journal_entry" => {
             "Queue a balanced journal entry for human review. Nothing posts until approved by a person."
         }
@@ -48,6 +51,23 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
 
 fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
     match mapping.verb {
+        "list_pending_transactions" => json!({
+            "type": "object",
+            "properties": {
+                "feed_account_id": { "type": "string", "format": "uuid" },
+                "account_id": { "type": "string", "format": "uuid" },
+                "since": { "type": "string", "format": "date", "description": "Inclusive start date (Rails alias for from)." },
+                "until": { "type": "string", "format": "date", "description": "Inclusive end date (Rails alias for to)." },
+                "from": { "type": "string", "format": "date" },
+                "to": { "type": "string", "format": "date" },
+                "amount_minor": { "type": "integer", "description": "Exact signed amount in cents (Rails alias for amount_cents)." },
+                "amount_cents": { "type": "integer" },
+                "q": { "type": "string", "description": "Case-insensitive description substring search (Rails alias for query)." },
+                "query": { "type": "string" },
+                "cursor": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+            }
+        }),
         "propose_journal_entry" => json!({
             "type": "object",
             "required": ["entry_date", "rationale", "lines"],
@@ -761,6 +781,71 @@ fn adapt_get_loan(mut args: Value) -> Result<Value, CommandError> {
     Ok(args)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListPendingTransactionsInput {
+    feed_account_id: Option<Uuid>,
+    account_id: Option<Uuid>,
+    since: Option<String>,
+    until: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    amount_minor: Option<i64>,
+    amount_cents: Option<i64>,
+    q: Option<String>,
+    query: Option<String>,
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+fn adapt_list_pending_transactions(args: Value) -> Result<Value, CommandError> {
+    let input: ListPendingTransactionsInput =
+        serde_json::from_value(args).map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    if input.since.is_some() && input.from.is_some() {
+        return Err(CommandError::Invalid("pass either since or from, not both".into()));
+    }
+    if input.until.is_some() && input.to.is_some() {
+        return Err(CommandError::Invalid("pass either until or to, not both".into()));
+    }
+    if input.amount_minor.is_some() && input.amount_cents.is_some() {
+        return Err(CommandError::Invalid(
+            "pass either amount_minor or amount_cents, not both".into(),
+        ));
+    }
+    if input.q.is_some() && input.query.is_some() {
+        return Err(CommandError::Invalid("pass either q or query, not both".into()));
+    }
+
+    let mut out = Map::new();
+    out.insert("status".into(), json!("pending"));
+    if let Some(id) = input.feed_account_id {
+        out.insert("feed_account_id".into(), json!(id));
+    }
+    if let Some(id) = input.account_id {
+        out.insert("account_id".into(), json!(id));
+    }
+    if let Some(from) = input.since.or(input.from) {
+        out.insert("from".into(), json!(from));
+    }
+    if let Some(to) = input.until.or(input.to) {
+        out.insert("to".into(), json!(to));
+    }
+    if let Some(amount) = input.amount_minor.or(input.amount_cents) {
+        out.insert("amount_cents".into(), json!(amount));
+    }
+    if let Some(query) = input.q.or(input.query) {
+        out.insert("query".into(), json!(query));
+    }
+    if let Some(cursor) = input.cursor {
+        out.insert("cursor".into(), json!(cursor));
+    }
+    if let Some(limit) = input.limit {
+        out.insert("limit".into(), json!(limit));
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -768,6 +853,7 @@ async fn adapt_rails_verb_input(
     args: Value,
 ) -> Result<Value, CommandError> {
     match mapping.verb {
+        "list_pending_transactions" => adapt_list_pending_transactions(args),
         "propose_journal_entry" => adapt_propose_journal_entry(state, company_id, args).await,
         "propose_reversal" => adapt_propose_reversal(args),
         "propose_closing_entry" => adapt_propose_closing_entry(args),
@@ -944,10 +1030,11 @@ mod tests {
         let tools = tools_for(&agent);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
 
-        // All 10 mapped verbs appear under their Rails names.
+        // All 11 mapped verbs appear under their Rails names.
         for verb in [
             "list_entities",
             "get_snapshot",
+            "list_pending_transactions",
             "get_account_activity",
             "propose_journal_entry",
             "propose_reversal",
@@ -965,6 +1052,7 @@ mod tests {
         for generated in [
             "company_get",
             "report_snapshot",
+            "bank_transaction_list",
             "report_account_activity",
             "proposal_create",
             "report_close_readiness",

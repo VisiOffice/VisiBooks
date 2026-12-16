@@ -18,12 +18,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---:|---:|---|
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
-| Phase 2 | 20 | 0 | no |
+| Phase 2 | 20 | 1 | no |
 | Phase 3 | 8 | 2 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 3 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **14** | |
+| **Total** | **60** | **15** | |
 
 ## Verb table
 
@@ -31,7 +31,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---|---|---|---|---|---|---|
 | `list_entities` | 0 | `carried` | `company.get` | `read` |  | `agent:read` | `GET /api/v1/books/agent/entities` |
 | `get_snapshot` | 1 | `carried` | `report.snapshot` | `read` |  | `agent:read` | `GET /api/v1/books/agent/snapshot` |
-| `list_pending_transactions` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/pending_transactions` |
+| `list_pending_transactions` | 2 | `carried` | `bank_transaction.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/pending_transactions` |
 | `get_business_context` | 5 | `carried` | — | `read` |  | `agent:context` | `GET /api/v1/books/agent/business_context` |
 | `ask_owner` | 5 | `carried` | — | `direct` |  | `agent:context` | `POST /api/v1/books/agent/ask_owner` |
 | `record_owner_decision` | 5 | `carried` | — | `direct` |  | `agent:context` | `POST /api/v1/books/agent/record_owner_decision` |

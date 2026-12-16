@@ -11,6 +11,7 @@ pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
 pub mod grants;
+pub mod imported_transactions;
 pub mod journal_entries;
 pub mod loans;
 pub mod opening_balance_versions;
@@ -92,5 +93,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(connections::FeedAccountsImporter),
         Box::new(loans::LoansImporter),
         Box::new(loans::LoanSchedulePeriodsImporter),
+        Box::new(imported_transactions::ImportedTransactionsImporter),
+        Box::new(imported_transactions::TransactionPostingsImporter),
     ]
 }

@@ -124,7 +124,7 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "list_pending_transactions",
         phase: Some(2),
         status: VerbStatus::Carried,
-        command: None,
+        command: Some("bank_transaction.list"),
         variant: None,
         rails_route: "GET /api/v1/books/agent/pending_transactions",
         rails_scope: "agent:read",
