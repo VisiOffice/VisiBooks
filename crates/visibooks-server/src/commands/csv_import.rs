@@ -434,6 +434,7 @@ async fn confirm(cx: &mut Cx<'_>, input: ConfirmInput) -> Result<Value, CommandE
                 side,
                 amount,
                 memo: line.memo.as_deref(),
+                contact_id: None,
                 position: pos,
             });
         }

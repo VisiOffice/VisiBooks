@@ -16,6 +16,7 @@ mod journal;
 mod ledger;
 mod opening_balance;
 pub mod period;
+mod recurring;
 mod report;
 mod settings;
 
@@ -516,6 +517,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "opening_balance" => opening_balance::run(cx, name, input).await,
         "ledger" => ledger::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
+        "recurring" => recurring::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" | "line_segment" => segment::run(cx, name, input).await,
         // Segment gap reports live with segments; every other report in report.rs.
         "report" if matches!(name, "report.missing_segments" | "report.unassigned_lines") => {

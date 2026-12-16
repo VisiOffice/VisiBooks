@@ -533,6 +533,7 @@ async fn save_under_lock(
             side: l.side,
             amount: l.amount,
             memo: l.memo.as_deref(),
+            contact_id: None,
             position: (idx as i32) + 1,
         })
         .collect();

@@ -504,6 +504,7 @@ async fn captures_legacy_baseline_version_before_first_versioned_edit() {
                     side: Side::Debit,
                     amount: Cents(25_000),
                     memo: None,
+                    contact_id: None,
                     position: 1,
                 },
                 NewJournalLine {
@@ -511,6 +512,7 @@ async fn captures_legacy_baseline_version_before_first_versioned_edit() {
                     side: Side::Credit,
                     amount: Cents(25_000),
                     memo: None,
+                    contact_id: None,
                     position: 2,
                 },
             ],

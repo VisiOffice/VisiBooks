@@ -13,6 +13,7 @@ pub mod mutation_policy;
 pub mod opening_balance;
 pub mod period;
 pub mod permissions;
+pub mod recurring;
 pub mod segment;
 pub mod settings;
 

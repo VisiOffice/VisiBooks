@@ -18,6 +18,7 @@ mod journal;
 mod ledger;
 mod opening_balance;
 mod period;
+mod recurring;
 mod report;
 mod segment;
 mod settings;
@@ -62,6 +63,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     ledger::COMMANDS,
     opening_balance::COMMANDS,
     period::COMMANDS,
+    recurring::COMMANDS,
     report::COMMANDS,
     segment::COMMANDS,
     settings::COMMANDS,
