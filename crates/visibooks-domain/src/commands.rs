@@ -61,6 +61,7 @@ pub struct CommandSpec {
 pub const AREAS: &[&[CommandSpec]] = &[
     access::COMMANDS,
     account::COMMANDS,
+    agent::COMMANDS,
     attachment::COMMANDS,
     chart::COMMANDS,
     company::COMMANDS,
