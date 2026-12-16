@@ -1070,7 +1070,19 @@ async fn duplicate_and_set_contact_work_across_statuses() {
     assert_eq!(dup_rev["status"], "draft");
 
     // set_contact works on posted entry (and can clear back to null).
-    let contact_id = Uuid::new_v4();
+    let contact_id: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Test Contact", "contact_type": "vendor" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
     let tagged = TestApp::ok(
         app.run(
             &owner,

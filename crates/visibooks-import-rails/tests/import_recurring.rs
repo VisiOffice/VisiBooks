@@ -8,9 +8,9 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::json;
 use sqlx::PgPool;
-use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountType, NormalBalance};
+use visibooks_domain::contact::ContactType;
 use visibooks_domain::ledger::Side;
 use visibooks_domain::recurring::{Frequency, RecurringSource, RecurringStatus, ScheduledStatus};
 use visibooks_import_rails::importers::journal_entries::{
@@ -21,6 +21,7 @@ use visibooks_import_rails::importers::recurring::{
 };
 use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
 use visibooks_store::accounts::{self, NewAccount};
+use visibooks_store::contacts::{self, NewContact};
 use visibooks_store::{Store, import, periods, recurring};
 
 static DB_URL: OnceLock<Option<String>> = OnceLock::new();
@@ -232,7 +233,6 @@ async fn imports_recurring_definitions_versions_scheduled_entries_flags_bad_rows
     let rails_cash_acct = next_id();
     let rails_period_id = next_id();
     let rails_contact_id = next_id();
-    let mapped_contact_uuid = Uuid::now_v7();
 
     // Seed Rails team + user + owner membership.
     sqlx::query(
@@ -276,7 +276,7 @@ async fn imports_recurring_definitions_versions_scheduled_entries_flags_bad_rows
         .unwrap();
     let company_id = init_report.company_id;
 
-    let (exp_uuid, cash_uuid) = {
+    let (exp_uuid, cash_uuid, mapped_contact_uuid) = {
         let mut tx = db.store.begin(company_id).await.unwrap();
         let exp = accounts::create(
             &mut tx,
@@ -319,6 +319,27 @@ async fn imports_recurring_definitions_versions_scheduled_entries_flags_bad_rows
         let p = periods::create(&mut tx, company_id, "January 2026", d(2026, 1, 1), d(2026, 1, 31), now)
             .await
             .unwrap();
+        let empty_addr = json!({});
+        let contact = contacts::create(
+            &mut tx,
+            company_id,
+            NewContact {
+                name: "Recurring Vendor",
+                contact_type: ContactType::Vendor,
+                email: None,
+                email_recipients: &[],
+                phone: None,
+                billing_address: &empty_addr,
+                tax_id: None,
+                is_1099_eligible: false,
+                default_expense_account_id: None,
+                source: None,
+                external_id: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
         import::record_id(&mut tx, company_id, RAILS_TABLE_ACCOUNTS, rails_exp_acct, exp.id, now)
             .await
             .unwrap();
@@ -333,13 +354,13 @@ async fn imports_recurring_definitions_versions_scheduled_entries_flags_bad_rows
             company_id,
             RAILS_TABLE_CONTACTS,
             rails_contact_id,
-            mapped_contact_uuid,
+            contact.id,
             now,
         )
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        (exp.id, cash.id)
+        (exp.id, cash.id, contact.id)
     };
 
     // Seed a posted Rails journal entry (source = rule = 2) that the posted scheduled entry links to.

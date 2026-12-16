@@ -18,6 +18,7 @@ use visibooks_store::recurring::{
     RecurringListItem, RuleVersionRow, RuleVersionSummary, ScheduledEntryRow, ScheduledFilter, UpdateRecurringEntry,
 };
 
+use super::contact;
 use super::journal as journal_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -396,6 +397,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 
     let totals = domain::validate_definition(&def).map_err(recurring_err)?;
     validate_line_accounts(cx, &def.lines).await?;
+    contact::ensure_active_contacts(cx, def.lines.iter().filter_map(|l| l.contact_id)).await?;
 
     let store_lines: Vec<NewRecurringLine<'_>> = def
         .lines
@@ -566,6 +568,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
 
     let totals = domain::validate_definition(&def).map_err(recurring_err)?;
     validate_line_accounts(cx, &def.lines).await?;
+    if lines_changed {
+        contact::ensure_active_contacts(cx, def.lines.iter().filter_map(|l| l.contact_id)).await?;
+    }
 
     let mut changes = Map::new();
     record_change(&mut changes, "name", &before.name, &name);

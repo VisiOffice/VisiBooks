@@ -8,6 +8,7 @@
 pub mod access;
 pub mod accounts;
 pub mod attachments;
+pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
 pub mod import;

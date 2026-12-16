@@ -24,7 +24,7 @@ use visibooks_store::periods::{self, Period, PeriodError};
 use visibooks_store::segments::{self, LineSegmentRow};
 use visibooks_store::settings;
 
-use super::{CommandError, Cx, parse};
+use super::{CommandError, Cx, contact, parse};
 use crate::Actor;
 
 const MAX_RELATED_EVENTS: i64 = 50;
@@ -711,6 +711,14 @@ pub(crate) async fn create_entry_in_tx(
     let totals = ledger::validate_draft(&domain_entry, period_window(&period)).map_err(ledger_err)?;
     let accounts_by_id = validate_line_accounts(cx, &domain_entry.lines).await?;
     validate_draft_line_segments(cx, &prepared_lines, &accounts_by_id, false).await?;
+    contact::ensure_active_contacts(
+        cx,
+        input
+            .contact_id
+            .into_iter()
+            .chain(prepared_lines.iter().filter_map(|l| l.contact_id)),
+    )
+    .await?;
 
     let store_lines: Vec<NewJournalLine<'_>> = prepared_lines
         .iter()
@@ -889,6 +897,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     }
     if let Some(ref prepared) = prepared_new_lines {
         validate_draft_line_segments(cx, prepared, &accounts_by_id, is_linked_adjustment).await?;
+        contact::ensure_active_contacts(cx, prepared.iter().filter_map(|l| l.contact_id)).await?;
     } else if is_linked_adjustment && !existing_lines.is_empty() {
         let existing_prepared: Vec<PreparedLine> = existing_lines
             .iter()
@@ -1328,8 +1337,9 @@ async fn set_contact(cx: &mut Cx<'_>, input: SetContactInput) -> Result<Value, C
         return Err(CommandError::NoChange("journal.set_contact"));
     }
 
-    // Seam for contacts issue: verify `next_contact_id` belongs to this company
-    // once the `contacts` table exists.
+    if let Some(cid) = next_contact_id {
+        contact::ensure_active_contacts(cx, [cid]).await?;
+    }
 
     let updated = journal::set_contact(&mut cx.tx, before.id, next_contact_id, cx.now)
         .await?
