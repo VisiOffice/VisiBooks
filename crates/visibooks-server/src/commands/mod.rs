@@ -12,6 +12,7 @@ mod agent;
 mod attachment;
 mod chart;
 mod company;
+mod connection;
 mod contact;
 mod csv_import;
 mod journal;
@@ -44,6 +45,8 @@ use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::{Store, Tx, access};
 
+use crate::credentials::CredentialCipher;
+use crate::provider::ProviderRegistry;
 use crate::storage::BlobStore;
 use crate::{Actor, AppState};
 
@@ -190,6 +193,8 @@ pub struct Cx<'a> {
     pub mutation_decision_id: Option<Uuid>,
     pub inbox_domain: &'a str,
     pub blobs: &'a Arc<dyn BlobStore>,
+    pub credential_cipher: &'a CredentialCipher,
+    pub providers: &'a Arc<ProviderRegistry>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -567,6 +572,8 @@ where
         mutation_decision_id,
         inbox_domain: &state.inbox_domain,
         blobs: &state.blobs,
+        credential_cipher: &state.credential_cipher,
+        providers: &state.providers,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
@@ -660,6 +667,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "contact" => contact::run(cx, name, input).await,
+        "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
         "journal" => journal::run(cx, name, input).await,
         "opening_balance" => opening_balance::run(cx, name, input).await,
