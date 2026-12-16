@@ -1137,6 +1137,7 @@ async fn account_activity_defaults_truncation_flag_cursor_pagination_and_memo_ca
     assert_eq!(full["to"], "2026-02-15");
     assert_eq!(full["line_count"], 5);
     assert_eq!(full["net_change"], 11_500);
+    assert_eq!(full["range_net_change"], 11_500);
     assert_eq!(full["truncated"], false);
     assert_eq!(full["next_cursor"], Value::Null);
     let first_memo = full["lines"][0]["memo"].as_str().unwrap();
@@ -1144,6 +1145,7 @@ async fn account_activity_defaults_truncation_flag_cursor_pagination_and_memo_ca
     assert!(first_memo.ends_with("..."));
 
     // Paginate with limit = 2 across 3 pages: truncated=true on pages 1 & 2, false on page 3.
+    // Every page reports its own page `net_change` AND the whole-range `range_net_change`.
     let p1 = TestApp::ok(
         app.run(
             &owner,
@@ -1155,6 +1157,7 @@ async fn account_activity_defaults_truncation_flag_cursor_pagination_and_memo_ca
     );
     assert_eq!(p1["line_count"], 2);
     assert_eq!(p1["net_change"], 3_000);
+    assert_eq!(p1["range_net_change"], 11_500);
     assert_eq!(p1["truncated"], true);
     let cursor1 = p1["next_cursor"].as_str().unwrap().to_owned();
 
@@ -1169,6 +1172,7 @@ async fn account_activity_defaults_truncation_flag_cursor_pagination_and_memo_ca
     );
     assert_eq!(p2["line_count"], 2);
     assert_eq!(p2["net_change"], 3_500);
+    assert_eq!(p2["range_net_change"], 11_500);
     assert_eq!(p2["truncated"], true);
     let cursor2 = p2["next_cursor"].as_str().unwrap().to_owned();
 
@@ -1183,8 +1187,31 @@ async fn account_activity_defaults_truncation_flag_cursor_pagination_and_memo_ca
     );
     assert_eq!(p3["line_count"], 1);
     assert_eq!(p3["net_change"], 5_000);
+    assert_eq!(p3["range_net_change"], 11_500);
     assert_eq!(p3["truncated"], false);
     assert_eq!(p3["next_cursor"], Value::Null);
+
+    // Cursor past the final line returns an empty page whose range_net_change still reflects from..to.
+    let last_line = &p3["lines"][0];
+    let end_cursor = format!(
+        "{}:{}",
+        last_line["entry_date"].as_str().unwrap(),
+        last_line["id"].as_str().unwrap()
+    );
+    let p_empty = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.account_activity",
+            json!({ "account_id": cash, "limit": 2, "cursor": end_cursor }),
+        )
+        .await,
+    );
+    assert_eq!(p_empty["line_count"], 0);
+    assert_eq!(p_empty["net_change"], 0);
+    assert_eq!(p_empty["range_net_change"], 11_500);
+    assert_eq!(p_empty["truncated"], false);
+    assert_eq!(p_empty["next_cursor"], Value::Null);
 
     let collected_entries: Vec<String> = [&p1, &p2, &p3]
         .into_iter()
@@ -1228,6 +1255,10 @@ async fn account_activity_defaults_truncation_flag_cursor_pagination_and_memo_ca
     );
     assert_eq!(
         rev_act["net_change"].as_i64().unwrap(),
+        rev_gl["closing_balance"].as_i64().unwrap() - rev_gl["opening_balance"].as_i64().unwrap()
+    );
+    assert_eq!(
+        rev_act["range_net_change"].as_i64().unwrap(),
         rev_gl["closing_balance"].as_i64().unwrap() - rev_gl["opening_balance"].as_i64().unwrap()
     );
 
@@ -1509,6 +1540,7 @@ async fn segment_filtering_works_without_double_counting_and_ties_to_tb_and_bs()
     );
     assert_eq!(act_prop["line_count"], 3);
     assert_eq!(act_prop["net_change"], 165_000);
+    assert_eq!(act_prop["range_net_change"], 165_000);
 
     // Mismatched segment_type_id + segment_id refused with segment_wrong_type.
     assert_eq!(
@@ -1779,6 +1811,7 @@ async fn isolation_basis_permissions_rest_mcp_and_zero_events() {
     )
     .await;
     assert_eq!(act_call["result"]["structuredContent"]["net_change"], 12_300);
+    assert_eq!(act_call["result"]["structuredContent"]["range_net_change"], 12_300);
     assert_eq!(act_call["result"]["structuredContent"]["truncated"], false);
 
     // Zero events emitted by read commands.
@@ -1883,4 +1916,518 @@ async fn inactive_account_history_default_dates_and_set_contact() {
     assert_eq!(all_gl["line_count"], 2);
     assert_eq!(all_gl["lines"][0]["contact_id"], contact_id.to_string());
     assert_eq!(all_gl["lines"][1]["contact_id"], contact_id.to_string());
+}
+
+/// End-to-end drill-down consistency across `report.trial_balance`,
+/// `report.balance_sheet`, `report.general_ledger`, and paginated
+/// `report.account_activity` (`range_net_change` + page `net_change` sums)
+/// for one company combining segments (including multi-segment lines),
+/// same-date & cross-period reversals, a real closing entry, drafts, and
+/// pre/post-range activity.
+#[tokio::test]
+async fn drilldown_consistency_with_segments_reversals_and_closing_entry() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2000-01-01").await;
+
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "segmentation_enabled": true }))
+            .await,
+    );
+
+    let _jan = create_period(&app, &owner, c, "Jan 2026", "2026-01-01", "2026-01-31").await;
+    let feb = create_period(&app, &owner, c, "Feb 2026", "2026-02-01", "2026-02-28").await;
+    let _mar = create_period(&app, &owner, c, "Mar 2026", "2026-03-01", "2026-03-31").await;
+
+    let prop_type = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Property", "code": "property", "position": 0 }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dept_type = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Department", "code": "department", "position": 1 }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let oak = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": prop_type, "name": "Oak", "code": "oak" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let elm = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": prop_type, "name": "Elm", "code": "elm" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ops = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": dept_type, "name": "Ops", "code": "ops" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1010", "name": "Cash", "account_type": "asset", "sub_type": "cash" }),
+    )
+    .await;
+    let ap = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "2010", "name": "Accounts Payable", "account_type": "liability", "sub_type": "accounts_payable" }),
+    )
+    .await;
+    let equity = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "3010", "name": "Retained Earnings", "account_type": "equity", "sub_type": "retained_earnings" }),
+    )
+    .await;
+    let rev = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "4010", "name": "Revenue", "account_type": "revenue", "sub_type": "income" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5010", "name": "Rent", "account_type": "expense", "sub_type": "rent" }),
+    )
+    .await;
+
+    let oak_ops = json!([
+        { "segment_type_id": prop_type, "segment_id": oak },
+        { "segment_type_id": dept_type, "segment_id": ops },
+    ]);
+    let oak_only = json!([{ "segment_type_id": prop_type, "segment_id": oak }]);
+    let elm_only = json!([{ "segment_type_id": prop_type, "segment_id": elm }]);
+
+    // ── Pre-range (January): establishes non-zero opening balances ───────────
+    // 1. Jan 5: Oak + Ops revenue ($1,000)
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-05",
+        Some("Jan Oak sale"),
+        None,
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 100_000, "segments": oak_ops },
+            { "account_id": rev, "side": "credit", "amount": 100_000, "segments": oak_ops },
+        ]),
+    )
+    .await;
+    // 2. Jan 12: Oak + Ops expense on credit ($250), later void-reversed in Feb!
+    let jan_to_void = post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-12",
+        Some("Jan duplicate rent bill"),
+        None,
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 25_000, "segments": oak_ops },
+            { "account_id": ap, "side": "credit", "amount": 25_000, "segments": oak_ops },
+        ]),
+    )
+    .await;
+    // 3. Jan 20: Elm expense paid in cash ($150)
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-01-20",
+        Some("Jan Elm rent"),
+        None,
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 15_000, "segments": elm_only },
+            { "account_id": cash, "side": "credit", "amount": 15_000, "segments": elm_only },
+        ]),
+    )
+    .await;
+
+    // ── In-range (February): enough lines per account to span multiple pages ─
+    // 4. Feb 2: Void-reverse the Jan 12 Oak+Ops bill (cross-period reversal preserves segments)
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "journal.void_reverse",
+            json!({
+                "id": jan_to_void,
+                "void_date": "2026-02-02",
+                "period_id": feb,
+            }),
+        )
+        .await,
+    );
+
+    // 5. Feb 5: Oak + Ops revenue ($600)
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-05",
+        Some("Feb Oak sale 1"),
+        None,
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 60_000, "segments": oak_ops },
+            { "account_id": rev, "side": "credit", "amount": 60_000, "segments": oak_ops },
+        ]),
+    )
+    .await;
+
+    // 6. Feb 8: Oak sale ($300) reversed on the same date via journal.reverse
+    let feb_to_reverse = post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-08",
+        Some("Feb erroneous Oak sale"),
+        None,
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 30_000, "segments": oak_only },
+            { "account_id": rev, "side": "credit", "amount": 30_000, "segments": oak_only },
+        ]),
+    )
+    .await;
+    TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": feb_to_reverse }))
+            .await,
+    );
+
+    // 7. Feb 12: Oak expense paid in cash ($120)
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-12",
+        Some("Feb Oak rent"),
+        None,
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 12_000, "segments": oak_only },
+            { "account_id": cash, "side": "credit", "amount": 12_000, "segments": oak_only },
+        ]),
+    )
+    .await;
+
+    // 8. Feb 15: Elm revenue ($400)
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-15",
+        Some("Feb Elm sale"),
+        None,
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 40_000, "segments": elm_only },
+            { "account_id": rev, "side": "credit", "amount": 40_000, "segments": elm_only },
+        ]),
+    )
+    .await;
+
+    // 9. Feb 18: Unsegmented AP accrual ($80) and unsegmented Cash deposit ($50)
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-18",
+        Some("Feb general overhead"),
+        None,
+        json!([
+            { "account_id": exp, "side": "debit", "amount": 8_000 },
+            { "account_id": ap, "side": "credit", "amount": 8_000 },
+        ]),
+    )
+    .await;
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-02-20",
+        Some("Feb unsegmented sale"),
+        None,
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 5_000 },
+            { "account_id": rev, "side": "credit", "amount": 5_000 },
+        ]),
+    )
+    .await;
+
+    // 10. Feb 28: Real closing entry via proposal.create + proposal.approve
+    //     Closes cumulative Revenue ($205,000) and Expense ($35,000) into Retained Earnings (+$170,000).
+    let (agent, _) = app.agent(c, &owner, &[Permission::Prepare, Permission::Read]).await;
+    let proposal = TestApp::ok(
+        app.run(
+            &agent,
+            c,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "title": "Close Feb 2026 books",
+                "rationale": "Close revenue and expense balances into retained earnings as of 2026-02-28.",
+                "payload": {
+                    "close_date": "2026-02-28",
+                    "entry_date": "2026-02-28",
+                    "memo": "Feb 2026 closing entry",
+                    "splits": [
+                        { "account_id": equity, "percent": "100" }
+                    ]
+                }
+            }),
+        )
+        .await,
+    );
+    let proposal_id = proposal["proposal"]["id"].as_str().unwrap();
+    TestApp::ok(
+        app.run(&owner, c, "proposal.approve", json!({ "id": proposal_id }))
+            .await,
+    );
+
+    // 11. Draft in Feb (must be ignored by every report) and post-range March entry (must be ignored).
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-02-25",
+                "memo": "Unposted draft",
+                "lines": [
+                    { "account_id": cash, "side": "debit", "amount": 99_900, "segments": oak_only },
+                    { "account_id": rev, "side": "credit", "amount": 99_900, "segments": oak_only },
+                ]
+            }),
+        )
+        .await,
+    );
+    post_entry(
+        &app,
+        &owner,
+        c,
+        "2026-03-05",
+        Some("March activity"),
+        None,
+        json!([
+            { "account_id": cash, "side": "debit", "amount": 77_700, "segments": oak_only },
+            { "account_id": rev, "side": "credit", "amount": 77_700, "segments": oak_only },
+        ]),
+    )
+    .await;
+
+    let accounts = [
+        (cash, "1010", Some("assets")),
+        (ap, "2010", Some("liabilities")),
+        (equity, "3010", Some("equity")),
+        (rev, "4010", None),
+        (exp, "5010", None),
+    ];
+
+    let filters: [(&str, Option<&str>, Option<&str>); 4] = [
+        ("unfiltered", None, None),
+        ("segment_id=oak", None, Some(oak.as_str())),
+        ("segment_type_id=property", Some(prop_type.as_str()), None),
+        (
+            "segment_type_id=property+segment_id=oak",
+            Some(prop_type.as_str()),
+            Some(oak.as_str()),
+        ),
+    ];
+
+    let mut saw_paginated_account = false;
+
+    for (label, seg_type_opt, seg_id_opt) in filters {
+        let mut as_of_input = json!({ "as_of": "2026-02-28" });
+        if let Some(st) = seg_type_opt {
+            as_of_input["segment_type_id"] = json!(st);
+        }
+        if let Some(sid) = seg_id_opt {
+            as_of_input["segment_id"] = json!(sid);
+        }
+
+        let tb = TestApp::ok(app.run(&owner, c, "report.trial_balance", as_of_input.clone()).await);
+        let bs = TestApp::ok(app.run(&owner, c, "report.balance_sheet", as_of_input).await);
+        assert_eq!(tb["in_balance"], true, "trial balance out of balance for {label}");
+        assert_eq!(bs["in_balance"], true, "balance sheet out of balance for {label}");
+
+        for (acct_id, acct_num, bs_section) in accounts {
+            let mut gl_input = json!({
+                "account_id": acct_id,
+                "from": "2026-02-01",
+                "to": "2026-02-28",
+            });
+            if let Some(st) = seg_type_opt {
+                gl_input["segment_type_id"] = json!(st);
+            }
+            if let Some(sid) = seg_id_opt {
+                gl_input["segment_id"] = json!(sid);
+            }
+            let gl = TestApp::ok(app.run(&owner, c, "report.general_ledger", gl_input).await);
+            let opening = gl["opening_balance"].as_i64().unwrap();
+            let closing = gl["closing_balance"].as_i64().unwrap();
+
+            // 1) Trial balance row equals GL closing balance.
+            let tb_balance = find_tb_row(&tb, acct_num)
+                .map(|r| r["balance"].as_i64().unwrap())
+                .unwrap_or(0);
+            assert_eq!(tb_balance, closing, "TB != GL closing for account {acct_num} ({label})");
+
+            // 2) Balance sheet row (for standard-normal B/S accounts) equals GL closing balance.
+            if let Some(section) = bs_section {
+                let bs_balance = find_bs_row(&bs, section, acct_num)
+                    .map(|r| r["balance"].as_i64().unwrap())
+                    .unwrap_or(0);
+                assert_eq!(bs_balance, closing, "BS != GL closing for account {acct_num} ({label})");
+            }
+
+            // 3) Paginated report.account_activity (limit=2):
+            //    - Every page's `range_net_change` equals `closing - opening`.
+            //    - Sum of page `net_change` across all pages equals `range_net_change`.
+            //    - `opening + range_net_change == opening + sum(page.net_change) == closing == tb_balance`.
+            //    - Collected line IDs match `gl.lines` IDs in exact order.
+            let mut cursor: Option<String> = None;
+            let mut page_count = 0usize;
+            let mut sum_page_net_change = 0i64;
+            let mut seen_line_ids: Vec<String> = Vec::new();
+            let mut observed_range_net: Option<i64> = None;
+
+            loop {
+                let mut act_input = json!({
+                    "account_id": acct_id,
+                    "from": "2026-02-01",
+                    "to": "2026-02-28",
+                    "limit": 2,
+                });
+                if let Some(st) = seg_type_opt {
+                    act_input["segment_type_id"] = json!(st);
+                }
+                if let Some(sid) = seg_id_opt {
+                    act_input["segment_id"] = json!(sid);
+                }
+                if let Some(ref cur) = cursor {
+                    act_input["cursor"] = json!(cur);
+                }
+
+                let page = TestApp::ok(app.run(&owner, c, "report.account_activity", act_input).await);
+                page_count += 1;
+
+                let page_range_net = page["range_net_change"].as_i64().unwrap();
+                assert_eq!(
+                    page_range_net,
+                    closing - opening,
+                    "page {page_count} range_net_change != GL closing - opening for {acct_num} ({label})"
+                );
+                if let Some(prev) = observed_range_net {
+                    assert_eq!(
+                        page_range_net, prev,
+                        "range_net_change drifted across pages for {acct_num} ({label})"
+                    );
+                } else {
+                    observed_range_net = Some(page_range_net);
+                }
+
+                sum_page_net_change += page["net_change"].as_i64().unwrap();
+                for line in page["lines"].as_array().unwrap() {
+                    seen_line_ids.push(line["id"].as_str().unwrap().to_owned());
+                }
+
+                if page["truncated"].as_bool().unwrap() {
+                    cursor = Some(page["next_cursor"].as_str().unwrap().to_owned());
+                } else {
+                    assert_eq!(page["next_cursor"], Value::Null);
+                    break;
+                }
+            }
+
+            if page_count > 1 {
+                saw_paginated_account = true;
+            }
+
+            let range_net = observed_range_net.unwrap();
+            assert_eq!(
+                sum_page_net_change, range_net,
+                "sum(page.net_change) != range_net_change for {acct_num} ({label})"
+            );
+            assert_eq!(
+                opening + range_net,
+                tb_balance,
+                "opening + range_net_change != TB balance for {acct_num} ({label})"
+            );
+            assert_eq!(
+                opening + sum_page_net_change,
+                tb_balance,
+                "opening + sum(page.net_change) != TB balance for {acct_num} ({label})"
+            );
+
+            let gl_line_ids: Vec<String> = gl["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                seen_line_ids, gl_line_ids,
+                "activity line IDs != GL line IDs for {acct_num} ({label})"
+            );
+        }
+    }
+
+    assert!(
+        saw_paginated_account,
+        "expected at least one account/filter combination to span multiple pages"
+    );
+
+    // Spot-check unfiltered closing-entry effect: Revenue & Expense closed to 0 into Retained Earnings (+170_000).
+    let tb_all = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-02-28" }))
+            .await,
+    );
+    assert_eq!(find_tb_row(&tb_all, "4010").unwrap()["balance"], 0);
+    assert_eq!(find_tb_row(&tb_all, "5010").unwrap()["balance"], 0);
+    assert_eq!(find_tb_row(&tb_all, "3010").unwrap()["balance"], 170_000);
 }
