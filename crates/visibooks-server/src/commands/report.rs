@@ -9,8 +9,9 @@ use visibooks_domain::general_ledger::{
 use visibooks_domain::ledger::{self, TrialBalanceAccount};
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::reports::{RangeLineFilter, SegmentFilter};
-use visibooks_store::{accounts, reports, segments, settings};
+use visibooks_store::{accounts, periods, reports, segments, settings};
 
+use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
 
 const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -22,6 +23,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.snapshot" => snapshot(cx, parse(input)?).await,
         "report.general_ledger" => general_ledger(cx, parse(input)?).await,
         "report.account_activity" => account_activity(cx, parse(input)?).await,
+        "report.close_readiness" => close_readiness(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -41,6 +43,12 @@ struct SnapshotInput {
     as_of: Option<NaiveDate>,
     from: Option<NaiveDate>,
     basis: Option<AccountingBasis>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloseReadinessInput {
+    period_id: Uuid,
 }
 
 async fn resolve_basis(
@@ -542,4 +550,16 @@ async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Resul
             "params": params,
         },
     }))
+}
+
+async fn close_readiness(cx: &mut Cx<'_>, input: CloseReadinessInput) -> Result<Value, CommandError> {
+    let period = periods::get(&mut cx.tx, input.period_id)
+        .await?
+        .ok_or(CommandError::NotFound("period"))?;
+
+    let report =
+        period_cmd::evaluate_close_readiness(&period_cmd::close_checks(), &mut cx.tx, cx.company_id, &period, cx.now)
+            .await?;
+
+    serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
 }

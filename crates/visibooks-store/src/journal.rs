@@ -875,6 +875,14 @@ pub async fn ledger_start_date(tx: &mut Tx) -> anyhow::Result<Option<NaiveDate>>
     Ok(date.flatten())
 }
 
+/// Summary of a draft journal entry for close-readiness evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DraftEntrySummary {
+    pub id: Uuid,
+    pub entry_date: NaiveDate,
+    pub memo: Option<String>,
+}
+
 /// Counts draft journal entries belonging to `period_id` or dated within `[start_date, end_date]`.
 pub async fn count_drafts_in_period(
     tx: &mut Tx,
@@ -894,6 +902,40 @@ pub async fn count_drafts_in_period(
     .fetch_one(&mut **tx)
     .await?;
     Ok(n)
+}
+
+/// Lists up to `limit` draft journal entries belonging to `period_id` or dated
+/// within `[start_date, end_date]`, ordered by `entry_date ASC, id ASC`.
+pub async fn list_drafts_in_period(
+    tx: &mut Tx,
+    period_id: Uuid,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    limit: i64,
+) -> anyhow::Result<Vec<DraftEntrySummary>> {
+    let rows = sqlx::query(
+        "SELECT id, entry_date, memo
+         FROM journal_entries
+         WHERE status = 'draft'
+           AND (period_id = $1 OR (entry_date >= $2 AND entry_date <= $3))
+         ORDER BY entry_date ASC, id ASC
+         LIMIT $4",
+    )
+    .bind(period_id)
+    .bind(start_date)
+    .bind(end_date)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| DraftEntrySummary {
+            id: r.get("id"),
+            entry_date: r.get("entry_date"),
+            memo: r.get("memo"),
+        })
+        .collect())
 }
 
 /// Counts journal entries (of any status: draft, posted, or reversed) in

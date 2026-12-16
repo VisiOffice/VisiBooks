@@ -42,4 +42,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"account_id":{"type":"string","format":"uuid","description":"Account UUID. Provide either account_id or account_number."},"account_number":{"type":"string","minLength":1,"maxLength":50,"description":"Account number (e.g. \"5010\"). Provide either account_id or account_number."},"from":{"type":"string","format":"date","description":"Inclusive start date (YYYY-MM-DD). Defaults to January 1 of today's year."},"to":{"type":"string","format":"date","description":"Inclusive end date (YYYY-MM-DD). Defaults to today."},"segment_type_id":{"type":"string","format":"uuid","description":"Optional filter restricting lines to those tagged with this segment type."},"segment_id":{"type":"string","format":"uuid","description":"Optional filter restricting lines to those tagged with this segment."},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum lines per page (1-500, default 500)."},"cursor":{"type":"string","minLength":1,"description":"Opaque continuation cursor returned as next_cursor by a previous truncated response."}}}"#,
     },
+    CommandSpec {
+        name: "report.close_readiness",
+        summary: "Evaluate whether an accounting period is ready to close: ledger invariants first, then period blockers and warnings, with readiness score and quick fixes.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["period_id"],"properties":{"period_id":{"type":"string","format":"uuid","description":"Accounting period to evaluate for close readiness."}}}"#,
+    },
 ];

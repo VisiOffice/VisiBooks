@@ -4,6 +4,7 @@
 pub mod account;
 pub mod attachment;
 pub mod chart;
+pub mod close_readiness;
 pub mod commands;
 pub mod csv_import;
 pub mod general_ledger;

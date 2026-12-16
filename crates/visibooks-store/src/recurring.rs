@@ -705,6 +705,66 @@ pub async fn list_due_pending_ids(tx: &mut Tx, as_of: NaiveDate) -> anyhow::Resu
     Ok(ids)
 }
 
+/// Summary of an overdue pending scheduled entry for close-readiness evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OverdueScheduledSummary {
+    pub id: Uuid,
+    pub recurring_entry_id: Uuid,
+    pub recurring_entry_name: String,
+    pub scheduled_date: NaiveDate,
+}
+
+/// Counts and samples (up to `limit`) pending scheduled entries belonging to
+/// active recurring templates whose `scheduled_date <= as_of`.
+pub async fn overdue_scheduled_as_of(
+    tx: &mut Tx,
+    as_of: NaiveDate,
+    limit: i64,
+) -> anyhow::Result<(i64, Vec<OverdueScheduledSummary>)> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM scheduled_entries s
+         JOIN recurring_journal_entries r ON r.id = s.recurring_entry_id
+         WHERE r.status = 'active'
+           AND s.status = 'pending'
+           AND s.scheduled_date <= $1",
+    )
+    .bind(as_of)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    if count == 0 {
+        return Ok((0, Vec::new()));
+    }
+
+    let rows = sqlx::query(
+        "SELECT s.id, s.recurring_entry_id, r.name AS recurring_entry_name, s.scheduled_date
+         FROM scheduled_entries s
+         JOIN recurring_journal_entries r ON r.id = s.recurring_entry_id
+         WHERE r.status = 'active'
+           AND s.status = 'pending'
+           AND s.scheduled_date <= $1
+         ORDER BY s.scheduled_date ASC, s.id ASC
+         LIMIT $2",
+    )
+    .bind(as_of)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let sample = rows
+        .into_iter()
+        .map(|r| OverdueScheduledSummary {
+            id: r.get("id"),
+            recurring_entry_id: r.get("recurring_entry_id"),
+            recurring_entry_name: r.get("recurring_entry_name"),
+            scheduled_date: r.get("scheduled_date"),
+        })
+        .collect();
+
+    Ok((count, sample))
+}
+
 pub async fn get_scheduled(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<ScheduledEntryRow>> {
     let sql = format!("SELECT {SCHEDULED_COLS} FROM scheduled_entries WHERE id = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
