@@ -6,6 +6,7 @@ pub mod attachment;
 pub mod chart;
 pub mod commands;
 pub mod csv_import;
+pub mod general_ledger;
 pub mod invariants;
 pub mod ledger;
 pub mod money;

@@ -8,9 +8,35 @@ use chrono::NaiveDate;
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
-use visibooks_domain::ledger::{EntryStatus, EntryType, PostedLine, Side};
+use visibooks_domain::general_ledger::{ActivityCursor, PostedDetailLine};
+use visibooks_domain::ledger::{AccountTotals, EntryStatus, EntryType, PostedLine, Side};
 
 use crate::Tx;
+
+const POSTED_LINES_FROM: &str = "FROM journal_lines jl \
+     JOIN journal_entries je ON je.id = jl.journal_entry_id";
+
+/// VisiBooks' single ledger-wide report inclusion rule: posted and reversed
+/// entries of every entry type (`standard`, `adjusting`, `closing`, `reversing`),
+/// each on its own `entry_date` (drafts excluded).
+const POSTED_LINES_INCLUSION_WHERE: &str = "je.status IN ('posted', 'reversed')";
+
+/// Shared optional segment filter predicate (`EXISTS` avoids row duplication
+/// when a line carries multiple segment assignments). `type_param` and
+/// `seg_param` are static `$N` placeholder numbers, never user input.
+fn segment_filter_sql(type_param: u32, seg_param: u32) -> String {
+    format!(
+        "( \
+            (${type_param}::uuid IS NULL AND ${seg_param}::uuid IS NULL) \
+            OR EXISTS ( \
+                SELECT 1 FROM line_segments ls \
+                WHERE ls.journal_line_id = jl.id \
+                  AND (${type_param}::uuid IS NULL OR ls.segment_type_id = ${type_param}) \
+                  AND (${seg_param}::uuid IS NULL OR ls.segment_id = ${seg_param}) \
+            ) \
+        )"
+    )
+}
 
 /// Optional segment filter for report line queries.
 ///
@@ -43,7 +69,8 @@ pub async fn posted_lines_as_of(
     segment: Option<SegmentFilter>,
 ) -> anyhow::Result<Vec<PostedLine>> {
     let filter = segment.unwrap_or_default();
-    let rows = sqlx::query(
+    let seg_sql = segment_filter_sql(2, 3);
+    let sql = format!(
         "SELECT
              jl.account_id,
              jl.side,
@@ -51,26 +78,18 @@ pub async fn posted_lines_as_of(
              je.entry_date,
              je.status,
              je.entry_type
-         FROM journal_lines jl
-         JOIN journal_entries je ON je.id = jl.journal_entry_id
-         WHERE je.status IN ('posted', 'reversed')
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
            AND je.entry_date <= $1
-           AND (
-               ($2::uuid IS NULL AND $3::uuid IS NULL)
-               OR EXISTS (
-                   SELECT 1 FROM line_segments ls
-                   WHERE ls.journal_line_id = jl.id
-                     AND ($2::uuid IS NULL OR ls.segment_type_id = $2)
-                     AND ($3::uuid IS NULL OR ls.segment_id = $3)
-               )
-           )
-         ORDER BY je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC",
-    )
-    .bind(as_of)
-    .bind(filter.segment_type_id)
-    .bind(filter.segment_id)
-    .fetch_all(&mut **tx)
-    .await?;
+           AND {seg_sql}
+         ORDER BY je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(as_of)
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .fetch_all(&mut **tx)
+        .await?;
 
     rows.iter()
         .map(|r| {
@@ -90,6 +109,174 @@ pub async fn posted_lines_as_of(
                 date: r.get("entry_date"),
                 status,
                 entry_type,
+            })
+        })
+        .collect()
+}
+
+/// Filter parameters for range-bounded general ledger and account activity
+/// queries (`from <= entry_date <= to`), sharing [`posted_lines_as_of`]'s
+/// inclusion rule and segment filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeLineFilter {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub account_id: Option<Uuid>,
+    pub exclude_closing: bool,
+    pub segment: Option<SegmentFilter>,
+}
+
+/// Sums posted and reversed debit/credit totals for `account_id` strictly
+/// before `before_date` (`entry_date < before_date`), using the exact same
+/// inclusion rule and optional segment filter as [`posted_lines_as_of`].
+pub async fn posted_account_totals_before(
+    tx: &mut Tx,
+    account_id: Uuid,
+    before_date: NaiveDate,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<AccountTotals> {
+    let filter = segment.unwrap_or_default();
+    let seg_sql = segment_filter_sql(3, 4);
+    let sql = format!(
+        "SELECT
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS debit_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS credit_cents
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND jl.account_id = $1
+           AND je.entry_date < $2
+           AND {seg_sql}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account_id)
+        .bind(before_date)
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    Ok(AccountTotals {
+        account_id,
+        debit: Cents(row.get("debit_cents")),
+        credit: Cents(row.get("credit_cents")),
+    })
+}
+
+/// Counts posted and reversed lines matching `filter` in `from..=to`, sharing
+/// [`posted_lines_as_of`]'s inclusion rule and segment filter.
+pub async fn count_posted_lines_in_range(tx: &mut Tx, filter: &RangeLineFilter) -> anyhow::Result<i64> {
+    let seg = filter.segment.unwrap_or_default();
+    let seg_sql = segment_filter_sql(5, 6);
+    let sql = format!(
+        "SELECT COUNT(*)::bigint
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND je.entry_date >= $1
+           AND je.entry_date <= $2
+           AND ($3::uuid IS NULL OR jl.account_id = $3)
+           AND (NOT $4::boolean OR je.entry_type <> 'closing')
+           AND {seg_sql}"
+    );
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(filter.account_id)
+        .bind(filter.exclude_closing)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(count)
+}
+
+/// Loads posted and reversed detail lines matching `filter` in `from..=to`
+/// (inclusive), with optional keyset `cursor` and `limit`, sharing
+/// [`posted_lines_as_of`]'s inclusion rule and segment filter.
+///
+/// Single-account queries (`filter.account_id.is_some()`) order by
+/// `(entry_date ASC, line_id ASC)` to match general ledger running balances and
+/// keyset pagination. All-accounts queries order by
+/// `(entry_date ASC, journal_entry_id ASC, position ASC, line_id ASC)` so each
+/// entry's lines stay grouped together.
+pub async fn posted_detail_lines_in_range(
+    tx: &mut Tx,
+    filter: &RangeLineFilter,
+    cursor: Option<ActivityCursor>,
+    limit: Option<i64>,
+) -> anyhow::Result<Vec<PostedDetailLine>> {
+    let seg = filter.segment.unwrap_or_default();
+    let seg_sql = segment_filter_sql(5, 6);
+    let order_by = if filter.account_id.is_some() {
+        "je.entry_date ASC, jl.id ASC"
+    } else {
+        "je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC"
+    };
+    let sql = format!(
+        "SELECT
+             jl.id,
+             jl.journal_entry_id,
+             jl.account_id,
+             je.entry_date,
+             jl.side,
+             jl.amount_cents,
+             je.status,
+             je.entry_type,
+             jl.memo AS line_memo,
+             je.memo AS entry_memo,
+             je.contact_id AS entry_contact_id,
+             jl.position
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND je.entry_date >= $1
+           AND je.entry_date <= $2
+           AND ($3::uuid IS NULL OR jl.account_id = $3)
+           AND (NOT $4::boolean OR je.entry_type <> 'closing')
+           AND {seg_sql}
+           AND (
+               $7::date IS NULL
+               OR je.entry_date > $7
+               OR (je.entry_date = $7 AND jl.id > $8)
+           )
+         ORDER BY {order_by}
+         LIMIT $9"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(filter.account_id)
+        .bind(filter.exclude_closing)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .bind(cursor.map(|c| c.entry_date))
+        .bind(cursor.map(|c| c.line_id))
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side =
+                Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+            let raw_status: &str = r.get("status");
+            let status = EntryStatus::parse(raw_status)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry status in db: {raw_status}"))?;
+            let raw_type: &str = r.get("entry_type");
+            let entry_type = EntryType::parse(raw_type)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+            Ok(PostedDetailLine {
+                id: r.get("id"),
+                journal_entry_id: r.get("journal_entry_id"),
+                account_id: r.get("account_id"),
+                entry_date: r.get("entry_date"),
+                side,
+                amount: Cents(r.get("amount_cents")),
+                status,
+                entry_type,
+                line_memo: r.get("line_memo"),
+                entry_memo: r.get("entry_memo"),
+                entry_contact_id: r.get("entry_contact_id"),
+                position: r.get("position"),
             })
         })
         .collect()
