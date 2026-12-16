@@ -1,7 +1,10 @@
 //! Who may run what. A grant gives a person one role on a company; an agent
 //! key carries scopes instead. Both reduce to the permission a command needs.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::commands::{CommandSpec, RiskTier};
 
 /// A person's role on one company.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -87,6 +90,62 @@ pub fn role_allows(role: Role, permission: Permission) -> bool {
 /// get `admin` or `control`: those are a person's.
 pub fn scopes_allow(scopes: &[Permission], permission: Permission) -> bool {
     !matches!(permission, Permission::Admin | Permission::Control) && scopes.contains(&permission)
+}
+
+/// Whether an agent key with `scopes` and `read_only` flag may see and run `spec`.
+///
+/// Agent keys never reach `person_only` commands, never receive `admin` or
+/// `control` permissions, and when `read_only` is true may only run `Read`
+/// commands regardless of their granted scopes.
+pub fn agent_allows_command(scopes: &[Permission], read_only: bool, spec: &CommandSpec) -> bool {
+    !spec.person_only && (!read_only || spec.tier == RiskTier::Read) && scopes_allow(scopes, spec.permission)
+}
+
+/// Why an agent key was refused at authentication time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKeyAuthError {
+    Revoked,
+    Paused,
+    Expired,
+}
+
+impl AgentKeyAuthError {
+    pub fn code(self) -> &'static str {
+        match self {
+            AgentKeyAuthError::Revoked => "agent_key_revoked",
+            AgentKeyAuthError::Paused => "agent_key_paused",
+            AgentKeyAuthError::Expired => "agent_key_expired",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            AgentKeyAuthError::Revoked => "this agent key has been revoked",
+            AgentKeyAuthError::Paused => "this agent key is paused",
+            AgentKeyAuthError::Expired => "this agent key has expired",
+        }
+    }
+}
+
+/// Checks whether an agent key is active at `now`.
+///
+/// Precedence: revoked > paused > expired (`expires_at <= now`).
+pub fn check_agent_key_active(
+    revoked_at: Option<DateTime<Utc>>,
+    paused_at: Option<DateTime<Utc>>,
+    expires_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), AgentKeyAuthError> {
+    if revoked_at.is_some() {
+        return Err(AgentKeyAuthError::Revoked);
+    }
+    if paused_at.is_some() {
+        return Err(AgentKeyAuthError::Paused);
+    }
+    if expires_at.is_some_and(|exp| exp <= now) {
+        return Err(AgentKeyAuthError::Expired);
+    }
+    Ok(())
 }
 
 /// Capabilities a role carries on a company.
@@ -303,7 +362,82 @@ mod tests {
         assert_eq!(check_grant_remove(Role::Owner, Role::Owner, 2), Ok(()));
     }
 
+    #[test]
+    fn agent_key_active_status_enforces_revoked_paused_expired() {
+        use chrono::TimeZone;
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let past = now - chrono::Duration::seconds(1);
+        let future = now + chrono::Duration::seconds(1);
+
+        assert_eq!(check_agent_key_active(None, None, None, now), Ok(()));
+        assert_eq!(check_agent_key_active(None, None, Some(future), now), Ok(()));
+        assert_eq!(
+            check_agent_key_active(None, None, Some(now), now),
+            Err(AgentKeyAuthError::Expired)
+        );
+        assert_eq!(
+            check_agent_key_active(None, None, Some(past), now),
+            Err(AgentKeyAuthError::Expired)
+        );
+        assert_eq!(
+            check_agent_key_active(None, Some(past), Some(past), now),
+            Err(AgentKeyAuthError::Paused)
+        );
+        assert_eq!(
+            check_agent_key_active(Some(past), Some(past), Some(past), now),
+            Err(AgentKeyAuthError::Revoked)
+        );
+        assert_eq!(AgentKeyAuthError::Revoked.code(), "agent_key_revoked");
+        assert_eq!(AgentKeyAuthError::Paused.code(), "agent_key_paused");
+        assert_eq!(AgentKeyAuthError::Expired.code(), "agent_key_expired");
+    }
+
+    #[test]
+    fn read_only_key_allows_only_read_tier_commands() {
+        let scopes = [Permission::Read, Permission::Prepare, Permission::Post];
+        for spec in crate::commands::all() {
+            let allowed_rw = agent_allows_command(&scopes, false, spec);
+            let allowed_ro = agent_allows_command(&scopes, true, spec);
+            if spec.person_only || matches!(spec.permission, Permission::Admin | Permission::Control) {
+                assert!(!allowed_rw, "{}", spec.name);
+                assert!(!allowed_ro, "{}", spec.name);
+            } else if spec.tier == RiskTier::Read {
+                assert!(allowed_rw, "{}", spec.name);
+                assert!(allowed_ro, "{}", spec.name);
+            } else {
+                assert!(allowed_rw, "{}", spec.name);
+                assert!(!allowed_ro, "read_only must block {}", spec.name);
+            }
+        }
+    }
+
     proptest! {
+        #[test]
+        fn read_only_key_never_allows_non_read_tier(
+            scopes in prop::collection::vec(arb_permission(), 0..8),
+            perm in arb_permission(),
+            person_only in any::<bool>(),
+            tier_idx in 0u8..3,
+        ) {
+            let tier = match tier_idx {
+                0 => RiskTier::Read,
+                1 => RiskTier::Routine,
+                _ => RiskTier::Confirmed,
+            };
+            let spec = CommandSpec {
+                name: "test.cmd",
+                summary: "test",
+                tier,
+                person_only,
+                permission: perm,
+                input_schema: crate::commands::NO_INPUT,
+            };
+            let ok = agent_allows_command(&scopes, true, &spec);
+            if tier != RiskTier::Read || person_only || matches!(perm, Permission::Admin | Permission::Control) {
+                prop_assert!(!ok);
+            }
+        }
+
         #[test]
         fn role_permissions_are_monotonic(r1 in arb_role(), r2 in arb_role(), p in arb_permission()) {
             if r1 <= r2 && role_allows(r1, p) {

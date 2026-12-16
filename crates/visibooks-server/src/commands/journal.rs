@@ -103,7 +103,7 @@ fn actor_digest_tag(actor: &Actor) -> String {
 fn actor_can_prepare(actor: &Actor, role: Option<Role>) -> bool {
     match actor {
         Actor::Person { .. } => role.is_some_and(|r| permissions::role_allows(r, Permission::Prepare)),
-        Actor::Agent { scopes, .. } => permissions::scopes_allow(scopes, Permission::Prepare),
+        Actor::Agent { scopes, read_only, .. } => !*read_only && permissions::scopes_allow(scopes, Permission::Prepare),
         Actor::System => true,
     }
 }

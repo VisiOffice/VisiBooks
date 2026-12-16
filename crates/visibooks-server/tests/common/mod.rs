@@ -165,6 +165,7 @@ impl TestApp {
                 key_id: k.id,
                 company_id: company,
                 scopes: scopes.to_vec(),
+                read_only: false,
             },
             key,
         )
