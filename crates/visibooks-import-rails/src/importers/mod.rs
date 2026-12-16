@@ -21,8 +21,10 @@ pub mod settings;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::ImportContext;
+use crate::blobs::BlobCopier;
 use crate::report::TableOutcome;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -42,9 +44,24 @@ pub trait TableImporter: Send + Sync {
 
 /// Ordered list of table importers run after the company row itself is imported.
 ///
-/// Add new importers here in foreign-key dependency order as later issues add
-/// ledger tables (accounts, segments, periods, journal entries, etc.).
+/// Runs without blob copying configured (attachments are flagged
+/// `blob_copy_unconfigured` and CSV uploads are imported as metadata rows).
 pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
+    default_importers_with_copier(None)
+}
+
+/// Ordered list of table importers configured with an optional [`BlobCopier`]
+/// shared by [`csv_uploads::CsvUploadsImporter`] and
+/// [`attachments::AttachmentsImporter`].
+pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec<Box<dyn TableImporter>> {
+    let csv_importer = match copier.clone() {
+        Some(c) => csv_uploads::CsvUploadsImporter::with_copier(c),
+        None => csv_uploads::CsvUploadsImporter::new(),
+    };
+    let attachments_importer = match copier {
+        Some(c) => attachments::AttachmentsImporter::with_copier(c),
+        None => attachments::AttachmentsImporter::new(),
+    };
     vec![
         Box::new(people::PeopleImporter),
         Box::new(grants::GrantsImporter),
@@ -52,10 +69,10 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
         Box::new(accounts::AccountsImporter),
         Box::new(contacts::ContactsImporter),
         Box::new(periods::PeriodsImporter),
-        Box::new(csv_uploads::CsvUploadsImporter),
+        Box::new(csv_importer),
         Box::new(journal_entries::JournalEntriesImporter),
         Box::new(adjustment_requests::AdjustmentRequestsImporter),
-        Box::new(attachments::AttachmentsImporter::new()),
+        Box::new(attachments_importer),
         Box::new(settings::SettingsImporter),
         Box::new(opening_balance_versions::OpeningBalanceVersionsImporter),
         Box::new(events::EventsImporter),

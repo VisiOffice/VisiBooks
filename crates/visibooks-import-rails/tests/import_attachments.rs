@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 use visibooks_domain::account::{AccountType, NormalBalance};
 use visibooks_domain::attachment::{AllowedContentType, MAX_ATTACHMENT_BYTES, RecordType};
 use visibooks_import_rails::importers::attachments::{
-    AttachmentBlobCopier, AttachmentsImporter, BlobCopyError, CopyBlobRequest, RAILS_TABLE_BOOKS_ATTACHMENTS,
+    AttachmentBlobCopier, AttachmentsImporter, BlobCopyError, CopiedBlob, CopyBlobRequest,
+    RAILS_TABLE_BOOKS_ATTACHMENTS,
 };
 use visibooks_import_rails::importers::grants::GrantsImporter;
 use visibooks_import_rails::importers::journal_entries::{
@@ -19,7 +21,9 @@ use visibooks_import_rails::importers::journal_entries::{
 };
 use visibooks_import_rails::importers::people::PeopleImporter;
 use visibooks_import_rails::{
-    BoxFuture, DEFAULT_ISSUER, ImportOptions, TableImporter, default_importers, run_import_on_pools,
+    BlobSource, BlobStorageError, BoxFuture, DEFAULT_ISSUER, ImportContext, ImportOptions, LocalBlobTarget,
+    TableImporter, TableOutcome, VerifiedBlobCopier, default_importers, default_importers_with_copier,
+    run_import_on_pools,
 };
 use visibooks_store::accounts::{self, NewAccount};
 use visibooks_store::journal::ListFilter;
@@ -198,7 +202,7 @@ impl FakeBlobCopier {
 }
 
 impl AttachmentBlobCopier for FakeBlobCopier {
-    fn copy_blob<'a>(&'a self, req: CopyBlobRequest<'a>) -> BoxFuture<'a, Result<(), BlobCopyError>> {
+    fn copy_blob<'a>(&'a self, req: CopyBlobRequest<'a>) -> BoxFuture<'a, Result<CopiedBlob, BlobCopyError>> {
         let source_key = req.source_key.to_owned();
         let archived = req.archived;
         let dest_key = req.dest_key.to_owned();
@@ -212,6 +216,7 @@ impl AttachmentBlobCopier for FakeBlobCopier {
                 .get(&source_key)
                 .cloned()
                 .ok_or_else(|| BlobCopyError::NotFound(source_key.clone()))?;
+            let byte_size = bytes.len() as u64;
             self.copied.lock().unwrap().push(CopiedRecord {
                 source_key,
                 archived,
@@ -220,7 +225,7 @@ impl AttachmentBlobCopier for FakeBlobCopier {
                 expected_sha256,
                 bytes,
             });
-            Ok(())
+            Ok(CopiedBlob { byte_size })
         })
     }
 }
@@ -758,4 +763,250 @@ async fn default_importer_imports_metadata_and_flags_unconfigured_blob_copier() 
             .unwrap(),
         1
     );
+}
+
+#[derive(Default)]
+struct InMemorySource {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl InMemorySource {
+    fn insert(&self, key: &str, bytes: &[u8]) {
+        self.objects.lock().unwrap().insert(key.to_owned(), bytes.to_vec());
+    }
+}
+
+impl BlobSource for InMemorySource {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BlobStorageError>> {
+        let key = key.to_owned();
+        Box::pin(async move { Ok(self.objects.lock().unwrap().get(&key).cloned()) })
+    }
+}
+
+struct FailingImporter;
+
+impl TableImporter for FailingImporter {
+    fn table_name(&self) -> &'static str {
+        "simulated_failure"
+    }
+
+    fn import<'a>(&'a self, _cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
+        Box::pin(async { anyhow::bail!("simulated downstream failure") })
+    }
+}
+
+#[tokio::test]
+async fn verified_blob_copier_verifies_sha256_and_size_uses_archive_fallback_and_cleans_up_on_rollback() {
+    let Some(db) = setup_db().await else {
+        return;
+    };
+    let (team_id, company_id, rails_je_id) = seed_company_with_journal_entry(&db).await;
+
+    let pdf_bytes = b"%PDF-1.7 verified hot attachment";
+    let pdf_sha = hex::encode(Sha256::digest(pdf_bytes));
+
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let png_sha = hex::encode(Sha256::digest(&png_bytes));
+
+    let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let jpg_sha = hex::encode(Sha256::digest(&jpg_bytes));
+
+    let bad_sha_bytes = b"%PDF-1.7 tampered bytes";
+    let expected_different_sha = "f".repeat(64);
+
+    let bad_size_bytes = b"%PDF-1.7 wrong length";
+    let bad_size_sha = hex::encode(Sha256::digest(bad_size_bytes));
+
+    let hot_id = next_id();
+    let cold_id = next_id();
+    let fallback_id = next_id();
+    let missing_id = next_id();
+    let bad_sha_id = next_id();
+    let bad_size_id = next_id();
+
+    let key_hot = format!("books/attachments/team/{team_id}/journal_entry/{rails_je_id}/hot.pdf");
+    let key_cold = format!("books/attachments/team/{team_id}/journal_entry/{rails_je_id}/cold.png");
+    let key_fallback = format!("books/attachments/team/{team_id}/journal_entry/{rails_je_id}/fallback.jpg");
+    let key_missing = format!("books/attachments/team/{team_id}/journal_entry/{rails_je_id}/missing.pdf");
+    let key_bad_sha = format!("books/attachments/team/{team_id}/journal_entry/{rails_je_id}/bad-sha.pdf");
+    let key_bad_size = format!("books/attachments/team/{team_id}/journal_entry/{rails_je_id}/bad-size.pdf");
+
+    insert_rails_attachment(
+        &db.pool,
+        hot_id,
+        team_id,
+        "Books::JournalEntry",
+        rails_je_id,
+        &key_hot,
+        &pdf_sha,
+        "hot.pdf",
+        "application/pdf",
+        pdf_bytes.len() as i64,
+        None,
+    )
+    .await;
+    insert_rails_attachment(
+        &db.pool,
+        cold_id,
+        team_id,
+        "Books::JournalEntry",
+        rails_je_id,
+        &key_cold,
+        &png_sha,
+        "cold.png",
+        "image/png",
+        png_bytes.len() as i64,
+        Some(fixed_now().naive_utc()),
+    )
+    .await;
+    // Unflagged archived blob: archived_at IS NULL in Rails DB, yet object lives in cold archive bucket.
+    insert_rails_attachment(
+        &db.pool,
+        fallback_id,
+        team_id,
+        "Books::JournalEntry",
+        rails_je_id,
+        &key_fallback,
+        &jpg_sha,
+        "fallback.jpg",
+        "image/jpeg",
+        jpg_bytes.len() as i64,
+        None,
+    )
+    .await;
+    insert_rails_attachment(
+        &db.pool,
+        missing_id,
+        team_id,
+        "Books::JournalEntry",
+        rails_je_id,
+        &key_missing,
+        &pdf_sha,
+        "missing.pdf",
+        "application/pdf",
+        128,
+        None,
+    )
+    .await;
+    insert_rails_attachment(
+        &db.pool,
+        bad_sha_id,
+        team_id,
+        "Books::JournalEntry",
+        rails_je_id,
+        &key_bad_sha,
+        &expected_different_sha,
+        "tampered.pdf",
+        "application/pdf",
+        bad_sha_bytes.len() as i64,
+        None,
+    )
+    .await;
+    insert_rails_attachment(
+        &db.pool,
+        bad_size_id,
+        team_id,
+        "Books::JournalEntry",
+        rails_je_id,
+        &key_bad_size,
+        &bad_size_sha,
+        "wrong-size.pdf",
+        "application/pdf",
+        (bad_size_bytes.len() as i64) + 50,
+        None,
+    )
+    .await;
+
+    let primary = Arc::new(InMemorySource::default());
+    let archive = Arc::new(InMemorySource::default());
+    primary.insert(&key_hot, pdf_bytes);
+    primary.insert(&key_bad_sha, bad_sha_bytes);
+    primary.insert(&key_bad_size, bad_size_bytes);
+    archive.insert(&key_cold, &png_bytes);
+    archive.insert(&key_fallback, &jpg_bytes);
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = Arc::new(LocalBlobTarget::new(target_dir.path()));
+    let copier: Arc<dyn AttachmentBlobCopier> =
+        Arc::new(VerifiedBlobCopier::new(primary, target).with_archive(archive));
+
+    let opts = ImportOptions {
+        rails_url: db.url.clone(),
+        target_url: db.url.clone(),
+        rails_company_id: team_id,
+        dry_run: false,
+        rails_schema: Some("rails".into()),
+        issuer: DEFAULT_ISSUER.into(),
+        now: fixed_now(),
+    };
+
+    // 1. If a downstream importer fails, transaction rolls back AND copied target blobs are cleaned up.
+    let mut failing_importers = default_importers_with_copier(Some(copier.clone()));
+    failing_importers.push(Box::new(FailingImporter));
+    let err = run_import_on_pools(&db.pool, &db.store, &opts, failing_importers)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated_failure"));
+
+    // Verify no files remain in target_dir after rollback cleanup.
+    let mut remaining_files = Vec::new();
+    let mut stack = vec![target_dir.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                remaining_files.push(path);
+            }
+        }
+    }
+    assert!(
+        remaining_files.is_empty(),
+        "rollback must delete copied target blobs, found: {remaining_files:?}"
+    );
+
+    // 2. Real import copies all 3 valid blobs and flags missing, checksum mismatch, and size mismatch.
+    let report = run_import_on_pools(
+        &db.pool,
+        &db.store,
+        &opts,
+        default_importers_with_copier(Some(copier.clone())),
+    )
+    .await
+    .unwrap();
+
+    let att_table = report.table(RAILS_TABLE_BOOKS_ATTACHMENTS).unwrap();
+    assert_eq!(att_table.imported, 3);
+    assert_eq!(att_table.skipped, 3);
+
+    let flags: HashMap<i64, (&str, &str)> = report
+        .flagged
+        .iter()
+        .filter(|f| f.table == RAILS_TABLE_BOOKS_ATTACHMENTS)
+        .map(|f| (f.rails_id, (f.code.as_str(), f.reason.as_str())))
+        .collect();
+    assert_eq!(flags.get(&missing_id).map(|v| v.0), Some("blob_copy_failed"));
+    assert!(flags[&missing_id].1.contains("not found"));
+    assert_eq!(flags.get(&bad_sha_id).map(|v| v.0), Some("blob_copy_failed"));
+    assert!(flags[&bad_sha_id].1.contains("checksum mismatch"));
+    assert_eq!(flags.get(&bad_size_id).map(|v| v.0), Some("blob_copy_failed"));
+    assert!(flags[&bad_size_id].1.contains("byte size mismatch"));
+
+    // Verify all 3 imported attachments exist in DB AND their target files match on disk.
+    let mut tx = db.store.begin(company_id).await.unwrap();
+    let je_uuid = import::lookup_id(&mut tx, company_id, "books_journal_entries", rails_je_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = attachments::list_for_record(&mut tx, RecordType::JournalEntry, je_uuid)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        let on_disk = std::fs::read(target_dir.path().join(&row.blob_key)).unwrap();
+        assert_eq!(on_disk.len() as i64, row.file_size_bytes);
+        assert_eq!(hex::encode(Sha256::digest(&on_disk)), row.sha256);
+    }
+    tx.rollback().await.unwrap();
 }

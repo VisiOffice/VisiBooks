@@ -1,21 +1,26 @@
 //! Integration tests for importing Rails `books_csv_uploads` and the
 //! `csv_upload_id` link on `books_journal_entries` via `visibooks-import-rails`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 use visibooks_domain::account::{AccountType, NormalBalance};
-use visibooks_domain::csv_import::{CsvUploadStatus, GroupingMode};
+use visibooks_domain::csv_import::{self, CsvUploadStatus, GroupingMode};
 use visibooks_domain::ledger::{EntrySource, EntryStatus};
 use visibooks_import_rails::importers::csv_uploads::RAILS_TABLE_CSV_UPLOADS;
 use visibooks_import_rails::importers::journal_entries::{
     RAILS_TABLE_ACCOUNTS, RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_PERIODS,
 };
-use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
+use visibooks_import_rails::{
+    BlobCopier, BlobSource, BlobStorageError, BoxFuture, DEFAULT_ISSUER, ImportOptions, LocalBlobTarget,
+    VerifiedBlobCopier, default_importers, default_importers_with_copier, run_import_on_pools,
+};
 use visibooks_store::accounts::{self, NewAccount};
 use visibooks_store::{Store, csv_uploads, import, journal, periods};
 
@@ -652,4 +657,337 @@ async fn flags_bad_csv_upload_rows_and_missing_links_without_aborting() {
         .unwrap();
     let row = journal::get(&mut tx, je_uuid).await.unwrap().unwrap();
     assert_eq!(row.csv_upload_id, None);
+}
+
+#[derive(Default)]
+struct InMemorySource {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    reads: Mutex<Vec<String>>,
+}
+
+impl InMemorySource {
+    fn insert(&self, key: &str, bytes: &[u8]) {
+        self.objects.lock().unwrap().insert(key.to_owned(), bytes.to_vec());
+    }
+
+    fn read_count(&self, key: &str) -> usize {
+        self.reads.lock().unwrap().iter().filter(|k| k.as_str() == key).count()
+    }
+}
+
+impl BlobSource for InMemorySource {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BlobStorageError>> {
+        let key = key.to_owned();
+        Box::pin(async move {
+            self.reads.lock().unwrap().push(key.clone());
+            Ok(self.objects.lock().unwrap().get(&key).cloned())
+        })
+    }
+}
+
+#[tokio::test]
+async fn copies_csv_upload_files_verifies_sha256_flags_missing_or_corrupt_and_backfills_on_rerun() {
+    let Some(db) = setup_db().await else {
+        return;
+    };
+    let (team_id, user_id) = seed_team_and_user(&db.pool).await;
+    let (company_id, r_period, r_cash, r_rev) = bootstrap_company_with_period_and_accounts(&db, team_id).await;
+
+    let hot_csv = b"entry_id,date,account,debit,credit\n1,2026-01-10,1000,100.00,\n1,2026-01-10,4000,,100.00\n";
+    let hot_sha = hex::encode(Sha256::digest(hot_csv));
+
+    let archived_csv = b"date,account,debit,credit\n2026-01-11,1000,50.00,\n2026-01-11,4000,,50.00\n";
+    let archived_sha = hex::encode(Sha256::digest(archived_csv));
+
+    let missing_sha = "a".repeat(64);
+    let corrupt_sha = "b".repeat(64);
+
+    let up_hot = next_id();
+    let up_archived = next_id();
+    let up_missing = next_id();
+    let up_corrupt = next_id();
+
+    let key_hot = format!("books/csv_uploads/team/{team_id}/{hot_sha}.csv");
+    let key_archived = format!("books/csv_uploads/team/{team_id}/{archived_sha}.csv");
+    let key_corrupt = format!("books/csv_uploads/team/{team_id}/{corrupt_sha}.csv");
+
+    insert_rails_upload(
+        &db.pool,
+        up_hot,
+        team_id,
+        Some(user_id),
+        "hot.csv",
+        &hot_sha,
+        0,
+        Some(json!({ "entry_id": 0, "date": 1 })),
+        Some(2),
+        Some(1),
+        Some(0),
+        Some(0),
+    )
+    .await;
+    insert_rails_upload(
+        &db.pool,
+        up_archived,
+        team_id,
+        Some(user_id),
+        "archived.csv",
+        &archived_sha,
+        1,
+        Some(json!({ "date": 0 })),
+        Some(2),
+        Some(1),
+        Some(1),
+        Some(0),
+    )
+    .await;
+    sqlx::query("UPDATE rails.books_csv_uploads SET archived_at = $2 WHERE id = $1")
+        .bind(up_archived)
+        .bind(fixed_now().naive_utc())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    insert_rails_upload(
+        &db.pool,
+        up_missing,
+        team_id,
+        Some(user_id),
+        "missing.csv",
+        &missing_sha,
+        1,
+        None,
+        Some(2),
+        Some(1),
+        Some(1),
+        Some(0),
+    )
+    .await;
+    insert_rails_upload(
+        &db.pool,
+        up_corrupt,
+        team_id,
+        Some(user_id),
+        "corrupt.csv",
+        &corrupt_sha,
+        1,
+        None,
+        Some(2),
+        Some(1),
+        Some(1),
+        Some(0),
+    )
+    .await;
+
+    // Link a journal entry to `up_missing` to prove provenance survives when the source CSV file is gone.
+    let ts = fixed_now().naive_utc();
+    let je_id = next_id();
+    sqlx::query(
+        "INSERT INTO rails.books_journal_entries (
+             id, owner_type, owner_id, period_id, entry_date, memo,
+             status, entry_type, source, kind, csv_upload_id, created_by_user_id,
+             posted_at, edit_revision, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, '2026-01-12', 'Linked to missing CSV', 1, 0, 1, 'normal', $4, $5, $6, 0, $6, $6)",
+    )
+    .bind(je_id)
+    .bind(team_id)
+    .bind(r_period)
+    .bind(up_missing)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails.books_journal_lines (
+             id, journal_entry_id, account_id, debit_amount_minor, credit_amount_minor,
+             position, created_at, updated_at
+         ) VALUES ($1, $2, $3, 1000, 0, 1, $4, $4), ($5, $2, $6, 0, 1000, 2, $4, $4)",
+    )
+    .bind(next_id())
+    .bind(je_id)
+    .bind(r_cash)
+    .bind(ts)
+    .bind(next_id())
+    .bind(r_rev)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let primary = Arc::new(InMemorySource::default());
+    let archive = Arc::new(InMemorySource::default());
+    primary.insert(&key_hot, hot_csv);
+    primary.insert(&key_corrupt, b"corrupted csv bytes");
+    archive.insert(&key_archived, archived_csv);
+
+    let target_dir = tempfile::tempdir().unwrap();
+    let target = Arc::new(LocalBlobTarget::new(target_dir.path()));
+    let copier: Arc<dyn BlobCopier> =
+        Arc::new(VerifiedBlobCopier::new(primary.clone(), target).with_archive(archive.clone()));
+
+    // 1. Dry-run never writes blobs to target_dir.
+    let dry = run_import_on_pools(
+        &db.pool,
+        &db.store,
+        &opts_for(&db, team_id, true),
+        default_importers_with_copier(Some(copier.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry.table(RAILS_TABLE_CSV_UPLOADS).unwrap().imported, 4);
+    assert_eq!(std::fs::read_dir(target_dir.path()).unwrap().count(), 0);
+
+    // 2. Live import copies valid hot + archived CSVs, flags missing + corrupt, and keeps all 4 metadata rows.
+    let report = run_import_on_pools(
+        &db.pool,
+        &db.store,
+        &opts_for(&db, team_id, false),
+        default_importers_with_copier(Some(copier.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.table(RAILS_TABLE_CSV_UPLOADS).unwrap().imported, 4);
+    assert_eq!(report.table(RAILS_TABLE_JOURNAL_ENTRIES).unwrap().imported, 1);
+
+    let csv_flags: HashMap<i64, (&str, &str)> = report
+        .flagged
+        .iter()
+        .filter(|f| f.table == RAILS_TABLE_CSV_UPLOADS)
+        .map(|f| (f.rails_id, (f.code.as_str(), f.reason.as_str())))
+        .collect();
+    assert_eq!(csv_flags.len(), 2, "unexpected flags: {csv_flags:?}");
+    assert_eq!(csv_flags[&up_missing].0, "blob_copy_failed");
+    assert!(csv_flags[&up_missing].1.contains("not found"));
+    assert_eq!(csv_flags[&up_corrupt].0, "blob_copy_failed");
+    assert!(csv_flags[&up_corrupt].1.contains("checksum mismatch"));
+
+    let (hot_uuid, archived_uuid, missing_uuid, corrupt_uuid) = {
+        let mut tx = db.store.begin(company_id).await.unwrap();
+        let hot_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_CSV_UPLOADS, up_hot)
+            .await
+            .unwrap()
+            .unwrap();
+        let archived_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_CSV_UPLOADS, up_archived)
+            .await
+            .unwrap()
+            .unwrap();
+        let missing_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_CSV_UPLOADS, up_missing)
+            .await
+            .unwrap()
+            .unwrap();
+        let corrupt_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_CSV_UPLOADS, up_corrupt)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hot_row = csv_uploads::get_for_update_with_data(&mut tx, hot_uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_hot_key = csv_import::blob_key(company_id, hot_uuid);
+        assert_eq!(hot_row.upload.blob_key.as_deref(), Some(expected_hot_key.as_str()));
+        assert_eq!(hot_row.upload.byte_size, hot_csv.len() as i64);
+        assert!(hot_row.raw_csv.is_none());
+        assert_eq!(
+            std::fs::read(target_dir.path().join(&expected_hot_key)).unwrap(),
+            hot_csv
+        );
+
+        let arch_row = csv_uploads::get_for_update_with_data(&mut tx, archived_uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_arch_key = csv_import::blob_key(company_id, archived_uuid);
+        assert_eq!(arch_row.upload.blob_key.as_deref(), Some(expected_arch_key.as_str()));
+        assert_eq!(arch_row.upload.byte_size, archived_csv.len() as i64);
+        assert!(arch_row.raw_csv.is_none());
+        assert_eq!(
+            std::fs::read(target_dir.path().join(&expected_arch_key)).unwrap(),
+            archived_csv
+        );
+
+        let missing_row = csv_uploads::get(&mut tx, missing_uuid).await.unwrap().unwrap();
+        assert_eq!(missing_row.blob_key, None);
+        assert_eq!(missing_row.byte_size, 0);
+
+        let corrupt_row = csv_uploads::get(&mut tx, corrupt_uuid).await.unwrap().unwrap();
+        assert_eq!(corrupt_row.blob_key, None);
+        assert_eq!(corrupt_row.byte_size, 0);
+
+        // Journal entry kept its csv_upload_id provenance despite missing source blob.
+        let je_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_JOURNAL_ENTRIES, je_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let je = journal::get(&mut tx, je_uuid).await.unwrap().unwrap();
+        assert_eq!(je.csv_upload_id, Some(missing_uuid));
+
+        (hot_uuid, archived_uuid, missing_uuid, corrupt_uuid)
+    };
+
+    // 3. Re-running does not re-read already-copied blobs; once a previously missing object appears,
+    //    re-running backfills its blob_key and byte_size cleanly.
+    assert_eq!(primary.read_count(&key_hot), 1);
+    assert_eq!(archive.read_count(&key_archived), 1);
+
+    let restored_csv = b"date,account,debit,credit\n2026-01-12,1000,10.00,\n2026-01-12,4000,,10.00\n";
+    let restored_sha = hex::encode(Sha256::digest(restored_csv));
+    let restored_key = format!("books/csv_uploads/team/{team_id}/{restored_sha}.csv");
+    sqlx::query("UPDATE rails.books_csv_uploads SET sha256 = $2, csv_blob_key = $3 WHERE id = $1")
+        .bind(up_missing)
+        .bind(&restored_sha)
+        .bind(&restored_key)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    primary.insert(&restored_key, restored_csv);
+
+    let rerun = run_import_on_pools(
+        &db.pool,
+        &db.store,
+        &opts_for(&db, team_id, false),
+        default_importers_with_copier(Some(copier)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rerun.table(RAILS_TABLE_CSV_UPLOADS).unwrap().updated, 1);
+    assert_eq!(rerun.table(RAILS_TABLE_CSV_UPLOADS).unwrap().skipped, 3);
+    // Hot & archived uploads were NOT re-fetched.
+    assert_eq!(primary.read_count(&key_hot), 1);
+    assert_eq!(archive.read_count(&key_archived), 1);
+
+    let mut tx = db.store.begin(company_id).await.unwrap();
+    let backfilled = csv_uploads::get(&mut tx, missing_uuid).await.unwrap().unwrap();
+    let expected_missing_key = csv_import::blob_key(company_id, missing_uuid);
+    assert_eq!(backfilled.blob_key.as_deref(), Some(expected_missing_key.as_str()));
+    assert_eq!(backfilled.byte_size, restored_csv.len() as i64);
+    assert_eq!(
+        std::fs::read(target_dir.path().join(&expected_missing_key)).unwrap(),
+        restored_csv
+    );
+    // Sanity check earlier ids unchanged.
+    assert!(
+        csv_uploads::get(&mut tx, hot_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .blob_key
+            .is_some()
+    );
+    assert!(
+        csv_uploads::get(&mut tx, archived_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .blob_key
+            .is_some()
+    );
+    assert!(
+        csv_uploads::get(&mut tx, corrupt_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .blob_key
+            .is_none()
+    );
 }
