@@ -23,7 +23,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 3 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **12** | |
+| **Total** | **60** | **14** | |
 
 ## Verb table
 
