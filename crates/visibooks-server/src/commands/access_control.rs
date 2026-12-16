@@ -1,8 +1,9 @@
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::permissions::{self, GrantPolicyError, Role};
-use visibooks_store::access;
+use visibooks_store::access::{self, NewAgentKey, UpdateAgentKey};
 
 use super::{CommandError, Cx, parse};
 use crate::{Actor, auth};
@@ -17,6 +18,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "grant.remove" => remove_grant(cx, parse(input)?).await,
         "agent_key.list" => list_agent_keys(cx, parse(input)?).await,
         "agent_key.create" => create_agent_key(cx, parse(input)?).await,
+        "agent_key.update" => update_agent_key(cx, parse(input)?).await,
+        "agent_key.pause" => pause_agent_key(cx, parse(input)?).await,
+        "agent_key.resume" => resume_agent_key(cx, parse(input)?).await,
         "agent_key.revoke" => revoke_agent_key(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
@@ -121,11 +125,22 @@ async fn list_agent_keys(cx: &mut Cx<'_>, input: ListAgentKeys) -> Result<Value,
     Ok(json!({ "agent_keys": keys }))
 }
 
+fn deserialize_patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateAgentKey {
     name: String,
     scopes: Vec<String>,
+    #[serde(default)]
+    read_only: bool,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 async fn create_agent_key(cx: &mut Cx<'_>, input: CreateAgentKey) -> Result<Value, CommandError> {
@@ -137,14 +152,37 @@ async fn create_agent_key(cx: &mut Cx<'_>, input: CreateAgentKey) -> Result<Valu
         return Err(CommandError::Invalid("name must be 1-120 characters".into()));
     }
     let scopes = permissions::parse_agent_scopes(&input.scopes).map_err(CommandError::Invalid)?;
+    if let Some(exp) = input.expires_at
+        && exp <= cx.now
+    {
+        return Err(CommandError::Invalid("expires_at must be in the future".into()));
+    }
     let (raw_key, key_hash) = auth::new_agent_key();
-    let key = access::create_agent_key(&mut cx.tx, cx.company_id, name, &key_hash, &scopes, person_id, cx.now).await?;
+    let key = access::create_agent_key_with_options(
+        &mut cx.tx,
+        NewAgentKey {
+            company_id: cx.company_id,
+            name,
+            key_hash: &key_hash,
+            scopes: &scopes,
+            read_only: input.read_only,
+            expires_at: input.expires_at,
+            created_by: person_id,
+            now: cx.now,
+        },
+    )
+    .await?;
     // Never write the raw key or its hash to the event log.
     let scope_names: Vec<&str> = key.scopes.iter().map(|s| s.as_str()).collect();
     cx.emit(
         "agent_key.created",
         Some(key.id),
-        json!({ "name": key.name, "scopes": scope_names }),
+        json!({
+            "name": key.name,
+            "scopes": scope_names,
+            "read_only": key.read_only,
+            "expires_at": key.expires_at,
+        }),
     )
     .await?;
     Ok(json!({ "agent_key": key, "raw_key": raw_key }))
@@ -152,21 +190,176 @@ async fn create_agent_key(cx: &mut Cx<'_>, input: CreateAgentKey) -> Result<Valu
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RevokeAgentKey {
+struct UpdateAgentKeyInput {
+    key_id: Uuid,
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    expires_at: Option<Option<DateTime<Utc>>>,
+    read_only: Option<bool>,
+    scopes: Option<Vec<String>>,
+}
+
+async fn update_agent_key(cx: &mut Cx<'_>, input: UpdateAgentKeyInput) -> Result<Value, CommandError> {
+    let existing = access::get_agent_key(&mut cx.tx, cx.company_id, input.key_id)
+        .await?
+        .ok_or(CommandError::NotFound("agent_key"))?;
+    if existing.revoked_at.is_some() {
+        return Err(CommandError::refused(
+            "agent_key_revoked",
+            "cannot update a revoked agent key",
+        ));
+    }
+
+    let mut changes = Map::new();
+    let mut next_name = existing.name.clone();
+    let mut next_scopes = existing.scopes.clone();
+    let mut next_read_only = existing.read_only;
+    let mut next_expires_at = existing.expires_at;
+
+    if let Some(raw_name) = input.name {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 120 {
+            return Err(CommandError::Invalid("name must be 1-120 characters".into()));
+        }
+        if trimmed != existing.name {
+            changes.insert("name".into(), json!({ "from": existing.name, "to": trimmed }));
+            next_name = trimmed.to_owned();
+        }
+    }
+
+    if let Some(patch_exp) = input.expires_at {
+        if let Some(exp) = patch_exp
+            && exp <= cx.now
+        {
+            return Err(CommandError::Invalid("expires_at must be in the future".into()));
+        }
+        if patch_exp != existing.expires_at {
+            changes.insert(
+                "expires_at".into(),
+                json!({ "from": existing.expires_at, "to": patch_exp }),
+            );
+            next_expires_at = patch_exp;
+        }
+    }
+
+    if let Some(ro) = input.read_only
+        && ro != existing.read_only
+    {
+        changes.insert("read_only".into(), json!({ "from": existing.read_only, "to": ro }));
+        next_read_only = ro;
+    }
+
+    if let Some(raw_scopes) = input.scopes {
+        let parsed = permissions::parse_agent_scopes(&raw_scopes).map_err(CommandError::Invalid)?;
+        if parsed != existing.scopes {
+            let from_names: Vec<&str> = existing.scopes.iter().map(|s| s.as_str()).collect();
+            let to_names: Vec<&str> = parsed.iter().map(|s| s.as_str()).collect();
+            changes.insert("scopes".into(), json!({ "from": from_names, "to": to_names }));
+            next_scopes = parsed;
+        }
+    }
+
+    if changes.is_empty() {
+        return Err(CommandError::NoChange("agent_key.update"));
+    }
+
+    let updated = access::update_agent_key(
+        &mut cx.tx,
+        cx.company_id,
+        input.key_id,
+        UpdateAgentKey {
+            name: &next_name,
+            scopes: &next_scopes,
+            read_only: next_read_only,
+            expires_at: next_expires_at,
+            now: cx.now,
+        },
+    )
+    .await?
+    .ok_or(CommandError::NotFound("agent_key"))?;
+
+    cx.emit(
+        "agent_key.updated",
+        Some(updated.id),
+        json!({ "name": updated.name, "changes": Value::Object(changes) }),
+    )
+    .await?;
+    Ok(json!({ "agent_key": updated }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyIdInput {
     key_id: Uuid,
 }
 
-async fn revoke_agent_key(cx: &mut Cx<'_>, input: RevokeAgentKey) -> Result<Value, CommandError> {
+async fn pause_agent_key(cx: &mut Cx<'_>, input: KeyIdInput) -> Result<Value, CommandError> {
+    let Actor::Person { person_id } = *cx.actor else {
+        return Err(CommandError::PersonOnly("agent_key.pause"));
+    };
+    let existing = access::get_agent_key(&mut cx.tx, cx.company_id, input.key_id)
+        .await?
+        .ok_or(CommandError::NotFound("agent_key"))?;
+    if existing.revoked_at.is_some() {
+        return Err(CommandError::refused(
+            "agent_key_revoked",
+            "cannot pause a revoked agent key",
+        ));
+    }
+    if existing.paused_at.is_some() {
+        return Err(CommandError::NoChange("agent_key.pause"));
+    }
+    let paused = access::pause_agent_key(&mut cx.tx, cx.company_id, input.key_id, person_id, cx.now)
+        .await?
+        .ok_or(CommandError::NoChange("agent_key.pause"))?;
+    cx.emit(
+        "agent_key.paused",
+        Some(paused.id),
+        json!({ "name": paused.name, "paused_by": person_id, "paused_at": cx.now }),
+    )
+    .await?;
+    Ok(json!({ "agent_key": paused }))
+}
+
+async fn resume_agent_key(cx: &mut Cx<'_>, input: KeyIdInput) -> Result<Value, CommandError> {
+    let existing = access::get_agent_key(&mut cx.tx, cx.company_id, input.key_id)
+        .await?
+        .ok_or(CommandError::NotFound("agent_key"))?;
+    if existing.revoked_at.is_some() {
+        return Err(CommandError::refused(
+            "agent_key_revoked",
+            "cannot resume a revoked agent key",
+        ));
+    }
+    if existing.paused_at.is_none() {
+        return Err(CommandError::NoChange("agent_key.resume"));
+    }
+    let resumed = access::resume_agent_key(&mut cx.tx, cx.company_id, input.key_id, cx.now)
+        .await?
+        .ok_or(CommandError::NoChange("agent_key.resume"))?;
+    cx.emit("agent_key.resumed", Some(resumed.id), json!({ "name": resumed.name }))
+        .await?;
+    Ok(json!({ "agent_key": resumed }))
+}
+
+async fn revoke_agent_key(cx: &mut Cx<'_>, input: KeyIdInput) -> Result<Value, CommandError> {
+    let Actor::Person { person_id } = *cx.actor else {
+        return Err(CommandError::PersonOnly("agent_key.revoke"));
+    };
     let existing = access::get_agent_key(&mut cx.tx, cx.company_id, input.key_id)
         .await?
         .ok_or(CommandError::NotFound("agent_key"))?;
     if existing.revoked_at.is_some() {
         return Err(CommandError::NoChange("agent_key.revoke"));
     }
-    let revoked = access::revoke_agent_key(&mut cx.tx, cx.company_id, input.key_id, cx.now)
+    let revoked = access::revoke_agent_key(&mut cx.tx, cx.company_id, input.key_id, Some(person_id), cx.now)
         .await?
         .ok_or(CommandError::NoChange("agent_key.revoke"))?;
-    cx.emit("agent_key.revoked", Some(revoked.id), json!({ "name": revoked.name }))
-        .await?;
+    cx.emit(
+        "agent_key.revoked",
+        Some(revoked.id),
+        json!({ "name": revoked.name, "revoked_by": person_id }),
+    )
+    .await?;
     Ok(json!({ "agent_key": revoked }))
 }

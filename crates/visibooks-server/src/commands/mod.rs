@@ -250,6 +250,11 @@ impl<'a> Cx<'a> {
             if spec.person_only && !matches!(self.actor, Actor::Person { .. }) {
                 return Err(CommandError::PersonOnly(spec.name));
             }
+            if let Actor::Agent { read_only: true, .. } = self.actor
+                && spec.tier != RiskTier::Read
+            {
+                return Err(CommandError::refused("read_only_key", "this agent key is read-only"));
+            }
             if !allowed(self.actor, self.role, spec) {
                 return Err(CommandError::Forbidden(format!(
                     "{} needs the {} permission",
@@ -378,7 +383,7 @@ pub fn parse<T: DeserializeOwned>(input: Value) -> Result<T, CommandError> {
 pub fn allowed(actor: &Actor, role: Option<Role>, spec: &CommandSpec) -> bool {
     match actor {
         Actor::Person { .. } => role.is_some_and(|r| permissions::role_allows(r, spec.permission)),
-        Actor::Agent { scopes, .. } => !spec.person_only && permissions::scopes_allow(scopes, spec.permission),
+        Actor::Agent { scopes, read_only, .. } => permissions::agent_allows_command(scopes, *read_only, spec),
         Actor::System => true,
     }
 }
@@ -429,6 +434,11 @@ where
     crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
     if spec.person_only && !matches!(actor, Actor::Person { .. }) {
         return Err(CommandError::PersonOnly(spec.name));
+    }
+    if let Actor::Agent { read_only: true, .. } = actor
+        && spec.tier != RiskTier::Read
+    {
+        return Err(CommandError::refused("read_only_key", "this agent key is read-only"));
     }
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);

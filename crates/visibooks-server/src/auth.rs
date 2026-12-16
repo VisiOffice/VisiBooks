@@ -179,6 +179,7 @@ impl FromRequestParts<AppState> for Authenticated {
             if !key.starts_with(KEY_PREFIX) {
                 return Err(unauthorized());
             }
+            let now = (state.clock)();
             let mut tx = state
                 .store
                 .begin_unscoped()
@@ -187,12 +188,34 @@ impl FromRequestParts<AppState> for Authenticated {
             let found = access::agent_key_by_hash(&mut tx, &hash_key(key))
                 .await
                 .map_err(|e| error_response(&e.into()))?;
-            tx.rollback().await.ok();
-            let k = found.ok_or_else(unauthorized)?;
+            let Some(k) = found else {
+                tx.rollback().await.ok();
+                return Err(unauthorized());
+            };
+            if let Err(auth_err) =
+                visibooks_domain::permissions::check_agent_key_active(k.revoked_at, k.paused_at, k.expires_at, now)
+            {
+                tx.rollback().await.ok();
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": {
+                            "code": auth_err.code(),
+                            "message": auth_err.message(),
+                        }
+                    })),
+                )
+                    .into_response());
+            }
+            access::touch_agent_key_last_used(&mut tx, k.id, now)
+                .await
+                .map_err(|e| error_response(&e.into()))?;
+            tx.commit().await.map_err(|e| error_response(&CommandError::from(e)))?;
             return Ok(Authenticated(Actor::Agent {
                 key_id: k.id,
                 company_id: k.company_id,
                 scopes: k.scopes,
+                read_only: k.read_only,
             }));
         }
         if let Some(ref webauth) = state.webauth

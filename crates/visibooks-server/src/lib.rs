@@ -78,6 +78,7 @@ pub enum Actor {
         key_id: Uuid,
         company_id: Uuid,
         scopes: Vec<Permission>,
+        read_only: bool,
     },
     /// Background workers. Never reachable from a request.
     System,

@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod adjustment_requests;
+pub mod agent_keys;
 pub mod agent_proposals;
 pub mod attachments;
 pub mod csv_uploads;
@@ -45,6 +46,7 @@ pub fn default_importers() -> Vec<Box<dyn TableImporter>> {
     vec![
         Box::new(people::PeopleImporter),
         Box::new(grants::GrantsImporter),
+        Box::new(agent_keys::AgentKeysImporter),
         Box::new(accounts::AccountsImporter),
         Box::new(periods::PeriodsImporter),
         Box::new(csv_uploads::CsvUploadsImporter),

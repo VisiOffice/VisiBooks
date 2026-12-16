@@ -439,10 +439,20 @@ pub struct AgentKey {
     pub company_id: Uuid,
     pub name: String,
     pub scopes: Vec<Permission>,
+    pub read_only: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub paused_at: Option<DateTime<Utc>>,
+    pub paused_by: Option<Uuid>,
+    pub last_used_at: Option<DateTime<Utc>>,
     pub created_by: Uuid,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_by: Option<Uuid>,
 }
+
+const AGENT_KEY_COLS: &str = "id, company_id, name, scopes, read_only, expires_at, paused_at, paused_by, \
+                              last_used_at, created_by, created_at, updated_at, revoked_at, revoked_by";
 
 fn agent_key(r: &sqlx::postgres::PgRow) -> AgentKey {
     AgentKey {
@@ -454,10 +464,28 @@ fn agent_key(r: &sqlx::postgres::PgRow) -> AgentKey {
             .iter()
             .filter_map(|s| Permission::parse(s))
             .collect(),
+        read_only: r.get("read_only"),
+        expires_at: r.get("expires_at"),
+        paused_at: r.get("paused_at"),
+        paused_by: r.get("paused_by"),
+        last_used_at: r.get("last_used_at"),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
         revoked_at: r.get("revoked_at"),
+        revoked_by: r.get("revoked_by"),
     }
+}
+
+pub struct NewAgentKey<'a> {
+    pub company_id: Uuid,
+    pub name: &'a str,
+    pub key_hash: &'a [u8],
+    pub scopes: &'a [Permission],
+    pub read_only: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_by: Uuid,
+    pub now: DateTime<Utc>,
 }
 
 pub async fn create_agent_key(
@@ -469,56 +497,160 @@ pub async fn create_agent_key(
     created_by: Uuid,
     now: DateTime<Utc>,
 ) -> anyhow::Result<AgentKey> {
+    create_agent_key_with_options(
+        tx,
+        NewAgentKey {
+            company_id,
+            name,
+            key_hash,
+            scopes,
+            read_only: false,
+            expires_at: None,
+            created_by,
+            now,
+        },
+    )
+    .await
+}
+
+pub async fn create_agent_key_with_options(tx: &mut Tx, new_key: NewAgentKey<'_>) -> anyhow::Result<AgentKey> {
     let id = new_id();
-    let s: Vec<&str> = scopes.iter().map(|p| p.as_str()).collect();
+    let s: Vec<&str> = new_key.scopes.iter().map(|p| p.as_str()).collect();
     sqlx::query(
-        "INSERT INTO agent_keys (id, company_id, name, key_hash, scopes, created_by, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO agent_keys (
+             id, company_id, name, key_hash, scopes, read_only, expires_at,
+             created_by, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
     )
     .bind(id)
-    .bind(company_id)
-    .bind(name)
-    .bind(key_hash)
+    .bind(new_key.company_id)
+    .bind(new_key.name)
+    .bind(new_key.key_hash)
     .bind(&s)
-    .bind(created_by)
-    .bind(now)
+    .bind(new_key.read_only)
+    .bind(new_key.expires_at)
+    .bind(new_key.created_by)
+    .bind(new_key.now)
     .execute(&mut **tx)
     .await?;
     Ok(AgentKey {
         id,
-        company_id,
-        name: name.to_owned(),
-        scopes: scopes.to_vec(),
-        created_by,
-        created_at: now,
+        company_id: new_key.company_id,
+        name: new_key.name.to_owned(),
+        scopes: new_key.scopes.to_vec(),
+        read_only: new_key.read_only,
+        expires_at: new_key.expires_at,
+        paused_at: None,
+        paused_by: None,
+        last_used_at: None,
+        created_by: new_key.created_by,
+        created_at: new_key.now,
+        updated_at: new_key.now,
         revoked_at: None,
+        revoked_by: None,
     })
 }
 
 pub async fn list_agent_keys(tx: &mut Tx, company_id: Uuid, include_revoked: bool) -> anyhow::Result<Vec<AgentKey>> {
-    let rows = sqlx::query(
-        "SELECT id, company_id, name, scopes, created_by, created_at, revoked_at
+    let sql = format!(
+        "SELECT {AGENT_KEY_COLS}
          FROM agent_keys
          WHERE company_id = $1 AND ($2 OR revoked_at IS NULL)
-         ORDER BY created_at DESC, id DESC",
-    )
-    .bind(company_id)
-    .bind(include_revoked)
-    .fetch_all(&mut **tx)
-    .await?;
+         ORDER BY created_at DESC, id DESC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(company_id)
+        .bind(include_revoked)
+        .fetch_all(&mut **tx)
+        .await?;
     Ok(rows.iter().map(agent_key).collect())
 }
 
 pub async fn get_agent_key(tx: &mut Tx, company_id: Uuid, key_id: Uuid) -> anyhow::Result<Option<AgentKey>> {
-    let r = sqlx::query(
-        "SELECT id, company_id, name, scopes, created_by, created_at, revoked_at
-         FROM agent_keys
-         WHERE id = $1 AND company_id = $2",
-    )
-    .bind(key_id)
-    .bind(company_id)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let sql = format!("SELECT {AGENT_KEY_COLS} FROM agent_keys WHERE id = $1 AND company_id = $2");
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_id)
+        .bind(company_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(r.as_ref().map(agent_key))
+}
+
+pub struct UpdateAgentKey<'a> {
+    pub name: &'a str,
+    pub scopes: &'a [Permission],
+    pub read_only: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub now: DateTime<Utc>,
+}
+
+pub async fn update_agent_key(
+    tx: &mut Tx,
+    company_id: Uuid,
+    key_id: Uuid,
+    update: UpdateAgentKey<'_>,
+) -> anyhow::Result<Option<AgentKey>> {
+    let s: Vec<&str> = update.scopes.iter().map(|p| p.as_str()).collect();
+    let sql = format!(
+        "UPDATE agent_keys
+         SET name = $3, scopes = $4, read_only = $5, expires_at = $6, updated_at = $7
+         WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL
+         RETURNING {AGENT_KEY_COLS}"
+    );
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_id)
+        .bind(company_id)
+        .bind(update.name)
+        .bind(&s)
+        .bind(update.read_only)
+        .bind(update.expires_at)
+        .bind(update.now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(r.as_ref().map(agent_key))
+}
+
+pub async fn pause_agent_key(
+    tx: &mut Tx,
+    company_id: Uuid,
+    key_id: Uuid,
+    paused_by: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<AgentKey>> {
+    let sql = format!(
+        "UPDATE agent_keys
+         SET paused_at = $4, paused_by = $3, updated_at = $4
+         WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL AND paused_at IS NULL
+         RETURNING {AGENT_KEY_COLS}"
+    );
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_id)
+        .bind(company_id)
+        .bind(paused_by)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(r.as_ref().map(agent_key))
+}
+
+pub async fn resume_agent_key(
+    tx: &mut Tx,
+    company_id: Uuid,
+    key_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<AgentKey>> {
+    let sql = format!(
+        "UPDATE agent_keys
+         SET paused_at = NULL, paused_by = NULL, updated_at = $3
+         WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL AND paused_at IS NOT NULL
+         RETURNING {AGENT_KEY_COLS}"
+    );
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_id)
+        .bind(company_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
     Ok(r.as_ref().map(agent_key))
 }
 
@@ -526,31 +658,42 @@ pub async fn revoke_agent_key(
     tx: &mut Tx,
     company_id: Uuid,
     key_id: Uuid,
+    revoked_by: Option<Uuid>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<AgentKey>> {
-    let r = sqlx::query(
+    let sql = format!(
         "UPDATE agent_keys
-         SET revoked_at = $3
+         SET revoked_at = $4, revoked_by = $3, updated_at = $4
          WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL
-         RETURNING id, company_id, name, scopes, created_by, created_at, revoked_at",
-    )
-    .bind(key_id)
-    .bind(company_id)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?;
+         RETURNING {AGENT_KEY_COLS}"
+    );
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_id)
+        .bind(company_id)
+        .bind(revoked_by)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
     Ok(r.as_ref().map(agent_key))
 }
 
-/// The live key with this hash, if any.
+/// Looks up an agent key by its SHA-256 hash regardless of lifecycle state so
+/// authentication can distinguish unknown keys from revoked, paused, or expired ones.
 pub async fn agent_key_by_hash(tx: &mut Tx, key_hash: &[u8]) -> anyhow::Result<Option<AgentKey>> {
-    let r = sqlx::query(
-        "SELECT id, company_id, name, scopes, created_by, created_at, revoked_at
-         FROM agent_keys
-         WHERE key_hash = $1 AND revoked_at IS NULL",
-    )
-    .bind(key_hash)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let sql = format!("SELECT {AGENT_KEY_COLS} FROM agent_keys WHERE key_hash = $1");
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_hash)
+        .fetch_optional(&mut **tx)
+        .await?;
     Ok(r.as_ref().map(agent_key))
+}
+
+/// Records the timestamp of a successful authentication using `key_id`.
+pub async fn touch_agent_key_last_used(tx: &mut Tx, key_id: Uuid, now: DateTime<Utc>) -> anyhow::Result<()> {
+    sqlx::query("UPDATE agent_keys SET last_used_at = $2 WHERE id = $1")
+        .bind(key_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }

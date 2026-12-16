@@ -27,8 +27,12 @@ async fn get(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
             "role": cx.role.map(|r| r.as_str()),
             "permissions": cx.role.map(visibooks_domain::permissions::permissions_for_role),
         }),
-        Actor::Agent { scopes, .. } => {
-            json!({ "kind": "agent", "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>() })
+        Actor::Agent { scopes, read_only, .. } => {
+            json!({
+                "kind": "agent",
+                "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                "read_only": read_only,
+            })
         }
         Actor::System => json!({ "kind": "system" }),
     };

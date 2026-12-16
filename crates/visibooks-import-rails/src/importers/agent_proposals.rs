@@ -15,8 +15,9 @@
 //!   kinds are flagged and skipped.
 //! - Rails `expired` status (enum `3`, unused in Rails and dropped in
 //!   VisiBooks) is flagged and skipped.
-//! - `proposed_by` is left NULL because legacy Rails `api_keys` are not
-//!   migrated into VisiBooks `agent_keys`.
+//! - `proposed_by` is linked through `import_id_map` for `"api_keys"` when the
+//!   Rails `api_key_id` was imported into VisiBooks `agent_keys`, and left NULL
+//!   otherwise.
 //! - Bad rows are flagged and skipped without aborting the company import.
 
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ use visibooks_store::import::UpsertOutcome;
 use visibooks_store::new_id;
 
 use crate::ImportContext;
+use crate::importers::agent_keys::RAILS_TABLE_API_KEYS;
 use crate::importers::journal_entries::{RAILS_TABLE_ACCOUNTS, RAILS_TABLE_JOURNAL_ENTRIES};
 use crate::importers::people::RAILS_TABLE_USERS;
 use crate::importers::{BoxFuture, TableImporter};
@@ -213,7 +215,7 @@ impl TableImporter for AgentProposalsImporter {
             }
 
             let rows = sqlx::query(
-                "SELECT id, verb, title, rationale, payload, preview, status, result,
+                "SELECT id, api_key_id, verb, title, rationale, payload, preview, status, result,
                         reviewed_by_user_id,
                         reviewed_at::timestamptz AS reviewed_at,
                         executed_at::timestamptz AS executed_at,
@@ -232,13 +234,16 @@ impl TableImporter for AgentProposalsImporter {
                 return Ok(outcome);
             }
 
+            let has_api_keys_table = cx.rails_table_exists(RAILS_TABLE_API_KEYS).await?;
             let users_map = cx.load_id_map(RAILS_TABLE_USERS).await?;
+            let agent_keys_map = cx.load_id_map(RAILS_TABLE_API_KEYS).await?;
             let accounts_map = cx.load_id_map(RAILS_TABLE_ACCOUNTS).await?;
             let entries_map = cx.load_id_map(RAILS_TABLE_JOURNAL_ENTRIES).await?;
             let existing_map = cx.load_id_map(RAILS_TABLE_AGENT_PROPOSALS).await?;
 
             for row in &rows {
                 let rails_id: i64 = row.get("id");
+                let rails_api_key_id: Option<i64> = row.get("api_key_id");
                 let raw_verb: String = row.get("verb");
                 let raw_title: Option<String> = row.get("title");
                 let raw_rationale: String = row.get("rationale");
@@ -333,6 +338,26 @@ impl TableImporter for AgentProposalsImporter {
                     outcome.flag(rails_id, code, format!("Rails agent_proposal {rails_id}: {msg}"));
                 }
 
+                let proposed_by = match rails_api_key_id {
+                    Some(kid) => match agent_keys_map.get(&kid).copied() {
+                        Some(key_uuid) => Some(key_uuid),
+                        None => {
+                            if has_api_keys_table {
+                                outcome.flag(
+                                    rails_id,
+                                    "unmapped_agent_key",
+                                    format!(
+                                        "Rails agent_proposal {rails_id} references api_key {kid} \
+                                         which is not in import_id_map; imported with proposed_by = null"
+                                    ),
+                                );
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
+
                 let reviewed_by = match rails_reviewer_id {
                     Some(uid) => match users_map.get(&uid).copied() {
                         Some(pid) => Some(pid),
@@ -357,7 +382,7 @@ impl TableImporter for AgentProposalsImporter {
                     if let Some(id) = existing_uuid {
                         let current = sqlx::query(
                             "SELECT kind, title, rationale, payload, preview, status, result,
-                                    reviewed_by, reviewed_at, executed_at
+                                    proposed_by, reviewed_by, reviewed_at, executed_at
                              FROM agent_proposals
                              WHERE id = $1",
                         )
@@ -373,6 +398,7 @@ impl TableImporter for AgentProposalsImporter {
                             let cur_preview: Value = cur.get("preview");
                             let cur_status: String = cur.get("status");
                             let cur_result: Value = cur.get("result");
+                            let cur_proposed_by: Option<Uuid> = cur.get("proposed_by");
                             let cur_reviewed_by: Option<Uuid> = cur.get("reviewed_by");
                             let cur_reviewed_at: Option<DateTime<Utc>> = cur.get("reviewed_at");
                             let cur_executed_at: Option<DateTime<Utc>> = cur.get("executed_at");
@@ -384,6 +410,7 @@ impl TableImporter for AgentProposalsImporter {
                                 && cur_preview == preview
                                 && cur_status == status.as_str()
                                 && cur_result == result
+                                && cur_proposed_by == proposed_by
                                 && cur_reviewed_by == reviewed_by
                                 && cur_reviewed_at == reviewed_at
                                 && cur_executed_at == executed_at
@@ -395,8 +422,8 @@ impl TableImporter for AgentProposalsImporter {
                                 "UPDATE agent_proposals
                                  SET kind = $2, title = $3, rationale = $4, payload = $5,
                                      preview = $6, status = $7, result = $8,
-                                     reviewed_by = $9, reviewed_at = $10, executed_at = $11,
-                                     updated_at = $12
+                                     proposed_by = $9, reviewed_by = $10, reviewed_at = $11,
+                                     executed_at = $12, updated_at = $13
                                  WHERE id = $1",
                             )
                             .bind(id)
@@ -407,6 +434,7 @@ impl TableImporter for AgentProposalsImporter {
                             .bind(&preview)
                             .bind(status.as_str())
                             .bind(&result)
+                            .bind(proposed_by)
                             .bind(reviewed_by)
                             .bind(reviewed_at)
                             .bind(executed_at)
@@ -426,8 +454,8 @@ impl TableImporter for AgentProposalsImporter {
                              created_at, updated_at
                          ) VALUES (
                              $1, $2, $3, $4, $5, $6, $7,
-                             $8, $9, NULL, $10, $11, $12,
-                             $13, $14
+                             $8, $9, $10, $11, $12, $13,
+                             $14, $15
                          )",
                     )
                     .bind(id)
@@ -439,6 +467,7 @@ impl TableImporter for AgentProposalsImporter {
                     .bind(&preview)
                     .bind(status.as_str())
                     .bind(&result)
+                    .bind(proposed_by)
                     .bind(reviewed_by)
                     .bind(reviewed_at)
                     .bind(executed_at)
