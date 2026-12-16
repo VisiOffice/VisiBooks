@@ -4,6 +4,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::cash_flow::{self, CashFlowAccount};
 use visibooks_domain::general_ledger::{
     self, ACCOUNT_ACTIVITY_DEFAULT_LIMIT, ACCOUNT_ACTIVITY_MAX_LIMIT, ActivityCursor, GENERAL_LEDGER_MAX_LINES,
     GeneralLedgerError,
@@ -27,6 +28,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.trial_balance" => trial_balance(cx, parse(input)?).await,
         "report.balance_sheet" => balance_sheet(cx, parse(input)?).await,
         "report.profit_loss" => profit_loss_command(cx, parse(input)?).await,
+        "report.cash_flow" => cash_flow_command(cx, parse(input)?).await,
         "report.snapshot" => snapshot(cx, parse(input)?).await,
         "report.general_ledger" => general_ledger(cx, parse(input)?).await,
         "report.account_activity" => account_activity(cx, parse(input)?).await,
@@ -56,6 +58,16 @@ struct ProfitLossInput {
     group_by: Option<ProfitLossGroupBy>,
     group_by_segment_type_id: Option<Uuid>,
     compare: Option<ProfitLossCompare>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CashFlowInput {
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    basis: Option<AccountingBasis>,
+    segment_type_id: Option<Uuid>,
+    segment_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -604,6 +616,107 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
             Ok(Value::Object(out))
         }
     }
+}
+
+async fn load_cash_flow_accounts(cx: &mut Cx<'_>) -> Result<Vec<CashFlowAccount>, CommandError> {
+    // Load all accounts (active and inactive) so inactive cash accounts and
+    // counterparts with activity are included rather than silently dropped.
+    let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
+    Ok(all_accounts
+        .into_iter()
+        .map(|a| CashFlowAccount {
+            id: a.id,
+            number: a.number,
+            name: a.name,
+            account_type: a.account_type,
+            sub_type: a.sub_type,
+            cash_flow_category: a.cash_flow_category,
+            active: a.active,
+        })
+        .collect())
+}
+
+fn cash_flow_meta(
+    now: DateTime<Utc>,
+    from: NaiveDate,
+    to: NaiveDate,
+    basis: AccountingBasis,
+    segment: Option<SegmentFilter>,
+    warnings: &[String],
+) -> Value {
+    let mut params = Map::new();
+    params.insert("from".into(), json!(from));
+    params.insert("to".into(), json!(to));
+    params.insert("basis".into(), json!(basis));
+    if let Some(filter) = segment {
+        if let Some(type_id) = filter.segment_type_id {
+            params.insert("segment_type_id".into(), json!(type_id));
+        }
+        if let Some(seg_id) = filter.segment_id {
+            params.insert("segment_id".into(), json!(seg_id));
+        }
+    }
+
+    let mut meta = Map::new();
+    meta.insert("generated_at".into(), json!(now));
+    meta.insert("schema_version".into(), json!(REPORT_SCHEMA_VERSION));
+    meta.insert("params".into(), Value::Object(params));
+    if !warnings.is_empty() {
+        meta.insert("warnings".into(), json!(warnings));
+    }
+    Value::Object(meta)
+}
+
+async fn cash_flow_command(cx: &mut Cx<'_>, input: CashFlowInput) -> Result<Value, CommandError> {
+    let (default_from, default_to) = cash_flow::default_date_range(cx.now.date_naive());
+    let from = input.from.unwrap_or(default_from);
+    let to = input.to.unwrap_or(default_to);
+    if from > to {
+        return Err(CommandError::Invalid("from date must be on or before to date".into()));
+    }
+
+    let basis = resolve_basis(cx, input.basis, "cash flow").await?;
+    let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
+
+    let cf_accounts = load_cash_flow_accounts(cx).await?;
+    let cash_account_ids: Vec<Uuid> = cf_accounts
+        .iter()
+        .filter(|a| a.is_cash_account())
+        .map(|a| a.id)
+        .collect();
+
+    let (cash_start, cash_end) =
+        reports::posted_cash_balance_range(&mut cx.tx, &cash_account_ids, from, to, segment).await?;
+    let lines = reports::posted_cash_flow_lines_in_range(&mut cx.tx, &cash_account_ids, from, to, segment).await?;
+
+    let report = cash_flow::cash_flow(&lines, &cf_accounts, from, to, cash_start, cash_end)
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash flow calculation failed: {e}")))?;
+
+    if !report.warnings.is_empty() {
+        tracing::warn!(
+            company_id = %cx.company_id,
+            from = %report.from,
+            to = %report.to,
+            warnings = ?report.warnings,
+            "cash flow statement reconciliation warning"
+        );
+    }
+
+    Ok(json!({
+        "from": report.from,
+        "to": report.to,
+        "basis": basis,
+        "method": report.method,
+        "operating": report.operating,
+        "investing": report.investing,
+        "financing": report.financing,
+        "other": report.other,
+        "net_change": report.net_change,
+        "cash_start": report.cash_start,
+        "cash_end": report.cash_end,
+        "in_balance": report.in_balance,
+        "meta": cash_flow_meta(cx.now, report.from, report.to, basis, segment, &report.warnings),
+    }))
 }
 
 async fn snapshot(cx: &mut Cx<'_>, input: SnapshotInput) -> Result<Value, CommandError> {

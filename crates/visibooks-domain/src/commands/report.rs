@@ -27,6 +27,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"from":{"type":"string","format":"date","description":"Inclusive start date (YYYY-MM-DD). Defaults to the first day of the current month."},"to":{"type":"string","format":"date","description":"Inclusive end date (YYYY-MM-DD). Defaults to today."},"basis":{"type":"string","enum":["accrual","cash"],"description":"Accounting basis. Defaults to the company's default_basis setting (accrual if unset). Cash basis is tracked in issue #39."},"segment_type_id":{"type":"string","format":"uuid","description":"Optional filter restricting lines to those tagged with this segment type."},"segment_id":{"type":"string","format":"uuid","description":"Optional filter restricting lines to those tagged with this segment."},"contact_id":{"type":"string","format":"uuid","description":"Optional filter restricting lines to entries assigned to this contact."},"group_by":{"type":"string","enum":["segment_type","contact"],"description":"Optional grouping dimension. When segment_type, group_by_segment_type_id is required."},"group_by_segment_type_id":{"type":"string","format":"uuid","description":"Company segment type to group by when group_by is segment_type."},"compare":{"type":"string","enum":["prior_period"],"description":"Optional server-side comparison. prior_period compares against the immediately preceding range of equal length."}}}"#,
     },
     CommandSpec {
+        name: "report.cash_flow",
+        summary: "Compute the direct-method cash flow statement over a date range (inclusive), splitting multi-counterpart entries pro rata across operating, investing, financing, and other buckets.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"from":{"type":"string","format":"date","description":"Inclusive start date (YYYY-MM-DD). Defaults to the first day of the current month."},"to":{"type":"string","format":"date","description":"Inclusive end date (YYYY-MM-DD). Defaults to today."},"basis":{"type":"string","enum":["accrual","cash"],"description":"Accounting basis. Defaults to the company's default_basis setting (accrual if unset). Cash basis is tracked in issue #39."},"segment_type_id":{"type":"string","format":"uuid","description":"Optional filter restricting cash lines to those tagged with this segment type."},"segment_id":{"type":"string","format":"uuid","description":"Optional filter restricting cash lines to those tagged with this segment."}}}"#,
+    },
+    CommandSpec {
         name: "report.snapshot",
         summary: "Orientation snapshot: condensed balance sheet totals, period P&L totals, and draft workload counts.",
         tier: RiskTier::Read,
