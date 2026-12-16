@@ -8,6 +8,7 @@
 pub mod company;
 pub mod importers;
 pub mod report;
+pub mod verify;
 
 use std::collections::HashMap;
 
@@ -22,6 +23,13 @@ use visibooks_store::{Store, Tx};
 
 pub use importers::{BoxFuture, TableImporter, default_importers};
 pub use report::{FlaggedItem, ImportReport, TableCounts, TableOutcome, TableReport};
+pub use verify::{
+    DifferenceClassification, ExplanationRule, GeneralLedgerAccountDifference, GeneralLedgerSnapshot,
+    GeneralLedgerVerification, MappingDifference, NotCheckedItem, PeriodVerification, TrialBalanceAmounts,
+    TrialBalanceRowDifference, TrialBalanceTotalsDifference, TrialBalanceTotalsSnapshot, TrialBalanceVerification,
+    VERIFY_REPORT_SCHEMA_VERSION, VerifyOptions, VerifyReport, VerifySummary, resolve_output_paths, run_verify,
+    run_verify_on_pools, write_verify_outputs,
+};
 
 /// Default `people.issuer` assigned to users imported from Rails (which has no
 /// OIDC issuer/subject column). Subjects are set to the Rails `users.id`.
@@ -113,7 +121,7 @@ fn validate_schema_name(schema: &str) -> anyhow::Result<()> {
 }
 
 /// Opens a read-only UTC transaction against the Rails Postgres database.
-async fn open_rails_read_only_tx(pool: &PgPool, schema: Option<&str>) -> anyhow::Result<Tx> {
+pub(crate) async fn open_rails_read_only_tx(pool: &PgPool, schema: Option<&str>) -> anyhow::Result<Tx> {
     let mut tx = pool.begin().await.context("begin Rails transaction")?;
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
