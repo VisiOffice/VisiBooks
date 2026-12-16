@@ -5,12 +5,14 @@
 //! transaction per company. It is idempotent and safe to rerun: `import_id_map`
 //! maps `(company_id, rails_table, rails_id)` to the target VisiBooks UUID.
 
+pub mod blobs;
 pub mod company;
 pub mod importers;
 pub mod report;
 pub mod verify;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
@@ -21,7 +23,11 @@ use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::import;
 use visibooks_store::{Store, Tx};
 
-pub use importers::{BoxFuture, TableImporter, default_importers};
+pub use blobs::{
+    BlobCopier, BlobCopyError, BlobSource, BlobStorageError, BlobTarget, CopiedBlob, CopyBlobRequest, LocalBlobTarget,
+    S3BlobClient, S3ClientConfig, VerifiedBlobCopier,
+};
+pub use importers::{BoxFuture, TableImporter, default_importers, default_importers_with_copier};
 pub use report::{FlaggedItem, ImportReport, TableCounts, TableOutcome, TableReport};
 pub use verify::{
     DifferenceClassification, ExplanationRule, GeneralLedgerAccountDifference, GeneralLedgerSnapshot,
@@ -72,9 +78,15 @@ pub struct ImportContext {
     pub issuer: String,
     /// Whether the target transaction will be rolled back at the end.
     pub dry_run: bool,
+    copied_blobs: Vec<(Arc<dyn BlobCopier>, String)>,
 }
 
 impl ImportContext {
+    /// Registers a target blob key to be deleted (best-effort) if the import
+    /// transaction fails and rolls back.
+    pub fn defer_blob_delete_on_rollback(&mut self, copier: Arc<dyn BlobCopier>, dest_key: String) {
+        self.copied_blobs.push((copier, dest_key));
+    }
     /// Looks up the VisiBooks UUID mapped for `(rails_table, rails_id)` in this company.
     pub async fn lookup_id(&mut self, rails_table: &str, rails_id: i64) -> anyhow::Result<Option<Uuid>> {
         import::lookup_id(&mut self.target_tx, self.company_id, rails_table, rails_id).await
@@ -193,51 +205,81 @@ pub async fn run_import_on_pools(
         now: opts.now,
         issuer: opts.issuer.clone(),
         dry_run: opts.dry_run,
+        copied_blobs: Vec::new(),
     };
 
-    for importer in &importers {
-        let outcome = importer
-            .import(&mut cx)
-            .await
-            .with_context(|| format!("import Rails table '{}'", importer.table_name()))?;
-        report.push_table(outcome);
-    }
+    let run_res: anyhow::Result<()> = async {
+        for importer in &importers {
+            let outcome = importer
+                .import(&mut cx)
+                .await
+                .with_context(|| format!("import Rails table '{}'", importer.table_name()))?;
+            report.push_table(outcome);
+        }
 
-    if report.totals.imported > 0 || report.totals.updated > 0 {
-        let payload = json!({
-            "rails_company_id": opts.rails_company_id,
-            "totals": &report.totals,
-            "flagged_count": report.flagged.len(),
-        });
-        events::append(
-            &mut cx.target_tx,
-            NewEvent {
-                company_id,
-                kind: "import.rails_completed",
-                entity_id: Some(company_id),
-                actor_kind: ActorKind::System,
-                actor_id: None,
-                command: None,
-                mutation_decision_id: None,
-                payload: &payload,
-                at: opts.now,
-            },
-        )
-        .await
-        .context("append import.rails_completed event")?;
+        if report.totals.imported > 0 || report.totals.updated > 0 {
+            let payload = json!({
+                "rails_company_id": opts.rails_company_id,
+                "totals": &report.totals,
+                "flagged_count": report.flagged.len(),
+            });
+            events::append(
+                &mut cx.target_tx,
+                NewEvent {
+                    company_id,
+                    kind: "import.rails_completed",
+                    entity_id: Some(company_id),
+                    actor_kind: ActorKind::System,
+                    actor_id: None,
+                    command: None,
+                    mutation_decision_id: None,
+                    payload: &payload,
+                    at: opts.now,
+                },
+            )
+            .await
+            .context("append import.rails_completed event")?;
+        }
+        Ok(())
+    }
+    .await;
+
+    let ImportContext {
+        rails_tx,
+        target_tx,
+        copied_blobs,
+        ..
+    } = cx;
+
+    if let Err(err) = run_res {
+        target_tx.rollback().await.ok();
+        rails_tx.rollback().await.ok();
+        cleanup_copied_blobs(copied_blobs).await;
+        return Err(err);
     }
 
     if opts.dry_run {
-        cx.target_tx
+        target_tx
             .rollback()
             .await
             .context("rollback dry-run target transaction")?;
-    } else {
-        cx.target_tx.commit().await.context("commit target transaction")?;
+        cleanup_copied_blobs(copied_blobs).await;
+    } else if let Err(err) = target_tx.commit().await.context("commit target transaction") {
+        rails_tx.rollback().await.ok();
+        cleanup_copied_blobs(copied_blobs).await;
+        return Err(err);
     }
-    cx.rails_tx.rollback().await.ok();
+    rails_tx.rollback().await.ok();
 
     Ok(report)
+}
+
+async fn cleanup_copied_blobs(copied_blobs: Vec<(Arc<dyn BlobCopier>, String)>) {
+    for (copier, key) in copied_blobs {
+        if let Err(err) = copier.delete_blob(&key).await {
+            tracing::warn!(dest_key = %key, error = %err, "failed to clean up copied blob after rollback");
+        }
+    }
 }
 
 #[cfg(test)]

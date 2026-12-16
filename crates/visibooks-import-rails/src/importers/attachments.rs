@@ -10,7 +10,6 @@
 //! (used by [`crate::default_importers`]) imports metadata rows and flags them
 //! with `blob_copy_unconfigured`.
 
-use std::fmt;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -20,55 +19,12 @@ use visibooks_store::attachments::{self as store_attachments, NewAttachment};
 use visibooks_store::new_id;
 
 use crate::ImportContext;
+pub use crate::blobs::{BlobCopier as AttachmentBlobCopier, BlobCopyError, CopiedBlob, CopyBlobRequest};
 use crate::importers::journal_entries::RAILS_TABLE_JOURNAL_ENTRIES;
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
 
 pub const RAILS_TABLE_BOOKS_ATTACHMENTS: &str = "books_attachments";
-
-/// Parameters passed to [`AttachmentBlobCopier::copy_blob`].
-#[derive(Debug, Clone, Copy)]
-pub struct CopyBlobRequest<'a> {
-    /// Original Rails `books_attachments.blob_key`.
-    pub source_key: &'a str,
-    /// `true` when Rails `books_attachments.archived_at` was set (may reside in
-    /// cold storage such as B2 rather than hot R2).
-    pub archived: bool,
-    /// Target VisiBooks attachment-id-keyed blob key.
-    pub dest_key: &'a str,
-    /// Validated MIME type for the destination object.
-    pub content_type: &'a str,
-    /// Expected lowercase 64-char hex SHA-256 of the blob bytes.
-    pub expected_sha256: &'a str,
-}
-
-/// Errors returned when copying one legacy attachment blob.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlobCopyError {
-    NotFound(String),
-    ChecksumMismatch { expected: String, actual: String },
-    Storage(String),
-}
-
-impl fmt::Display for BlobCopyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            BlobCopyError::NotFound(key) => write!(f, "source blob not found: {key}"),
-            BlobCopyError::ChecksumMismatch { expected, actual } => {
-                write!(f, "checksum mismatch (expected {expected}, got {actual})")
-            }
-            BlobCopyError::Storage(msg) => write!(f, "blob storage error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for BlobCopyError {}
-
-/// Copies an attachment blob from the legacy Rails object store to the target
-/// VisiBooks object store.
-pub trait AttachmentBlobCopier: Send + Sync {
-    fn copy_blob<'a>(&'a self, req: CopyBlobRequest<'a>) -> BoxFuture<'a, Result<(), BlobCopyError>>;
-}
 
 pub struct AttachmentsImporter {
     copier: Option<Arc<dyn AttachmentBlobCopier>>,
@@ -240,6 +196,8 @@ impl TableImporter for AttachmentsImporter {
                                 dest_key: &dest_key,
                                 content_type: content_type.as_str(),
                                 expected_sha256: &sha256,
+                                expected_byte_size: Some(file_size_bytes as u64),
+                                max_bytes: Some(MAX_ATTACHMENT_BYTES),
                             };
                             if let Err(err) = copier.copy_blob(req).await {
                                 outcome.record_skipped();
@@ -252,6 +210,7 @@ impl TableImporter for AttachmentsImporter {
                                 );
                                 continue;
                             }
+                            cx.defer_blob_delete_on_rollback(copier.clone(), dest_key.clone());
                         }
                     }
                     None => {
