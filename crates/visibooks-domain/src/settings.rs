@@ -8,6 +8,23 @@ pub const DEFAULT_INBOX_DOMAIN: &str = "inbox.visibooks.app";
 /// Local-part prefix for receipt inbox addresses (`receipts+<token>@<domain>`).
 pub const INBOX_LOCAL_PREFIX: &str = "receipts";
 
+/// Default date window (inclusive, in calendar days) for transfer matching between feeds.
+pub const DEFAULT_TRANSFER_MATCH_WINDOW_DAYS: i32 = 3;
+
+/// Maximum configurable date window (in calendar days) for transfer matching between feeds.
+pub const MAX_TRANSFER_MATCH_WINDOW_DAYS: i32 = 365;
+
+/// Validates `company_settings.transfer_match_window_days`.
+pub fn validate_transfer_match_window_days(days: i32) -> Result<i32, String> {
+    if (0..=MAX_TRANSFER_MATCH_WINDOW_DAYS).contains(&days) {
+        Ok(days)
+    } else {
+        Err(format!(
+            "transfer_match_window_days must be between 0 and {MAX_TRANSFER_MATCH_WINDOW_DAYS} (got {days})"
+        ))
+    }
+}
+
 /// Accounting basis used by reports when no explicit basis is passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

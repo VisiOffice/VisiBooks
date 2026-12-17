@@ -1,0 +1,77 @@
+use super::{CommandSpec, RiskTier};
+use crate::permissions::Permission;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "transfer.list",
+        summary: "List transfer matches newest first, optionally filtered by status, match_type, feed_account_id, or transaction_id.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["suggested","confirmed","rejected","ended"]},"match_type":{"type":"string","enum":["transfer"]},"feed_account_id":{"type":"string","format":"uuid"},"transaction_id":{"type":"string","format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.get",
+        summary: "Fetch one transfer match by ID with both hydrated bank/card transactions.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.suggest",
+        summary: "Run the transfer matcher over pending imported bank/card transactions and save newly suggested transfer pairs.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"window_days":{"type":"integer","minimum":0,"maximum":365,"description":"Optional override for the company's transfer_match_window_days setting (default 3)."},"exclude_ids":{"type":"array","maxItems":1000,"items":{"type":"string","format":"uuid"},"description":"Optional transaction IDs to exclude (e.g. overlap-held rows)."},"focus_ids":{"type":"array","maxItems":1000,"items":{"type":"string","format":"uuid"},"description":"Optional transaction IDs to restrict suggestions to pairs touching at least one of these rows."}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.create",
+        summary: "Manually pair two pending bank/card transactions from different feeds with exact opposite amounts as a suggested transfer match (no date window limit). Confirm separately with transfer.confirm.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["left_transaction_id","right_transaction_id"],"properties":{"left_transaction_id":{"type":"string","format":"uuid"},"right_transaction_id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.confirm",
+        summary: "Confirm a suggested transfer match: posts one balanced transfer journal entry dated the earlier transaction date (Dr receiving GL, Cr sending GL) and marks both transactions matched. Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.bulk_confirm",
+        summary: "Confirm multiple suggested transfer matches, returning confirmed match IDs, posted journal entry IDs, and per-ID skipped errors. Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["ids"],"properties":{"ids":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.reject",
+        summary: "Reject a suggested transfer match so the pair is never automatically re-suggested. Transactions stay pending. Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.bulk_reject",
+        summary: "Reject multiple suggested transfer matches, returning rejected match IDs and per-ID skipped errors. Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["ids"],"properties":{"ids":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
+        name: "transfer.unlink",
+        summary: "Unlink a confirmed transfer match: reverses its posted journal entry (or deletes if draft), returns both bank transactions to pending, and marks the match ended. Person sign-off with posting permission required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+];

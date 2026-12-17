@@ -29,6 +29,7 @@ pub mod segments;
 pub mod services;
 pub mod settings;
 pub mod tax_rates;
+pub mod transaction_matches;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -124,5 +125,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(merchant_mappings::MerchantMappingsImporter),
         Box::new(inventory::InventoryItemsImporter),
         Box::new(inventory::InventoryMovementsImporter),
+        Box::new(transaction_matches::TransactionMatchesImporter),
     ]
 }

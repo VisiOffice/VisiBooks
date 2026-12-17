@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Row};
 use uuid::Uuid;
-use visibooks_domain::settings::AccountingBasis;
+use visibooks_domain::settings::{AccountingBasis, DEFAULT_TRANSFER_MATCH_WINDOW_DAYS};
 
 use crate::import::UpsertOutcome;
 use crate::{Tx, new_id};
@@ -28,6 +28,7 @@ pub struct CompanySettings {
     pub agents_paused_at: Option<DateTime<Utc>>,
     pub segmentation_enabled: bool,
     pub require_full_classification: bool,
+    pub transfer_match_window_days: i32,
     pub ledger_start_date: Option<NaiveDate>,
 }
 
@@ -45,6 +46,7 @@ impl Default for CompanySettings {
             agents_paused_at: None,
             segmentation_enabled: false,
             require_full_classification: false,
+            transfer_match_window_days: DEFAULT_TRANSFER_MATCH_WINDOW_DAYS,
             ledger_start_date: None,
         }
     }
@@ -60,6 +62,7 @@ pub struct SettingsValues {
     pub ai_narratives_enabled: bool,
     pub segmentation_enabled: bool,
     pub require_full_classification: bool,
+    pub transfer_match_window_days: i32,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -72,6 +75,7 @@ impl From<&CompanySettings> for SettingsValues {
             ai_narratives_enabled: s.ai_narratives_enabled,
             segmentation_enabled: s.segmentation_enabled,
             require_full_classification: s.require_full_classification,
+            transfer_match_window_days: s.transfer_match_window_days,
         }
     }
 }
@@ -115,6 +119,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         agents_paused_at: r.get("agents_paused_at"),
         segmentation_enabled: r.get("segmentation_enabled"),
         require_full_classification: r.get("require_full_classification"),
+        transfer_match_window_days: r.get("transfer_match_window_days"),
         ledger_start_date: r.get("ledger_start_date"),
     })
 }
@@ -132,6 +137,7 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.agents_paused_at,
            cs.segmentation_enabled,
            cs.require_full_classification,
+           cs.transfer_match_window_days,
            cs.ledger_start_date
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
@@ -179,10 +185,11 @@ pub async fn upsert_settings(
              ai_narratives_enabled,
              segmentation_enabled,
              require_full_classification,
+             transfer_match_window_days,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -191,6 +198,7 @@ pub async fn upsert_settings(
              ai_narratives_enabled = EXCLUDED.ai_narratives_enabled,
              segmentation_enabled = EXCLUDED.segmentation_enabled,
              require_full_classification = EXCLUDED.require_full_classification,
+             transfer_match_window_days = EXCLUDED.transfer_match_window_days,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -201,6 +209,7 @@ pub async fn upsert_settings(
     .bind(values.ai_narratives_enabled)
     .bind(values.segmentation_enabled)
     .bind(values.require_full_classification)
+    .bind(values.transfer_match_window_days)
     .bind(now)
     .execute(&mut **tx)
     .await?;

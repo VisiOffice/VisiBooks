@@ -51,6 +51,7 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "agents_paused_at": null,
                 "segmentation_enabled": false,
                 "require_full_classification": false,
+                "transfer_match_window_days": 3,
                 "ledger_start_date": null,
             })
         );
@@ -152,6 +153,37 @@ async fn settings_update_applies_changes_emits_diff_event_and_refuses_no_change(
     assert_eq!(preview["settings"]["default_basis"], "accrual");
     let after_preview = TestApp::ok(app.run(&owner, c, "settings.get", empty()).await);
     assert_eq!(after_preview["settings"]["default_basis"], "cash");
+
+    // Updating transfer_match_window_days persists and rejects out-of-range values.
+    let updated_win = TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "transfer_match_window_days": 7 }))
+            .await,
+    );
+    assert_eq!(updated_win["settings"]["transfer_match_window_days"], 7);
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "settings.update",
+                json!({ "transfer_match_window_days": -1 })
+            )
+            .await
+        ),
+        "invalid_input"
+    );
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "settings.update",
+                json!({ "transfer_match_window_days": 400 })
+            )
+            .await
+        ),
+        "invalid_input"
+    );
 
     // Unknown or non-editable fields (e.g. agents_paused, ledger_start_date, Stripe) are rejected.
     for bad in [

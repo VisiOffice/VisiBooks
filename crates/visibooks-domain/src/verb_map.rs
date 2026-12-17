@@ -340,12 +340,12 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "transfer_link",
         phase: Some(2),
         status: VerbStatus::Carried,
-        command: None,
-        variant: None,
+        command: Some("proposal.create"),
+        variant: Some("transfer_link"),
         rails_route: "POST /api/v1/books/agent/transfer_link",
         rails_scope: "agent:categorize",
         mode: VerbMode::Direct,
-        dry_run_default: false,
+        dry_run_default: true,
         personal: false,
     },
     VerbMapping {
@@ -881,7 +881,7 @@ pub fn render_markdown() -> String {
         "- **Dry-run defaults:** Mutating verbs marked `yes` under **Dry run default** run in preview mode when neither `dry_run` nor `preview` is passed. Pass `dry_run: false` (or `preview: false`) to execute.\n",
     );
     out.push_str(
-        "- **Adapted inputs:** `propose_journal_entry`, `propose_reversal`, `propose_closing_entry`, `categorize_transactions`, and `propose_automation` adapt their flat Rails inputs into `proposal.create` (`journal_entry`, `reversal`, `closing_entry`, `categorization`, and `automation` kinds). `get_close_readiness` requires `period_id` because close readiness is evaluated per accounting period in the rebuild.\n\n",
+        "- **Adapted inputs:** `propose_journal_entry`, `propose_reversal`, `propose_closing_entry`, `categorize_transactions`, `propose_automation`, and `transfer_link` adapt their flat Rails inputs into `proposal.create` (`journal_entry`, `reversal`, `closing_entry`, `categorization`, `automation`, and `transfer_link` kinds). `get_close_readiness` requires `period_id` because close readiness is evaluated per accounting period in the rebuild.\n\n",
     );
 
     out.push_str("## Phase summary\n\n");

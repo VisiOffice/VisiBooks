@@ -60,6 +60,7 @@ struct UpdateSettings {
     ai_narratives_enabled: Option<bool>,
     segmentation_enabled: Option<bool>,
     require_full_classification: Option<bool>,
+    transfer_match_window_days: Option<i32>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -123,6 +124,16 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             json!({ "from": before.require_full_classification, "to": v }),
         );
         next.require_full_classification = v;
+    }
+    if let Some(v) = input.transfer_match_window_days {
+        let valid = domain_settings::validate_transfer_match_window_days(v).map_err(CommandError::Invalid)?;
+        if valid != before.transfer_match_window_days {
+            changes.insert(
+                "transfer_match_window_days".into(),
+                json!({ "from": before.transfer_match_window_days, "to": valid }),
+            );
+            next.transfer_match_window_days = valid;
+        }
     }
 
     if changes.is_empty() {

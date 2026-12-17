@@ -50,6 +50,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "propose_automation" => {
             "Propose a deterministic categorization rule (categorize or ignore) for human review. Validates the rule, previews current pending matches, and queues it in Review; approval activates the exact rule with auto_apply enabled."
         }
+        "transfer_link" => {
+            "Pair two pending bank/card transactions from different feeds with exact opposite amounts as a transfer. Validates both rows and previews the exact transfer journal entry (Dr receiving GL, Cr sending GL); passing dry_run=false with a rationale queues a transfer_link proposal for human approval (nothing posts until approved)."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -352,6 +355,25 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "cogs_account_id": { "type": ["string", "null"], "format": "uuid" },
                 "external_source": { "type": ["string", "null"], "maxLength": 200 },
                 "external_id": { "type": ["string", "null"], "maxLength": 200 }
+            }
+        }),
+        "transfer_link" => json!({
+            "type": "object",
+            "required": ["left_transaction_id", "right_transaction_id"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "rationale": {
+                    "type": ["string", "null"],
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Required when dry_run=false (10-2000 characters)."
+                },
+                "left_transaction_id": { "type": "string", "format": "uuid" },
+                "right_transaction_id": { "type": "string", "format": "uuid" }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -1310,6 +1332,43 @@ fn adapt_create_item(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferLinkInput {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    rationale: Option<String>,
+    left_transaction_id: Uuid,
+    right_transaction_id: Uuid,
+}
+
+fn adapt_transfer_link(args: Value, preview: bool) -> Result<Value, CommandError> {
+    let input: TransferLinkInput = crate::commands::parse(args)?;
+    let rationale = match input.rationale {
+        Some(r) => r,
+        None if preview => {
+            "Dry-run transfer link preview; pass dry_run=false with a rationale to queue a proposal.".to_owned()
+        }
+        None => {
+            return Err(CommandError::refused(
+                "invalid_rationale",
+                "rationale is required when dry_run is false (10-2000 characters)",
+            ));
+        }
+    };
+
+    Ok(json!({
+        "kind": "transfer_link",
+        "title": input.title,
+        "rationale": rationale,
+        "payload": {
+            "left_transaction_id": input.left_transaction_id,
+            "right_transaction_id": input.right_transaction_id,
+        }
+    }))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1324,6 +1383,7 @@ async fn adapt_rails_verb_input(
         "propose_reversal" => adapt_propose_reversal(args),
         "propose_closing_entry" => adapt_propose_closing_entry(args),
         "propose_automation" => adapt_propose_automation(args),
+        "transfer_link" => adapt_transfer_link(args, preview),
         "find_contacts" => adapt_find_contacts(args),
         "get_loan" => adapt_get_loan(args),
         "list_customer_invoices" => adapt_list_customer_invoices(args),
@@ -1509,6 +1569,7 @@ mod tests {
             "list_pending_transactions",
             "get_account_activity",
             "categorize_transactions",
+            "transfer_link",
             "propose_journal_entry",
             "propose_reversal",
             "propose_closing_entry",

@@ -104,6 +104,7 @@ pub enum ProposalKind {
     ClosingEntry,
     Categorization,
     Automation,
+    TransferLink,
 }
 
 impl ProposalKind {
@@ -114,6 +115,7 @@ impl ProposalKind {
             ProposalKind::ClosingEntry => "closing_entry",
             ProposalKind::Categorization => "categorization",
             ProposalKind::Automation => "automation",
+            ProposalKind::TransferLink => "transfer_link",
         }
     }
 
@@ -124,6 +126,7 @@ impl ProposalKind {
             "closing_entry" => ProposalKind::ClosingEntry,
             "categorization" => ProposalKind::Categorization,
             "automation" => ProposalKind::Automation,
+            "transfer_link" => ProposalKind::TransferLink,
             _ => return None,
         })
     }
@@ -345,6 +348,7 @@ mod tests {
             ProposalKind::ClosingEntry,
             ProposalKind::Categorization,
             ProposalKind::Automation,
+            ProposalKind::TransferLink,
         ] {
             assert_eq!(ProposalKind::from_str(k.as_str()).unwrap(), k);
         }
