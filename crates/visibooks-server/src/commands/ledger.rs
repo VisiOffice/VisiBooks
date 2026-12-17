@@ -17,13 +17,12 @@ use visibooks_store::bank_transactions::{self, TransactionPosting};
 use visibooks_store::events::ActorKind;
 use visibooks_store::journal::{self, JournalEntryRow};
 use visibooks_store::lineage::{
-    self as store_lineage, RAILS_TABLE_ACCOUNTS, RAILS_TABLE_AGENT_PROPOSALS, RAILS_TABLE_CSV_UPLOADS,
-    RAILS_TABLE_IMPORTED_TRANSACTIONS, RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES,
+    self as store_lineage, RAILS_TABLE_ACCOUNTS, RAILS_TABLE_AGENT_PROPOSALS, RAILS_TABLE_CATEGORIZATION_RULES,
+    RAILS_TABLE_CSV_UPLOADS, RAILS_TABLE_IMPORTED_TRANSACTIONS, RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES,
     RAILS_TABLE_OPENING_BALANCE_VERSIONS, RAILS_TABLE_RECURRING_ENTRIES, RAILS_TABLE_RULE_VERSIONS,
     RAILS_TABLE_SCHEDULED_ENTRIES,
 };
-use visibooks_store::opening_balances;
-use visibooks_store::{access, csv_uploads};
+use visibooks_store::{access, csv_uploads, opening_balances, rules};
 
 use super::{CommandError, Cx, parse};
 
@@ -334,6 +333,8 @@ async fn resolve_journal_entry(
         origins.push(o);
         has_domain_origin = true;
     }
+
+    rules.extend(collect_categorization_rule_records(cx, &posting_links, &events).await?);
 
     for p in &proposals {
         let prop_ref = attach_rails_origin(
@@ -1059,6 +1060,8 @@ async fn resolve_bank_transaction(cx: &mut Cx<'_>, txn_id: Uuid) -> Result<Linea
             .iter()
             .any(|pl| pl.created_by_kind == Some(ActorKind::Agent) || pl.ended_by_kind == Some(ActorKind::Agent));
 
+    let rules = collect_categorization_rule_records(cx, &postings, &events).await?;
+
     let evidence = LineageEvidence {
         events: events
             .into_iter()
@@ -1090,7 +1093,79 @@ async fn resolve_bank_transaction(cx: &mut Cx<'_>, txn_id: Uuid) -> Result<Linea
         origins,
         authorizations,
         actors,
-        Vec::new(),
+        rules,
         evidence,
     ))
+}
+
+async fn collect_categorization_rule_records(
+    cx: &mut Cx<'_>,
+    posting_links: &[TransactionPosting],
+    events: &[visibooks_store::events::Event],
+) -> Result<Vec<RuleRecord>, CommandError> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(Uuid, &'static str)> = HashSet::new();
+
+    for pl in posting_links {
+        if let Some(rv_id) = pl.rule_version_id
+            && seen.insert((rv_id, "categorized_by_rule"))
+            && let Some(rv) = rules::get_version_with_rule(&mut cx.tx, rv_id).await?
+        {
+            let rule_ref = attach_rails_origin(
+                cx,
+                RecordRef::named("categorization_rule", rv.rule_id, Some(rv.rule_name)),
+                RAILS_TABLE_CATEGORIZATION_RULES,
+                rv.rule_id,
+            )
+            .await?;
+            let version_ref = attach_rails_origin(
+                cx,
+                RecordRef::typed("rule_version", rv.version_id),
+                RAILS_TABLE_RULE_VERSIONS,
+                rv.version_id,
+            )
+            .await?;
+            out.push(RuleRecord {
+                record: rule_ref,
+                relationship: "categorized_by_rule".to_owned(),
+                version: Some(rv.version_number),
+                version_record: Some(version_ref),
+                definition_sha256: Some(rv.definition_sha256),
+                snapshot: Some(rv.snapshot),
+            });
+        }
+    }
+
+    for ev in events {
+        if ev.kind == "bank_transaction.ignored"
+            && let Some(rv_id) = parse_uuid_field(&ev.payload, "rule_version_id")
+            && seen.insert((rv_id, "ignored_by_rule"))
+            && let Some(rv) = rules::get_version_with_rule(&mut cx.tx, rv_id).await?
+        {
+            let rule_ref = attach_rails_origin(
+                cx,
+                RecordRef::named("categorization_rule", rv.rule_id, Some(rv.rule_name)),
+                RAILS_TABLE_CATEGORIZATION_RULES,
+                rv.rule_id,
+            )
+            .await?;
+            let version_ref = attach_rails_origin(
+                cx,
+                RecordRef::typed("rule_version", rv.version_id),
+                RAILS_TABLE_RULE_VERSIONS,
+                rv.version_id,
+            )
+            .await?;
+            out.push(RuleRecord {
+                record: rule_ref,
+                relationship: "ignored_by_rule".to_owned(),
+                version: Some(rv.version_number),
+                version_record: Some(version_ref),
+                definition_sha256: Some(rv.definition_sha256),
+                snapshot: Some(rv.snapshot),
+            });
+        }
+    }
+
+    Ok(out)
 }

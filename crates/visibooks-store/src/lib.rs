@@ -28,6 +28,7 @@ pub mod periods;
 pub mod proposals;
 pub mod recurring;
 pub mod reports;
+pub mod rules;
 pub mod search;
 pub mod segments;
 pub mod services;

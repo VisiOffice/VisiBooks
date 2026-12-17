@@ -10,13 +10,17 @@ use visibooks_domain::closing_entry::{self, ClosingError, ClosingSplit, FULL_PER
 use visibooks_domain::ledger::{self, EntrySource, EntryType, TrialBalanceAccount};
 use visibooks_domain::mutation_policy;
 use visibooks_domain::proposal::{self, ProposalError, ProposalKind, ProposalStatus};
+use visibooks_domain::rule::{
+    self as domain_rule, AmountMatch, PROPOSAL_PREVIEW_SAMPLE_LIMIT, RuleAction, RuleDefinition, SOURCE_AGENT_APPROVAL,
+};
 use visibooks_store::events::ActorKind;
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::proposals::{self, AgentProposalRow, NewProposal};
-use visibooks_store::{accounts, bank_transactions, journal, periods, reports};
+use visibooks_store::{accounts, bank_transactions, connections, contacts, journal, periods, reports, rules};
 
 use super::bank_transaction as bank_txn_cmd;
 use super::journal as journal_cmd;
+use super::rule as rule_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
 
@@ -106,6 +110,7 @@ async fn prepare_for_kind(
         ProposalKind::Reversal => prepare_reversal(cx, payload).await,
         ProposalKind::ClosingEntry => prepare_closing_entry(cx, payload).await,
         ProposalKind::Categorization => prepare_categorization(cx, payload).await,
+        ProposalKind::Automation => prepare_automation(cx, payload).await,
     }
 }
 
@@ -121,6 +126,7 @@ async fn execute_for_kind(
         ProposalKind::JournalEntry | ProposalKind::ClosingEntry => execute_journal_entry(cx, payload).await,
         ProposalKind::Reversal => execute_reversal(cx, payload).await,
         ProposalKind::Categorization => execute_categorization(cx, proposal_id, payload).await,
+        ProposalKind::Automation => execute_automation(cx, proposal_id, payload).await,
     }
 }
 
@@ -1048,5 +1054,249 @@ async fn execute_categorization(
     let mut result_fields = Map::new();
     result_fields.insert("transaction_ids".into(), json!(transaction_ids));
     result_fields.insert("journal_entry_ids".into(), json!(journal_entry_ids));
+    Ok(ExecutionOutput { result_fields })
+}
+
+// ── automation ────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutomationProposalPayloadInput {
+    name: String,
+    description_pattern: String,
+    rule_action: Option<RuleAction>,
+    category_account_id: Option<Uuid>,
+    category_account_number: Option<String>,
+    feed_account_id: Option<Uuid>,
+    contact_id: Option<Uuid>,
+    amount_match: Option<AmountMatch>,
+    amount_value_cents: Option<i64>,
+    amount_max_cents: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAutomationPayload {
+    name: String,
+    description_pattern: String,
+    rule_action: RuleAction,
+    category_account_id: Option<Uuid>,
+    feed_account_id: Option<Uuid>,
+    contact_id: Option<Uuid>,
+    amount_match: AmountMatch,
+    amount_value_cents: Option<i64>,
+    amount_max_cents: Option<i64>,
+}
+
+fn rule_domain_err(e: domain_rule::RuleError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+async fn prepare_automation(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let input: AutomationProposalPayloadInput = parse(payload)?;
+    let name = domain_rule::validate_proposal_name(&input.name).map_err(rule_domain_err)?;
+    let description_pattern =
+        domain_rule::validate_proposal_pattern(&input.description_pattern).map_err(rule_domain_err)?;
+    let rule_action = input.rule_action.unwrap_or(RuleAction::Categorize);
+    let amount_match = input.amount_match.unwrap_or(AmountMatch::Any);
+    let amount_value_cents = input.amount_value_cents.map(visibooks_domain::Cents);
+    let amount_max_cents = input.amount_max_cents.map(visibooks_domain::Cents);
+
+    domain_rule::validate_amount_match(amount_match, amount_value_cents, amount_max_cents).map_err(rule_domain_err)?;
+
+    let category_account = match rule_action {
+        RuleAction::Categorize => match (input.category_account_id, input.category_account_number.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(CommandError::Invalid(
+                    "provide either category_account_id or category_account_number, not both".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(rule_domain_err(domain_rule::RuleError::CategoryAccountRequired));
+            }
+            (Some(id), None) => {
+                let acct = accounts::get_by_id(&mut cx.tx, id).await?.ok_or_else(|| {
+                    CommandError::refused("account_not_found", format!("category account {id} not found"))
+                })?;
+                if !acct.active {
+                    return Err(CommandError::refused(
+                        "account_inactive",
+                        format!("category account {} ({}) is inactive", acct.number, acct.name),
+                    ));
+                }
+                Some(acct)
+            }
+            (None, Some(raw_num)) => {
+                let num = raw_num.trim();
+                if num.is_empty() {
+                    return Err(CommandError::Invalid("category_account_number cannot be blank".into()));
+                }
+                let acct = accounts::get_by_number(&mut cx.tx, num).await?.ok_or_else(|| {
+                    CommandError::refused("account_not_found", format!("category account {num} not found"))
+                })?;
+                if !acct.active {
+                    return Err(CommandError::refused(
+                        "account_inactive",
+                        format!("category account {} ({}) is inactive", acct.number, acct.name),
+                    ));
+                }
+                Some(acct)
+            }
+        },
+        RuleAction::Ignore => {
+            if input.category_account_id.is_some() || input.category_account_number.is_some() {
+                return Err(rule_domain_err(domain_rule::RuleError::CategoryAccountNotAllowed));
+            }
+            None
+        }
+    };
+
+    let feed_account =
+        match input.feed_account_id {
+            Some(fid) => Some(connections::get_feed_account(&mut cx.tx, fid).await?.ok_or_else(|| {
+                CommandError::refused("feed_account_not_found", format!("feed account {fid} not found"))
+            })?),
+            None => None,
+        };
+
+    if let Some(cid) = input.contact_id
+        && contacts::get_by_id(&mut cx.tx, cid).await?.is_none()
+    {
+        return Err(CommandError::refused(
+            "contact_not_found",
+            format!("contact {cid} not found"),
+        ));
+    }
+
+    let def = RuleDefinition {
+        name: name.clone(),
+        description_pattern: description_pattern.clone(),
+        rule_action,
+        amount_match,
+        amount_value_cents,
+        amount_max_cents,
+        category_account_id: category_account.as_ref().map(|a| a.id),
+        feed_account_id: feed_account.as_ref().map(|f| f.id),
+        contact_id: input.contact_id,
+        active: true,
+        auto_apply: true,
+    };
+
+    if let Some(existing_id) = rules::find_equivalent(&mut cx.tx, &def).await? {
+        let mut extra = Map::new();
+        extra.insert("existing_rule_id".into(), json!(existing_id));
+        return Err(CommandError::ConflictWith {
+            code: "automation_exists",
+            detail: format!("equivalent automation {existing_id} already exists"),
+            extra,
+        });
+    }
+
+    let (matching_count, samples) = rules::preview_matches(&mut cx.tx, &def, PROPOSAL_PREVIEW_SAMPLE_LIMIT).await?;
+
+    let stored_payload = json!({
+        "name": def.name,
+        "description_pattern": def.description_pattern,
+        "rule_action": def.rule_action,
+        "category_account_id": def.category_account_id,
+        "feed_account_id": def.feed_account_id,
+        "contact_id": def.contact_id,
+        "amount_match": def.amount_match,
+        "amount_value_cents": def.amount_value_cents.map(|c| c.0),
+        "amount_max_cents": def.amount_max_cents.map(|c| c.0),
+    });
+
+    let action_label = domain_rule::preview_action_label(
+        def.rule_action,
+        category_account.as_ref().map(|a| (a.number.as_str(), a.name.as_str())),
+    );
+    let sample_transactions: Vec<Value> = samples
+        .into_iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "posted_on": t.posted_on,
+                "description": t.description,
+                "amount_cents": t.amount_cents,
+            })
+        })
+        .collect();
+
+    let preview = json!({
+        "name": def.name,
+        "description_pattern": def.description_pattern,
+        "rule_action": def.rule_action,
+        "feed_account": feed_account.as_ref().map(|f| f.name.as_str()),
+        "amount_match": def.amount_match,
+        "amount_value_cents": def.amount_value_cents.map(|c| c.0),
+        "amount_max_cents": def.amount_max_cents.map(|c| c.0),
+        "action": action_label,
+        "matching_count": matching_count,
+        "sample_transactions": sample_transactions,
+    });
+
+    let mut extra_response_fields = Map::new();
+    extra_response_fields.insert("matching_count".into(), json!(matching_count));
+
+    let mut extra_event_fields = Map::new();
+    extra_event_fields.insert("matching_count".into(), json!(matching_count));
+    extra_event_fields.insert("rule_action".into(), json!(def.rule_action));
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::Automation,
+        stored_payload,
+        preview,
+        extra_response_fields,
+        extra_event_fields,
+    })
+}
+
+async fn execute_automation(
+    cx: &mut Cx<'_>,
+    proposal_id: Uuid,
+    payload: Value,
+) -> Result<ExecutionOutput, CommandError> {
+    let reviewer_id = require_person_id(cx.actor, "proposal.approve")?;
+    let parsed: StoredAutomationPayload = parse(payload)?;
+
+    let def = RuleDefinition {
+        name: domain_rule::validate_name(&parsed.name).map_err(rule_domain_err)?,
+        description_pattern: domain_rule::validate_pattern(&parsed.description_pattern).map_err(rule_domain_err)?,
+        rule_action: parsed.rule_action,
+        amount_match: parsed.amount_match,
+        amount_value_cents: parsed.amount_value_cents.map(visibooks_domain::Cents),
+        amount_max_cents: parsed.amount_max_cents.map(visibooks_domain::Cents),
+        category_account_id: parsed.category_account_id,
+        feed_account_id: parsed.feed_account_id,
+        contact_id: parsed.contact_id,
+        active: true,
+        auto_apply: true,
+    };
+
+    if let Some(existing_id) = rules::find_equivalent(&mut cx.tx, &def).await? {
+        let mut extra = Map::new();
+        extra.insert("existing_rule_id".into(), json!(existing_id));
+        return Err(CommandError::ConflictWith {
+            code: "automation_exists",
+            detail: format!("equivalent automation {existing_id} already exists"),
+            extra,
+        });
+    }
+
+    let evidence = json!({
+        "proposal_id": proposal_id,
+        "mutation_decision_id": cx.mutation_decision_id,
+    });
+
+    let (rule, version) =
+        rule_cmd::create_rule_in_tx(cx, &def, SOURCE_AGENT_APPROVAL, Some(reviewer_id), &evidence).await?;
+
+    let mut result_fields = Map::new();
+    result_fields.insert("rule_id".into(), json!(rule.id));
+    result_fields.insert("automation_id".into(), json!(rule.id));
+    result_fields.insert("rule_version_id".into(), json!(version.id));
+    result_fields.insert("rule_version".into(), json!(version.version_number));
+    result_fields.insert("definition_sha256".into(), json!(version.definition_sha256));
+
     Ok(ExecutionOutput { result_fields })
 }

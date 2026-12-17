@@ -31,6 +31,7 @@ mod period;
 mod proposal;
 mod recurring;
 mod report;
+mod rule;
 mod search;
 mod segment;
 mod service;
@@ -90,6 +91,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     proposal::COMMANDS,
     recurring::COMMANDS,
     report::COMMANDS,
+    rule::COMMANDS,
     search::COMMANDS,
     segment::COMMANDS,
     service::COMMANDS,
