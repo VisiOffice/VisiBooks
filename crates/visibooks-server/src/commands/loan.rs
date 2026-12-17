@@ -5,19 +5,31 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
-use visibooks_domain::ledger::EntryType;
+use visibooks_domain::bank_transaction::{PostingLifecycleStatus, TransactionStatus};
+use visibooks_domain::ledger::{EntryStatus, EntryType};
 use visibooks_domain::loan::{
     self, ActivationOpeningInput, DayCountConvention, LastPaymentSummary, LoanAccountTypes, LoanDirection, LoanError,
     LoanStatus, LoanSummary, LoanTerms, NextUnpaidPeriod, SchedulePeriod,
 };
+use visibooks_domain::loan_payment::{
+    self, AutoMatchInput, EscrowChangePoint, LoanPaymentLifecycleStatus, PaymentJournalLinesInput, PaymentSplit,
+    PaymentSplitInput, RecastInput, RecordedPaymentRef,
+};
 use visibooks_store::accounts::{self, Account};
+use visibooks_store::bank_transactions::{self, ClosePostingLink, OpenPostingLink, WriteError as BankTxnWriteError};
+use visibooks_store::events::ActorKind;
 use visibooks_store::journal::{self as store_journal, JournalEntryRow, JournalLineRow};
+use visibooks_store::loan_payments::{
+    self as store_lp, EscrowChangeRow, LoanPaymentRow, NewLoanPayment, WriteError as LpWriteError,
+};
 use visibooks_store::loans::{self as store_loans, LoanRow, LoanSchedulePeriodRow, NewLoan, UpdateLiveLoan};
 use visibooks_store::opening_balances;
-use visibooks_store::periods;
+use visibooks_store::periods::{self, PeriodError};
 
-use super::journal::{CreateEntryParams, LineInput, create_entry_in_tx, validate_and_post_draft};
+use super::escrow_change::serialize_escrow_change;
+use super::journal::{CreateEntryParams, LineInput, create_entry_in_tx, reverse_entry_in_tx, validate_and_post_draft};
 use super::{CommandError, Cx, ledger as ledger_cmd, parse};
+use crate::Actor;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
     match name {
@@ -27,6 +39,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "loan.update" => update(cx, parse(input)?).await,
         "loan.activate" => activate(cx, parse(input)?).await,
         "loan.delete" => delete(cx, parse(input)?).await,
+        "loan.record_payment" => record_payment(cx, parse(input)?).await,
+        "loan.void_payment" => void_payment(cx, parse(input)?).await,
+        "loan.scan_payments" => scan_payments(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -303,7 +318,7 @@ struct SerializedLoan<'a> {
     updated_at: DateTime<Utc>,
 }
 
-fn serialize_loan_with_summary(loan_row: &LoanRow, summary: &LoanSummary) -> Value {
+fn serialize_loan_with_summary(loan_row: &LoanRow, summary: &LoanSummary, payment_count: usize) -> Value {
     serde_json::to_value(SerializedLoan {
         id: loan_row.id,
         name: &loan_row.name,
@@ -337,7 +352,7 @@ fn serialize_loan_with_summary(loan_row: &LoanRow, summary: &LoanSummary) -> Val
         schedule_generated_at: loan_row.schedule_generated_at,
         schedule_version: loan_row.schedule_version,
         schedule_count: summary.periods_total,
-        payment_count: summary.periods_paid,
+        payment_count,
         remaining_balance_minor: summary.remaining_balance_minor,
         periods_total: summary.periods_total,
         periods_paid: summary.periods_paid,
@@ -351,7 +366,11 @@ fn serialize_loan_with_summary(loan_row: &LoanRow, summary: &LoanSummary) -> Val
     .expect("SerializedLoan serialization is infallible")
 }
 
-fn serialize_schedule_period(sp: &LoanSchedulePeriodRow, monthly_escrow_minor: Option<Cents>) -> Value {
+fn serialize_schedule_period(
+    sp: &LoanSchedulePeriodRow,
+    monthly_escrow_minor: Option<Cents>,
+    escrow_changes: &[EscrowChangePoint],
+) -> Value {
     let mut obj = Map::new();
     obj.insert("id".into(), json!(sp.id));
     obj.insert("period_number".into(), json!(sp.period_number));
@@ -361,25 +380,34 @@ fn serialize_schedule_period(sp: &LoanSchedulePeriodRow, monthly_escrow_minor: O
     obj.insert("interest_minor".into(), json!(sp.interest_minor));
     obj.insert("principal_minor".into(), json!(sp.principal_minor));
     obj.insert("ending_balance_minor".into(), json!(sp.ending_balance_minor));
-    if let Some(escrow) = monthly_escrow_minor
-        && escrow.is_positive()
-    {
-        let resolved = if sp.period_number == 0 { Cents::ZERO } else { escrow };
+    let has_escrow = monthly_escrow_minor.is_some_and(Cents::is_positive) || !escrow_changes.is_empty();
+    if has_escrow {
+        let resolved = if sp.period_number == 0 {
+            Cents::ZERO
+        } else {
+            loan_payment::resolve_escrow_for_date(monthly_escrow_minor, escrow_changes, sp.due_date)
+        };
         obj.insert("resolved_escrow_minor".into(), json!(resolved));
     }
     Value::Object(obj)
 }
 
-fn compute_summary_for(loan_row: &LoanRow, periods: &[LoanSchedulePeriodRow], as_of: NaiveDate) -> LoanSummary {
+fn compute_summary_for(
+    loan_row: &LoanRow,
+    periods: &[LoanSchedulePeriodRow],
+    active_payments: &[LoanPaymentRow],
+    escrow_changes: &[EscrowChangeRow],
+    as_of: NaiveDate,
+) -> LoanSummary {
     let domain_periods: Vec<SchedulePeriod> = periods.iter().map(LoanSchedulePeriodRow::to_domain).collect();
-    let paid = HashSet::new();
-    loan::compute_loan_summary(
+    let payment_refs: Vec<RecordedPaymentRef> = active_payments.iter().map(LoanPaymentRow::to_recorded_ref).collect();
+    let escrow_points: Vec<EscrowChangePoint> = escrow_changes.iter().map(EscrowChangeRow::to_point).collect();
+    loan_payment::compute_loan_summary_with_escrow(
         loan_row.principal_minor,
         loan_row.monthly_escrow_minor,
+        &escrow_points,
         &domain_periods,
-        &paid,
-        Cents::ZERO,
-        None,
+        &payment_refs,
         as_of,
     )
 }
@@ -394,14 +422,18 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
     let rows = store_loans::list(&mut cx.tx, input.status).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut periods_by_loan = store_loans::list_schedule_periods_for_loans(&mut cx.tx, &ids).await?;
+    let mut payments_by_loan = store_lp::list_active_payments_for_loans(&mut cx.tx, &ids).await?;
+    let mut escrow_by_loan = store_lp::list_escrow_changes_for_loans(&mut cx.tx, &ids).await?;
     let as_of = cx.now.date_naive();
 
     let loans: Vec<Value> = rows
         .iter()
         .map(|row| {
             let periods = periods_by_loan.remove(&row.id).unwrap_or_default();
-            let summary = compute_summary_for(row, &periods, as_of);
-            serialize_loan_with_summary(row, &summary)
+            let payments = payments_by_loan.remove(&row.id).unwrap_or_default();
+            let escrows = escrow_by_loan.remove(&row.id).unwrap_or_default();
+            let summary = compute_summary_for(row, &periods, &payments, &escrows, as_of);
+            serialize_loan_with_summary(row, &summary, payments.len())
         })
         .collect();
 
@@ -413,32 +445,66 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
         .await?
         .ok_or(CommandError::NotFound("loan"))?;
     let periods = store_loans::list_schedule_periods(&mut cx.tx, row.id).await?;
+    let active_payments = store_lp::list_active_payments(&mut cx.tx, row.id).await?;
+    let escrow_changes = store_lp::list_escrow_changes(&mut cx.tx, row.id).await?;
     let as_of = cx.now.date_naive();
-    let domain_periods: Vec<SchedulePeriod> = periods.iter().map(LoanSchedulePeriodRow::to_domain).collect();
-    let paid = HashSet::new();
 
-    let summary = loan::compute_loan_summary(
+    let domain_periods: Vec<SchedulePeriod> = periods.iter().map(LoanSchedulePeriodRow::to_domain).collect();
+    let payment_refs: Vec<RecordedPaymentRef> = active_payments.iter().map(LoanPaymentRow::to_recorded_ref).collect();
+    let escrow_points: Vec<EscrowChangePoint> = escrow_changes.iter().map(EscrowChangeRow::to_point).collect();
+    let paid_periods: HashSet<i32> = active_payments.iter().filter_map(|p| p.period_number).collect();
+
+    let summary = loan_payment::compute_loan_summary_with_escrow(
         row.principal_minor,
         row.monthly_escrow_minor,
+        &escrow_points,
         &domain_periods,
-        &paid,
-        Cents::ZERO,
-        None,
+        &payment_refs,
         as_of,
     );
-    let unpaid_periods =
-        loan::compute_unpaid_periods(row.monthly_escrow_minor, &domain_periods, &paid, as_of, input.until);
+    let unpaid_periods = loan_payment::compute_unpaid_periods_with_escrow(
+        row.monthly_escrow_minor,
+        &escrow_points,
+        &domain_periods,
+        &paid_periods,
+        as_of,
+        input.until,
+    );
     let schedule_periods: Vec<Value> = periods
         .iter()
-        .map(|sp| serialize_schedule_period(sp, row.monthly_escrow_minor))
+        .map(|sp| serialize_schedule_period(sp, row.monthly_escrow_minor, &escrow_points))
         .collect();
 
+    let expected_totals: HashSet<Cents> = unpaid_periods.iter().map(|u| u.expected_total_minor).collect();
+    let candidate_transactions: Vec<Value> = if expected_totals.is_empty() {
+        Vec::new()
+    } else {
+        store_lp::list_pending_transactions_for_cash_account(&mut cx.tx, row.cash_account_id, row.direction, Some(200))
+            .await?
+            .into_iter()
+            .filter(|t| expected_totals.contains(&t.amount_cents.abs()))
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "posted_on": t.posted_on,
+                    "description": t.description,
+                    "amount_minor": t.amount_cents,
+                })
+            })
+            .collect()
+    };
+
+    let payments_json: Vec<Value> = active_payments.iter().map(serialize_loan_payment).collect();
+    let escrow_changes_json: Vec<Value> = escrow_changes.iter().map(serialize_escrow_change).collect();
+
     Ok(json!({
-        "loan": serialize_loan_with_summary(&row, &summary),
+        "loan": serialize_loan_with_summary(&row, &summary, active_payments.len()),
         "summary": summary,
         "schedule_periods": schedule_periods,
         "unpaid_periods": unpaid_periods,
-        "payments": [],
+        "payments": payments_json,
+        "escrow_changes": escrow_changes_json,
+        "candidate_transactions": candidate_transactions,
     }))
 }
 
@@ -532,12 +598,12 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     .await?;
 
     let periods = store_loans::list_schedule_periods(&mut cx.tx, created.id).await?;
-    let summary = compute_summary_for(&created, &periods, cx.now.date_naive());
+    let summary = compute_summary_for(&created, &periods, &[], &[], cx.now.date_naive());
     Ok(json!({
-        "loan": serialize_loan_with_summary(&created, &summary),
+        "loan": serialize_loan_with_summary(&created, &summary, 0),
         "schedule_periods": periods
             .iter()
-            .map(|sp| serialize_schedule_period(sp, created.monthly_escrow_minor))
+            .map(|sp| serialize_schedule_period(sp, created.monthly_escrow_minor, &[]))
             .collect::<Vec<_>>(),
     }))
 }
@@ -789,12 +855,14 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     .await?;
 
     let periods = store_loans::list_schedule_periods(&mut cx.tx, updated.id).await?;
-    let summary = compute_summary_for(&updated, &periods, cx.now.date_naive());
+    let escrow_changes = store_lp::list_escrow_changes(&mut cx.tx, updated.id).await?;
+    let escrow_points: Vec<EscrowChangePoint> = escrow_changes.iter().map(EscrowChangeRow::to_point).collect();
+    let summary = compute_summary_for(&updated, &periods, &[], &escrow_changes, cx.now.date_naive());
     Ok(json!({
-        "loan": serialize_loan_with_summary(&updated, &summary),
+        "loan": serialize_loan_with_summary(&updated, &summary, 0),
         "schedule_periods": periods
             .iter()
-            .map(|sp| serialize_schedule_period(sp, updated.monthly_escrow_minor))
+            .map(|sp| serialize_schedule_period(sp, updated.monthly_escrow_minor, &escrow_points))
             .collect::<Vec<_>>(),
     }))
 }
@@ -904,9 +972,17 @@ async fn update_live(cx: &mut Cx<'_>, before: &LoanRow, input: UpdateInput) -> R
     .await?;
 
     let periods = store_loans::list_schedule_periods(&mut cx.tx, updated.id).await?;
-    let summary = compute_summary_for(&updated, &periods, cx.now.date_naive());
+    let active_payments = store_lp::list_active_payments(&mut cx.tx, updated.id).await?;
+    let escrow_changes = store_lp::list_escrow_changes(&mut cx.tx, updated.id).await?;
+    let summary = compute_summary_for(
+        &updated,
+        &periods,
+        &active_payments,
+        &escrow_changes,
+        cx.now.date_naive(),
+    );
     Ok(json!({
-        "loan": serialize_loan_with_summary(&updated, &summary),
+        "loan": serialize_loan_with_summary(&updated, &summary, active_payments.len()),
     }))
 }
 
@@ -1126,23 +1202,40 @@ async fn activate(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError
         _ => (None, None),
     };
 
+    let mut claimed_txn_ids = HashSet::new();
+    let (claimed_payments, _skipped) = scan_single_loan_in_tx(cx, &activated, &mut claimed_txn_ids).await?;
+
+    let refreshed_loan = store_loans::get(&mut cx.tx, activated.id).await?.unwrap_or(activated);
+
     cx.emit(
         "loan.activated",
-        Some(activated.id),
+        Some(refreshed_loan.id),
         json!({
-            "loan_id": activated.id,
-            "activated_at": activated.activated_at,
+            "loan_id": refreshed_loan.id,
+            "activated_at": refreshed_loan.activated_at,
             "opening_entry_status": opening_entry_status,
             "opening_entry_id": opening_entry_id,
+            "payments_claimed": claimed_payments.len(),
         }),
     )
     .await?;
 
-    let summary = compute_summary_for(&activated, &periods, cx.now.date_naive());
+    let periods = store_loans::list_schedule_periods(&mut cx.tx, refreshed_loan.id).await?;
+    let active_payments = store_lp::list_active_payments(&mut cx.tx, refreshed_loan.id).await?;
+    let escrow_changes = store_lp::list_escrow_changes(&mut cx.tx, refreshed_loan.id).await?;
+    let summary = compute_summary_for(
+        &refreshed_loan,
+        &periods,
+        &active_payments,
+        &escrow_changes,
+        cx.now.date_naive(),
+    );
     Ok(json!({
-        "loan": serialize_loan_with_summary(&activated, &summary),
+        "loan": serialize_loan_with_summary(&refreshed_loan, &summary, active_payments.len()),
         "opening_entry_status": opening_entry_status,
         "opening_entry": opening_entry_json,
+        "payments_claimed": claimed_payments.len(),
+        "claimed_payments": claimed_payments,
     }))
 }
 
@@ -1173,4 +1266,825 @@ async fn delete(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
     .await?;
 
     Ok(json!({ "deleted": true, "id": before.id }))
+}
+
+// ── Loan Payments (Issue #116) ────────────────────────────────────────────────
+
+fn actor_identity(actor: &Actor) -> (Option<ActorKind>, Option<Uuid>) {
+    match actor {
+        Actor::Person { person_id } => (Some(ActorKind::Person), Some(*person_id)),
+        Actor::Agent { key_id, .. } => (Some(ActorKind::Agent), Some(*key_id)),
+        Actor::System => (Some(ActorKind::System), None),
+    }
+}
+
+fn map_bank_txn_write_err(e: BankTxnWriteError) -> CommandError {
+    match e {
+        BankTxnWriteError::DuplicateActivePosting => CommandError::refused(
+            "duplicate_active_posting",
+            "transaction already has an active posting link",
+        ),
+        BankTxnWriteError::InvalidStatusTransition => CommandError::refused(
+            "invalid_status_transition",
+            "invalid imported transaction status transition",
+        ),
+        BankTxnWriteError::ForeignKeyViolation(c) => {
+            CommandError::refused("reference_not_found", format!("invalid reference ({c})"))
+        }
+        BankTxnWriteError::Db(err) => CommandError::Internal(err),
+        other => CommandError::refused("bank_transaction_error", other.to_string()),
+    }
+}
+
+#[derive(Serialize)]
+struct SerializedLoanPayment<'a> {
+    id: Uuid,
+    loan_id: Uuid,
+    period_number: Option<i32>,
+    principal_only: bool,
+    payment_date: NaiveDate,
+    total_minor: Cents,
+    interest_minor: Cents,
+    principal_minor: Cents,
+    extra_principal_minor: Cents,
+    escrow_minor: Cents,
+    journal_entry_id: Option<Uuid>,
+    imported_transaction_id: Option<Uuid>,
+    escrow_change_id: Option<Uuid>,
+    lifecycle_status: LoanPaymentLifecycleStatus,
+    ended_at: Option<DateTime<Utc>>,
+    end_reason: Option<&'a str>,
+    notes: Option<&'a str>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+fn serialize_loan_payment(lp: &LoanPaymentRow) -> Value {
+    serde_json::to_value(SerializedLoanPayment {
+        id: lp.id,
+        loan_id: lp.loan_id,
+        period_number: lp.period_number,
+        principal_only: lp.is_principal_only(),
+        payment_date: lp.payment_date,
+        total_minor: lp.total_minor,
+        interest_minor: lp.interest_minor,
+        principal_minor: lp.principal_minor,
+        extra_principal_minor: lp.extra_principal_minor,
+        escrow_minor: lp.escrow_minor,
+        journal_entry_id: lp.journal_entry_id,
+        imported_transaction_id: lp.imported_transaction_id,
+        escrow_change_id: lp.escrow_change_id,
+        lifecycle_status: lp.lifecycle_status,
+        ended_at: lp.ended_at,
+        end_reason: lp.end_reason.as_deref(),
+        notes: lp.notes.as_deref(),
+        created_at: lp.created_at,
+        updated_at: lp.updated_at,
+    })
+    .expect("SerializedLoanPayment serialization is infallible")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordPaymentInput {
+    loan_id: Uuid,
+    imported_transaction_id: Uuid,
+    period_number: Option<i32>,
+    #[serde(default)]
+    principal_only: bool,
+    notes: Option<String>,
+}
+
+struct RecordedPaymentOutcome {
+    payment: LoanPaymentRow,
+    journal_entry: JournalEntryRow,
+    journal_lines: Vec<JournalLineRow>,
+    split: PaymentSplit,
+    due_date: Option<NaiveDate>,
+    remaining_balance_minor: Cents,
+    recast_periods_updated: usize,
+    loan_status: LoanStatus,
+}
+
+async fn record_payment_in_tx(
+    cx: &mut Cx<'_>,
+    loan_id: Uuid,
+    imported_transaction_id: Uuid,
+    requested_period_number: Option<i32>,
+    principal_only: bool,
+    notes: Option<&str>,
+    lineage_source: &'static str,
+) -> Result<RecordedPaymentOutcome, CommandError> {
+    if principal_only && requested_period_number.is_some() {
+        return Err(CommandError::Invalid(
+            "pass either principal_only or period_number, not both".into(),
+        ));
+    }
+    loan_payment::validate_payment_notes(notes).map_err(loan_err)?;
+
+    let loan_row = store_loans::get_for_update(&mut cx.tx, loan_id)
+        .await?
+        .ok_or(CommandError::NotFound("loan"))?;
+
+    if loan_row.status != LoanStatus::Active {
+        return Err(CommandError::refused(
+            "loan_not_active",
+            format!("loan must be active (current status: {})", loan_row.status),
+        ));
+    }
+
+    let txn = bank_transactions::get_for_update(&mut cx.tx, imported_transaction_id)
+        .await?
+        .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+    if txn.status != TransactionStatus::Pending {
+        return Err(CommandError::refused(
+            "not_pending",
+            format!("transaction must be pending (current status: {})", txn.status),
+        ));
+    }
+
+    let source_cash_account_id = match txn.feed_account_gl_account_id {
+        Some(acct_id) if loan_payment::is_valid_payment_direction(loan_row.direction, txn.amount_cents) => acct_id,
+        _ => {
+            return Err(CommandError::refused(
+                "feed_mismatch",
+                format!(
+                    "A payment on this loan must be {} one of the company's accounts",
+                    loan_payment::payment_direction_label(loan_row.direction)
+                ),
+            ));
+        }
+    };
+
+    let periods = store_loans::list_schedule_periods(&mut cx.tx, loan_row.id).await?;
+    let active_payments = store_lp::list_active_payments(&mut cx.tx, loan_row.id).await?;
+    let escrow_changes = store_lp::list_escrow_changes(&mut cx.tx, loan_row.id).await?;
+    let escrow_points: Vec<EscrowChangePoint> = escrow_changes.iter().map(EscrowChangeRow::to_point).collect();
+
+    let paid_periods: HashSet<i32> = active_payments.iter().filter_map(|p| p.period_number).collect();
+
+    let (target_period_number, target_sp): (Option<i32>, Option<SchedulePeriod>) = if principal_only {
+        (None, None)
+    } else if let Some(pn) = requested_period_number {
+        let sp = periods
+            .iter()
+            .find(|p| p.period_number == pn)
+            .ok_or(CommandError::NotFound("schedule_period"))?;
+        if pn < 0 {
+            return Err(CommandError::refused(
+                "invalid_period_number",
+                "cannot record a cash payment against a deferral period",
+            ));
+        }
+        if paid_periods.contains(&pn) {
+            return Err(CommandError::conflict_with(
+                "already_paid",
+                format!("Period {pn} already has a payment"),
+                Map::new(),
+            ));
+        }
+        (Some(pn), Some(sp.to_domain()))
+    } else {
+        let next = periods
+            .iter()
+            .find(|p| p.period_number >= 0 && p.payment_minor.is_positive() && !paid_periods.contains(&p.period_number))
+            .ok_or(CommandError::NotFound("schedule_period"))?;
+        (Some(next.period_number), Some(next.to_domain()))
+    };
+
+    let (escrow_minor, escrow_change_id) = match (&target_sp, target_period_number) {
+        (Some(sp), Some(pn)) if pn != 0 => {
+            let has_escrow = loan_row.monthly_escrow_minor.is_some_and(Cents::is_positive) || !escrow_points.is_empty();
+            if has_escrow {
+                loan_payment::resolve_escrow_source_for_date(loan_row.monthly_escrow_minor, &escrow_points, sp.due_date)
+            } else {
+                (Cents::ZERO, None)
+            }
+        }
+        _ => (Cents::ZERO, None),
+    };
+
+    let split = loan_payment::compute_payment_split(PaymentSplitInput {
+        amount_minor: txn.amount_cents.abs(),
+        period: target_sp.as_ref(),
+        interest_only_months: loan_row.interest_only_months,
+        escrow_minor,
+    })
+    .map_err(loan_err)?;
+
+    // Resolve open accounting period for the transaction date using the
+    // existing `ensure_open_period_for` helper (auto-creating a calendar-month
+    // period when none covers `txn.posted_on`, refusing closed periods).
+    let ensured = periods::ensure_open_period_for(&mut cx.tx, cx.company_id, txn.posted_on, cx.now)
+        .await
+        .map_err(|e| match e {
+            PeriodError::Closed(_) => CommandError::refused(
+                "period_locked",
+                format!("Period is closed for {}", txn.posted_on.format("%Y-%m")),
+            ),
+            PeriodError::Overlap => CommandError::refused("no_period", "No open accounting period for this date"),
+            PeriodError::Referenced => CommandError::Internal(e.into()),
+            PeriodError::Db(err) => CommandError::Internal(err.into()),
+        })?;
+    if ensured.created {
+        cx.emit(
+            "period.created",
+            Some(ensured.period.id),
+            json!({
+                "name": ensured.period.name,
+                "start_date": ensured.period.start_date,
+                "end_date": ensured.period.end_date,
+                "auto_created": true,
+            }),
+        )
+        .await?;
+    }
+    let period = periods::get_for_update(&mut cx.tx, ensured.period.id)
+        .await?
+        .ok_or_else(|| CommandError::refused("no_period", "No open accounting period for this date"))?;
+    if !period.status.accepts_edits() {
+        return Err(CommandError::refused(
+            "period_locked",
+            format!("Period is closed for {}", txn.posted_on.format("%Y-%m")),
+        ));
+    }
+
+    let domain_lines = loan_payment::build_payment_journal_lines(PaymentJournalLinesInput {
+        direction: loan_row.direction,
+        period_number: target_period_number,
+        split,
+        liability_account_id: loan_row.liability_account_id,
+        interest_account_id: loan_row.interest_account_id,
+        source_cash_account_id,
+        escrow_account_id: loan_row.escrow_account_id,
+    })
+    .map_err(loan_err)?;
+
+    let line_inputs: Vec<LineInput> = domain_lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo,
+            contact_id: None,
+            position: Some((i as i32) + 1),
+            segments: Vec::new(),
+        })
+        .collect();
+
+    let memo = loan_payment::payment_journal_memo(&loan_row.name, target_period_number);
+    let created_val = create_entry_in_tx(
+        cx,
+        CreateEntryParams {
+            entry_date: txn.posted_on,
+            period_id: Some(period.id),
+            memo: Some(memo),
+            entry_type: EntryType::Standard,
+            contact_id: None,
+            lines: line_inputs,
+        },
+        false,
+    )
+    .await?;
+
+    let entry_id_str = created_val["journal_entry"]["id"]
+        .as_str()
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("created payment journal entry missing id")))?;
+    let entry_id = Uuid::parse_str(entry_id_str).map_err(|e| CommandError::Internal(e.into()))?;
+
+    let draft = store_journal::get_for_update(&mut cx.tx, entry_id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    let (posted, totals) = validate_and_post_draft(cx, &draft, &period).await?;
+
+    cx.emit(
+        "journal.posted",
+        Some(posted.id),
+        json!({
+            "journal_entry_id": posted.id,
+            "period_id": posted.period_id,
+            "entry_date": posted.entry_date,
+            "memo": posted.memo,
+            "entry_type": posted.entry_type,
+            "source": posted.source,
+            "kind": posted.kind,
+            "total_debits": totals.debits,
+            "total_credits": totals.credits,
+            "loan_id": loan_row.id,
+        }),
+    )
+    .await?;
+
+    let (created_by_kind, created_by_id) = actor_identity(cx.actor);
+    let evidence = json!({
+        "source": lineage_source,
+        "loan_id": loan_row.id,
+        "period_number": target_period_number,
+        "principal_only": principal_only,
+    });
+
+    let payment = store_lp::create_payment(
+        &mut cx.tx,
+        cx.company_id,
+        NewLoanPayment {
+            loan_id: loan_row.id,
+            period_number: target_period_number,
+            payment_date: txn.posted_on,
+            interest_minor: split.interest_minor,
+            principal_minor: split.principal_minor,
+            extra_principal_minor: split.extra_principal_minor,
+            escrow_minor: split.escrow_minor,
+            total_minor: split.total_minor,
+            journal_entry_id: Some(posted.id),
+            imported_transaction_id: Some(txn.id),
+            escrow_change_id,
+            created_by_kind,
+            created_by_id,
+            mutation_decision_id: cx.mutation_decision_id,
+            evidence: &evidence,
+            notes,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(|e| match e {
+        LpWriteError::DuplicateActivePeriod => {
+            CommandError::conflict_with("already_paid", "Payment already recorded for this period", Map::new())
+        }
+        LpWriteError::Db(err) => CommandError::Internal(err),
+        other => CommandError::refused("loan_payment_error", other.to_string()),
+    })?;
+
+    bank_transactions::link_to_journal_entry(
+        &mut cx.tx,
+        cx.company_id,
+        txn.id,
+        TransactionStatus::Matched,
+        posted.id,
+        &OpenPostingLink {
+            created_by_kind,
+            created_by_id,
+            mutation_decision_id: cx.mutation_decision_id,
+            rule_type: None,
+            rule_id: None,
+            rule_version: None,
+            rule_version_id: None,
+            evidence: &evidence,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(map_bank_txn_write_err)?;
+
+    let mut all_active_refs: Vec<RecordedPaymentRef> =
+        active_payments.iter().map(LoanPaymentRow::to_recorded_ref).collect();
+    all_active_refs.push(payment.to_recorded_ref());
+
+    let recast_periods_updated = if split.extra_principal_minor.is_positive() {
+        let domain_periods: Vec<SchedulePeriod> = periods.iter().map(LoanSchedulePeriodRow::to_domain).collect();
+        let recast = loan_payment::recast_schedule(RecastInput {
+            principal_minor: loan_row.principal_minor,
+            annual_rate_millipercent: loan_row.annual_rate_millipercent,
+            day_count_convention: loan_row.day_count_convention,
+            interest_only_months: loan_row.interest_only_months,
+            level_payment_minor: loan_row.payment_minor.unwrap_or(Cents::ZERO),
+            schedule_periods: &domain_periods,
+            active_payments: &all_active_refs,
+        })
+        .map_err(loan_err)?;
+        store_lp::apply_recast_periods(&mut cx.tx, loan_row.id, &recast.updated_periods, cx.now).await?
+    } else {
+        0
+    };
+
+    let remaining_balance = loan_payment::remaining_balance_minor(loan_row.principal_minor, &all_active_refs);
+    let mut final_status = loan_row.status;
+    if remaining_balance <= Cents::ZERO && loan_row.status == LoanStatus::Active {
+        store_lp::set_loan_status(&mut cx.tx, loan_row.id, LoanStatus::Closed, cx.now).await?;
+        final_status = LoanStatus::Closed;
+        cx.emit(
+            "loan.closed",
+            Some(loan_row.id),
+            json!({
+                "loan_id": loan_row.id,
+                "remaining_balance_minor": remaining_balance,
+                "final_payment_id": payment.id,
+            }),
+        )
+        .await?;
+    }
+
+    cx.emit(
+        "loan.payment_recorded",
+        Some(payment.id),
+        json!({
+            "loan_id": loan_row.id,
+            "loan_payment_id": payment.id,
+            "period_number": payment.period_number,
+            "principal_only": payment.is_principal_only(),
+            "payment_date": payment.payment_date,
+            "total_minor": payment.total_minor,
+            "interest_minor": payment.interest_minor,
+            "principal_minor": payment.principal_minor,
+            "extra_principal_minor": payment.extra_principal_minor,
+            "escrow_minor": payment.escrow_minor,
+            "exact": split.exact,
+            "imported_transaction_id": txn.id,
+            "journal_entry_id": posted.id,
+            "recast_periods_updated": recast_periods_updated,
+            "remaining_balance_minor": remaining_balance,
+        }),
+    )
+    .await?;
+
+    let journal_lines = store_journal::list_lines(&mut cx.tx, posted.id).await?;
+    Ok(RecordedPaymentOutcome {
+        payment,
+        journal_entry: posted,
+        journal_lines,
+        split,
+        due_date: target_sp.map(|sp| sp.due_date),
+        remaining_balance_minor: remaining_balance,
+        recast_periods_updated,
+        loan_status: final_status,
+    })
+}
+
+async fn record_payment(cx: &mut Cx<'_>, input: RecordPaymentInput) -> Result<Value, CommandError> {
+    let notes = normalize_optional_text(input.notes.as_deref());
+    let lineage_source = match cx.actor {
+        Actor::Agent { .. } => "agent.record_loan_payment",
+        _ => "loan.record_payment",
+    };
+
+    let outcome = record_payment_in_tx(
+        cx,
+        input.loan_id,
+        input.imported_transaction_id,
+        input.period_number,
+        input.principal_only,
+        notes.as_deref(),
+        lineage_source,
+    )
+    .await?;
+
+    Ok(json!({
+        "loan_payment": serialize_loan_payment(&outcome.payment),
+        "journal_entry_id": outcome.journal_entry.id,
+        "journal_entry": serialize_posted_opening_entry(&outcome.journal_entry, &outcome.journal_lines),
+        "transaction": {
+            "id": input.imported_transaction_id,
+            "status": TransactionStatus::Matched,
+            "journal_entry_id": outcome.journal_entry.id,
+        },
+        "split": {
+            "loan_id": outcome.payment.loan_id,
+            "period_number": outcome.payment.period_number,
+            "principal_only": outcome.payment.is_principal_only(),
+            "due_date": outcome.due_date,
+            "payment_date": outcome.payment.payment_date,
+            "exact": outcome.split.exact,
+            "total_minor": outcome.split.total_minor,
+            "interest_minor": outcome.split.interest_minor,
+            "principal_minor": outcome.split.principal_minor,
+            "extra_principal_minor": outcome.split.extra_principal_minor,
+            "escrow_minor": outcome.split.escrow_minor,
+        },
+        "remaining_balance_minor": outcome.remaining_balance_minor,
+        "recast_periods_updated": outcome.recast_periods_updated,
+        "loan_status": outcome.loan_status,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoidPaymentInput {
+    loan_id: Uuid,
+    payment_id: Uuid,
+    reversal_date: Option<NaiveDate>,
+}
+
+async fn void_payment(cx: &mut Cx<'_>, input: VoidPaymentInput) -> Result<Value, CommandError> {
+    let loan_row = store_loans::get_for_update(&mut cx.tx, input.loan_id)
+        .await?
+        .ok_or(CommandError::NotFound("loan"))?;
+
+    let payment = store_lp::get_payment_for_update(&mut cx.tx, input.payment_id)
+        .await?
+        .ok_or(CommandError::NotFound("loan_payment"))?;
+
+    if payment.loan_id != loan_row.id {
+        return Err(CommandError::NotFound("loan_payment"));
+    }
+
+    if !payment.lifecycle_status.is_active() {
+        return Err(CommandError::refused(
+            "payment_already_voided",
+            "loan payment is already voided",
+        ));
+    }
+
+    let (ended_by_kind, ended_by_id) = actor_identity(cx.actor);
+    let mut reversal_entry_id: Option<Uuid> = None;
+
+    if let Some(je_id) = payment.journal_entry_id {
+        let je = store_journal::get_for_update(&mut cx.tx, je_id)
+            .await?
+            .ok_or(CommandError::NotFound("journal_entry"))?;
+
+        match je.status {
+            EntryStatus::Posted => {
+                let orig_period = periods::get_for_update(&mut cx.tx, je.period_id)
+                    .await?
+                    .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+                if orig_period.status.accepts_edits() {
+                    let (_orig, rev) = reverse_entry_in_tx(cx, je, &orig_period, None).await?;
+                    reversal_entry_id = Some(rev.id);
+                } else {
+                    let rev_date = input.reversal_date.unwrap_or_else(|| cx.now.date_naive());
+                    let Some(covering) = periods::find_covering_date(&mut cx.tx, rev_date).await? else {
+                        return Err(CommandError::refused(
+                            "no_open_reversal_period",
+                            "No open accounting period is available for the reversal",
+                        ));
+                    };
+                    if !covering.status.accepts_edits() {
+                        return Err(CommandError::refused(
+                            "no_open_reversal_period",
+                            "No open accounting period is available for the reversal",
+                        ));
+                    }
+                    let rev_period = periods::get_for_update(&mut cx.tx, covering.id).await?.ok_or_else(|| {
+                        CommandError::refused(
+                            "no_open_reversal_period",
+                            "No open accounting period is available for the reversal",
+                        )
+                    })?;
+                    if !rev_period.status.accepts_edits() {
+                        return Err(CommandError::refused(
+                            "no_open_reversal_period",
+                            "No open accounting period is available for the reversal",
+                        ));
+                    }
+                    let (_orig, rev) = reverse_entry_in_tx(cx, je, &rev_period, Some(rev_date)).await?;
+                    reversal_entry_id = Some(rev.id);
+                }
+            }
+            EntryStatus::Draft => {
+                let linked = bank_transactions::list_for_journal_entry_for_update(&mut cx.tx, je.id).await?;
+                for txn in linked {
+                    if txn.status.can_unlink() {
+                        bank_transactions::unlink_from_journal_entry(
+                            &mut cx.tx,
+                            txn.id,
+                            &ClosePostingLink {
+                                terminal_status: PostingLifecycleStatus::Voided,
+                                ended_by_kind,
+                                ended_by_id,
+                                end_reason: "loan_payment_voided",
+                            },
+                            cx.now,
+                        )
+                        .await
+                        .map_err(map_bank_txn_write_err)?;
+                    }
+                }
+            }
+            EntryStatus::Reversed => {
+                reversal_entry_id = je.reversed_by_id;
+            }
+        }
+    }
+
+    let voided = store_lp::void_payment(
+        &mut cx.tx,
+        payment.id,
+        ended_by_kind,
+        ended_by_id,
+        "loan_payment_voided",
+        cx.now,
+    )
+    .await?
+    .ok_or_else(|| CommandError::refused("payment_already_voided", "loan payment is already voided"))?;
+
+    let remaining_active = store_lp::list_active_payments(&mut cx.tx, loan_row.id).await?;
+    let active_refs: Vec<RecordedPaymentRef> = remaining_active.iter().map(LoanPaymentRow::to_recorded_ref).collect();
+    let remaining_balance = loan_payment::remaining_balance_minor(loan_row.principal_minor, &active_refs);
+
+    let mut final_status = loan_row.status;
+    let mut loan_reopened = false;
+    if loan_row.status == LoanStatus::Closed && remaining_balance.is_positive() {
+        store_lp::set_loan_status(&mut cx.tx, loan_row.id, LoanStatus::Active, cx.now).await?;
+        final_status = LoanStatus::Active;
+        loan_reopened = true;
+        cx.emit(
+            "loan.reopened",
+            Some(loan_row.id),
+            json!({
+                "loan_id": loan_row.id,
+                "remaining_balance_minor": remaining_balance,
+                "voided_payment_id": voided.id,
+            }),
+        )
+        .await?;
+    }
+
+    let recast_periods_updated = if voided.extra_principal_minor.is_positive() {
+        let periods = store_loans::list_schedule_periods(&mut cx.tx, loan_row.id).await?;
+        let domain_periods: Vec<SchedulePeriod> = periods.iter().map(LoanSchedulePeriodRow::to_domain).collect();
+        let recast = loan_payment::recast_schedule(RecastInput {
+            principal_minor: loan_row.principal_minor,
+            annual_rate_millipercent: loan_row.annual_rate_millipercent,
+            day_count_convention: loan_row.day_count_convention,
+            interest_only_months: loan_row.interest_only_months,
+            level_payment_minor: loan_row.payment_minor.unwrap_or(Cents::ZERO),
+            schedule_periods: &domain_periods,
+            active_payments: &active_refs,
+        })
+        .map_err(loan_err)?;
+        store_lp::apply_recast_periods(&mut cx.tx, loan_row.id, &recast.updated_periods, cx.now).await?
+    } else {
+        0
+    };
+
+    cx.emit(
+        "loan.payment_voided",
+        Some(voided.id),
+        json!({
+            "loan_id": loan_row.id,
+            "loan_payment_id": voided.id,
+            "period_number": voided.period_number,
+            "journal_entry_id": voided.journal_entry_id,
+            "reversal_entry_id": reversal_entry_id,
+            "loan_reopened": loan_reopened,
+            "recast_periods_updated": recast_periods_updated,
+            "remaining_balance_minor": remaining_balance,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "loan_payment": serialize_loan_payment(&voided),
+        "reversal_entry_id": reversal_entry_id,
+        "loan_status": final_status,
+        "loan_reopened": loan_reopened,
+        "remaining_balance_minor": remaining_balance,
+        "recast_periods_updated": recast_periods_updated,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanPaymentsInput {
+    loan_id: Option<Uuid>,
+    exclude_transaction_ids: Option<Vec<Uuid>>,
+}
+
+async fn scan_single_loan_in_tx(
+    cx: &mut Cx<'_>,
+    loan_row: &LoanRow,
+    claimed_or_excluded: &mut HashSet<Uuid>,
+) -> Result<(Vec<Value>, Vec<Value>), CommandError> {
+    let candidates = store_lp::list_pending_transactions_for_cash_account(
+        &mut cx.tx,
+        loan_row.cash_account_id,
+        loan_row.direction,
+        None,
+    )
+    .await?;
+    if candidates.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let periods = store_loans::list_schedule_periods(&mut cx.tx, loan_row.id).await?;
+    let domain_periods: Vec<SchedulePeriod> = periods.iter().map(LoanSchedulePeriodRow::to_domain).collect();
+    let active_payments = store_lp::list_active_payments(&mut cx.tx, loan_row.id).await?;
+    let escrow_changes = store_lp::list_escrow_changes(&mut cx.tx, loan_row.id).await?;
+    let escrow_points: Vec<EscrowChangePoint> = escrow_changes.iter().map(EscrowChangeRow::to_point).collect();
+
+    let mut paid_periods: HashSet<i32> = active_payments.iter().filter_map(|p| p.period_number).collect();
+    let mut claims = Vec::new();
+    let mut skipped = Vec::new();
+
+    for txn in candidates {
+        if claimed_or_excluded.contains(&txn.id) {
+            continue;
+        }
+        let Some(period_number) = loan_payment::find_auto_match_period(AutoMatchInput {
+            direction: loan_row.direction,
+            interest_only_months: loan_row.interest_only_months,
+            base_monthly_escrow: loan_row.monthly_escrow_minor,
+            escrow_changes: &escrow_points,
+            schedule_periods: &domain_periods,
+            paid_period_numbers: &paid_periods,
+            posted_on: txn.posted_on,
+            bank_amount_cents: txn.amount_cents,
+        }) else {
+            continue;
+        };
+
+        let loan_id = loan_row.id;
+        let txn_id = txn.id;
+        let res = cx
+            .in_savepoint("loan_scan_claim", move |cx| {
+                Box::pin(record_payment_in_tx(
+                    cx,
+                    loan_id,
+                    txn_id,
+                    Some(period_number),
+                    false,
+                    None,
+                    "loan_auto_match",
+                ))
+            })
+            .await;
+
+        match res {
+            Ok(recorded) => {
+                claimed_or_excluded.insert(txn.id);
+                paid_periods.insert(period_number);
+                claims.push(json!({
+                    "transaction_id": txn.id,
+                    "posted_on": txn.posted_on,
+                    "amount_minor": txn.amount_cents,
+                    "loan_id": loan_row.id,
+                    "loan_name": loan_row.name,
+                    "period_number": period_number,
+                    "loan_payment_id": recorded.payment.id,
+                    "journal_entry_id": recorded.journal_entry.id,
+                }));
+                if recorded.loan_status == LoanStatus::Closed {
+                    break;
+                }
+            }
+            Err(CommandError::Internal(err)) => return Err(CommandError::Internal(err)),
+            Err(err) => {
+                skipped.push(json!({
+                    "transaction_id": txn.id,
+                    "loan_id": loan_row.id,
+                    "period_number": period_number,
+                    "code": err.code(),
+                    "error": err.to_string(),
+                }));
+            }
+        }
+    }
+
+    Ok((claims, skipped))
+}
+
+async fn scan_payments(cx: &mut Cx<'_>, input: ScanPaymentsInput) -> Result<Value, CommandError> {
+    let target_loans = match input.loan_id {
+        Some(id) => {
+            let loan_row = store_loans::get(&mut cx.tx, id)
+                .await?
+                .ok_or(CommandError::NotFound("loan"))?;
+            if loan_row.status != LoanStatus::Active {
+                return Err(CommandError::refused(
+                    "loan_not_active",
+                    format!("loan must be active (current status: {})", loan_row.status),
+                ));
+            }
+            vec![loan_row]
+        }
+        None => {
+            let mut active = store_loans::list(&mut cx.tx, Some(LoanStatus::Active)).await?;
+            active.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+            active
+        }
+    };
+
+    let mut claimed_or_excluded: HashSet<Uuid> =
+        input.exclude_transaction_ids.unwrap_or_default().into_iter().collect();
+    let mut all_claims = Vec::new();
+    let mut all_skipped = Vec::new();
+
+    for loan_row in &target_loans {
+        let (claims, skipped) = scan_single_loan_in_tx(cx, loan_row, &mut claimed_or_excluded).await?;
+        all_claims.extend(claims);
+        all_skipped.extend(skipped);
+    }
+
+    let claimed_txn_ids: Vec<&Value> = all_claims.iter().filter_map(|c| c.get("transaction_id")).collect();
+
+    cx.emit(
+        "loan.payments_scanned",
+        input.loan_id,
+        json!({
+            "loan_id": input.loan_id,
+            "claimed": all_claims.len(),
+            "transaction_ids": claimed_txn_ids,
+            "skipped_count": all_skipped.len(),
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "claimed": all_claims.len(),
+        "payments": all_claims,
+        "skipped": all_skipped,
+    }))
 }

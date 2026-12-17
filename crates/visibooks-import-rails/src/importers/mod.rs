@@ -14,6 +14,7 @@ pub mod grants;
 pub mod imported_transactions;
 pub mod invoices;
 pub mod journal_entries;
+pub mod loan_payments;
 pub mod loans;
 pub mod opening_balance_versions;
 pub mod people;
@@ -63,9 +64,13 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Some(c) => csv_uploads::CsvUploadsImporter::with_copier(c),
         None => csv_uploads::CsvUploadsImporter::new(),
     };
-    let attachments_importer = match copier {
+    let attachments_importer = match copier.clone() {
         Some(c) => attachments::AttachmentsImporter::with_copier(c),
         None => attachments::AttachmentsImporter::new(),
+    };
+    let escrow_changes_importer = match copier {
+        Some(c) => loan_payments::EscrowChangesImporter::with_copier(c),
+        None => loan_payments::EscrowChangesImporter::new(),
     };
     vec![
         Box::new(people::PeopleImporter),
@@ -100,5 +105,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(imported_transactions::ImportedTransactionsImporter),
         Box::new(imported_transactions::TransactionPostingsImporter),
         Box::new(invoices::InvoicesImporter),
+        Box::new(escrow_changes_importer),
+        Box::new(loan_payments::LoanPaymentsImporter),
     ]
 }
