@@ -38,8 +38,10 @@ CREATE TABLE fixed_asset_events (
         REFERENCES fixed_assets (company_id, id) ON DELETE RESTRICT,
     CONSTRAINT fixed_asset_events_vendor_contact_fk FOREIGN KEY (company_id, vendor_contact_id)
         REFERENCES contacts (company_id, id) ON DELETE RESTRICT,
+    -- Deleting a drafted cost entry unlinks it so the cost can be recorded again;
+    -- posted entries are never deleted (they are reversed), so history stays.
     CONSTRAINT fixed_asset_events_je_fk FOREIGN KEY (company_id, journal_entry_id)
-        REFERENCES journal_entries (company_id, id) ON DELETE RESTRICT
+        REFERENCES journal_entries (company_id, id) ON DELETE SET NULL (journal_entry_id)
 );
 
 CREATE INDEX fixed_asset_events_company_asset_date

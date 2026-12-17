@@ -2216,6 +2216,24 @@ async fn asset_events_record_cost_validation_and_contact_merge() {
         "cost_already_recorded"
     );
 
+    // Deleting the drafted cost entry unlinks it, so the cost can be recorded again.
+    TestApp::ok(app.run(&owner, c1, "journal.delete", json!({ "id": je_id })).await);
+    let rerecorded = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "fixed_asset.record_event_cost",
+            json!({
+                "fixed_asset_id": asset_id,
+                "event_id": repair_id,
+                "expense_account_id": repair_expense,
+                "cash_account_id": petty_cash,
+            }),
+        )
+        .await,
+    );
+    assert_ne!(rerecorded["journal_entry"]["id"].as_str().unwrap(), je_id);
+
     // Contact merge reassigns fixed_asset_events.vendor_contact_id cleanly.
     TestApp::ok(
         app.confirm(
