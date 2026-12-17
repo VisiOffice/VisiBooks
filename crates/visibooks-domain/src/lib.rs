@@ -23,6 +23,7 @@ pub mod general_ledger;
 pub mod invariants;
 pub mod inventory;
 pub mod invoice;
+pub mod job_transactions;
 pub mod ledger;
 pub mod ledger_export;
 pub mod lineage;

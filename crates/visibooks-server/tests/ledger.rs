@@ -11,7 +11,7 @@ use uuid::Uuid;
 use visibooks_domain::commands::{CommandSpec, NO_INPUT, RiskTier};
 use visibooks_domain::invariants::{
     CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
-    CHECK_TRIAL_BALANCE_TIES,
+    CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::{self, CommandError, Mode};
@@ -138,6 +138,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
         json!([
             CHECK_TRIAL_BALANCE_TIES,
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
+            CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
             CHECK_BALANCES_VISIBLE_IN_REPORTS,
             CHECK_BASIS_MATCHES_THE_BOOKS,
         ])
@@ -146,7 +147,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
 
     // All remaining catalog checks are explicitly reported in `skipped` with their issue number.
     let skipped = r["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 13);
+    assert_eq!(skipped.len(), 12);
     for item in skipped {
         assert!(!item["check"].as_str().unwrap().is_empty());
         assert!(!item["reason"].as_str().unwrap().is_empty());

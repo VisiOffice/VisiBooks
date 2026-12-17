@@ -7,8 +7,9 @@ use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{self, AccountSubType, AccountType};
 use visibooks_domain::inventory::{
-    self as domain, DEFAULT_ADJUSTMENT_ACCOUNT_NAME, DEFAULT_COGS_ACCOUNT_NAME, DEFAULT_INVENTORY_ACCOUNT_NAME,
-    InventoryValidationError, MAX_EXTERNAL_CHARS, MAX_MEMO_CHARS, MovementSourceType, OnHandSummary, StockQuantity,
+    self as domain, CostingError, DEFAULT_ADJUSTMENT_ACCOUNT_NAME, DEFAULT_COGS_ACCOUNT_NAME,
+    DEFAULT_INVENTORY_ACCOUNT_NAME, InventoryValidationError, JOB_SEGMENT_CODE, MAX_EXTERNAL_CHARS, MAX_MEMO_CHARS,
+    MAX_REASON_CHARS, MovementSourceType, OnHandSummary, ShelfState, StockQuantity,
 };
 use visibooks_domain::ledger::{EntrySource, EntryType, Side};
 use visibooks_domain::settings::AccountingBasis;
@@ -40,6 +41,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "inventory_item.receive" => receive(cx, parse(input)?).await,
         "inventory_item.movements" => movements(cx, parse(input)?).await,
         "inventory_item.on_hand" => on_hand(cx, parse(input)?).await,
+        "inventory_item.issue" => issue(cx, parse(input)?).await,
+        "inventory_item.adjust" => adjust(cx, parse(input)?).await,
+        "inventory_item.count" => count(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -961,4 +965,682 @@ fn record_change<T: PartialEq + Serialize>(changes: &mut Map<String, Value>, fie
     if before != after {
         changes.insert(field.to_owned(), json!({ "from": before, "to": after }));
     }
+}
+
+// ── Issue to job, adjust, and physical count (issue #120) ─────────────────────
+
+fn costing_err(e: CostingError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+async fn require_accrual_books(cx: &mut Cx<'_>) -> Result<(), CommandError> {
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    if company_settings.default_basis != AccountingBasis::Accrual {
+        return Err(CommandError::refused(
+            "inventory_requires_accrual",
+            "inventory tracking requires accrual-basis books; this company reports on cash",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the COGS expense account for `item` without implicitly creating any
+/// account (per issue #119).
+async fn resolve_cogs_account(cx: &mut Cx<'_>, item: &InventoryItem) -> Result<Account, CommandError> {
+    if let Some(acct_id) = item.cogs_account_id {
+        let acct = ensure_cogs_account(cx, acct_id).await?;
+        if !acct.active {
+            return Err(CommandError::refused(
+                "account_inactive",
+                format!("cogs account '{}' is inactive", acct.name),
+            ));
+        }
+        return Ok(acct);
+    }
+
+    let expense_accounts = accounts::list(&mut cx.tx, Some(true), Some(AccountType::Expense)).await?;
+    expense_accounts
+        .into_iter()
+        .find(|a| a.sub_type == Some(AccountSubType::Cogs))
+        .ok_or_else(|| {
+            CommandError::refused(
+                "cogs_account_missing",
+                "no active cost of goods sold account found; run inventory_item.setup_accounts or set cogs_account_id on the item",
+            )
+        })
+}
+
+/// Resolves the default Inventory Adjustments expense account without implicitly
+/// creating any account (per issue #119).
+async fn resolve_adjustment_account(cx: &mut Cx<'_>) -> Result<Account, CommandError> {
+    let expense_accounts = accounts::list(&mut cx.tx, Some(true), Some(AccountType::Expense)).await?;
+    expense_accounts
+        .into_iter()
+        .find(|a| a.sub_type == Some(AccountSubType::InventoryAdjustment))
+        .ok_or_else(|| {
+            CommandError::refused(
+                "inventory_adjustment_account_missing",
+                "no active inventory adjustments account found; run inventory_item.setup_accounts or pass offset_account_id",
+            )
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueInput {
+    item_id: Uuid,
+    segment_id: Uuid,
+    quantity: StockQuantity,
+    occurred_on: Option<NaiveDate>,
+    memo: Option<String>,
+}
+
+async fn issue(cx: &mut Cx<'_>, input: IssueInput) -> Result<Value, CommandError> {
+    require_accrual_books(cx).await?;
+
+    if !input.quantity.is_positive() {
+        return Err(CommandError::refused(
+            "non_positive_quantity",
+            "quantity must be strictly positive",
+        ));
+    }
+    if StockQuantity::from_row_scaled(input.quantity.scaled()).is_none() {
+        return Err(CommandError::Invalid(
+            "quantity exceeds numeric(12, 4) storage bounds".into(),
+        ));
+    }
+    let neg_qty = input
+        .quantity
+        .checked_neg()
+        .ok_or_else(|| CommandError::refused("valuation_overflow", "quantity negation overflow"))?;
+
+    let memo =
+        domain::normalize_optional_text(input.memo.as_deref(), "memo", MAX_MEMO_CHARS).map_err(validation_err)?;
+
+    // Resolve and validate the job segment. Unlike Rails (which accepted any
+    // company segment), VisiBooks requires the segment's type code to be `job`.
+    let seg = segments::get_segment_by_id(&mut cx.tx, input.segment_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment"))?;
+    let seg_type = segments::get_type_by_id(&mut cx.tx, seg.segment_type_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment_type"))?;
+    if seg_type.code != JOB_SEGMENT_CODE {
+        return Err(CommandError::refused(
+            "segment_not_job",
+            format!(
+                "segment '{}' belongs to segment type '{}', not '{}'",
+                seg.name, seg_type.code, JOB_SEGMENT_CODE
+            ),
+        ));
+    }
+    if !seg.active {
+        return Err(CommandError::refused(
+            "segment_inactive",
+            format!("job segment '{}' is inactive", seg.name),
+        ));
+    }
+    if !seg.accepts_postings() {
+        return Err(CommandError::refused(
+            "segment_closed",
+            format!("job segment '{}' is closed to postings", seg.name),
+        ));
+    }
+
+    // Lock the item row before reading the shelf so concurrent issues cannot
+    // double-price against the same stock.
+    let locked = inventory::lock_items(&mut cx.tx, &[input.item_id]).await?;
+    let item = locked
+        .into_iter()
+        .next()
+        .ok_or(CommandError::NotFound("inventory_item"))?;
+    if !item.active {
+        return Err(CommandError::refused(
+            "item_inactive",
+            format!("inventory item '{}' is archived", item.name),
+        ));
+    }
+
+    let occurred_on = input.occurred_on.unwrap_or_else(|| cx.now.date_naive());
+
+    // Refuse backdating behind an outbound movement already costed on a later date.
+    if let Some(latest_outbound_on) = inventory::latest_outbound_after(&mut cx.tx, item.id, occurred_on).await? {
+        return Err(CommandError::refused(
+            "backdated_outbound",
+            format!(
+                "{} has already left the shelf after {} (latest outbound movement on {}); recosting what went out earlier is not supported yet",
+                item.name, occurred_on, latest_outbound_on
+            ),
+        ));
+    }
+
+    let on_hand_as_of = inventory::on_hand_for_item(&mut cx.tx, item.id, Some(occurred_on)).await?;
+    let shelf = ShelfState {
+        quantity: on_hand_as_of.quantity,
+        value: on_hand_as_of.value_cents,
+    };
+    let last_known = inventory::last_positive_unit_cost(&mut cx.tx, item.id, occurred_on).await?;
+    let cost = domain::cost_outbound(&item.name, shelf, input.quantity, last_known, item.default_cost_cents)
+        .map_err(costing_err)?;
+    if cost.value.0 <= 0 {
+        return Err(CommandError::refused(
+            "no_cost_basis",
+            format!(
+                "no positive cost basis for {}: nothing with a positive cost has been received and default cost is not positive",
+                item.name
+            ),
+        ));
+    }
+
+    let stock_account = resolve_stock_account(cx, &item).await?;
+    let cogs_account = resolve_cogs_account(cx, &item).await?;
+    let period = find_or_create_open_period_for_date(cx, occurred_on).await?;
+
+    let entry_memo = memo.unwrap_or_else(|| format!("{} × {} → {}", input.quantity, item.name, seg.name));
+
+    let (entry, _totals) = create_and_post_entry_in_tx(
+        cx,
+        PostEntryParams {
+            period,
+            entry_date: occurred_on,
+            memo: Some(entry_memo),
+            entry_type: EntryType::Standard,
+            source: EntrySource::Manual,
+            contact_id: None,
+            lines: vec![
+                LineInput {
+                    account_id: cogs_account.id,
+                    side: Side::Debit,
+                    amount: cost.value,
+                    memo: Some(item.name.clone()),
+                    contact_id: None,
+                    position: Some(0),
+                    segments: vec![LineSegmentInput {
+                        segment_type_id: seg.segment_type_id,
+                        segment_id: seg.id,
+                    }],
+                },
+                LineInput {
+                    account_id: stock_account.id,
+                    side: Side::Credit,
+                    amount: cost.value,
+                    memo: Some(format!("Issued to {}", seg.name)),
+                    contact_id: None,
+                    position: Some(1),
+                    segments: Vec::new(),
+                },
+            ],
+        },
+    )
+    .await?;
+
+    let neg_value = cost
+        .value
+        .0
+        .checked_neg()
+        .map(Cents)
+        .ok_or_else(|| CommandError::refused("valuation_overflow", "cost negation overflow"))?;
+
+    let movement = inventory::insert_movement(
+        &mut cx.tx,
+        cx.company_id,
+        NewInventoryMovement {
+            item_id: item.id,
+            occurred_on,
+            quantity: neg_qty,
+            value_cents: neg_value,
+            unit_cost_snapshot: Some(cost.unit_cost),
+            source_type: MovementSourceType::JournalEntry,
+            source_id: Some(entry.id),
+            journal_entry_id: Some(entry.id),
+            segment_id: Some(seg.id),
+            provisional: cost.provisional,
+            reversal_of_id: None,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    let on_hand = inventory::on_hand_for_item(&mut cx.tx, item.id, None).await?;
+
+    cx.emit(
+        "inventory_item.issued",
+        Some(item.id),
+        json!({
+            "item_id": item.id,
+            "movement_id": movement.id,
+            "journal_entry_id": entry.id,
+            "segment_id": seg.id,
+            "occurred_on": occurred_on,
+            "quantity": input.quantity,
+            "cost_cents": cost.value,
+            "unit_cost_cents": cost.unit_cost,
+            "provisionally_costed": cost.provisional,
+            "cogs_account_id": cogs_account.id,
+            "stock_account_id": stock_account.id,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "issued": true,
+        "item_id": item.id,
+        "item": item,
+        "segment_id": seg.id,
+        "journal_entry_id": entry.id,
+        "movement": movement,
+        "cost_cents": cost.value,
+        "unit_cost_cents": cost.unit_cost,
+        "provisionally_costed": cost.provisional,
+        "on_hand": on_hand,
+    }))
+}
+
+struct AdjustmentPosting {
+    journal_entry_id: Uuid,
+    movement: inventory::InventoryMovement,
+    value_cents: Cents,
+    unit_cost_cents: Cents,
+    provisional: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn adjust_locked_in_tx(
+    cx: &mut Cx<'_>,
+    item: &InventoryItem,
+    quantity_delta: StockQuantity,
+    reason: &str,
+    occurred_on: NaiveDate,
+    offset_account_id: Option<Uuid>,
+    unit_cost_cents: Option<Cents>,
+    memo: Option<String>,
+) -> Result<AdjustmentPosting, CommandError> {
+    require_accrual_books(cx).await?;
+
+    if quantity_delta.is_zero() {
+        return Err(CommandError::refused(
+            "zero_adjustment",
+            "an adjustment of zero changes nothing",
+        ));
+    }
+    if StockQuantity::from_row_scaled(quantity_delta.scaled()).is_none() {
+        return Err(CommandError::Invalid(
+            "quantity_delta exceeds numeric(12, 4) storage bounds".into(),
+        ));
+    }
+
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(CommandError::refused("missing_reason", "an adjustment needs a reason"));
+    }
+    if trimmed_reason.chars().count() > MAX_REASON_CHARS {
+        return Err(CommandError::Invalid(format!(
+            "reason must be at most {MAX_REASON_CHARS} characters"
+        )));
+    }
+
+    if let Some(u) = unit_cost_cents
+        && u.0 <= 0
+    {
+        return Err(CommandError::refused(
+            "non_positive_cost",
+            "unit_cost_cents must be strictly positive",
+        ));
+    }
+
+    let stock_account = resolve_stock_account(cx, item).await?;
+    let offset_account = match offset_account_id {
+        Some(id) => accounts::get_by_id(&mut cx.tx, id)
+            .await?
+            .ok_or(CommandError::NotFound("account"))?,
+        None => resolve_adjustment_account(cx).await?,
+    };
+    if !offset_account.active {
+        return Err(CommandError::refused(
+            "account_inactive",
+            format!("offset account '{}' is inactive", offset_account.name),
+        ));
+    }
+
+    let all_stock_ids = stock_account_ids(&mut cx.tx).await?;
+    if offset_account.id == stock_account.id || all_stock_ids.contains(&offset_account.id) {
+        return Err(CommandError::refused(
+            "offset_is_stock_account",
+            "offset_account_id cannot be an inventory account",
+        ));
+    }
+
+    if let Some(latest_outbound_on) = inventory::latest_outbound_after(&mut cx.tx, item.id, occurred_on).await? {
+        return Err(CommandError::refused(
+            "backdated_outbound",
+            format!(
+                "{} has already left the shelf after {} (latest outbound movement on {}); adjust on a later date, or what went out would need recosting",
+                item.name, occurred_on, latest_outbound_on
+            ),
+        ));
+    }
+
+    let on_hand_as_of = inventory::on_hand_for_item(&mut cx.tx, item.id, Some(occurred_on)).await?;
+    let shelf = ShelfState {
+        quantity: on_hand_as_of.quantity,
+        value: on_hand_as_of.value_cents,
+    };
+
+    let (value_abs, signed_value, unit_cost, provisional) = if quantity_delta.is_negative() {
+        let abs_qty = quantity_delta
+            .checked_abs()
+            .ok_or_else(|| CommandError::refused("valuation_overflow", "quantity overflow"))?;
+        let last_known = inventory::last_positive_unit_cost(&mut cx.tx, item.id, occurred_on).await?;
+        let cost = domain::cost_outbound(&item.name, shelf, abs_qty, last_known, item.default_cost_cents)
+            .map_err(costing_err)?;
+        if cost.value.0 <= 0 {
+            return Err(CommandError::refused(
+                "no_cost_basis",
+                format!("no positive cost basis for {}", item.name),
+            ));
+        }
+        let neg = cost
+            .value
+            .0
+            .checked_neg()
+            .map(Cents)
+            .ok_or_else(|| CommandError::refused("valuation_overflow", "cost negation overflow"))?;
+        (cost.value, neg, cost.unit_cost, cost.provisional)
+    } else {
+        let cost = domain::cost_adjustment_in(
+            &item.name,
+            shelf,
+            quantity_delta,
+            unit_cost_cents,
+            item.default_cost_cents,
+        )
+        .map_err(costing_err)?;
+        (cost.value, cost.value, cost.unit_cost, cost.provisional)
+    };
+
+    let period = find_or_create_open_period_for_date(cx, occurred_on).await?;
+    let entry_memo = memo.unwrap_or_else(|| format!("{}: {}", item.name, trimmed_reason));
+
+    let lines = if quantity_delta.is_positive() {
+        vec![
+            LineInput {
+                account_id: stock_account.id,
+                side: Side::Debit,
+                amount: value_abs,
+                memo: Some(trimmed_reason.to_owned()),
+                contact_id: None,
+                position: Some(0),
+                segments: Vec::new(),
+            },
+            LineInput {
+                account_id: offset_account.id,
+                side: Side::Credit,
+                amount: value_abs,
+                memo: Some(item.name.clone()),
+                contact_id: None,
+                position: Some(1),
+                segments: Vec::new(),
+            },
+        ]
+    } else {
+        vec![
+            LineInput {
+                account_id: offset_account.id,
+                side: Side::Debit,
+                amount: value_abs,
+                memo: Some(item.name.clone()),
+                contact_id: None,
+                position: Some(0),
+                segments: Vec::new(),
+            },
+            LineInput {
+                account_id: stock_account.id,
+                side: Side::Credit,
+                amount: value_abs,
+                memo: Some(trimmed_reason.to_owned()),
+                contact_id: None,
+                position: Some(1),
+                segments: Vec::new(),
+            },
+        ]
+    };
+
+    let (entry, _totals) = create_and_post_entry_in_tx(
+        cx,
+        PostEntryParams {
+            period,
+            entry_date: occurred_on,
+            memo: Some(entry_memo),
+            entry_type: EntryType::Standard,
+            source: EntrySource::Manual,
+            contact_id: None,
+            lines,
+        },
+    )
+    .await?;
+
+    let movement = inventory::insert_movement(
+        &mut cx.tx,
+        cx.company_id,
+        NewInventoryMovement {
+            item_id: item.id,
+            occurred_on,
+            quantity: quantity_delta,
+            value_cents: signed_value,
+            unit_cost_snapshot: Some(unit_cost),
+            source_type: MovementSourceType::JournalEntry,
+            source_id: Some(entry.id),
+            journal_entry_id: Some(entry.id),
+            segment_id: None,
+            provisional,
+            reversal_of_id: None,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    cx.emit(
+        "inventory_item.adjusted",
+        Some(item.id),
+        json!({
+            "item_id": item.id,
+            "movement_id": movement.id,
+            "journal_entry_id": entry.id,
+            "occurred_on": occurred_on,
+            "quantity_delta": quantity_delta,
+            "reason": trimmed_reason,
+            "value_cents": signed_value,
+            "unit_cost_cents": unit_cost,
+            "provisionally_costed": provisional,
+            "stock_account_id": stock_account.id,
+            "offset_account_id": offset_account.id,
+        }),
+    )
+    .await?;
+
+    Ok(AdjustmentPosting {
+        journal_entry_id: entry.id,
+        movement,
+        value_cents: signed_value,
+        unit_cost_cents: unit_cost,
+        provisional,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdjustInput {
+    item_id: Uuid,
+    quantity_delta: StockQuantity,
+    reason: String,
+    occurred_on: Option<NaiveDate>,
+    offset_account_id: Option<Uuid>,
+    unit_cost_cents: Option<Cents>,
+    memo: Option<String>,
+}
+
+async fn adjust(cx: &mut Cx<'_>, input: AdjustInput) -> Result<Value, CommandError> {
+    let memo =
+        domain::normalize_optional_text(input.memo.as_deref(), "memo", MAX_MEMO_CHARS).map_err(validation_err)?;
+
+    // Lock the item row before reading the shelf.
+    let locked = inventory::lock_items(&mut cx.tx, &[input.item_id]).await?;
+    let item = locked
+        .into_iter()
+        .next()
+        .ok_or(CommandError::NotFound("inventory_item"))?;
+    if !item.active {
+        return Err(CommandError::refused(
+            "item_inactive",
+            format!("inventory item '{}' is archived", item.name),
+        ));
+    }
+
+    let occurred_on = input.occurred_on.unwrap_or_else(|| cx.now.date_naive());
+    let posted = adjust_locked_in_tx(
+        cx,
+        &item,
+        input.quantity_delta,
+        &input.reason,
+        occurred_on,
+        input.offset_account_id,
+        input.unit_cost_cents,
+        memo,
+    )
+    .await?;
+
+    let on_hand = inventory::on_hand_for_item(&mut cx.tx, item.id, None).await?;
+
+    Ok(json!({
+        "adjusted": true,
+        "item_id": item.id,
+        "item": item,
+        "journal_entry_id": posted.journal_entry_id,
+        "movement": posted.movement,
+        "value_cents": posted.value_cents,
+        "unit_cost_cents": posted.unit_cost_cents,
+        "provisionally_costed": posted.provisional,
+        "on_hand": on_hand,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountInput {
+    item_id: Uuid,
+    counted_quantity: StockQuantity,
+    occurred_on: Option<NaiveDate>,
+    offset_account_id: Option<Uuid>,
+    unit_cost_cents: Option<Cents>,
+    memo: Option<String>,
+}
+
+async fn count(cx: &mut Cx<'_>, input: CountInput) -> Result<Value, CommandError> {
+    if input.counted_quantity.is_negative() {
+        return Err(CommandError::refused("negative_count", "a count cannot be negative"));
+    }
+    if StockQuantity::from_row_scaled(input.counted_quantity.scaled()).is_none() {
+        return Err(CommandError::Invalid(
+            "counted_quantity exceeds numeric(12, 4) storage bounds".into(),
+        ));
+    }
+    if let Some(u) = input.unit_cost_cents
+        && u.0 <= 0
+    {
+        return Err(CommandError::refused(
+            "non_positive_cost",
+            "unit_cost_cents must be strictly positive",
+        ));
+    }
+    let memo =
+        domain::normalize_optional_text(input.memo.as_deref(), "memo", MAX_MEMO_CHARS).map_err(validation_err)?;
+
+    // Validate an explicitly named offset account belongs to this company even
+    // when the count ends up agreeing, so foreign account IDs always 404.
+    if let Some(offset_id) = input.offset_account_id
+        && accounts::get_by_id(&mut cx.tx, offset_id).await?.is_none()
+    {
+        return Err(CommandError::NotFound("account"));
+    }
+
+    // Reading the shelf and posting any variance adjustment MUST happen under
+    // one item row lock so a concurrent receipt or issue cannot slip between.
+    let locked = inventory::lock_items(&mut cx.tx, &[input.item_id]).await?;
+    let item = locked
+        .into_iter()
+        .next()
+        .ok_or(CommandError::NotFound("inventory_item"))?;
+    if !item.active {
+        return Err(CommandError::refused(
+            "item_inactive",
+            format!("inventory item '{}' is archived", item.name),
+        ));
+    }
+
+    let occurred_on = input.occurred_on.unwrap_or_else(|| cx.now.date_naive());
+    let expected = inventory::on_hand_for_item(&mut cx.tx, item.id, Some(occurred_on))
+        .await?
+        .quantity;
+    let variance = input
+        .counted_quantity
+        .checked_sub(expected)
+        .ok_or_else(|| CommandError::refused("valuation_overflow", "count variance overflow"))?;
+
+    let posted = if variance.is_zero() {
+        None
+    } else {
+        let reason = format!("Physical count {occurred_on}");
+        Some(
+            adjust_locked_in_tx(
+                cx,
+                &item,
+                variance,
+                &reason,
+                occurred_on,
+                input.offset_account_id,
+                input.unit_cost_cents,
+                memo,
+            )
+            .await?,
+        )
+    };
+
+    let matched = variance.is_zero();
+    cx.emit(
+        "inventory_counted",
+        Some(item.id),
+        json!({
+            "item_id": item.id,
+            "counted_on": occurred_on,
+            "counted_quantity": input.counted_quantity,
+            "expected_quantity": expected,
+            "variance": variance,
+            "matched": matched,
+            "journal_entry_id": posted.as_ref().map(|p| p.journal_entry_id),
+        }),
+    )
+    .await?;
+
+    let on_hand = inventory::on_hand_for_item(&mut cx.tx, item.id, None).await?;
+
+    let mut out = Map::new();
+    out.insert("counted".into(), json!(true));
+    out.insert("matched".into(), json!(matched));
+    out.insert("item_id".into(), json!(item.id));
+    out.insert("item".into(), json!(item));
+    out.insert("counted_quantity".into(), json!(input.counted_quantity));
+    out.insert("expected_quantity".into(), json!(expected));
+    out.insert("variance".into(), json!(variance));
+    if let Some(p) = posted {
+        out.insert("journal_entry_id".into(), json!(p.journal_entry_id));
+        out.insert("movement".into(), json!(p.movement));
+        out.insert("value_cents".into(), json!(p.value_cents));
+        out.insert("unit_cost_cents".into(), json!(p.unit_cost_cents));
+        out.insert("provisionally_costed".into(), json!(p.provisional));
+    }
+    out.insert("on_hand".into(), json!(on_hand));
+
+    Ok(Value::Object(out))
 }

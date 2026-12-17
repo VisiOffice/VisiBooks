@@ -66,4 +66,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["period_id"],"properties":{"period_id":{"type":"string","format":"uuid","description":"Accounting period to evaluate for close readiness."}}}"#,
     },
+    CommandSpec {
+        name: "report.job_transactions",
+        summary: "List posted journal lines tagged with a job (or other) segment newest-first with source documents and cursor pagination, plus whole-range totals and per-vendor summaries sorted by volume.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["segment_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid","description":"Optional segment type UUID; when provided, segment_id must belong to this segment type."},"segment_id":{"type":"string","format":"uuid","description":"Segment UUID whose tagged journal lines are returned."},"from":{"type":"string","format":"date","description":"Optional inclusive start date (YYYY-MM-DD)."},"to":{"type":"string","format":"date","description":"Optional inclusive end date (YYYY-MM-DD)."},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum lines per page (1-500, default 500). Totals and vendor summaries always span the full date range."},"cursor":{"type":"string","minLength":1,"description":"Opaque continuation cursor returned as next_cursor by a previous page."}}}"#,
+    },
 ];

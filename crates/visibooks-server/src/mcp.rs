@@ -71,6 +71,15 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "record_owner_decision" => {
             "Record business context ONLY after the owner directly stated the answer in the current conversation. Never infer or manufacture owner intent. source_note must say where/when it was stated; provenance remains visibly agent_reported. Use entity memory for a durable policy-like fact, or once for a single decision."
         }
+        "issue_to_job" => {
+            "Consume held stock onto a job segment (segment type code \"job\"): Dr COGS tagged with the job, Cr inventory, costed at weighted average under an item lock. If provisionally_costed is true, nothing (or not enough) was on the shelf and the job carries an estimate until the missing receipt is recorded."
+        }
+        "count_inventory" => {
+            "Record a physical shelf count (>= 0) on a date under one item lock. A count that agrees posts nothing and returns matched: true while recording an inventory_counted event; a variance posts an adjustment against offset_account_id (defaults to Inventory Adjustments)."
+        }
+        "adjust_inventory" => {
+            "Adjust stock quantity up or down under an item lock (shrinkage, damage, found stock). Negative removes stock at weighted-average shelf cost; positive adds stock at unit_cost_minor/unit_cost_cents, else current shelf average, else item default cost. Defaults offset to Inventory Adjustments (never an inventory account)."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -617,6 +626,53 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                         }
                     }
                 }
+            }
+        }),
+        "issue_to_job" => json!({
+            "type": "object",
+            "required": ["item_id", "segment_id", "quantity"],
+            "properties": {
+                "item_id": { "type": "string", "format": "uuid" },
+                "segment_id": { "type": "string", "format": "uuid", "description": "Job segment UUID (segment type code \"job\")." },
+                "quantity": {
+                    "oneOf": [{ "type": "string" }, { "type": "number" }],
+                    "description": "Strictly positive stock quantity (at most 4 decimal places)."
+                },
+                "occurred_on": { "type": "string", "format": "date", "description": "YYYY-MM-DD; defaults to today." },
+                "memo": { "type": ["string", "null"], "maxLength": 2000 }
+            }
+        }),
+        "count_inventory" => json!({
+            "type": "object",
+            "required": ["item_id", "counted_quantity"],
+            "properties": {
+                "item_id": { "type": "string", "format": "uuid" },
+                "counted_quantity": {
+                    "oneOf": [{ "type": "string" }, { "type": "number" }],
+                    "description": "Non-negative physical shelf count (at most 4 decimal places)."
+                },
+                "occurred_on": { "type": "string", "format": "date", "description": "YYYY-MM-DD; defaults to today." },
+                "unit_cost_minor": { "type": ["integer", "null"], "minimum": 1, "description": "Unit cost in integer cents for positive variance when shelf has no average (Rails alias for unit_cost_cents)." },
+                "unit_cost_cents": { "type": ["integer", "null"], "minimum": 1, "description": "Unit cost in integer cents for positive variance when shelf has no average." },
+                "offset_account_id": { "type": ["string", "null"], "format": "uuid" },
+                "memo": { "type": ["string", "null"], "maxLength": 2000 }
+            }
+        }),
+        "adjust_inventory" => json!({
+            "type": "object",
+            "required": ["item_id", "quantity_delta", "reason"],
+            "properties": {
+                "item_id": { "type": "string", "format": "uuid" },
+                "quantity_delta": {
+                    "oneOf": [{ "type": "string" }, { "type": "number" }],
+                    "description": "Non-zero signed stock quantity delta (at most 4 decimal places)."
+                },
+                "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+                "occurred_on": { "type": "string", "format": "date", "description": "YYYY-MM-DD; defaults to today." },
+                "unit_cost_minor": { "type": ["integer", "null"], "minimum": 1, "description": "Unit cost in integer cents for positive adjustments (Rails alias for unit_cost_cents)." },
+                "unit_cost_cents": { "type": ["integer", "null"], "minimum": 1, "description": "Unit cost in integer cents for positive adjustments." },
+                "offset_account_id": { "type": ["string", "null"], "format": "uuid" },
+                "memo": { "type": ["string", "null"], "maxLength": 2000 }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -1829,6 +1885,135 @@ fn adapt_record_owner_decision(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueToJobVerbInput {
+    item_id: Uuid,
+    segment_id: Uuid,
+    quantity: PercentValue,
+    #[serde(default)]
+    occurred_on: Option<String>,
+    #[serde(default)]
+    memo: Option<String>,
+}
+
+fn adapt_issue_to_job(args: Value) -> Result<Value, CommandError> {
+    let input: IssueToJobVerbInput = crate::commands::parse(args)?;
+    let mut out = Map::new();
+    out.insert("item_id".into(), json!(input.item_id));
+    out.insert("segment_id".into(), json!(input.segment_id));
+    out.insert("quantity".into(), json!(input.quantity.into_decimal_string()));
+    if let Some(d) = input.occurred_on {
+        out.insert("occurred_on".into(), json!(d));
+    }
+    if let Some(m) = input.memo {
+        out.insert("memo".into(), json!(m));
+    }
+    Ok(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdjustInventoryVerbInput {
+    item_id: Uuid,
+    quantity_delta: PercentValue,
+    reason: String,
+    #[serde(default)]
+    occurred_on: Option<String>,
+    #[serde(default)]
+    offset_account_id: Option<Uuid>,
+    #[serde(default)]
+    unit_cost_minor: Option<i64>,
+    #[serde(default)]
+    unit_cost_cents: Option<i64>,
+    #[serde(default)]
+    memo: Option<String>,
+}
+
+fn adapt_adjust_inventory(args: Value) -> Result<Value, CommandError> {
+    let input: AdjustInventoryVerbInput = crate::commands::parse(args)?;
+    let unit_cost = match (input.unit_cost_minor, input.unit_cost_cents) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either unit_cost_minor or unit_cost_cents, not both".into(),
+            ));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    let mut out = Map::new();
+    out.insert("item_id".into(), json!(input.item_id));
+    out.insert(
+        "quantity_delta".into(),
+        json!(input.quantity_delta.into_decimal_string()),
+    );
+    out.insert("reason".into(), json!(input.reason));
+    if let Some(d) = input.occurred_on {
+        out.insert("occurred_on".into(), json!(d));
+    }
+    if let Some(id) = input.offset_account_id {
+        out.insert("offset_account_id".into(), json!(id));
+    }
+    if let Some(cost) = unit_cost {
+        out.insert("unit_cost_cents".into(), json!(cost));
+    }
+    if let Some(m) = input.memo {
+        out.insert("memo".into(), json!(m));
+    }
+    Ok(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountInventoryVerbInput {
+    item_id: Uuid,
+    counted_quantity: PercentValue,
+    #[serde(default)]
+    occurred_on: Option<String>,
+    #[serde(default)]
+    offset_account_id: Option<Uuid>,
+    #[serde(default)]
+    unit_cost_minor: Option<i64>,
+    #[serde(default)]
+    unit_cost_cents: Option<i64>,
+    #[serde(default)]
+    memo: Option<String>,
+}
+
+fn adapt_count_inventory(args: Value) -> Result<Value, CommandError> {
+    let input: CountInventoryVerbInput = crate::commands::parse(args)?;
+    let unit_cost = match (input.unit_cost_minor, input.unit_cost_cents) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either unit_cost_minor or unit_cost_cents, not both".into(),
+            ));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    let mut out = Map::new();
+    out.insert("item_id".into(), json!(input.item_id));
+    out.insert(
+        "counted_quantity".into(),
+        json!(input.counted_quantity.into_decimal_string()),
+    );
+    if let Some(d) = input.occurred_on {
+        out.insert("occurred_on".into(), json!(d));
+    }
+    if let Some(id) = input.offset_account_id {
+        out.insert("offset_account_id".into(), json!(id));
+    }
+    if let Some(cost) = unit_cost {
+        out.insert("unit_cost_cents".into(), json!(cost));
+    }
+    if let Some(m) = input.memo {
+        out.insert("memo".into(), json!(m));
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1855,6 +2040,9 @@ async fn adapt_rails_verb_input(
         "get_business_context" => adapt_get_business_context(args),
         "ask_owner" => adapt_ask_owner(args),
         "record_owner_decision" => adapt_record_owner_decision(args),
+        "issue_to_job" => adapt_issue_to_job(args),
+        "adjust_inventory" => adapt_adjust_inventory(args),
+        "count_inventory" => adapt_count_inventory(args),
         _ => Ok(args),
     }
 }
@@ -2043,6 +2231,9 @@ mod tests {
             "get_lineage",
             "check_invariants",
             "list_proposals",
+            "issue_to_job",
+            "count_inventory",
+            "adjust_inventory",
         ] {
             assert!(names.contains(&verb), "expected Rails verb `{verb}` in tools/list");
         }
@@ -2059,6 +2250,9 @@ mod tests {
             "ledger_lineage",
             "ledger_check_invariants",
             "proposal_list",
+            "inventory_item_issue",
+            "inventory_item_count",
+            "inventory_item_adjust",
         ] {
             assert!(
                 !names.contains(&generated),

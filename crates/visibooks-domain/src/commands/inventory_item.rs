@@ -82,4 +82,28 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"item_id":{"type":"string","format":"uuid","description":"Optional item UUID to report a single item."},"as_of":{"type":"string","format":"date","description":"Optional inclusive cutoff date (YYYY-MM-DD)."},"include_inactive":{"type":"boolean","description":"Include inactive items when listing all items. Defaults to false."}}}"#,
     },
+    CommandSpec {
+        name: "inventory_item.issue",
+        summary: "Issue held stock onto a job segment (segment_type code \"job\"): costs at weighted average under an item lock, posts Dr COGS (tagged with the job segment) / Cr inventory in the open period for occurred_on, and records a negative stock movement.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["item_id","segment_id","quantity"],"properties":{"item_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid","description":"Segment UUID belonging to the company's job segment type (code \"job\")."},"quantity":{"type":"string","description":"Strictly positive decimal string with at most 4 decimals (e.g. \"4\", \"2.5\")."},"occurred_on":{"type":"string","format":"date","description":"Issue date (YYYY-MM-DD); defaults to today."},"memo":{"type":["string","null"],"maxLength":2000}}}"#,
+    },
+    CommandSpec {
+        name: "inventory_item.adjust",
+        summary: "Adjust stock quantity up or down under an item lock (shrinkage, damage, found stock): posts Dr/Cr inventory against offset_account_id (defaults to Inventory Adjustments, never an inventory account) and records the movement.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["item_id","quantity_delta","reason"],"properties":{"item_id":{"type":"string","format":"uuid"},"quantity_delta":{"type":"string","description":"Non-zero signed decimal string with at most 4 decimals (negative removes stock, positive adds stock)."},"reason":{"type":"string","minLength":1,"maxLength":500,"description":"Required explanation for the adjustment."},"occurred_on":{"type":"string","format":"date","description":"Adjustment date (YYYY-MM-DD); defaults to today."},"offset_account_id":{"type":["string","null"],"format":"uuid","description":"Optional offset account in this company (defaults to Inventory Adjustments; cannot be an inventory stock account)."},"unit_cost_cents":{"type":["integer","null"],"minimum":1,"description":"Optional unit cost in integer cents for positive adjustments; defaults to current shelf average, else item default cost."},"memo":{"type":["string","null"],"maxLength":2000}}}"#,
+    },
+    CommandSpec {
+        name: "inventory_item.count",
+        summary: "Record a physical shelf count (>= 0) under one item lock: posts an adjustment for any variance against on-hand as of occurred_on, posts nothing when the count agrees, and always records an inventory_counted event.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["item_id","counted_quantity"],"properties":{"item_id":{"type":"string","format":"uuid"},"counted_quantity":{"type":"string","description":"Non-negative decimal string with at most 4 decimals (e.g. \"0\", \"8\", \"2.5\")."},"occurred_on":{"type":"string","format":"date","description":"Count date (YYYY-MM-DD); defaults to today."},"offset_account_id":{"type":["string","null"],"format":"uuid","description":"Optional offset account for any variance adjustment (defaults to Inventory Adjustments; cannot be an inventory stock account)."},"unit_cost_cents":{"type":["integer","null"],"minimum":1,"description":"Optional unit cost in integer cents when a count finds more stock than expected and the shelf has no average."},"memo":{"type":["string","null"],"maxLength":2000}}}"#,
+    },
 ];

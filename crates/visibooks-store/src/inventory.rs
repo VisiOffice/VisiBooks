@@ -847,3 +847,85 @@ pub async fn import_insert_movement_in_savepoint(
         }
     }
 }
+
+/// Company-wide deficit and unreversed provisional movement snapshot for the
+/// `nothing_is_issued_from_an_empty_shelf` invariant check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptyShelfSnapshot {
+    pub deficits: Vec<visibooks_domain::inventory::DeficitItem>,
+    pub provisional_count: i64,
+    pub provisional_value_abs: Cents,
+    pub affected_item_count: usize,
+    pub oldest_on: Option<NaiveDate>,
+}
+
+/// Loads all items with negative on-hand quantity and all unreversed
+/// provisional movements for the current company.
+pub async fn empty_shelf_snapshot(tx: &mut Tx) -> anyhow::Result<EmptyShelfSnapshot> {
+    let deficit_rows = sqlx::query(
+        "SELECT m.item_id,
+                i.name AS item_name,
+                (-SUM(m.quantity))::text AS short_by,
+                MIN(m.occurred_on) AS oldest_on
+         FROM inventory_movements m
+         JOIN inventory_items i ON i.id = m.item_id
+         GROUP BY m.item_id, i.name
+         HAVING SUM(m.quantity) < 0
+         ORDER BY i.name ASC, m.item_id ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut affected_items = std::collections::HashSet::new();
+    let mut deficits = Vec::with_capacity(deficit_rows.len());
+    let mut deficit_oldest: Option<NaiveDate> = None;
+
+    for r in &deficit_rows {
+        let item_id: Uuid = r.get("item_id");
+        let name: String = r.get("item_name");
+        let raw_short_by: String = r.get("short_by");
+        let short_by: StockQuantity = raw_short_by
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid deficit quantity ({raw_short_by:?}): {e}"))?;
+        let oldest: Option<NaiveDate> = r.get("oldest_on");
+        if let Some(d) = oldest {
+            deficit_oldest = Some(match deficit_oldest {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        }
+        affected_items.insert(item_id);
+        deficits.push(visibooks_domain::inventory::DeficitItem { name, short_by });
+    }
+
+    let prov_row = sqlx::query(
+        "SELECT COUNT(*)::bigint AS provisional_count,
+                COALESCE(ABS(SUM(m.value_cents)), 0)::bigint AS provisional_value_abs,
+                MIN(m.occurred_on) AS oldest_on,
+                COALESCE(ARRAY_AGG(DISTINCT m.item_id), ARRAY[]::uuid[]) AS item_ids
+         FROM inventory_movements m
+         WHERE m.provisional = TRUE
+           AND NOT EXISTS (
+               SELECT 1 FROM inventory_movements r
+               WHERE r.reversal_of_id = m.id
+           )",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let provisional_count: i64 = prov_row.get("provisional_count");
+    let provisional_value_abs = Cents(prov_row.get("provisional_value_abs"));
+    let provisional_oldest: Option<NaiveDate> = prov_row.get("oldest_on");
+    let prov_item_ids: Vec<Uuid> = prov_row.get("item_ids");
+    for id in prov_item_ids {
+        affected_items.insert(id);
+    }
+
+    Ok(EmptyShelfSnapshot {
+        deficits,
+        provisional_count,
+        provisional_value_abs,
+        affected_item_count: affected_items.len(),
+        oldest_on: provisional_oldest.or(deficit_oldest),
+    })
+}
