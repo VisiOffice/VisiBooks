@@ -13,7 +13,8 @@ use visibooks_domain::close_readiness::{
     CODE_OVERDUE_SCHEDULED_ENTRIES,
 };
 use visibooks_domain::invariants::{
-    CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_TRIAL_BALANCE_TIES,
+    CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
+    CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::period::{
@@ -140,6 +141,7 @@ async fn clean_open_period_returns_complete_payload_ready_score_100_and_closes()
         r["summary"]["invariants_passed"],
         json!([
             CHECK_TRIAL_BALANCE_TIES,
+            CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
             CHECK_BALANCES_VISIBLE_IN_REPORTS,
             CHECK_BASIS_MATCHES_THE_BOOKS,
         ])

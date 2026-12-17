@@ -21,9 +21,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 2 | 20 | 3 | no |
 | Phase 3 | 8 | 3 | no |
 | Phase 4 | 2 | 0 | no |
-| Phase 5 | 15 | 5 | no |
+| Phase 5 | 15 | 7 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **20** | |
+| **Total** | **60** | **22** | |
 
 ## Verb table
 
@@ -40,8 +40,8 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `get_account_activity` | 1 | `carried` | `report.account_activity` | `read` |  | `agent:read` | `GET /api/v1/books/agent/account_activity` |
 | `categorize_transactions` | 2 | `carried` | `proposal.create` (`categorization`) | `specialized` | yes | `agent:categorize` | `POST /api/v1/books/agent/categorize_transactions` |
 | `propose_automation` | 2 | `carried` | `proposal.create` (`automation`) | `proposal` |  | `agent:categorize` | `POST /api/v1/books/agent/propose_automation` |
-| `create_item` | 5 | `carried` | — | `direct` |  | `agent:configure` | `POST /api/v1/books/agent/create_item` |
-| `get_inventory_on_hand` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/inventory_on_hand` |
+| `create_item` | 5 | `carried` | `inventory_item.create` | `direct` |  | `agent:configure` | `POST /api/v1/books/agent/create_item` |
+| `get_inventory_on_hand` | 5 | `carried` | `inventory_item.on_hand` | `read` |  | `agent:read` | `GET /api/v1/books/agent/inventory_on_hand` |
 | `issue_to_job` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/issue_to_job` |
 | `count_inventory` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/count_inventory` |
 | `adjust_inventory` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/adjust_inventory` |

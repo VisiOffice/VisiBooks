@@ -17,6 +17,7 @@ pub mod feed_csv;
 pub mod fixed_asset;
 pub mod general_ledger;
 pub mod invariants;
+pub mod inventory;
 pub mod invoice;
 pub mod ledger;
 pub mod ledger_export;
