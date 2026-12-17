@@ -689,7 +689,9 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
 
     let outcome = apply_rule_in_tx(cx, input.id, exclude.as_deref(), only.as_deref()).await?;
 
-    if outcome.successes.is_empty() {
+    // No matching rows at all is a no-op. When rows matched but every one
+    // failed, return the per-row failures instead of hiding them.
+    if outcome.successes.is_empty() && outcome.failures.is_empty() {
         return Err(CommandError::NoChange("rule.apply"));
     }
 
