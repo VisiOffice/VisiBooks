@@ -21,6 +21,7 @@ mod csv_import;
 mod escrow_change;
 mod feed_csv_upload;
 mod fixed_asset;
+mod inventory_item;
 mod invoice;
 mod journal;
 mod ledger;
@@ -82,6 +83,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     escrow_change::COMMANDS,
     feed_csv_upload::COMMANDS,
     fixed_asset::COMMANDS,
+    inventory_item::COMMANDS,
     invoice::COMMANDS,
     journal::COMMANDS,
     ledger::COMMANDS,

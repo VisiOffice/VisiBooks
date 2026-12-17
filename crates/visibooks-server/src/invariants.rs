@@ -14,6 +14,7 @@ use std::pin::Pin;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::account::{AccountSubType, AccountType};
 use visibooks_domain::invariants::{
     self as domain, AccountBalanceSnapshot, CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
     CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_BLOCKED_DOCUMENTS_GET_LOOKED_AT,
@@ -25,7 +26,7 @@ use visibooks_domain::invariants::{
 };
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
-use visibooks_store::{Tx, accounts, journal, reports, settings};
+use visibooks_store::{Tx, accounts, inventory, journal, reports, settings};
 
 /// Read-only context supplied to each invariant check inside its savepoint.
 pub struct CheckContext<'a> {
@@ -88,10 +89,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         issue: 58,
         reason: "payment clearing settlement is not yet available",
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
-        issue: 119,
-        reason: "inventory items and stock movements are not yet available",
+        run: inventory_ties_to_its_movements,
     },
     RegisteredCheck::NotYetAvailable {
         name: CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
@@ -287,6 +287,57 @@ fn to_snapshots(
             }
         })
         .collect()
+}
+
+/// `inventory_ties_to_its_movements`: verifies that the net GL balance of all
+/// stock accounts (all `asset`/`inventory` accounts plus any item-specific
+/// `inventory_account_id`) equals the sum of `inventory_movements.value_cents`.
+pub fn inventory_ties_to_its_movements<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let (movements_value, movement_count) = inventory::company_movement_totals(cx.tx).await?;
+        if movement_count == 0 {
+            return Ok(CheckOutcome::Passed);
+        }
+
+        let named_ids = inventory::distinct_item_inventory_account_ids(cx.tx).await?;
+        let named_set: std::collections::HashSet<Uuid> = named_ids.into_iter().collect();
+        let all_accounts = accounts::list(cx.tx, None, None).await?;
+        let stock_accounts: Vec<accounts::Account> = all_accounts
+            .into_iter()
+            .filter(|a| {
+                named_set.contains(&a.id)
+                    || (a.account_type == AccountType::Asset && a.sub_type == Some(AccountSubType::Inventory))
+            })
+            .collect();
+        if stock_accounts.is_empty() {
+            return Ok(CheckOutcome::Passed);
+        }
+
+        let stock_ids: std::collections::HashSet<Uuid> = stock_accounts.iter().map(|a| a.id).collect();
+        let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
+        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let mut gl_minor: i64 = 0;
+        for line in &lines {
+            if stock_ids.contains(&line.account_id) {
+                match line.side {
+                    visibooks_domain::ledger::Side::Debit => gl_minor += line.amount.0,
+                    visibooks_domain::ledger::Side::Credit => gl_minor -= line.amount.0,
+                }
+            }
+        }
+
+        let labels: Vec<String> = stock_accounts
+            .into_iter()
+            .map(|a| format!("{} {}", a.number, a.name))
+            .collect();
+
+        Ok(visibooks_domain::inventory::check_inventory_ties_to_movements(
+            Cents(gl_minor),
+            movements_value,
+            movement_count,
+            labels,
+        ))
+    })
 }
 
 #[cfg(test)]

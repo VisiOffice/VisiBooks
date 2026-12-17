@@ -339,6 +339,21 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 }
             }
         }),
+        "create_item" => json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "sku": { "type": ["string", "null"], "maxLength": 100 },
+                "base_unit": { "type": ["string", "null"], "maxLength": 32, "description": "Unit of measure, lowercased; defaults to \"each\"." },
+                "default_cost_minor": { "type": ["integer", "null"], "minimum": 0, "description": "Default cost estimate per base unit in integer cents (Rails alias for default_cost_cents)." },
+                "default_cost_cents": { "type": ["integer", "null"], "minimum": 0, "description": "Default cost estimate per base unit in integer cents." },
+                "inventory_account_id": { "type": ["string", "null"], "format": "uuid" },
+                "cogs_account_id": { "type": ["string", "null"], "format": "uuid" },
+                "external_source": { "type": ["string", "null"], "maxLength": 200 },
+                "external_id": { "type": ["string", "null"], "maxLength": 200 }
+            }
+        }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
     }
 }
@@ -1233,6 +1248,68 @@ fn adapt_propose_automation(args: Value) -> Result<Value, CommandError> {
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateItemVerbInput {
+    name: String,
+    #[serde(default)]
+    sku: Option<String>,
+    #[serde(default)]
+    base_unit: Option<String>,
+    #[serde(default)]
+    default_cost_minor: Option<i64>,
+    #[serde(default)]
+    default_cost_cents: Option<i64>,
+    #[serde(default)]
+    inventory_account_id: Option<Uuid>,
+    #[serde(default)]
+    cogs_account_id: Option<Uuid>,
+    #[serde(default)]
+    external_source: Option<String>,
+    #[serde(default)]
+    external_id: Option<String>,
+}
+
+fn adapt_create_item(args: Value) -> Result<Value, CommandError> {
+    let input: CreateItemVerbInput = crate::commands::parse(args)?;
+    let default_cost = match (input.default_cost_minor, input.default_cost_cents) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either default_cost_minor or default_cost_cents, not both".into(),
+            ));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    let mut out = Map::new();
+    out.insert("name".into(), json!(input.name));
+    if let Some(sku) = input.sku {
+        out.insert("sku".into(), json!(sku));
+    }
+    if let Some(base_unit) = input.base_unit {
+        out.insert("base_unit".into(), json!(base_unit));
+    }
+    if let Some(cost) = default_cost {
+        out.insert("default_cost_cents".into(), json!(cost));
+    }
+    if let Some(id) = input.inventory_account_id {
+        out.insert("inventory_account_id".into(), json!(id));
+    }
+    if let Some(id) = input.cogs_account_id {
+        out.insert("cogs_account_id".into(), json!(id));
+    }
+    if let Some(src) = input.external_source {
+        out.insert("external_source".into(), json!(src));
+    }
+    if let Some(ext) = input.external_id {
+        out.insert("external_id".into(), json!(ext));
+    }
+    // Rails `create_item` is idempotent: match by SKU (or case-insensitive name when no SKU).
+    out.insert("idempotent".into(), json!(true));
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1251,6 +1328,7 @@ async fn adapt_rails_verb_input(
         "get_loan" => adapt_get_loan(args),
         "list_customer_invoices" => adapt_list_customer_invoices(args),
         "record_loan_payment" => adapt_record_loan_payment(args),
+        "create_item" => adapt_create_item(args),
         _ => Ok(args),
     }
 }
