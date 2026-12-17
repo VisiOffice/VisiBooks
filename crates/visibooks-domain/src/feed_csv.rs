@@ -481,12 +481,7 @@ pub fn parse_bank_csv(raw_csv: &str) -> Result<BankCsvParseResult, BankCsvParseE
 /// Computes the base fingerprint matching Rails `BankCsvImporter#compute_base_fingerprint`:
 /// `sha256("#{date}|#{amount_minor}|#{desc_norm}")`.
 pub fn compute_base_fingerprint(date: NaiveDate, amount_cents: Cents, description: Option<&str>) -> String {
-    let desc_norm = description
-        .unwrap_or("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let desc_norm = ruby_squish_ascii_ws(ruby_strip(description.unwrap_or(""))).to_lowercase();
     let preimage = format!("{}|{}|{}", date.format("%Y-%m-%d"), amount_cents.0, desc_norm);
     sha256_hex(preimage.as_bytes())
 }
@@ -1099,8 +1094,45 @@ fn map_columns(headers: &[String]) -> MappedColumns {
 }
 
 fn non_blank_cell(fields: &[String], idx: usize) -> Option<&str> {
-    let raw = fields.get(idx)?.trim();
-    if raw.is_empty() { None } else { Some(raw) }
+    // Ruby `cell&.strip.presence`: `strip` removes only ASCII whitespace and NUL,
+    // while `presence` (ActiveSupport `blank?`) treats Unicode whitespace as blank.
+    let raw = ruby_strip(fields.get(idx)?);
+    if raw.chars().all(char::is_whitespace) {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+/// Ruby `String#strip`: removes leading and trailing NUL, `\t`, `\n`, `\v`, `\f`,
+/// `\r` and space, and nothing else. Rust's `str::trim` also removes Unicode
+/// whitespace such as NBSP, which would change fingerprints relative to Rails.
+pub(crate) fn ruby_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, '\0' | '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' '))
+}
+
+/// Ruby regex `\s`: ASCII space, `\t`, `\n`, `\v`, `\f`, `\r` only.
+fn is_ruby_ascii_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
+}
+
+/// Ruby `gsub(/\s+/, " ")`: collapses runs of ASCII whitespace (`[ \t\r\n\f\v]`)
+/// into one space. Unicode whitespace such as NBSP is left as is.
+fn ruby_squish_ascii_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_ws = false;
+    for ch in s.chars() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n' | '\x0C' | '\x0B') {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            in_ws = false;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn counterparty_for<'a>(
@@ -1443,8 +1475,8 @@ const CHASE_ACH_TOKENS: &[&str] = &[
 /// checks) into human-readable form while preserving raw values in
 /// `mapped_values`. Matches Rails `BankCsvParser#clean_bank_description`.
 pub fn clean_bank_description(desc: &str) -> Option<String> {
-    let s = desc.trim();
-    if s.is_empty() {
+    let s = ruby_strip(desc);
+    if s.chars().all(char::is_whitespace) {
         return None;
     }
 
@@ -1452,10 +1484,11 @@ pub fn clean_bank_description(desc: &str) -> Option<String> {
     if let Some(after_prefix) = s.strip_prefix("ORIG CO NAME:") {
         let cut = find_token_with_delim(after_prefix, CHASE_ACH_TOKENS, false);
         let name = match cut {
-            Some(idx) => after_prefix[..idx].trim(),
-            None => after_prefix.trim(),
+            Some(idx) => ruby_strip(&after_prefix[..idx]),
+            None => ruby_strip(after_prefix),
         };
-        if !name.is_empty() {
+        // Ruby `name.present?`: a name of only Unicode whitespace (e.g. NBSP) is blank.
+        if !name.chars().all(char::is_whitespace) {
             return Some(name.to_owned());
         }
     }
@@ -1465,29 +1498,32 @@ pub fn clean_bank_description(desc: &str) -> Option<String> {
     let first_line_lower = first_line.to_ascii_lowercase();
     if first_line_lower.starts_with("online") && first_line_lower.contains("wire transfer") {
         if let Some(ac_pos) = s.find("A/C:") {
-            let after_ac = s[ac_pos + "A/C:".len()..].trim_start();
+            let after_ac = s[ac_pos + "A/C:".len()..].trim_start_matches(is_ruby_ascii_ws);
             let end = find_earliest_ws_marker(after_ac, &["REF:", "IMAD:"], false).unwrap_or(after_ac.len());
-            let recipient = after_ac[..end].trim();
+            let recipient = ruby_strip(&after_ac[..end]);
             if !recipient.is_empty() {
                 return Some(recipient.to_owned());
             }
         }
         if let Some(cut) = find_token_with_delim(s, &["IMAD", "TRN"], true) {
-            return Some(s[..cut].trim().to_owned());
+            return Some(ruby_strip(&s[..cut]).to_owned());
         }
         return Some(s.to_owned());
     }
 
     // Chase internal transfer: "Online Transfer to CHK ...7153 transaction#: 123 01/21"
-    if s.len() >= "Online Transfer".len() && s[.."Online Transfer".len()].eq_ignore_ascii_case("Online Transfer") {
+    // Byte-slice with `get` so a multi-byte character at the cut cannot panic.
+    if s.get(.."Online Transfer".len())
+        .is_some_and(|p| p.eq_ignore_ascii_case("Online Transfer"))
+    {
         if let Some(cut) = find_token_with_delim(s, &["transaction#"], true) {
-            return Some(s[..cut].trim().to_owned());
+            return Some(ruby_strip(&s[..cut]).to_owned());
         }
         return Some(s.to_owned());
     }
 
     // Collapse runs of ASCII spaces (matches Ruby `s.squeeze(" ").strip`).
-    Some(squeeze_spaces(s).trim().to_owned())
+    Some(ruby_strip(&squeeze_spaces(s)).to_owned())
 }
 
 /// Finds the earliest byte index in `s` matching `\s+(<token>)[:\s]`
@@ -1497,12 +1533,12 @@ fn find_token_with_delim(s: &str, tokens: &[&str], ignore_case: bool) -> Option<
     let mut i = 0;
     while i < bytes.len() {
         let ch = s[i..].chars().next()?;
-        if ch.is_whitespace() {
+        if is_ruby_ascii_ws(ch) {
             let ws_start = i;
             let mut j = i + ch.len_utf8();
             while j < bytes.len() {
                 let next_ch = s[j..].chars().next()?;
-                if next_ch.is_whitespace() {
+                if is_ruby_ascii_ws(next_ch) {
                     j += next_ch.len_utf8();
                 } else {
                     break;
@@ -1518,7 +1554,7 @@ fn find_token_with_delim(s: &str, tokens: &[&str], ignore_case: bool) -> Option<
                     };
                     if matches {
                         let after = rest[tok.len()..].chars().next();
-                        if after.is_some_and(|c| c == ':' || c.is_whitespace()) {
+                        if after.is_some_and(|c| c == ':' || is_ruby_ascii_ws(c)) {
                             return Some(ws_start);
                         }
                     }
@@ -1538,12 +1574,12 @@ fn find_earliest_ws_marker(s: &str, markers: &[&str], ignore_case: bool) -> Opti
     let mut i = 0;
     while i < bytes.len() {
         let ch = s[i..].chars().next()?;
-        if ch.is_whitespace() {
+        if is_ruby_ascii_ws(ch) {
             let ws_start = i;
             let mut j = i + ch.len_utf8();
             while j < bytes.len() {
                 let next_ch = s[j..].chars().next()?;
-                if next_ch.is_whitespace() {
+                if is_ruby_ascii_ws(next_ch) {
                     j += next_ch.len_utf8();
                 } else {
                     break;

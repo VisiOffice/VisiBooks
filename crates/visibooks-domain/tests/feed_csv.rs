@@ -566,3 +566,33 @@ proptest! {
         prop_assert_eq!(unique.len(), count);
     }
 }
+
+// Ruby `strip` and `gsub(/\s+/, " ")` only touch ASCII whitespace, so a
+// non-breaking space in a bank description survives into the fingerprint.
+// Vector computed with Ruby: `"\u00A0Cafe\u00A0 \t Shop\u00A0 ".strip.gsub(/\s+/, " ").downcase`.
+#[test]
+fn base_fingerprint_keeps_non_breaking_spaces_like_ruby() {
+    let fp = compute_base_fingerprint(d(2026, 1, 15), Cents(-500), Some("\u{a0}Cafe\u{a0} \t Shop\u{a0} "));
+    assert_eq!(fp, "c22a28d34a85fe639255bcbf865926f5a91649d3cef1b341b5e5d6a157001517");
+}
+
+// A multi-byte character where the "Online Transfer" prefix check cuts the
+// string used to panic on a byte-boundary slice.
+#[test]
+fn clean_description_does_not_panic_on_multibyte_prefix() {
+    assert_eq!(
+        clean_bank_description("Online Transfé x").as_deref(),
+        Some("Online Transfé x")
+    );
+    assert_eq!(clean_bank_description("Café Corner").as_deref(), Some("Café Corner"));
+}
+
+// Ruby `present?` treats NBSP as blank, so an ACH name of only NBSP falls
+// through to the generic clean-up, as in Rails.
+#[test]
+fn ach_name_of_only_nbsp_is_blank_like_rails() {
+    assert_eq!(
+        clean_bank_description("ORIG CO NAME:\u{a0} TRN:").as_deref(),
+        Some("ORIG CO NAME:\u{a0} TRN:")
+    );
+}
