@@ -14,6 +14,7 @@ pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
 pub mod import;
+pub mod invoices;
 pub mod journal;
 pub mod ledger_exports;
 pub mod lineage;

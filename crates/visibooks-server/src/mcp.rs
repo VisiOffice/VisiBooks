@@ -242,6 +242,22 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 }
             }
         }),
+        "list_customer_invoices" => json!({
+            "type": "object",
+            "properties": {
+                "status": { "type": "string", "enum": ["draft", "posted", "void"] },
+                "contact_id": { "type": "string", "format": "uuid" },
+                "open_only": { "type": "boolean", "description": "When true, return only invoices with balance_due_cents > 0." },
+                "without_ledger_entry": { "type": "boolean", "description": "When true, return only invoices with no linked journal_entry_id." },
+                "since": { "type": "string", "format": "date", "description": "Inclusive start issue_date (Rails alias for from)." },
+                "until": { "type": "string", "format": "date", "description": "Inclusive end issue_date (Rails alias for to)." },
+                "from": { "type": "string", "format": "date" },
+                "to": { "type": "string", "format": "date" },
+                "q": { "type": "string", "description": "Case-insensitive invoice_number or contact name substring search (Rails alias for query)." },
+                "query": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+            }
+        }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
     }
 }
@@ -953,6 +969,64 @@ fn adapt_categorize_transactions(args: Value, preview: bool) -> Result<Value, Co
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListCustomerInvoicesInput {
+    status: Option<String>,
+    contact_id: Option<Uuid>,
+    open_only: Option<bool>,
+    without_ledger_entry: Option<bool>,
+    since: Option<String>,
+    until: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    q: Option<String>,
+    query: Option<String>,
+    limit: Option<i64>,
+}
+
+fn adapt_list_customer_invoices(args: Value) -> Result<Value, CommandError> {
+    let input: ListCustomerInvoicesInput =
+        serde_json::from_value(args).map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    if input.since.is_some() && input.from.is_some() {
+        return Err(CommandError::Invalid("pass either since or from, not both".into()));
+    }
+    if input.until.is_some() && input.to.is_some() {
+        return Err(CommandError::Invalid("pass either until or to, not both".into()));
+    }
+    if input.q.is_some() && input.query.is_some() {
+        return Err(CommandError::Invalid("pass either q or query, not both".into()));
+    }
+
+    let mut out = Map::new();
+    if let Some(status) = input.status {
+        out.insert("status".into(), json!(status));
+    }
+    if let Some(contact_id) = input.contact_id {
+        out.insert("contact_id".into(), json!(contact_id));
+    }
+    if let Some(open_only) = input.open_only {
+        out.insert("open_only".into(), json!(open_only));
+    }
+    if let Some(without_ledger_entry) = input.without_ledger_entry {
+        out.insert("without_ledger_entry".into(), json!(without_ledger_entry));
+    }
+    if let Some(from) = input.since.or(input.from) {
+        out.insert("from".into(), json!(from));
+    }
+    if let Some(to) = input.until.or(input.to) {
+        out.insert("to".into(), json!(to));
+    }
+    if let Some(query) = input.q.or(input.query) {
+        out.insert("query".into(), json!(query));
+    }
+    if let Some(limit) = input.limit {
+        out.insert("limit".into(), json!(limit));
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -968,6 +1042,7 @@ async fn adapt_rails_verb_input(
         "propose_closing_entry" => adapt_propose_closing_entry(args),
         "find_contacts" => adapt_find_contacts(args),
         "get_loan" => adapt_get_loan(args),
+        "list_customer_invoices" => adapt_list_customer_invoices(args),
         _ => Ok(args),
     }
 }
