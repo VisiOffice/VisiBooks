@@ -135,6 +135,27 @@ fn is_ruby_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Ruby's `\w` is ASCII-only, but its `\b` uses Unicode word characters: in
+/// Rails `"LLCÉ"` keeps `LLC` because `É` is a word character. These check the
+/// characters on either side of a candidate match the way `\b` does.
+fn is_unicode_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || is_combining_mark(c)
+}
+
+/// Combining marks (e.g. U+0301 in a decomposed "é") are word characters for
+/// Ruby's `\b`. Covers the combining-mark blocks bank exports realistically contain.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+}
+
+fn word_char_before(s: &str, idx: usize) -> bool {
+    s[..idx].chars().next_back().is_some_and(is_unicode_word)
+}
+
+fn word_char_at(s: &str, idx: usize) -> bool {
+    s[idx..].chars().next().is_some_and(is_unicode_word)
+}
+
 /// Matches Rails `/\A(?:SQ|SQUARE)\s*\*\s*/i` on an already-uppercased string.
 fn strip_square_prefix(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
@@ -169,14 +190,14 @@ fn replace_square_markers(s: &str) -> String {
     let mut pos = 0;
 
     while pos < bytes.len() {
-        let left_boundary = pos == 0 || !is_ruby_word(bytes[pos - 1]);
+        let left_boundary = s.is_char_boundary(pos) && !word_char_before(s, pos);
         let mut matched_len = None;
         if left_boundary {
             for marker in SQUARE_PROCESSOR_MARKERS {
                 let mlen = marker.len();
                 if bytes[pos..].starts_with(marker.as_bytes()) {
                     let end = pos + mlen;
-                    let right_boundary = end == bytes.len() || !is_ruby_word(bytes[end]);
+                    let right_boundary = !word_char_at(s, end);
                     if right_boundary {
                         matched_len = Some(mlen);
                         break;
@@ -274,7 +295,7 @@ fn strip_business_suffixes(s: &str) -> String {
                 pos += 1;
             }
             let token = &s[word_start..pos];
-            if BUSINESS_SUFFIXES.contains(&token) {
+            if BUSINESS_SUFFIXES.contains(&token) && !word_char_before(s, word_start) && !word_char_at(s, pos) {
                 out.push_str(&s[last..word_start]);
                 if pos < bytes.len() && bytes[pos] == b'.' {
                     pos += 1;
@@ -306,7 +327,8 @@ fn strip_business_suffixes(s: &str) -> String {
 /// 6. Replaces commas and periods with spaces, squeezes runs of spaces, and
 ///    strips leading/trailing whitespace.
 pub fn normalize(description: &str) -> String {
-    if description.trim().is_empty() {
+    // ActiveSupport `blank?` treats any Unicode whitespace as blank.
+    if description.chars().all(char::is_whitespace) {
         return String::new();
     }
 
@@ -340,7 +362,10 @@ pub fn normalize(description: &str) -> String {
             prev_space = false;
         }
     }
-    out.trim().to_owned()
+    // Ruby `strip!` removes only ASCII whitespace and NUL; a non-breaking space
+    // stays part of the key, exactly as in Rails-created mappings.
+    out.trim_matches(|c: char| c == '\0' || (c.is_ascii() && is_ruby_ws(c as u8)))
+        .to_owned()
 }
 
 /// Convenience wrapper for optional descriptions.
@@ -751,6 +776,27 @@ mod tests {
         assert_eq!(normalize("   \t\n  "), "");
         assert_eq!(normalize("Amazon Web Services, Inc. #INV-9382"), "AMAZON WEB SERVICES");
         assert_eq!(normalize("GOOGLE, INC."), "GOOGLE");
+    }
+
+    /// Ruby `strip` and `\s` are ASCII-only, so a non-breaking space survives
+    /// normalization in Rails. Expected values were produced by the Rails normalizer.
+    #[test]
+    fn normalizer_keeps_non_breaking_spaces_like_rails() {
+        assert_eq!(normalize("\u{a0}Coffee Shop\u{a0}"), "\u{a0}COFFEE SHOP\u{a0}");
+        assert_eq!(normalize("ACME\u{a0}LLC"), "ACME\u{a0}");
+        assert_eq!(normalize("UBER\u{a0}*TRIP"), "UBER\u{a0}");
+        assert_eq!(normalize("\u{a0}"), "");
+    }
+
+    /// Ruby `\b` treats accented letters as word characters, so a suffix glued
+    /// to one is not a separate word. Expected values come from the Rails normalizer.
+    #[test]
+    fn suffix_boundaries_use_unicode_word_characters_like_rails() {
+        assert_eq!(normalize("LLCé"), "LLCÉ");
+        assert_eq!(normalize("caféCORP GmbH"), "CAFÉCORP");
+        assert_eq!(normalize("SQ *gosq.comé"), "GOSQ COMÉ");
+        assert_eq!(normalize("Café LLC"), "CAFÉ");
+        assert_eq!(normalize("Cafe\u{301}LLC"), "CAFE\u{301}LLC");
     }
 
     #[test]
