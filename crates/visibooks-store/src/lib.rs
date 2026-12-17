@@ -39,6 +39,7 @@ pub mod opening_balances;
 pub mod payments;
 pub mod periods;
 pub mod proposals;
+pub mod receipts;
 pub mod reconciliations;
 pub mod recurring;
 pub mod reports;

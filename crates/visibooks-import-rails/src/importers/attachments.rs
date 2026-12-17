@@ -117,6 +117,7 @@ impl TableImporter for AttachmentsImporter {
 
                 let record_id = match record_type {
                     RecordType::JournalEntry => journal_entry_map.get(&rails_attachable_id).copied(),
+                    RecordType::ImportedTransaction => None,
                 };
                 let Some(record_id) = record_id else {
                     outcome.record_skipped();

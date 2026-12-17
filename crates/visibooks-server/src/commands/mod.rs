@@ -37,6 +37,7 @@ mod opening_balance;
 mod payment;
 pub mod period;
 mod proposal;
+mod receipt;
 mod reconciliation;
 mod recurring;
 mod report;
@@ -721,6 +722,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "payment" => payment::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "proposal" => proposal::run(cx, name, input).await,
+        "receipt" => receipt::run(cx, name, input).await,
         "reconciliation" => reconciliation::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" | "line_segment" => segment::run(cx, name, input).await,
