@@ -1142,7 +1142,10 @@ mod tests {
         #[test]
         fn normalize_is_trimmed_has_no_double_spaces_and_no_commas_or_periods(raw in ".*") {
             let out = normalize(&raw);
-            prop_assert_eq!(out.trim(), out.as_str());
+            // Trimmed the way Ruby's `strip` trims (ASCII whitespace and NUL), as
+            // Rails does; Unicode spaces such as U+0085 or U+00A0 are kept.
+            let ruby_trimmed = out.trim_matches(|c: char| c == '\0' || (c.is_ascii() && is_ruby_ws(c as u8)));
+            prop_assert_eq!(ruby_trimmed, out.as_str());
             prop_assert!(!out.contains("  "));
             prop_assert!(!out.contains(','));
             prop_assert!(!out.contains('.'));
