@@ -42,6 +42,7 @@ pub mod search;
 pub mod segment;
 pub mod service;
 pub mod settings;
+pub mod tax_document;
 pub mod tax_rate;
 pub mod transfer;
 pub mod verb_map;

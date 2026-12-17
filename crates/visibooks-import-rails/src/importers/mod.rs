@@ -31,6 +31,7 @@ pub mod rules;
 pub mod segments;
 pub mod services;
 pub mod settings;
+pub mod tax_documents;
 pub mod tax_rates;
 pub mod transaction_matches;
 
@@ -81,9 +82,13 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Some(c) => attachments::AttachmentsImporter::with_copier(c),
         None => attachments::AttachmentsImporter::new(),
     };
-    let escrow_changes_importer = match copier {
+    let escrow_changes_importer = match copier.clone() {
         Some(c) => loan_payments::EscrowChangesImporter::with_copier(c),
         None => loan_payments::EscrowChangesImporter::new(),
+    };
+    let tax_documents_importer = match copier {
+        Some(c) => tax_documents::TaxDocumentsImporter::with_copier(c),
+        None => tax_documents::TaxDocumentsImporter::new(),
     };
     vec![
         Box::new(people::PeopleImporter),
@@ -134,5 +139,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(reconciliations::ReconciliationsImporter),
         Box::new(reconciliations::ReconciliationItemsImporter),
         Box::new(agent_sessions::AgentSessionsImporter),
+        Box::new(tax_documents_importer),
     ]
 }
