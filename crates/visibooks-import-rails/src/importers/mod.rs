@@ -66,12 +66,11 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Some(c) => csv_uploads::CsvUploadsImporter::with_copier(c),
         None => csv_uploads::CsvUploadsImporter::new(),
     };
-    let attachments_importer = match copier.clone() {
     let feed_csv_importer = match copier.clone() {
         Some(c) => feed_csv_uploads::FeedCsvUploadsImporter::with_copier(c),
         None => feed_csv_uploads::FeedCsvUploadsImporter::new(),
     };
-    let attachments_importer = match copier {
+    let attachments_importer = match copier.clone() {
         Some(c) => attachments::AttachmentsImporter::with_copier(c),
         None => attachments::AttachmentsImporter::new(),
     };
