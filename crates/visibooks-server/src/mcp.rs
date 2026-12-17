@@ -44,6 +44,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "propose_closing_entry" => {
             "Compute and queue a year-end closing entry zeroing P&L accounts through close_date and allocating net income to equity splits summing to 100%. Nothing posts until approved by a person."
         }
+        "categorize_transactions" => {
+            "Propose categorizations for 1-200 pending bank transactions (each pairing transaction_id with account_number or account_id, plus optional memo/contact_id). Validates every item and previews exact would_post journal lines; passing dry_run=false with a rationale queues a categorization proposal for human approval (nothing posts until approved)."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -168,6 +171,39 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                                 "oneOf": [{ "type": "string" }, { "type": "number" }],
                                 "description": "Equity allocation percentage (at most 3 decimal places); splits must sum to 100."
                             }
+                        }
+                    }
+                }
+            }
+        }),
+        "categorize_transactions" => json!({
+            "type": "object",
+            "required": ["items"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "rationale": {
+                    "type": ["string", "null"],
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Required when dry_run=false (10-2000 characters)."
+                },
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": {
+                        "type": "object",
+                        "required": ["transaction_id"],
+                        "properties": {
+                            "transaction_id": { "type": "string", "format": "uuid" },
+                            "account_number": { "type": "string", "description": "Target category account number (provide account_number or account_id)." },
+                            "account_id": { "type": "string", "format": "uuid", "description": "Target category account UUID (provide account_id or account_number)." },
+                            "memo": { "type": ["string", "null"], "maxLength": 500 },
+                            "contact_id": { "type": ["string", "null"], "format": "uuid" }
                         }
                     }
                 }
@@ -846,14 +882,87 @@ fn adapt_list_pending_transactions(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CategorizeTransactionItemInput {
+    transaction_id: Uuid,
+    #[serde(default)]
+    account_id: Option<Uuid>,
+    #[serde(default)]
+    account_number: Option<String>,
+    #[serde(default)]
+    memo: Option<String>,
+    #[serde(default)]
+    contact_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CategorizeTransactionsInput {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    rationale: Option<String>,
+    items: Vec<CategorizeTransactionItemInput>,
+}
+
+fn adapt_categorize_transactions(args: Value, preview: bool) -> Result<Value, CommandError> {
+    let input: CategorizeTransactionsInput = crate::commands::parse(args)?;
+    let rationale = match input.rationale {
+        Some(r) => r,
+        None if preview => {
+            "Dry-run categorization preview; pass dry_run=false with a rationale to queue a proposal.".to_owned()
+        }
+        None => {
+            return Err(CommandError::refused(
+                "invalid_rationale",
+                "rationale is required when dry_run is false (10-2000 characters)",
+            ));
+        }
+    };
+
+    let items: Vec<Value> = input
+        .items
+        .into_iter()
+        .map(|item| {
+            let mut obj = Map::new();
+            obj.insert("transaction_id".into(), json!(item.transaction_id));
+            if let Some(id) = item.account_id {
+                obj.insert("account_id".into(), json!(id));
+            }
+            if let Some(num) = item.account_number {
+                obj.insert("account_number".into(), json!(num));
+            }
+            if let Some(memo) = item.memo {
+                obj.insert("memo".into(), json!(memo));
+            }
+            if let Some(contact_id) = item.contact_id {
+                obj.insert("contact_id".into(), json!(contact_id));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    Ok(json!({
+        "kind": "categorization",
+        "title": input.title,
+        "rationale": rationale,
+        "payload": {
+            "items": items,
+        }
+    }))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
     mapping: &VerbMapping,
     args: Value,
+    preview: bool,
 ) -> Result<Value, CommandError> {
     match mapping.verb {
         "list_pending_transactions" => adapt_list_pending_transactions(args),
+        "categorize_transactions" => adapt_categorize_transactions(args, preview),
         "propose_journal_entry" => adapt_propose_journal_entry(state, company_id, args).await,
         "propose_reversal" => adapt_propose_reversal(args),
         "propose_closing_entry" => adapt_propose_closing_entry(args),
@@ -924,7 +1033,9 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
             if let Some(mapping) = resolved.rails_verb()
                 && allowed(&actor.0, None, spec)
             {
-                args = match adapt_rails_verb_input(&state, company_id, mapping, args).await {
+                args = match adapt_rails_verb_input(&state, company_id, mapping, args, matches!(mode, Mode::Preview))
+                    .await
+                {
                     Ok(adapted) => adapted,
                     Err(e) => {
                         return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response();
@@ -1036,6 +1147,7 @@ mod tests {
             "get_snapshot",
             "list_pending_transactions",
             "get_account_activity",
+            "categorize_transactions",
             "propose_journal_entry",
             "propose_reversal",
             "propose_closing_entry",

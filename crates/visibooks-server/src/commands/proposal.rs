@@ -1,17 +1,21 @@
+use std::collections::HashSet;
+
 use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::account::AccountType;
+use visibooks_domain::categorization;
 use visibooks_domain::closing_entry::{self, ClosingError, ClosingSplit, FULL_PERCENT_THOUSANDTHS, SplitPercent};
-use visibooks_domain::ledger::{self, EntryType, TrialBalanceAccount};
+use visibooks_domain::ledger::{self, EntrySource, EntryType, TrialBalanceAccount};
 use visibooks_domain::mutation_policy;
 use visibooks_domain::proposal::{self, ProposalError, ProposalKind, ProposalStatus};
 use visibooks_store::events::ActorKind;
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::proposals::{self, AgentProposalRow, NewProposal};
-use visibooks_store::{accounts, periods, reports};
+use visibooks_store::{accounts, bank_transactions, journal, periods, reports};
 
+use super::bank_transaction as bank_txn_cmd;
 use super::journal as journal_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -101,6 +105,7 @@ async fn prepare_for_kind(
         ProposalKind::JournalEntry => prepare_journal_entry(cx, payload).await,
         ProposalKind::Reversal => prepare_reversal(cx, payload).await,
         ProposalKind::ClosingEntry => prepare_closing_entry(cx, payload).await,
+        ProposalKind::Categorization => prepare_categorization(cx, payload).await,
     }
 }
 
@@ -108,12 +113,14 @@ async fn prepare_for_kind(
 /// and savepoint as the approving person.
 async fn execute_for_kind(
     cx: &mut Cx<'_>,
+    proposal_id: Uuid,
     kind: ProposalKind,
     payload: Value,
 ) -> Result<ExecutionOutput, CommandError> {
     match kind {
         ProposalKind::JournalEntry | ProposalKind::ClosingEntry => execute_journal_entry(cx, payload).await,
         ProposalKind::Reversal => execute_reversal(cx, payload).await,
+        ProposalKind::Categorization => execute_categorization(cx, proposal_id, payload).await,
     }
 }
 
@@ -603,7 +610,13 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
         .ok_or_else(|| proposal_err(ProposalError::UnsupportedKind { kind: row.kind.clone() }))?;
 
     let payload_sha256 = proposal::payload_sha256(&row.payload);
-    let decision = mutation_policy::evaluate_agent_approval(kind.as_str(), true, Some(row.id));
+    let decision = match kind {
+        ProposalKind::Categorization => {
+            let item_count = row.payload.get("items").and_then(Value::as_array).map_or(0, Vec::len);
+            mutation_policy::evaluate_agent_categorization(true, item_count, Some(row.id))
+        }
+        _ => mutation_policy::evaluate_agent_approval(kind.as_str(), true, Some(row.id)),
+    };
 
     let mut evidence = serde_json::to_value(&decision.evidence).map_err(|e| CommandError::Internal(e.into()))?;
     if let Some(obj) = evidence.as_object_mut() {
@@ -635,9 +648,10 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
     let prev_decision_id = cx.mutation_decision_id.replace(recorded_decision.id);
 
     let stored_payload = row.payload.clone();
+    let proposal_id = row.id;
     let exec_res = cx
         .in_savepoint("proposal_execute", move |cx| {
-            Box::pin(execute_for_kind(cx, kind, stored_payload))
+            Box::pin(execute_for_kind(cx, proposal_id, kind, stored_payload))
         })
         .await;
 
@@ -756,4 +770,283 @@ async fn reject(cx: &mut Cx<'_>, input: RejectInput) -> Result<Value, CommandErr
     .await?;
 
     Ok(json!({ "proposal": serialize_proposal(&updated) }))
+}
+
+// ── categorization ────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CategorizationItemInput {
+    transaction_id: Uuid,
+    account_id: Option<Uuid>,
+    account_number: Option<String>,
+    memo: Option<String>,
+    contact_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CategorizationPayloadInput {
+    items: Vec<CategorizationItemInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCategorizationItem {
+    transaction_id: Uuid,
+    account_id: Uuid,
+    memo: Option<String>,
+    contact_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCategorizationPayload {
+    items: Vec<StoredCategorizationItem>,
+}
+
+async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let input: CategorizationPayloadInput = parse(payload)?;
+    if input.items.is_empty() || input.items.len() > categorization::MAX_PROPOSAL_BATCH {
+        return Err(CommandError::refused(
+            "bad_batch",
+            format!("items must contain 1..={} entries", categorization::MAX_PROPOSAL_BATCH),
+        ));
+    }
+
+    let mut seen_txns = HashSet::with_capacity(input.items.len());
+    let mut stored_items = Vec::with_capacity(input.items.len());
+    let mut results = Vec::with_capacity(input.items.len());
+    let mut failures: Vec<(Uuid, &'static str, String)> = Vec::new();
+
+    for (idx, item) in input.items.into_iter().enumerate() {
+        let txn_id = item.transaction_id;
+
+        // Validate structural account selector (exact one of account_id or account_number).
+        match (&item.account_id, item.account_number.as_deref()) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(CommandError::Invalid(format!(
+                    "item {}: provide either account_id or account_number, not both",
+                    idx + 1
+                )));
+            }
+            (None, Some(raw_num)) if raw_num.trim().is_empty() => {
+                return Err(CommandError::Invalid(format!(
+                    "item {}: account_number cannot be blank",
+                    idx + 1
+                )));
+            }
+            _ => {}
+        }
+
+        if !seen_txns.insert(txn_id) {
+            failures.push((
+                txn_id,
+                "duplicate_transaction_id",
+                "duplicate transaction_id in batch".to_owned(),
+            ));
+            continue;
+        }
+
+        let Some(txn) = bank_transactions::get(&mut cx.tx, txn_id).await? else {
+            failures.push((txn_id, "not_found", "bank_transaction not found".to_owned()));
+            continue;
+        };
+
+        let resolved_acct = match (item.account_id, item.account_number.as_deref()) {
+            (Some(id), None) => accounts::get_by_id(&mut cx.tx, id).await?,
+            (None, Some(raw_num)) => accounts::get_by_number(&mut cx.tx, raw_num.trim()).await?,
+            _ => unreachable!("checked above"),
+        };
+        let Some(acct) = resolved_acct else {
+            failures.push((txn_id, "account_not_found", "category account not found".to_owned()));
+            continue;
+        };
+
+        let preview_txn = txn.clone();
+        let preview_acct_id = acct.id;
+        let preview_memo = item.memo.clone();
+        let preview_contact_id = item.contact_id;
+
+        let preview_res = cx
+            .in_preview_savepoint("proposal_cat_preview", move |cx| {
+                Box::pin(async move {
+                    let outcome = bank_txn_cmd::categorize_row(
+                        cx,
+                        &preview_txn,
+                        bank_txn_cmd::Categorization {
+                            target: bank_txn_cmd::CategorizationTarget::Single {
+                                account_id: preview_acct_id,
+                            },
+                            period_id: None,
+                            memo: preview_memo,
+                            contact_id: preview_contact_id,
+                            segments: Vec::new(),
+                            source: EntrySource::Import,
+                            learn_merchant_memory: false,
+                        },
+                        bank_txn_cmd::CategorizationLineage {
+                            evidence: json!({ "source": "agent_proposal_preview" }),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    let lines = journal::list_lines(&mut cx.tx, outcome.journal_entry.id).await?;
+                    Ok((outcome.journal_entry, lines))
+                })
+            })
+            .await;
+
+        match preview_res {
+            Ok((je, lines)) => {
+                let would_post_lines: Vec<Value> = lines
+                    .into_iter()
+                    .map(|l| {
+                        json!({
+                            "position": l.position,
+                            "account_id": l.account_id,
+                            "account_number": l.account_number,
+                            "account_name": l.account_name,
+                            "side": l.side,
+                            "amount": l.amount,
+                        })
+                    })
+                    .collect();
+
+                results.push(json!({
+                    "transaction_id": txn.id,
+                    "ok": true,
+                    "description": txn.description,
+                    "amount_cents": txn.amount_cents,
+                    "account_id": acct.id,
+                    "account_number": acct.number,
+                    "account_name": acct.name,
+                    "memo": je.memo,
+                    "contact_id": item.contact_id,
+                    "would_post": {
+                        "entry_date": je.entry_date,
+                        "memo": je.memo,
+                        "lines": would_post_lines,
+                    },
+                }));
+
+                let mut stored_item = Map::new();
+                stored_item.insert("transaction_id".into(), json!(txn.id));
+                stored_item.insert("account_id".into(), json!(acct.id));
+                if let Some(m) = item.memo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    stored_item.insert("memo".into(), json!(m));
+                }
+                if let Some(cid) = item.contact_id {
+                    stored_item.insert("contact_id".into(), json!(cid));
+                }
+                stored_items.push(Value::Object(stored_item));
+            }
+            Err(CommandError::Internal(err)) => return Err(CommandError::Internal(err)),
+            Err(err) => {
+                failures.push((txn_id, err.code(), err.to_string()));
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        let total = results.len() + failures.len();
+        let detail = failures
+            .iter()
+            .map(|(id, code, msg)| format!("{id}: {code} ({msg})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(CommandError::refused(
+            "invalid_categorization_proposal",
+            format!("{} of {total} item(s) failed validation: {detail}", failures.len()),
+        ));
+    }
+
+    let count = stored_items.len();
+    let noun = if count == 1 { "transaction" } else { "transactions" };
+    let txn_ids: Vec<Value> = stored_items
+        .iter()
+        .filter_map(|v| v.get("transaction_id").cloned())
+        .collect();
+
+    let preview = json!({
+        "name": format!("Categorize {count} {noun}"),
+        "transaction_count": count,
+        "transactions": results,
+    });
+    let stored_payload = json!({ "items": stored_items });
+
+    let mut extra_response_fields = Map::new();
+    extra_response_fields.insert("transaction_count".into(), json!(count));
+    extra_response_fields.insert("results".into(), json!(results));
+
+    let mut extra_event_fields = Map::new();
+    extra_event_fields.insert("transaction_count".into(), json!(count));
+    extra_event_fields.insert("transaction_ids".into(), Value::Array(txn_ids));
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::Categorization,
+        stored_payload,
+        preview,
+        extra_response_fields,
+        extra_event_fields,
+    })
+}
+
+async fn execute_categorization(
+    cx: &mut Cx<'_>,
+    proposal_id: Uuid,
+    payload: Value,
+) -> Result<ExecutionOutput, CommandError> {
+    let mut parsed: StoredCategorizationPayload = parse(payload)?;
+    if parsed.items.is_empty() || parsed.items.len() > categorization::MAX_PROPOSAL_BATCH {
+        return Err(CommandError::refused(
+            "bad_batch",
+            format!("items must contain 1..={} entries", categorization::MAX_PROPOSAL_BATCH),
+        ));
+    }
+
+    // Lock transactions in deterministic UUID order to prevent deadlocks under
+    // concurrent approvals.
+    parsed.items.sort_by_key(|item| item.transaction_id);
+
+    let mut transaction_ids = Vec::with_capacity(parsed.items.len());
+    let mut journal_entry_ids = Vec::with_capacity(parsed.items.len());
+
+    for item in parsed.items {
+        let row = bank_transactions::get_for_update(&mut cx.tx, item.transaction_id)
+            .await?
+            .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+        let outcome = bank_txn_cmd::categorize_row(
+            cx,
+            &row,
+            bank_txn_cmd::Categorization {
+                target: bank_txn_cmd::CategorizationTarget::Single {
+                    account_id: item.account_id,
+                },
+                period_id: None,
+                memo: item.memo,
+                contact_id: item.contact_id,
+                segments: Vec::new(),
+                source: EntrySource::Import,
+                learn_merchant_memory: true,
+            },
+            bank_txn_cmd::CategorizationLineage {
+                evidence: json!({
+                    "source": "agent_proposal",
+                    "proposal_id": proposal_id,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        transaction_ids.push(outcome.transaction.id);
+        journal_entry_ids.push(outcome.journal_entry.id);
+    }
+
+    let mut result_fields = Map::new();
+    result_fields.insert("transaction_ids".into(), json!(transaction_ids));
+    result_fields.insert("journal_entry_ids".into(), json!(journal_entry_ids));
+    Ok(ExecutionOutput { result_fields })
 }

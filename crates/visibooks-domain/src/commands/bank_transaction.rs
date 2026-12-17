@@ -106,4 +106,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["ids"],"properties":{"ids":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"string","format":"uuid"}}}}"#,
     },
+    CommandSpec {
+        name: "bank_transaction.categorize",
+        summary: "Categorize a pending imported bank/card transaction into a posted journal entry (single account or >=2 splits summing to |amount|). Person sign-off with posting permission required; refuses direct AR/AP control accounts.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"account_id":{"type":"string","format":"uuid","description":"Target category GL account ID (single mode; mutually exclusive with splits)."},"splits":{"type":"array","minItems":2,"description":"Split counter lines (mutually exclusive with account_id). Signed amount_cents must sum to |row amount|; negative flips side.","items":{"type":"object","additionalProperties":false,"required":["account_id","amount_cents"],"properties":{"account_id":{"type":"string","format":"uuid"},"amount_cents":{"type":"integer","description":"Signed amount in cents (non-zero; negative flips to bank side)."},"memo":{"type":["string","null"],"maxLength":500},"segment_id":{"type":["string","null"],"format":"uuid"},"segments":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["segment_type_id","segment_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid"}}}}}}},"period_id":{"type":["string","null"],"format":"uuid","description":"Optional open period ID; otherwise resolves or auto-creates the calendar-month period for posted_on."},"memo":{"type":["string","null"],"maxLength":500,"description":"Optional journal entry memo; defaults to the transaction description."},"contact_id":{"type":["string","null"],"format":"uuid"},"segment_id":{"type":["string","null"],"format":"uuid","description":"Optional single segment ID applied to the counter line (or as default for splits without segments)."},"segments":{"type":"array","description":"Optional line segments applied to the counter line (or as default for splits without segments).","items":{"type":"object","additionalProperties":false,"required":["segment_type_id","segment_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid"}}}}}}"#,
+    },
+    CommandSpec {
+        name: "bank_transaction.bulk_categorize",
+        summary: "Categorize multiple pending imported bank/card transactions to one category account, returning per-ID successes and failures (not_found, period_locked, validation codes). Person sign-off with posting permission required.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["ids","account_id"],"properties":{"ids":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"string","format":"uuid"}},"account_id":{"type":"string","format":"uuid","description":"Target category GL account ID."},"memo":{"type":["string","null"],"maxLength":500},"contact_id":{"type":["string","null"],"format":"uuid"},"segment_id":{"type":["string","null"],"format":"uuid"},"segments":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["segment_type_id","segment_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid"}}}}}}"#,
+    },
 ];

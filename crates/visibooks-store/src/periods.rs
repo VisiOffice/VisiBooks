@@ -5,7 +5,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::{Acquire, Row};
 use uuid::Uuid;
-use visibooks_domain::period::{PeriodStatus, calendar_month_for};
+use visibooks_domain::period::{PeriodResolution, PeriodRuleError, PeriodStatus, resolve_period_for_date};
 
 use crate::import::UpsertOutcome;
 use crate::{Tx, new_id};
@@ -265,18 +265,25 @@ pub async fn ensure_open_period_for(
     date: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<EnsuredPeriod, PeriodError> {
-    if let Some(existing) = find_covering_date(tx, date).await? {
-        return if existing.status.accepts_edits() {
-            Ok(EnsuredPeriod {
-                period: existing,
+    let existing = find_covering_date(tx, date).await?;
+    let cal = match resolve_period_for_date(date, existing.as_ref().map(|p| p.status)) {
+        Ok(PeriodResolution::UseExisting) => {
+            return Ok(EnsuredPeriod {
+                period: existing.expect("UseExisting implies covering period"),
                 created: false,
-            })
-        } else {
-            Err(PeriodError::Closed(existing))
-        };
-    }
+            });
+        }
+        Err(PeriodRuleError::PeriodLocked { .. }) => {
+            return Err(PeriodError::Closed(
+                existing.expect("PeriodLocked implies covering period"),
+            ));
+        }
+        Err(other) => {
+            return Err(PeriodError::Db(sqlx::Error::Protocol(other.to_string())));
+        }
+        Ok(PeriodResolution::CreateCalendarMonth(cal)) => cal,
+    };
 
-    let cal = calendar_month_for(date);
     let id = new_id();
     let mut sp = tx.begin().await?;
     let inserted = sqlx::query(
