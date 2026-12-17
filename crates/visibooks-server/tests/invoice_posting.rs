@@ -163,6 +163,16 @@ async fn settings_receivables_account_validation_and_clearing() {
         "invalid_default_revenue_account"
     );
 
+    // An asset that is not the receivable control account is refused.
+    let bank = create_account(&app, &owner, c, "Checking", "asset", Some("bank")).await;
+    assert_eq!(
+        code(
+            app.run(&owner, c, "settings.update", json!({ "ar_account_id": bank }))
+                .await
+        ),
+        "invalid_ar_account"
+    );
+
     // Non-existent account is refused.
     assert_eq!(
         code(

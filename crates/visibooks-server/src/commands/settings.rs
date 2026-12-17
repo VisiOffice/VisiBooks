@@ -1,7 +1,7 @@
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use visibooks_domain::account::AccountType;
+use visibooks_domain::account::{AccountSubType, AccountType};
 use visibooks_domain::settings::{self as domain_settings, AccountingBasis};
 use visibooks_store::accounts;
 use visibooks_store::settings::{self, InboxTokenError, SettingsValues};
@@ -188,6 +188,15 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
     if let Some(v) = input.ar_account_id {
         if let Some(id) = v {
             validate_settings_account(cx, id, AccountType::Asset, "invalid_ar_account", "accounts receivable").await?;
+            // AR must be the receivable control account: a plain asset (a bank
+            // account) would silently take receivable postings.
+            let sub_type = accounts::get_by_id(&mut cx.tx, id).await?.and_then(|a| a.sub_type);
+            if sub_type != Some(AccountSubType::AccountsReceivable) {
+                return Err(CommandError::refused(
+                    "invalid_ar_account",
+                    "accounts receivable account must have sub_type accounts_receivable",
+                ));
+            }
         }
         if v != before.ar_account_id {
             changes.insert("ar_account_id".into(), json!({ "from": before.ar_account_id, "to": v }));
