@@ -18,12 +18,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---:|---:|---|
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
-| Phase 2 | 20 | 4 | no |
+| Phase 2 | 20 | 6 | no |
 | Phase 3 | 8 | 3 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 7 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **23** | |
+| **Total** | **60** | **25** | |
 
 ## Verb table
 
@@ -47,8 +47,8 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `adjust_inventory` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/adjust_inventory` |
 | `get_clearing_candidates` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/clearing_candidates` |
 | `settle_clearing` | 2 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/settle_clearing` |
-| `get_match_candidates` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/match_candidates` |
-| `match_transaction` | 2 | `carried` | — | `specialized` |  | `agent:categorize` | `POST /api/v1/books/agent/match_transaction` |
+| `get_match_candidates` | 2 | `carried` | `bank_transaction.match_candidates` | `read` |  | `agent:read` | `GET /api/v1/books/agent/match_candidates` |
+| `match_transaction` | 2 | `carried` | `bank_transaction.match` | `specialized` |  | `agent:categorize` | `POST /api/v1/books/agent/match_transaction` |
 | `transfer_link` | 2 | `carried` | `proposal.create` (`transfer_link`) | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/transfer_link` |
 | `propose_journal_entry` | 1 | `carried` | `proposal.create` (`journal_entry`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_journal_entry` |
 | `propose_reversal` | 1 | `carried` | `proposal.create` (`reversal`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_reversal` |

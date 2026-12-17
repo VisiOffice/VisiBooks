@@ -44,6 +44,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "bank_transaction.bulk_delete" => bulk_delete(cx, parse(input)?).await,
         "bank_transaction.categorize" => categorize(cx, parse(input)?).await,
         "bank_transaction.bulk_categorize" => bulk_categorize(cx, parse(input)?).await,
+        "bank_transaction.match_candidates" | "bank_transaction.match" => {
+            super::existing_entry_match::run(cx, name, input).await
+        }
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1465,4 +1468,8 @@ async fn bulk_categorize(cx: &mut Cx<'_>, input: BulkCategorizeInput) -> Result<
         "journal_entry_ids": journal_entry_ids,
         "failures": failures,
     }))
+}
+
+pub(crate) fn serialize_transaction_view(txn: ImportedTransaction) -> Result<Value, CommandError> {
+    serde_json::to_value(BankTransactionView::from(txn)).map_err(|e| CommandError::Internal(e.into()))
 }

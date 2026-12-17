@@ -19,6 +19,7 @@ mod connection;
 mod contact;
 mod csv_import;
 mod escrow_change;
+mod existing_entry_match;
 mod feed_csv_upload;
 mod fixed_asset;
 mod inventory_item;
@@ -82,6 +83,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     contact::COMMANDS,
     csv_import::COMMANDS,
     escrow_change::COMMANDS,
+    existing_entry_match::COMMANDS,
     feed_csv_upload::COMMANDS,
     fixed_asset::COMMANDS,
     inventory_item::COMMANDS,

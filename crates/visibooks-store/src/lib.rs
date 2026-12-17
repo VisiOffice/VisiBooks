@@ -13,6 +13,7 @@ pub mod connections;
 pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
+pub mod existing_entry_match;
 pub mod feed_csv_uploads;
 pub mod fixed_assets;
 pub mod import;

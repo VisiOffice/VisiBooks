@@ -13,6 +13,7 @@ pub mod commands;
 pub mod connection;
 pub mod contact;
 pub mod csv_import;
+pub mod existing_entry_match;
 pub mod feed_csv;
 pub mod fixed_asset;
 pub mod general_ledger;
