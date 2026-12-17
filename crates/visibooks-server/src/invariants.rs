@@ -28,7 +28,9 @@ use visibooks_domain::invariants::{
 };
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
-use visibooks_store::{Tx, accounts, feed_health, inventory, journal, payments, reports, settings, vendor_payments};
+use visibooks_store::{
+    Tx, accounts, bills, feed_health, inventory, journal, payments, reports, settings, vendor_payments,
+};
 
 /// Read-only context supplied to each invariant check inside its savepoint.
 pub struct CheckContext<'a> {
@@ -71,10 +73,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_TRIAL_BALANCE_TIES,
         run: trial_balance_ties,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_SUBLEDGER_MATCHES_CONTROL,
-        issue: 92,
-        reason: "AP/AR subledgers are not yet available (AP tie-out in #92; AR in #70/#73)",
+        run: subledger_matches_control,
     },
     RegisteredCheck::NotYetAvailable {
         name: CHECK_VENDORS_HOLD_CREDIT,
@@ -467,6 +468,96 @@ pub fn applied_payments_reached_the_ledger<'a>(cx: &'a mut CheckContext<'_>) -> 
         Ok(visibooks_domain::payment::check_applied_payments_reached_the_ledger(
             &buckets,
         ))
+    })
+}
+
+/// `subledger_matches_control` (issue #92 for AP): verifies that the Accounts
+/// Payable control account GL balance (`credits - debits` across all
+/// `accounts_payable` accounts) equals the AP subledger
+/// (`open_bills - unapplied_debit_notes - vendor_credit_held`), decomposing any
+/// difference into opening entry, unposted bills, vendor credit held, and
+/// genuinely unapplied payments.
+///
+/// SEAM(#70, #73): Add the Accounts Receivable (`accounts_receivable` /
+/// `"invoices"`) check alongside AP once AR tie-out and credit notes land.
+/// SEAM(#90): Wire unapplied posted debit-note balances once debit notes land.
+/// SEAM(#91): Wire vendor credit held on account once vendor credits land.
+pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let mut ap_accounts: Vec<accounts::Account> = accounts::list(cx.tx, None, None)
+            .await?
+            .into_iter()
+            .filter(|a| a.sub_type == Some(AccountSubType::AccountsPayable))
+            .collect();
+        if ap_accounts.is_empty() {
+            return Ok(CheckOutcome::Passed);
+        }
+        ap_accounts.sort_by(|a, b| {
+            (a.number.as_str(), a.name.as_str(), a.id).cmp(&(b.number.as_str(), b.name.as_str(), b.id))
+        });
+
+        let ap_ids: Vec<Uuid> = ap_accounts.iter().map(|a| a.id).collect();
+        let ap_id_set: std::collections::HashSet<Uuid> = ap_ids.iter().copied().collect();
+        let account_label = ap_accounts
+            .iter()
+            .map(|a| format!("{} {}", a.number, a.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        // Single report inclusion rule: posted and reversed entries of every type.
+        let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
+        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let mut gl_minor = Cents::ZERO;
+        for line in &lines {
+            if ap_id_set.contains(&line.account_id) {
+                match line.side {
+                    visibooks_domain::ledger::Side::Credit => {
+                        gl_minor = gl_minor
+                            .checked_add(line.amount)
+                            .ok_or_else(|| anyhow::anyhow!("AP control ledger balance overflow"))?;
+                    }
+                    visibooks_domain::ledger::Side::Debit => {
+                        gl_minor = gl_minor
+                            .checked_sub(line.amount)
+                            .ok_or_else(|| anyhow::anyhow!("AP control ledger balance overflow"))?;
+                    }
+                }
+            }
+        }
+
+        let opening_balances = journal::opening_entry_account_balances(cx.tx, &ap_ids).await?;
+        let mut from_opening = Cents::ZERO;
+        for totals in opening_balances.values() {
+            let net = totals
+                .credit
+                .checked_sub(totals.debit)
+                .ok_or_else(|| anyhow::anyhow!("AP opening entry balance overflow"))?;
+            from_opening = from_opening
+                .checked_add(net)
+                .ok_or_else(|| anyhow::anyhow!("AP opening entry balance overflow"))?;
+        }
+
+        // Read open bill balances ONLY through `store::bills` so #88/#90 balance changes flow through.
+        let subledger = bills::ap_subledger_summary(cx.tx).await?;
+        // SEAM(#90): Subtract unapplied posted debit-note balances once debit notes land.
+        let unapplied_debit_notes = Cents::ZERO;
+        // SEAM(#91): Subtract vendor credit held on account once vendor credits land.
+        let vendor_credit_held = Cents::ZERO;
+
+        let input = domain::ControlTieOutInput {
+            account_label,
+            subledger_label: "bills",
+            ledger_minor: gl_minor,
+            open_documents_minor: subledger.open_bills_balance,
+            open_documents_count: subledger.open_bills_count,
+            from_opening_entry_minor: from_opening,
+            documents_not_posted_minor: subledger.unposted_bills_balance,
+            documents_not_posted_count: subledger.unposted_bills_count,
+            unapplied_notes_minor: unapplied_debit_notes,
+            held_as_credit_minor: vendor_credit_held,
+        };
+
+        Ok(domain::check_subledger_matches_control(&input)?)
     })
 }
 

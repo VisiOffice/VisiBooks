@@ -1789,7 +1789,7 @@ async fn void_reverse_in_open_period_preserves_closed_period_balances_porting_pe
             "name": "Accounts Payable",
             "number": "2000",
             "account_type": "liability",
-            "sub_type": "accounts_payable"
+            "sub_type": "other_liability"
         }),
     )
     .await;

@@ -17,7 +17,7 @@ use visibooks_domain::invariants::{
     CHECK_BANK_BALANCE_DRIFT, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT,
     CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
     CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST, CHECK_PROVIDER_AGREES_WITH_THE_ROW,
-    CHECK_TRIAL_BALANCE_TIES,
+    CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::period::{
@@ -144,6 +144,7 @@ async fn clean_open_period_returns_complete_payload_ready_score_100_and_closes()
         r["summary"]["invariants_passed"],
         json!([
             CHECK_TRIAL_BALANCE_TIES,
+            CHECK_SUBLEDGER_MATCHES_CONTROL,
             CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
             CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
@@ -700,12 +701,49 @@ async fn warning_level_invariant_reduces_score_without_blocking_close() {
     .await;
 
     let mar = create_period(&app, &owner, c, "March 2026", "2026-03-01", "2026-03-31").await;
-    let entry = create_draft_entry(&app, &owner, c, mar, "2026-03-10", "Bill", cogs, ap, 4_000).await;
-    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": entry })).await);
     TestApp::ok(
-        app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
-            .await,
+        app.run(
+            &owner,
+            c,
+            "settings.update",
+            json!({ "default_basis": "cash", "ap_account_id": ap }),
+        )
+        .await,
     );
+    let vendor = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "contact.create",
+                json!({ "name": "Warning Vendor", "contact_type": "vendor" }),
+            )
+            .await,
+        )["contact"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let bill_id = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "bill.create",
+                json!({
+                    "contact_id": vendor,
+                    "issue_date": "2026-03-10",
+                    "due_date": "2026-04-09",
+                    "lines": [{ "account_id": cogs, "quantity": "1", "unit_price_cents": 4_000 }]
+                }),
+            )
+            .await,
+        )["bill"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    TestApp::ok(app.confirm(&owner, c, "bill.post", json!({ "id": bill_id })).await);
 
     let r = TestApp::ok(
         app.run(&owner, c, "report.close_readiness", json!({ "period_id": mar }))

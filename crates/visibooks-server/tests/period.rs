@@ -1069,12 +1069,48 @@ async fn close_refuses_failing_ledger_invariants_and_allows_warnings() {
         "draft_entries"
     );
 
-    // Post the AP entry and switch to cash basis -> warning-only invariant (`basis_matches_the_books`) must NOT block close.
-    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": draft_id })).await);
+    // Remove the draft, post a real vendor bill (so AP control ties out), and switch to cash basis ->
+    // warning-only invariants (`basis_matches_the_books` + `funded_accounts_have_feeds`) must NOT block close.
+    TestApp::ok(app.run(&owner, c, "journal.delete", json!({ "id": draft_id })).await);
     TestApp::ok(
-        app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
-            .await,
+        app.run(
+            &owner,
+            c,
+            "settings.update",
+            json!({ "default_basis": "cash", "ap_account_id": ap }),
+        )
+        .await,
     );
+    let vendor_id = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Period Vendor", "contact_type": "vendor" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bill_id = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bill.create",
+            json!({
+                "contact_id": vendor_id,
+                "issue_date": "2026-01-12",
+                "due_date": "2026-02-11",
+                "lines": [{ "account_id": cogs, "quantity": "1", "unit_price_cents": 1_500 }]
+            }),
+        )
+        .await,
+    )["bill"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    TestApp::ok(app.confirm(&owner, c, "bill.post", json!({ "id": bill_id })).await);
     let report = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
     assert_eq!(report["ok"], true);
     // `basis_matches_the_books` + `funded_accounts_have_feeds` are both warning-only.

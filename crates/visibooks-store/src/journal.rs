@@ -987,3 +987,47 @@ pub async fn count_entries_outside_range(
     .await?;
     Ok(n)
 }
+
+/// Sums debit/credit totals from the active posted opening entry
+/// (`kind = 'opening' AND status = 'posted'`) for the requested accounts.
+///
+/// Reversed opening entries are excluded because their reversing entries cancel
+/// them out in the general ledger, leaving only the active opening balance.
+pub async fn opening_entry_account_balances(
+    tx: &mut Tx,
+    account_ids: &[Uuid],
+) -> anyhow::Result<BTreeMap<Uuid, AccountTotals>> {
+    if account_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT
+             jl.account_id,
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS debit_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS credit_cents
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE je.kind = 'opening'
+           AND je.status = 'posted'
+           AND jl.account_id = ANY($1)
+         GROUP BY jl.account_id
+         ORDER BY jl.account_id",
+    )
+    .bind(account_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let account_id: Uuid = r.get("account_id");
+        out.insert(
+            account_id,
+            AccountTotals {
+                account_id,
+                debit: Cents(r.get("debit_cents")),
+                credit: Cents(r.get("credit_cents")),
+            },
+        );
+    }
+    Ok(out)
+}

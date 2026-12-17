@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod agent_session;
+pub mod ap_aging;
 pub mod ar_aging;
 pub mod attachment;
 pub mod automation;

@@ -170,7 +170,7 @@ async fn save_creates_opening_entry_plugs_opening_equity_creates_period_and_vers
         &app,
         &owner,
         c,
-        json!({ "name": "Accounts Payable", "number": "2000", "account_type": "liability", "sub_type": "accounts_payable" }),
+        json!({ "name": "Accounts Payable", "number": "2000", "account_type": "liability", "sub_type": "other_liability" }),
     )
     .await;
 
@@ -955,7 +955,7 @@ async fn correct_opening_balances_after_posting_reverses_replaces_previews_and_r
         &app,
         &owner,
         c,
-        json!({ "name": "Accounts Payable", "number": "2000", "account_type": "liability", "sub_type": "accounts_payable" }),
+        json!({ "name": "Accounts Payable", "number": "2000", "account_type": "liability", "sub_type": "other_liability" }),
     )
     .await;
     let revenue = create_account(
