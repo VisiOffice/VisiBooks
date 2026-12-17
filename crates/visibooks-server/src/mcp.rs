@@ -53,6 +53,12 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "transfer_link" => {
             "Pair two pending bank/card transactions from different feeds with exact opposite amounts as a transfer. Validates both rows and previews the exact transfer journal entry (Dr receiving GL, Cr sending GL); passing dry_run=false with a rationale queues a transfer_link proposal for human approval (nothing posts until approved)."
         }
+        "get_match_candidates" => {
+            "Posted journal entries that could correspond to a pending bank transaction (same amount on the correct side of the feed's GL account, ±7 days, unclaimed on that GL account). Use before match_transaction."
+        }
+        "match_transaction" => {
+            "Link a pending bank transaction to an existing posted journal entry under policy MATCH_EXISTING_ENTRY_V1 (no new entry is created). Use get_match_candidates first; only match when the entry genuinely represents this bank line."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -374,6 +380,54 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 },
                 "left_transaction_id": { "type": "string", "format": "uuid" },
                 "right_transaction_id": { "type": "string", "format": "uuid" }
+            }
+        }),
+        "get_match_candidates" => json!({
+            "type": "object",
+            "properties": {
+                "transaction_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Imported bank/card transaction ID (Rails alias for id)."
+                },
+                "id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Imported bank/card transaction ID (native style)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 20,
+                    "description": "Maximum candidate entries to return (default 20, max 100)."
+                },
+                "include_ineligible": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, also include ineligible entries on the feed's GL account with reasons."
+                }
+            }
+        }),
+        "match_transaction" => json!({
+            "type": "object",
+            "required": ["journal_entry_id"],
+            "properties": {
+                "transaction_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Pending imported bank/card transaction ID (Rails alias for id)."
+                },
+                "id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Pending imported bank/card transaction ID (native style)."
+                },
+                "journal_entry_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Existing posted journal entry ID to match against."
+                }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -1369,6 +1423,23 @@ fn adapt_transfer_link(args: Value, preview: bool) -> Result<Value, CommandError
     }))
 }
 
+/// Rails `get_match_candidates` and `match_transaction` took `transaction_id`;
+/// the rebuild's `bank_transaction.match_candidates` and
+/// `bank_transaction.match` take `id`.
+fn adapt_transaction_id_to_id(mut args: Value) -> Result<Value, CommandError> {
+    if let Some(obj) = args.as_object_mut()
+        && let Some(txn_id) = obj.remove("transaction_id")
+    {
+        if obj.contains_key("id") {
+            return Err(CommandError::Invalid(
+                "pass either id or transaction_id, not both".into(),
+            ));
+        }
+        obj.insert("id".into(), txn_id);
+    }
+    Ok(args)
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1389,6 +1460,7 @@ async fn adapt_rails_verb_input(
         "list_customer_invoices" => adapt_list_customer_invoices(args),
         "record_loan_payment" => adapt_record_loan_payment(args),
         "create_item" => adapt_create_item(args),
+        "get_match_candidates" | "match_transaction" => adapt_transaction_id_to_id(args),
         _ => Ok(args),
     }
 }

@@ -17,6 +17,7 @@ mod connection;
 mod contact;
 mod csv_import;
 mod escrow_change;
+mod existing_entry_match;
 mod feed_csv_upload;
 mod fixed_asset;
 mod inventory_item;
