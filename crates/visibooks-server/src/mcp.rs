@@ -83,6 +83,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "acknowledge_transactions" => {
             "Acknowledge provider status/amount disagreements on handled bank/card transactions (e.g. an authorization hold the provider later reported as void or settled at another amount) after verifying against the statement. Silences provider_agrees_with_the_row only for that exact provider status and amount."
         }
+        "apply_customer_payment" => {
+            "Record a confirmed customer payment (or apply an existing payment_id) to one or more posted invoices of the same customer, closing them in the subledger. Defaults to receipt_mode=bank_deposit (no GL entry; A/R relief comes from categorizing the bank deposit). Pass receipt_mode=clearing (or post_gl=true) only when this payment is received into clearing before deposit. Dry-run by default: previews balance before/after and flags invoices with no journal entry (gl_recorded=false)."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -310,6 +313,40 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                     "maxLength": 2000,
                     "description": "Optional explanation for the human reviewer (10-2000 characters)."
                 }
+            }
+        }),
+        "apply_customer_payment" => json!({
+            "type": "object",
+            "required": ["applications"],
+            "properties": {
+                "payment_id": { "type": ["string", "null"], "format": "uuid", "description": "Optional existing confirmed payment UUID. Omit to record a new confirmed payment and apply it atomically." },
+                "applications": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["invoice_id"],
+                        "properties": {
+                            "invoice_id": { "type": "string", "format": "uuid" },
+                            "amount_minor": { "type": "integer", "minimum": 1, "description": "Amount to apply in integer cents (Rails alias for amount_cents)." },
+                            "amount_cents": { "type": "integer", "minimum": 1 }
+                        }
+                    }
+                },
+                "contact_id": { "type": ["string", "null"], "format": "uuid" },
+                "received_at": { "type": ["string", "null"], "description": "ISO-8601 timestamp or YYYY-MM-DD date (defaults to now)." },
+                "applied_on": { "type": ["string", "null"], "format": "date", "description": "Accounting date for the application (defaults to received_at date)." },
+                "amount_minor": { "type": ["integer", "null"], "minimum": 1, "description": "Total payment amount in integer cents (Rails alias for amount_cents; defaults to sum of applications)." },
+                "amount_cents": { "type": ["integer", "null"], "minimum": 1 },
+                "currency": { "type": ["string", "null"], "pattern": "^[A-Za-z]{3}$" },
+                "method": { "type": ["string", "null"], "enum": ["cash", "check", "ach", "wire", "card", "other"] },
+                "reference": { "type": ["string", "null"], "maxLength": 200, "description": "Payment reference (Rails alias for payment_reference)." },
+                "payment_reference": { "type": ["string", "null"], "maxLength": 200 },
+                "imported_transaction_id": { "type": ["string", "null"], "format": "uuid" },
+                "memo": { "type": ["string", "null"], "maxLength": 10000, "description": "Payment notes (Rails alias for notes)." },
+                "notes": { "type": ["string", "null"], "maxLength": 10000 },
+                "post_gl": { "type": ["boolean", "null"], "description": "Rails alias for receipt_mode: true sets receipt_mode=clearing, false/omitted uses bank_deposit." },
+                "receipt_mode": { "type": ["string", "null"], "enum": ["bank_deposit", "clearing"] }
             }
         }),
         "record_loan_payment" => json!({
@@ -2081,6 +2118,161 @@ fn adapt_acknowledge_transactions(args: Value) -> Result<Value, CommandError> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyCustomerPaymentItemInput {
+    invoice_id: Uuid,
+    #[serde(default)]
+    amount_minor: Option<i64>,
+    #[serde(default)]
+    amount_cents: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyCustomerPaymentInput {
+    #[serde(default)]
+    payment_id: Option<Uuid>,
+    applications: Vec<ApplyCustomerPaymentItemInput>,
+    #[serde(default)]
+    contact_id: Option<Uuid>,
+    #[serde(default)]
+    received_at: Option<String>,
+    #[serde(default)]
+    applied_on: Option<String>,
+    #[serde(default)]
+    amount_minor: Option<i64>,
+    #[serde(default)]
+    amount_cents: Option<i64>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    payment_reference: Option<String>,
+    #[serde(default)]
+    imported_transaction_id: Option<Uuid>,
+    #[serde(default)]
+    memo: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    post_gl: Option<bool>,
+    #[serde(default)]
+    receipt_mode: Option<String>,
+}
+
+fn adapt_apply_customer_payment(args: Value) -> Result<Value, CommandError> {
+    let input: ApplyCustomerPaymentInput = crate::commands::parse(args)?;
+
+    let mut apps = Vec::with_capacity(input.applications.len());
+    for (idx, item) in input.applications.into_iter().enumerate() {
+        let amount = match (item.amount_minor, item.amount_cents) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(CommandError::Invalid(format!(
+                    "application {}: amount_minor and amount_cents cannot disagree",
+                    idx + 1
+                )));
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => {
+                return Err(CommandError::Invalid(format!(
+                    "application {}: amount_minor (or amount_cents) is required",
+                    idx + 1
+                )));
+            }
+        };
+        apps.push(json!({
+            "invoice_id": item.invoice_id,
+            "amount_cents": amount,
+        }));
+    }
+
+    let amount_cents = match (input.amount_minor, input.amount_cents) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(CommandError::Invalid(
+                "amount_minor and amount_cents cannot disagree".into(),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let payment_reference = match (input.reference, input.payment_reference) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either reference or payment_reference, not both".into(),
+            ));
+        }
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+
+    let notes = match (input.memo, input.notes) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid("provide either memo or notes, not both".into()));
+        }
+        (Some(n), None) | (None, Some(n)) => Some(n),
+        (None, None) => None,
+    };
+
+    let receipt_mode = match (input.post_gl, input.receipt_mode) {
+        (Some(true), Some(ref rm)) if rm != "clearing" => {
+            return Err(CommandError::Invalid("post_gl=true conflicts with receipt_mode".into()));
+        }
+        (Some(false), Some(ref rm)) if rm != "bank_deposit" => {
+            return Err(CommandError::Invalid(
+                "post_gl=false conflicts with receipt_mode".into(),
+            ));
+        }
+        (Some(true), None) => Some("clearing".to_owned()),
+        (Some(false), None) => Some("bank_deposit".to_owned()),
+        (_, Some(rm)) => Some(rm),
+        (None, None) => None,
+    };
+
+    let mut out = Map::new();
+    out.insert("applications".into(), Value::Array(apps));
+    if let Some(id) = input.payment_id {
+        out.insert("payment_id".into(), json!(id));
+    }
+    if let Some(id) = input.contact_id {
+        out.insert("contact_id".into(), json!(id));
+    }
+    if let Some(ts) = input.received_at {
+        out.insert("received_at".into(), json!(ts));
+    }
+    if let Some(d) = input.applied_on {
+        out.insert("applied_on".into(), json!(d));
+    }
+    if let Some(amt) = amount_cents {
+        out.insert("amount_cents".into(), json!(amt));
+    }
+    if let Some(cur) = input.currency {
+        out.insert("currency".into(), json!(cur));
+    }
+    if let Some(m) = input.method {
+        out.insert("method".into(), json!(m));
+    }
+    if let Some(r) = payment_reference {
+        out.insert("payment_reference".into(), json!(r));
+    }
+    if let Some(n) = notes {
+        out.insert("notes".into(), json!(n));
+    }
+    if let Some(rm) = receipt_mode {
+        out.insert("receipt_mode".into(), json!(rm));
+    }
+    if let Some(txn) = input.imported_transaction_id {
+        out.insert("imported_transaction_id".into(), json!(txn));
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -2100,6 +2292,7 @@ async fn adapt_rails_verb_input(
         "get_loan" => adapt_get_loan(args),
         "list_customer_invoices" => adapt_list_customer_invoices(args),
         "post_invoice" => adapt_post_invoice(args, preview),
+        "apply_customer_payment" => adapt_apply_customer_payment(args),
         "record_loan_payment" => adapt_record_loan_payment(args),
         "create_item" => adapt_create_item(args),
         "get_match_candidates" | "match_transaction" => adapt_transaction_id_to_id(args),

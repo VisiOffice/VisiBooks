@@ -115,6 +115,8 @@ struct UpdateSettings {
     default_gain_loss_account_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     ap_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    payment_clearing_account_id: Option<Option<Uuid>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -304,6 +306,25 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
         if v != before.ap_account_id {
             changes.insert("ap_account_id".into(), json!({ "from": before.ap_account_id, "to": v }));
             next.ap_account_id = v;
+        }
+    }
+    if let Some(v) = input.payment_clearing_account_id {
+        if let Some(id) = v {
+            validate_settings_account(
+                cx,
+                id,
+                AccountType::Asset,
+                "invalid_payment_clearing_account",
+                "payment clearing",
+            )
+            .await?;
+        }
+        if v != before.payment_clearing_account_id {
+            changes.insert(
+                "payment_clearing_account_id".into(),
+                json!({ "from": before.payment_clearing_account_id, "to": v }),
+            );
+            next.payment_clearing_account_id = v;
         }
     }
 
