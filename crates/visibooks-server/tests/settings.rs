@@ -57,6 +57,7 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "tax_payable_account_id": null,
                 "sales_discounts_account_id": null,
                 "default_revenue_account_id": null,
+                "default_gain_loss_account_id": null,
             })
         );
     }

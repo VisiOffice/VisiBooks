@@ -7,12 +7,14 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use sqlx::PgPool;
 use visibooks_domain::Cents;
-use visibooks_domain::fixed_asset::{AcquisitionSource, AssetCategory, AssetStatus, DepreciationMethod};
+use visibooks_domain::fixed_asset::{
+    AcquisitionSource, AssetCategory, AssetEventType, AssetStatus, DepreciationMethod,
+};
 use visibooks_import_rails::importers::fixed_assets::{
-    RAILS_TABLE_FIXED_ASSET_DEPRECIATIONS, RAILS_TABLE_FIXED_ASSETS,
+    RAILS_TABLE_ASSET_EVENTS, RAILS_TABLE_FIXED_ASSET_DEPRECIATIONS, RAILS_TABLE_FIXED_ASSETS,
 };
 use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
-use visibooks_store::{Store, fixed_assets, import};
+use visibooks_store::{Store, fixed_assets, import, settings as store_settings};
 
 static DB_URL: OnceLock<Option<String>> = OnceLock::new();
 static INITIALIZED: Mutex<bool> = Mutex::new(false);
@@ -298,6 +300,38 @@ async fn create_fake_rails_schema(pool: &PgPool) {
             loan_id bigint,
             parent_asset_id bigint,
             purchase_bill_id bigint,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails.books_asset_events (
+            id bigint PRIMARY KEY,
+            fixed_asset_id bigint NOT NULL,
+            event_type integer NOT NULL,
+            event_date date NOT NULL,
+            cost_minor bigint,
+            vendor_contact_id bigint,
+            journal_entry_id bigint,
+            location varchar,
+            notes text,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails.books_settings (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            default_basis varchar NOT NULL DEFAULT 'accrual',
+            books_kept_elsewhere boolean NOT NULL DEFAULT false,
+            ai_enabled boolean NOT NULL DEFAULT false,
+            ai_categorization_enabled boolean NOT NULL DEFAULT false,
+            ai_narratives_enabled boolean NOT NULL DEFAULT false,
+            agents_paused_at timestamp,
+            agents_paused_by_id bigint,
+            segmentation_enabled boolean NOT NULL DEFAULT false,
+            require_full_classification boolean NOT NULL DEFAULT false,
+            ledger_start_date date,
+            default_gain_loss_account_id bigint,
+            inbox_token text,
             created_at timestamp NOT NULL,
             updated_at timestamp NOT NULL
         )",
@@ -696,4 +730,242 @@ async fn imports_fixed_assets_depreciation_history_parent_order_flags_and_idempo
     assert_eq!(t_dep2.imported, 0);
     assert_eq!(t_dep2.updated, 0);
     assert_eq!(t_dep2.skipped, 2); // 2 unchanged
+}
+
+#[tokio::test]
+async fn imports_asset_events_and_default_gain_loss_setting_idempotently() {
+    let Some(db) = setup_db().await else {
+        return;
+    };
+
+    let ts = fixed_now().naive_utc();
+    let team_id = next_id();
+    let user_id = next_id();
+
+    sqlx::query("INSERT INTO rails.teams (id, name, slug, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)")
+        .bind(team_id)
+        .bind("Events Co")
+        .bind(format!("events-co-{team_id}"))
+        .bind(ts)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO rails.users (id, email, name, slug, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(user_id)
+    .bind(format!("owner-{user_id}@example.test"))
+    .bind("Owner")
+    .bind(format!("owner-{user_id}"))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails.memberships (id, team_id, user_id, role, created_at, updated_at)
+         VALUES ($1, $2, $3, 0, $4, $4)",
+    )
+    .bind(next_id())
+    .bind(team_id)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let asset_acct_id = insert_account(&db.pool, team_id, "1510", "Machinery", 0, Some("fixed_asset"), 0).await;
+    let gl_acct_id = insert_account(
+        &db.pool,
+        team_id,
+        "4910",
+        "Gain/Loss on Disposal",
+        3,
+        Some("other_income"),
+        1,
+    )
+    .await;
+
+    let contact_id = next_id();
+    sqlx::query(
+        "INSERT INTO rails.books_contacts (id, owner_type, owner_id, name, contact_type, created_at, updated_at)
+         VALUES ($1, 'Team', $2, 'Repair Vendor', 1, $3, $3)",
+    )
+    .bind(contact_id)
+    .bind(team_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // books_settings with default_gain_loss_account_id
+    sqlx::query(
+        "INSERT INTO rails.books_settings (id, owner_type, owner_id, default_gain_loss_account_id, created_at, updated_at)
+         VALUES ($1, 'Team', $2, $3, $4, $4)",
+    )
+    .bind(next_id())
+    .bind(team_id)
+    .bind(gl_acct_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let fa_id = next_id();
+    sqlx::query(
+        "INSERT INTO rails.books_fixed_assets (
+             id, owner_type, owner_id, asset_number, name, status, category,
+             acquisition_source, cost_minor, salvage_value_minor, life_months,
+             depreciation_method, placed_in_service_date, asset_account_id,
+             created_at, updated_at
+         ) VALUES (
+             $1, 'Team', $2, 'FA-0001', 'Compressor', 1, 0,
+             0, 50000, 0, 60,
+             0, '2026-01-01', $3,
+             $4, $4
+         )",
+    )
+    .bind(fa_id)
+    .bind(team_id)
+    .bind(asset_acct_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Valid repair event with vendor & cost.
+    let repair_ev_id = next_id();
+    sqlx::query(
+        "INSERT INTO rails.books_asset_events
+             (id, fixed_asset_id, event_type, event_date, cost_minor, vendor_contact_id, location, notes, created_at, updated_at)
+         VALUES ($1, $2, 2, '2026-04-12', 7500, $3, 'Bay 2', 'Belt replaced', $4, $4)",
+    )
+    .bind(repair_ev_id)
+    .bind(fa_id)
+    .bind(contact_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Event with unmapped optional vendor_contact_id (imports with vendor cleared + flagged).
+    let cleared_ev_id = next_id();
+    sqlx::query(
+        "INSERT INTO rails.books_asset_events
+             (id, fixed_asset_id, event_type, event_date, vendor_contact_id, notes, created_at, updated_at)
+         VALUES ($1, $2, 3, '2026-05-01', 999999, 'Annual inspection', $3, $3)",
+    )
+    .bind(cleared_ev_id)
+    .bind(fa_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Bad rows: unknown event_type and non-positive cost (flagged & skipped without aborting).
+    sqlx::query(
+        "INSERT INTO rails.books_asset_events
+             (id, fixed_asset_id, event_type, event_date, created_at, updated_at)
+         VALUES ($1, $2, 99, '2026-05-02', $3, $3)",
+    )
+    .bind(next_id())
+    .bind(fa_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails.books_asset_events
+             (id, fixed_asset_id, event_type, event_date, cost_minor, created_at, updated_at)
+         VALUES ($1, $2, 1, '2026-05-03', 0, $3, $3)",
+    )
+    .bind(next_id())
+    .bind(fa_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let run1 = run_import_on_pools(
+        &db.pool,
+        &db.store,
+        &ImportOptions {
+            rails_url: db.url.clone(),
+            target_url: db.url.clone(),
+            rails_company_id: team_id,
+            dry_run: false,
+            issuer: DEFAULT_ISSUER.to_owned(),
+            rails_schema: Some("rails".to_owned()),
+            now: fixed_now(),
+        },
+        default_importers(),
+    )
+    .await
+    .unwrap();
+
+    let company_id = run1.company_id;
+    let t_ev = run1.table(RAILS_TABLE_ASSET_EVENTS).unwrap();
+    assert_eq!(t_ev.imported, 2);
+    assert_eq!(t_ev.skipped, 2);
+    assert_eq!(t_ev.flagged, 3);
+    assert!(
+        run1.flagged
+            .iter()
+            .any(|f| f.table == RAILS_TABLE_ASSET_EVENTS && f.code == "missing_contact")
+    );
+    assert!(
+        run1.flagged
+            .iter()
+            .any(|f| f.table == RAILS_TABLE_ASSET_EVENTS && f.code == "invalid_event_type")
+    );
+    assert!(
+        run1.flagged
+            .iter()
+            .any(|f| f.table == RAILS_TABLE_ASSET_EVENTS && f.code == "invalid_event_cost")
+    );
+
+    let mut tx = db.store.begin(company_id).await.unwrap();
+    let fa_uuid = import::lookup_id(&mut tx, company_id, RAILS_TABLE_FIXED_ASSETS, fa_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let gl_uuid = import::lookup_id(&mut tx, company_id, "books_accounts", gl_acct_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let loaded_settings = store_settings::get_or_default(&mut tx, company_id).await.unwrap();
+    assert_eq!(loaded_settings.default_gain_loss_account_id, Some(gl_uuid));
+
+    let events = fixed_assets::list_events(&mut tx, fa_uuid, None).await.unwrap();
+    assert_eq!(events.len(), 2);
+    // Ordered newest event_date first: inspection (2026-05-01), then repair (2026-04-12).
+    assert_eq!(events[0].event_type, AssetEventType::Inspection);
+    assert_eq!(events[0].vendor_contact_id, None);
+    assert_eq!(events[1].event_type, AssetEventType::Repair);
+    assert_eq!(events[1].cost_minor, Some(Cents(7_500)));
+    assert!(events[1].vendor_contact_id.is_some());
+    assert_eq!(events[1].location.as_deref(), Some("Bay 2"));
+    assert_eq!(events[1].notes.as_deref(), Some("Belt replaced"));
+    tx.rollback().await.unwrap();
+
+    // Idempotent re-run reports all valid rows unchanged.
+    let run2 = run_import_on_pools(
+        &db.pool,
+        &db.store,
+        &ImportOptions {
+            rails_url: db.url.clone(),
+            target_url: db.url.clone(),
+            rails_company_id: team_id,
+            dry_run: false,
+            issuer: DEFAULT_ISSUER.to_owned(),
+            rails_schema: Some("rails".to_owned()),
+            now: fixed_now(),
+        },
+        default_importers(),
+    )
+    .await
+    .unwrap();
+    let t_ev2 = run2.table(RAILS_TABLE_ASSET_EVENTS).unwrap();
+    assert_eq!(t_ev2.imported, 0);
+    assert_eq!(t_ev2.updated, 0);
+    assert_eq!(t_ev2.skipped, 4); // 2 unchanged + 2 bad rows
 }

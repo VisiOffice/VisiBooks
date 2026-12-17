@@ -1235,6 +1235,436 @@ pub fn compute_economics(
     })
 }
 
+/// Returns all scheduled depreciation periods due on or before `through_date`,
+/// stopping at `disposal_date` when the asset has been disposed so no
+/// depreciation is ever due after disposal.
+pub fn due_depreciation_periods(
+    schedule: &[ScheduledDepreciation],
+    through_date: NaiveDate,
+    disposal_date: Option<NaiveDate>,
+) -> Vec<&ScheduledDepreciation> {
+    let cutoff = disposal_date.map_or(through_date, |d| through_date.min(d));
+    schedule.iter().filter(|p| p.depreciation_date <= cutoff).collect()
+}
+
+/// Lifecycle event type recorded against a fixed asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetEventType {
+    Install,
+    Maintenance,
+    Repair,
+    Inspection,
+    Move,
+    WarrantyClaim,
+    Disposal,
+}
+
+impl AssetEventType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AssetEventType::Install => "install",
+            AssetEventType::Maintenance => "maintenance",
+            AssetEventType::Repair => "repair",
+            AssetEventType::Inspection => "inspection",
+            AssetEventType::Move => "move",
+            AssetEventType::WarrantyClaim => "warranty_claim",
+            AssetEventType::Disposal => "disposal",
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            AssetEventType::Install => "Install",
+            AssetEventType::Maintenance => "Maintenance",
+            AssetEventType::Repair => "Repair",
+            AssetEventType::Inspection => "Inspection",
+            AssetEventType::Move => "Move",
+            AssetEventType::WarrantyClaim => "Warranty Claim",
+            AssetEventType::Disposal => "Disposal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "install" => Some(AssetEventType::Install),
+            "maintenance" => Some(AssetEventType::Maintenance),
+            "repair" => Some(AssetEventType::Repair),
+            "inspection" => Some(AssetEventType::Inspection),
+            "move" => Some(AssetEventType::Move),
+            "warranty_claim" => Some(AssetEventType::WarrantyClaim),
+            "disposal" => Some(AssetEventType::Disposal),
+            _ => None,
+        }
+    }
+
+    pub const fn from_rails_enum(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(AssetEventType::Install),
+            1 => Some(AssetEventType::Maintenance),
+            2 => Some(AssetEventType::Repair),
+            3 => Some(AssetEventType::Inspection),
+            4 => Some(AssetEventType::Move),
+            5 => Some(AssetEventType::WarrantyClaim),
+            6 => Some(AssetEventType::Disposal),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AssetEventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AssetEventType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| format!("unknown asset event type: {s:?}"))
+    }
+}
+
+/// Inputs checked when creating a fixed asset lifecycle event.
+#[derive(Debug, Clone)]
+pub struct AssetEventInput<'a> {
+    pub cost_minor: Option<Cents>,
+    pub location: Option<&'a str>,
+    pub notes: Option<&'a str>,
+}
+
+/// Validates a fixed asset lifecycle event's fields (independent of DB lookups).
+pub fn validate_asset_event(input: &AssetEventInput<'_>) -> Result<(), FixedAssetError> {
+    if let Some(cost) = input.cost_minor
+        && !cost.is_positive()
+    {
+        return Err(FixedAssetError::new(
+            "invalid_event_cost",
+            "cost_minor must be greater than 0 when provided",
+        ));
+    }
+    if let Some(loc) = input.location
+        && loc.trim().chars().count() > MAX_METADATA_CHARS
+    {
+        return Err(FixedAssetError::new(
+            "invalid_location",
+            format!("location must be at most {MAX_METADATA_CHARS} characters"),
+        ));
+    }
+    if let Some(notes) = input.notes
+        && notes.chars().count() > MAX_DESCRIPTION_CHARS
+    {
+        return Err(FixedAssetError::new(
+            "invalid_notes",
+            format!("notes must be at most {MAX_DESCRIPTION_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// Inputs checked before drafting a journal entry for an asset event's cost.
+#[derive(Debug, Clone)]
+pub struct EventCostCheckInput {
+    pub already_recorded: bool,
+    pub cost_minor: Option<Cents>,
+    pub expense_account_type: AccountType,
+    pub cash_account_type: AccountType,
+    pub cash_account_sub_type: Option<AccountSubType>,
+}
+
+/// Validates domain rules for `fixed_asset.record_event_cost`.
+pub fn validate_event_cost_recording(input: &EventCostCheckInput) -> Result<Cents, FixedAssetError> {
+    if input.already_recorded {
+        return Err(FixedAssetError::new(
+            "cost_already_recorded",
+            "event cost has already been recorded",
+        ));
+    }
+    let Some(cost) = input.cost_minor.filter(|c| c.is_positive()) else {
+        return Err(FixedAssetError::new(
+            "no_event_cost",
+            "event has no positive cost to record",
+        ));
+    };
+    if input.expense_account_type != AccountType::Expense {
+        return Err(FixedAssetError::new(
+            "invalid_expense_account_type",
+            "expense_account_id must be an expense account",
+        ));
+    }
+    if input.cash_account_type != AccountType::Asset
+        || !matches!(
+            input.cash_account_sub_type,
+            Some(AccountSubType::Cash | AccountSubType::Bank)
+        )
+    {
+        return Err(FixedAssetError::new(
+            "invalid_cash_account_type",
+            "cash_account_id must be a cash or bank asset account",
+        ));
+    }
+    Ok(cost)
+}
+
+/// Builds balanced double-entry lines for recording an asset event's cost:
+/// Dr `expense_account_id`, Cr `cash_account_id`.
+pub fn build_event_cost_lines(
+    event_type: AssetEventType,
+    cost_minor: Cents,
+    expense_account_id: Uuid,
+    cash_account_id: Uuid,
+) -> Result<Vec<JournalLine>, FixedAssetError> {
+    if !cost_minor.is_positive() {
+        return Err(FixedAssetError::new(
+            "no_event_cost",
+            "event cost_minor must be greater than 0",
+        ));
+    }
+    Ok(vec![
+        JournalLine {
+            account_id: expense_account_id,
+            side: Side::Debit,
+            amount: cost_minor,
+            memo: Some(format!("{} expense", event_type.display_label())),
+        },
+        JournalLine {
+            account_id: cash_account_id,
+            side: Side::Credit,
+            amount: cost_minor,
+            memo: Some("Cash payment".to_owned()),
+        },
+    ])
+}
+
+/// Inputs checked before disposing of an active fixed asset.
+#[derive(Debug, Clone)]
+pub struct DisposalCheckInput<'a> {
+    pub status: AssetStatus,
+    pub already_disposed: bool,
+    pub placed_in_service_date: Option<NaiveDate>,
+    pub latest_posted_depreciation_date: Option<NaiveDate>,
+    pub disposal_date: NaiveDate,
+    pub cost_minor: Cents,
+    pub posted_accum_depreciation_minor: Cents,
+    pub disposal_proceeds_minor: Cents,
+    pub asset_account_id: Uuid,
+    pub accum_depr_account_id: Option<Uuid>,
+    pub gain_loss_account_id: Option<Uuid>,
+    pub proceeds_account_id: Option<Uuid>,
+    pub proceeds_account_type: Option<AccountType>,
+    pub proceeds_account_sub_type: Option<AccountSubType>,
+    pub notes: Option<&'a str>,
+}
+
+/// Validates all domain prerequisites for `fixed_asset.dispose`.
+pub fn validate_disposal(input: &DisposalCheckInput<'_>) -> Result<(), FixedAssetError> {
+    if input.status != AssetStatus::Active {
+        return Err(FixedAssetError::new(
+            "asset_not_active",
+            format!("asset must be active to dispose (current status: {})", input.status),
+        ));
+    }
+    if input.already_disposed {
+        return Err(FixedAssetError::new(
+            "already_disposed",
+            "asset already has a disposal journal entry",
+        ));
+    }
+    if let Some(pis) = input.placed_in_service_date
+        && input.disposal_date < pis
+    {
+        return Err(FixedAssetError::new(
+            "disposal_date_before_in_service",
+            "disposal_date must be on or after placed_in_service_date",
+        ));
+    }
+    if let Some(latest_dep) = input.latest_posted_depreciation_date
+        && input.disposal_date < latest_dep
+    {
+        return Err(FixedAssetError::new(
+            "depreciation_posted_after_disposal_date",
+            format!(
+                "cannot dispose asset on {} because depreciation is already posted through {}; reverse later depreciation entries first",
+                input.disposal_date, latest_dep
+            ),
+        ));
+    }
+    if !input.cost_minor.is_positive() {
+        return Err(FixedAssetError::new(
+            "invalid_cost",
+            "cost_minor must be greater than 0",
+        ));
+    }
+    if input.posted_accum_depreciation_minor.is_negative() || input.posted_accum_depreciation_minor > input.cost_minor {
+        return Err(FixedAssetError::new(
+            "invalid_accum_depreciation",
+            "posted accumulated depreciation must be between 0 and cost_minor",
+        ));
+    }
+    if input.disposal_proceeds_minor.is_negative() {
+        return Err(FixedAssetError::new(
+            "invalid_disposal_proceeds",
+            "disposal_proceeds_minor must be non-negative",
+        ));
+    }
+    if input.posted_accum_depreciation_minor.is_positive() && input.accum_depr_account_id.is_none() {
+        return Err(FixedAssetError::new(
+            "accum_depr_account_required",
+            "accum_depr_account_id is required when posted accumulated depreciation is positive",
+        ));
+    }
+    if input.gain_loss_account_id.is_none() {
+        return Err(FixedAssetError::new(
+            "gain_loss_account_required",
+            "gain/loss account is required for disposal",
+        ));
+    }
+    if input.disposal_proceeds_minor.is_positive() {
+        let Some(proceeds_id) = input.proceeds_account_id else {
+            return Err(FixedAssetError::new(
+                "proceeds_account_required",
+                "proceeds_account_id is required when disposal_proceeds_minor is positive",
+            ));
+        };
+        if proceeds_id == input.asset_account_id {
+            return Err(FixedAssetError::new(
+                "proceeds_account_same_as_asset",
+                "proceeds_account_id cannot be the same as asset_account_id",
+            ));
+        }
+        if input.proceeds_account_type != Some(AccountType::Asset)
+            || input.proceeds_account_sub_type == Some(AccountSubType::ContraAsset)
+        {
+            return Err(FixedAssetError::new(
+                "invalid_proceeds_account_type",
+                "proceeds_account_id must be a non-contra asset account (e.g. cash or bank)",
+            ));
+        }
+    }
+    if let Some(notes) = input.notes
+        && notes.chars().count() > MAX_DESCRIPTION_CHARS
+    {
+        return Err(FixedAssetError::new(
+            "invalid_notes",
+            format!("notes must be at most {MAX_DESCRIPTION_CHARS} characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// Inputs for building the balanced disposal journal lines.
+#[derive(Debug, Clone, Copy)]
+pub struct DisposalLinesInput {
+    pub cost_minor: Cents,
+    pub posted_accum_depreciation_minor: Cents,
+    pub disposal_proceeds_minor: Cents,
+    pub asset_account_id: Uuid,
+    pub accum_depr_account_id: Option<Uuid>,
+    pub gain_loss_account_id: Uuid,
+    pub proceeds_account_id: Option<Uuid>,
+}
+
+/// Balanced disposal journal lines together with computed NBV and gain/loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisposalLinesResult {
+    pub lines: Vec<JournalLine>,
+    pub net_book_value_minor: Cents,
+    /// `proceeds - net_book_value`: positive is a gain (credited), negative is
+    /// a loss (debited), zero is break-even (no gain/loss line).
+    pub gain_loss_minor: Cents,
+}
+
+/// Builds balanced double-entry disposal lines:
+/// - Dr `proceeds_account_id` for `disposal_proceeds_minor` (when > 0; required)
+/// - Dr `accum_depr_account_id` for `posted_accum_depreciation_minor` (when > 0)
+/// - Cr `asset_account_id` for `cost_minor`
+/// - Cr `gain_loss_account_id` for gain (> 0) or Dr `gain_loss_account_id` for loss (< 0)
+pub fn build_disposal_lines(input: &DisposalLinesInput) -> Result<DisposalLinesResult, FixedAssetError> {
+    if !input.cost_minor.is_positive() {
+        return Err(FixedAssetError::new(
+            "invalid_cost",
+            "cost_minor must be greater than 0",
+        ));
+    }
+    if input.posted_accum_depreciation_minor.is_negative() || input.posted_accum_depreciation_minor > input.cost_minor {
+        return Err(FixedAssetError::new(
+            "invalid_accum_depreciation",
+            "posted accumulated depreciation must be between 0 and cost_minor",
+        ));
+    }
+    if input.disposal_proceeds_minor.is_negative() {
+        return Err(FixedAssetError::new(
+            "invalid_disposal_proceeds",
+            "disposal_proceeds_minor must be non-negative",
+        ));
+    }
+
+    let nbv = input.cost_minor - input.posted_accum_depreciation_minor;
+    let gain_loss = input.disposal_proceeds_minor - nbv;
+
+    let mut lines = Vec::with_capacity(4);
+
+    if input.disposal_proceeds_minor.is_positive() {
+        let proceeds_id = input.proceeds_account_id.ok_or_else(|| {
+            FixedAssetError::new(
+                "proceeds_account_required",
+                "proceeds_account_id is required when disposal_proceeds_minor is positive",
+            )
+        })?;
+        lines.push(JournalLine {
+            account_id: proceeds_id,
+            side: Side::Debit,
+            amount: input.disposal_proceeds_minor,
+            memo: Some("Disposal proceeds".to_owned()),
+        });
+    }
+
+    if input.posted_accum_depreciation_minor.is_positive() {
+        let accum_id = input.accum_depr_account_id.ok_or_else(|| {
+            FixedAssetError::new(
+                "accum_depr_account_required",
+                "accum_depr_account_id is required when posted accumulated depreciation is positive",
+            )
+        })?;
+        lines.push(JournalLine {
+            account_id: accum_id,
+            side: Side::Debit,
+            amount: input.posted_accum_depreciation_minor,
+            memo: Some("Remove accumulated depreciation".to_owned()),
+        });
+    }
+
+    lines.push(JournalLine {
+        account_id: input.asset_account_id,
+        side: Side::Credit,
+        amount: input.cost_minor,
+        memo: Some("Remove asset at cost".to_owned()),
+    });
+
+    if gain_loss.is_positive() {
+        lines.push(JournalLine {
+            account_id: input.gain_loss_account_id,
+            side: Side::Credit,
+            amount: gain_loss,
+            memo: Some("Gain on disposal".to_owned()),
+        });
+    } else if gain_loss.is_negative() {
+        lines.push(JournalLine {
+            account_id: input.gain_loss_account_id,
+            side: Side::Debit,
+            amount: Cents(-gain_loss.0),
+            memo: Some("Loss on disposal".to_owned()),
+        });
+    }
+
+    Ok(DisposalLinesResult {
+        lines,
+        net_book_value_minor: nbv,
+        gain_loss_minor: gain_loss,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1629,5 +2059,205 @@ mod tests {
             let entry = JournalEntry::new(d(2026, 1, 1), None, lines);
             prop_assert!(validate_entry(&entry).is_ok());
         }
+
+        #[test]
+        fn disposal_lines_always_balance(
+            cost in 1i64..100_000_000i64,
+            accum_pct in 0u32..=100u32,
+            proceeds in 0i64..150_000_000i64,
+        ) {
+            let accum = (cost * i64::from(accum_pct)) / 100;
+            let res = build_disposal_lines(&DisposalLinesInput {
+                cost_minor: Cents(cost),
+                posted_accum_depreciation_minor: Cents(accum),
+                disposal_proceeds_minor: Cents(proceeds),
+                asset_account_id: Uuid::from_u128(1),
+                accum_depr_account_id: Some(Uuid::from_u128(2)),
+                gain_loss_account_id: Uuid::from_u128(3),
+                proceeds_account_id: Some(Uuid::from_u128(4)),
+            })
+            .unwrap();
+            prop_assert_eq!(res.net_book_value_minor, Cents(cost - accum));
+            prop_assert_eq!(res.gain_loss_minor, Cents(proceeds - (cost - accum)));
+            let entry = JournalEntry::new(d(2026, 6, 15), None, res.lines);
+            prop_assert!(validate_entry(&entry).is_ok());
+        }
+    }
+
+    #[test]
+    fn disposal_lines_match_rails_gain_loss_zero_and_breakeven_cases() {
+        let asset_acct = Uuid::from_u128(1);
+        let accum_acct = Uuid::from_u128(2);
+        let gl_acct = Uuid::from_u128(3);
+        let cash_acct = Uuid::from_u128(4);
+
+        // Gain: cost 100k, accum 40k (NBV 60k), proceeds 80k -> gain 20k Cr
+        let gain = build_disposal_lines(&DisposalLinesInput {
+            cost_minor: Cents(100_000),
+            posted_accum_depreciation_minor: Cents(40_000),
+            disposal_proceeds_minor: Cents(80_000),
+            asset_account_id: asset_acct,
+            accum_depr_account_id: Some(accum_acct),
+            gain_loss_account_id: gl_acct,
+            proceeds_account_id: Some(cash_acct),
+        })
+        .unwrap();
+        assert_eq!(gain.net_book_value_minor, Cents(60_000));
+        assert_eq!(gain.gain_loss_minor, Cents(20_000));
+        assert_eq!(gain.lines.len(), 4);
+        assert_eq!(gain.lines[0].account_id, cash_acct);
+        assert_eq!(gain.lines[0].side, Side::Debit);
+        assert_eq!(gain.lines[0].amount, Cents(80_000));
+        assert_eq!(gain.lines[1].account_id, accum_acct);
+        assert_eq!(gain.lines[1].side, Side::Debit);
+        assert_eq!(gain.lines[1].amount, Cents(40_000));
+        assert_eq!(gain.lines[2].account_id, asset_acct);
+        assert_eq!(gain.lines[2].side, Side::Credit);
+        assert_eq!(gain.lines[2].amount, Cents(100_000));
+        assert_eq!(gain.lines[3].account_id, gl_acct);
+        assert_eq!(gain.lines[3].side, Side::Credit);
+        assert_eq!(gain.lines[3].amount, Cents(20_000));
+
+        // Loss: cost 100k, accum 20k (NBV 80k), proceeds 50k -> loss 30k Dr
+        let loss = build_disposal_lines(&DisposalLinesInput {
+            cost_minor: Cents(100_000),
+            posted_accum_depreciation_minor: Cents(20_000),
+            disposal_proceeds_minor: Cents(50_000),
+            asset_account_id: asset_acct,
+            accum_depr_account_id: Some(accum_acct),
+            gain_loss_account_id: gl_acct,
+            proceeds_account_id: Some(cash_acct),
+        })
+        .unwrap();
+        assert_eq!(loss.gain_loss_minor, Cents(-30_000));
+        assert_eq!(loss.lines[3].account_id, gl_acct);
+        assert_eq!(loss.lines[3].side, Side::Debit);
+        assert_eq!(loss.lines[3].amount, Cents(30_000));
+
+        // Zero proceeds (scrap): no cash line, loss = NBV 40k
+        let scrap = build_disposal_lines(&DisposalLinesInput {
+            cost_minor: Cents(100_000),
+            posted_accum_depreciation_minor: Cents(60_000),
+            disposal_proceeds_minor: Cents::ZERO,
+            asset_account_id: asset_acct,
+            accum_depr_account_id: Some(accum_acct),
+            gain_loss_account_id: gl_acct,
+            proceeds_account_id: None,
+        })
+        .unwrap();
+        assert_eq!(scrap.lines.len(), 3);
+        assert!(scrap.lines.iter().all(|l| l.account_id != cash_acct));
+        assert_eq!(scrap.lines[2].side, Side::Debit);
+        assert_eq!(scrap.lines[2].amount, Cents(40_000));
+
+        // Break-even: proceeds == NBV -> no gain/loss line
+        let even = build_disposal_lines(&DisposalLinesInput {
+            cost_minor: Cents(100_000),
+            posted_accum_depreciation_minor: Cents(40_000),
+            disposal_proceeds_minor: Cents(60_000),
+            asset_account_id: asset_acct,
+            accum_depr_account_id: Some(accum_acct),
+            gain_loss_account_id: gl_acct,
+            proceeds_account_id: Some(cash_acct),
+        })
+        .unwrap();
+        assert_eq!(even.gain_loss_minor, Cents::ZERO);
+        assert_eq!(even.lines.len(), 3);
+        assert!(even.lines.iter().all(|l| l.account_id != gl_acct));
+
+        // Proceeds > 0 without proceeds_account_id is refused (never silently omit cash line).
+        let err = build_disposal_lines(&DisposalLinesInput {
+            cost_minor: Cents(100_000),
+            posted_accum_depreciation_minor: Cents(40_000),
+            disposal_proceeds_minor: Cents(50_000),
+            asset_account_id: asset_acct,
+            accum_depr_account_id: Some(accum_acct),
+            gain_loss_account_id: gl_acct,
+            proceeds_account_id: None,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "proceeds_account_required");
+    }
+
+    #[test]
+    fn due_depreciation_periods_stops_at_disposal_date() {
+        let sched = build_depreciation_schedule(&ScheduleInput {
+            cost_minor: Cents(120_000),
+            salvage_value_minor: Cents::ZERO,
+            life_months: Some(12),
+            category: AssetCategory::Equipment,
+            depreciation_method: DepreciationMethod::StraightLine,
+            depreciation_start_date: Some(d(2026, 1, 1)),
+            opening_accum_depreciation_minor: None,
+        })
+        .unwrap();
+
+        // Through Dec 31 with disposal on Apr 15 -> only Jan, Feb, Mar (month-ends <= Apr 15).
+        let due = due_depreciation_periods(&sched, d(2026, 12, 31), Some(d(2026, 4, 15)));
+        assert_eq!(due.len(), 3);
+        assert_eq!(due.last().unwrap().depreciation_date, d(2026, 3, 31));
+    }
+
+    #[test]
+    fn event_cost_validation_enforces_account_types() {
+        assert_eq!(
+            validate_event_cost_recording(&EventCostCheckInput {
+                already_recorded: true,
+                cost_minor: Some(Cents(5_000)),
+                expense_account_type: AccountType::Expense,
+                cash_account_type: AccountType::Asset,
+                cash_account_sub_type: Some(AccountSubType::Bank),
+            })
+            .unwrap_err()
+            .code,
+            "cost_already_recorded"
+        );
+        assert_eq!(
+            validate_event_cost_recording(&EventCostCheckInput {
+                already_recorded: false,
+                cost_minor: None,
+                expense_account_type: AccountType::Expense,
+                cash_account_type: AccountType::Asset,
+                cash_account_sub_type: Some(AccountSubType::Cash),
+            })
+            .unwrap_err()
+            .code,
+            "no_event_cost"
+        );
+        assert_eq!(
+            validate_event_cost_recording(&EventCostCheckInput {
+                already_recorded: false,
+                cost_minor: Some(Cents(5_000)),
+                expense_account_type: AccountType::Asset,
+                cash_account_type: AccountType::Asset,
+                cash_account_sub_type: Some(AccountSubType::Cash),
+            })
+            .unwrap_err()
+            .code,
+            "invalid_expense_account_type"
+        );
+        assert_eq!(
+            validate_event_cost_recording(&EventCostCheckInput {
+                already_recorded: false,
+                cost_minor: Some(Cents(5_000)),
+                expense_account_type: AccountType::Expense,
+                cash_account_type: AccountType::Asset,
+                cash_account_sub_type: Some(AccountSubType::FixedAsset),
+            })
+            .unwrap_err()
+            .code,
+            "invalid_cash_account_type"
+        );
+        assert_eq!(
+            validate_event_cost_recording(&EventCostCheckInput {
+                already_recorded: false,
+                cost_minor: Some(Cents(5_000)),
+                expense_account_type: AccountType::Expense,
+                cash_account_type: AccountType::Asset,
+                cash_account_sub_type: Some(AccountSubType::Bank),
+            })
+            .unwrap(),
+            Cents(5_000)
+        );
     }
 }

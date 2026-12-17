@@ -264,6 +264,12 @@ pub const CONTACT_REFERENCES: &[ContactReference] = &[
         has_updated_at: true,
         collision: MergeCollisionStrategy::ReassignAll,
     },
+    ContactReference {
+        table: "fixed_asset_events",
+        column: "vendor_contact_id",
+        has_updated_at: true,
+        collision: MergeCollisionStrategy::ReassignAll,
+    },
 ];
 
 /// How a search query matched a contact.

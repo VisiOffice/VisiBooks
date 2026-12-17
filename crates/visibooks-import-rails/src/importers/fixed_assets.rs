@@ -14,10 +14,12 @@ use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::fixed_asset::{
-    self as domain, AcquisitionSource, AssetCategory, AssetStatus, DepreciationMethod, DisposalMethod, DraftAssetInput,
-    MAX_ASSET_NUMBER_CHARS, MAX_DESCRIPTION_CHARS, MAX_METADATA_CHARS, MAX_NAME_CHARS,
+    self as domain, AcquisitionSource, AssetCategory, AssetEventType, AssetStatus, DepreciationMethod, DisposalMethod,
+    DraftAssetInput, MAX_ASSET_NUMBER_CHARS, MAX_DESCRIPTION_CHARS, MAX_METADATA_CHARS, MAX_NAME_CHARS,
 };
-use visibooks_store::fixed_assets::{self as store_fa, ImportFixedAsset, ImportFixedAssetDepreciation, WriteError};
+use visibooks_store::fixed_assets::{
+    self as store_fa, ImportAssetEvent, ImportFixedAsset, ImportFixedAssetDepreciation, WriteError,
+};
 
 use crate::ImportContext;
 use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
@@ -29,12 +31,14 @@ use crate::report::TableOutcome;
 
 pub const RAILS_TABLE_FIXED_ASSETS: &str = "books_fixed_assets";
 pub const RAILS_TABLE_FIXED_ASSET_DEPRECIATIONS: &str = "books_fixed_asset_depreciations";
+pub const RAILS_TABLE_ASSET_EVENTS: &str = "books_asset_events";
 
 const RAILS_TABLE_SCHEDULED_ENTRIES: &str = "books_scheduled_entries";
 const RAILS_TABLE_JOURNAL_LINES: &str = "books_journal_lines";
 
 pub struct FixedAssetsImporter;
 pub struct FixedAssetDepreciationsImporter;
+pub struct FixedAssetEventsImporter;
 
 fn normalize_opt_trimmed(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
@@ -802,6 +806,166 @@ impl TableImporter for FixedAssetDepreciationsImporter {
 
                 cx.record_id(RAILS_TABLE_FIXED_ASSET_DEPRECIATIONS, rails_se_id, dep_id)
                     .await?;
+                outcome.record_upsert(upsert);
+            }
+
+            Ok(outcome)
+        })
+    }
+}
+
+impl TableImporter for FixedAssetEventsImporter {
+    fn table_name(&self) -> &'static str {
+        RAILS_TABLE_ASSET_EVENTS
+    }
+
+    fn import<'a>(&'a self, cx: &'a mut ImportContext) -> BoxFuture<'a, anyhow::Result<TableOutcome>> {
+        Box::pin(async move {
+            let mut outcome = TableOutcome::new(RAILS_TABLE_ASSET_EVENTS);
+            if !cx.rails_table_exists(RAILS_TABLE_ASSET_EVENTS).await?
+                || !cx.rails_table_exists(RAILS_TABLE_FIXED_ASSETS).await?
+            {
+                return Ok(outcome);
+            }
+
+            let rows = sqlx::query(
+                "SELECT ae.id,
+                        ae.fixed_asset_id,
+                        ae.event_type,
+                        ae.event_date,
+                        ae.cost_minor,
+                        ae.vendor_contact_id,
+                        ae.journal_entry_id,
+                        ae.location,
+                        ae.notes,
+                        ae.created_at::timestamptz AS created_at,
+                        ae.updated_at::timestamptz AS updated_at
+                 FROM books_asset_events ae
+                 JOIN books_fixed_assets fa ON fa.id = ae.fixed_asset_id
+                 WHERE fa.owner_type = $1 AND fa.owner_id = $2
+                 ORDER BY ae.id ASC",
+            )
+            .bind(cx.rails_owner_type)
+            .bind(cx.rails_company_id)
+            .fetch_all(&mut *cx.rails_tx)
+            .await?;
+
+            if rows.is_empty() {
+                return Ok(outcome);
+            }
+
+            let existing_map = cx.load_id_map(RAILS_TABLE_ASSET_EVENTS).await?;
+            let asset_map = cx.load_id_map(RAILS_TABLE_FIXED_ASSETS).await?;
+            let contact_map = cx.load_id_map(RAILS_TABLE_CONTACTS).await?;
+            let je_map = cx.load_id_map(RAILS_TABLE_JOURNAL_ENTRIES).await?;
+
+            for row in rows {
+                let rails_id: i64 = row.get("id");
+                let rails_asset_id: i64 = row.get("fixed_asset_id");
+                let raw_event_type: i32 = row.get("event_type");
+                let event_date: NaiveDate = row.get("event_date");
+                let raw_cost: Option<i64> = row.get("cost_minor");
+                let raw_vendor_id: Option<i64> = row.get("vendor_contact_id");
+                let raw_je_id: Option<i64> = row.get("journal_entry_id");
+                let raw_location: Option<String> = row.get("location");
+                let raw_notes: Option<String> = row.get("notes");
+                let created_at: DateTime<Utc> = row.get("created_at");
+                let updated_at: DateTime<Utc> = row.get("updated_at");
+
+                let Some(&fixed_asset_id) = asset_map.get(&rails_asset_id) else {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "missing_fixed_asset",
+                        format!(
+                            "Rails asset_event {rails_id} references unimported fixed_asset_id {rails_asset_id}; skipped"
+                        ),
+                    );
+                    continue;
+                };
+
+                let Some(event_type) = AssetEventType::from_rails_enum(raw_event_type) else {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "invalid_event_type",
+                        format!("Rails asset_event {rails_id} has unknown event_type {raw_event_type}; skipped"),
+                    );
+                    continue;
+                };
+
+                let cost_minor = match raw_cost {
+                    None => None,
+                    Some(c) if c > 0 => Some(Cents(c)),
+                    Some(c) => {
+                        outcome.record_skipped();
+                        outcome.flag(
+                            rails_id,
+                            "invalid_event_cost",
+                            format!("Rails asset_event {rails_id} has non-positive cost_minor {c}; skipped"),
+                        );
+                        continue;
+                    }
+                };
+
+                let vendor_contact_id = match raw_vendor_id {
+                    None => None,
+                    Some(cid) => match contact_map.get(&cid).copied() {
+                        Some(u) => Some(u),
+                        None => {
+                            outcome.flag(
+                                rails_id,
+                                "missing_contact",
+                                format!(
+                                    "Rails asset_event {rails_id} references unimported vendor_contact_id {cid}; cleared"
+                                ),
+                            );
+                            None
+                        }
+                    },
+                };
+
+                let journal_entry_id = match raw_je_id {
+                    None => None,
+                    Some(jid) => match je_map.get(&jid).copied() {
+                        Some(u) => Some(u),
+                        None => {
+                            outcome.flag(
+                                rails_id,
+                                "missing_journal_entry",
+                                format!(
+                                    "Rails asset_event {rails_id} references unimported journal_entry_id {jid}; cleared"
+                                ),
+                            );
+                            None
+                        }
+                    },
+                };
+
+                let location = truncate_field(&mut outcome, rails_id, "location", raw_location, MAX_METADATA_CHARS);
+                let notes = truncate_field(&mut outcome, rails_id, "notes", raw_notes, MAX_DESCRIPTION_CHARS);
+
+                let existing_id = existing_map.get(&rails_id).copied();
+                let (event, upsert) = store_fa::import_upsert_event(
+                    &mut cx.target_tx,
+                    cx.company_id,
+                    existing_id,
+                    ImportAssetEvent {
+                        fixed_asset_id,
+                        event_type,
+                        event_date,
+                        cost_minor,
+                        vendor_contact_id,
+                        journal_entry_id,
+                        location: location.as_deref(),
+                        notes: notes.as_deref(),
+                        created_at,
+                        updated_at,
+                    },
+                )
+                .await?;
+
+                cx.record_id(RAILS_TABLE_ASSET_EVENTS, rails_id, event.id).await?;
                 outcome.record_upsert(upsert);
             }
 

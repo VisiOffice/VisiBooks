@@ -111,6 +111,8 @@ struct UpdateSettings {
     sales_discounts_account_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     default_revenue_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    default_gain_loss_account_id: Option<Option<Uuid>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -259,6 +261,32 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             );
             next.default_revenue_account_id = v;
         }
+    }
+    if let Some(v) = input.default_gain_loss_account_id
+        && v != before.default_gain_loss_account_id
+    {
+        if let Some(acct_id) = v {
+            let acct = accounts::get_by_id(&mut cx.tx, acct_id).await?.ok_or_else(|| {
+                CommandError::refused(
+                    "account_not_found",
+                    format!("default_gain_loss_account_id account {acct_id} not found in this company"),
+                )
+            })?;
+            if !acct.active {
+                return Err(CommandError::refused(
+                    "account_inactive",
+                    format!(
+                        "default_gain_loss_account_id account {} ({}) is inactive",
+                        acct.number, acct.name
+                    ),
+                ));
+            }
+        }
+        changes.insert(
+            "default_gain_loss_account_id".into(),
+            json!({ "from": before.default_gain_loss_account_id, "to": v }),
+        );
+        next.default_gain_loss_account_id = v;
     }
 
     if changes.is_empty() {
