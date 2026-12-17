@@ -43,6 +43,7 @@ mod segment;
 mod service;
 mod settings;
 mod setup;
+mod tax_document;
 mod tax_rate;
 mod transfer;
 
@@ -110,6 +111,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     service::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
+    tax_document::COMMANDS,
     tax_rate::COMMANDS,
     transfer::COMMANDS,
 ];
