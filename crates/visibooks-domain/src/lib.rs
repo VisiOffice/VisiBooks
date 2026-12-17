@@ -3,6 +3,7 @@
 
 pub mod account;
 pub mod attachment;
+pub mod automation;
 pub mod bank_transaction;
 pub mod cash_flow;
 pub mod categorization;

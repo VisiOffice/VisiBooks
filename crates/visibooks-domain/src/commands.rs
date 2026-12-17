@@ -12,6 +12,7 @@ mod access;
 mod account;
 pub mod agent;
 mod attachment;
+mod automation;
 mod bank_transaction;
 mod chart;
 mod company;
@@ -77,6 +78,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     account::COMMANDS,
     agent::COMMANDS,
     attachment::COMMANDS,
+    automation::COMMANDS,
     bank_transaction::COMMANDS,
     chart::COMMANDS,
     company::COMMANDS,

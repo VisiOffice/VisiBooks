@@ -10,6 +10,7 @@ mod access_control;
 mod account;
 mod agent;
 mod attachment;
+pub mod automation;
 mod bank_transaction;
 mod chart;
 mod company;
@@ -678,6 +679,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "account" => account::run(cx, name, input).await,
         "agent" => agent::run(cx, name, input).await,
         "attachment" => attachment::run(cx, name, input).await,
+        "automation" => automation::run(cx, name, input).await,
         "bank_transaction" if name == "bank_transaction.suggest" => merchant_mapping::run(cx, name, input).await,
         "bank_transaction" => bank_transaction::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,

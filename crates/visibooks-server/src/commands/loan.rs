@@ -1203,7 +1203,7 @@ async fn activate(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError
     };
 
     let mut claimed_txn_ids = HashSet::new();
-    let (claimed_payments, _skipped) = scan_single_loan_in_tx(cx, &activated, &mut claimed_txn_ids).await?;
+    let (claimed_payments, _skipped) = scan_single_loan_in_tx(cx, &activated, &mut claimed_txn_ids, None).await?;
 
     let refreshed_loan = store_loans::get(&mut cx.tx, activated.id).await?.unwrap_or(activated);
 
@@ -1947,6 +1947,7 @@ async fn scan_single_loan_in_tx(
     cx: &mut Cx<'_>,
     loan_row: &LoanRow,
     claimed_or_excluded: &mut HashSet<Uuid>,
+    only_ids: Option<&HashSet<Uuid>>,
 ) -> Result<(Vec<Value>, Vec<Value>), CommandError> {
     let candidates = store_lp::list_pending_transactions_for_cash_account(
         &mut cx.tx,
@@ -1971,6 +1972,11 @@ async fn scan_single_loan_in_tx(
 
     for txn in candidates {
         if claimed_or_excluded.contains(&txn.id) {
+            continue;
+        }
+        if let Some(only) = only_ids
+            && !only.contains(&txn.id)
+        {
             continue;
         }
         let Some(period_number) = loan_payment::find_auto_match_period(AutoMatchInput {
@@ -2063,7 +2069,7 @@ async fn scan_payments(cx: &mut Cx<'_>, input: ScanPaymentsInput) -> Result<Valu
     let mut all_skipped = Vec::new();
 
     for loan_row in &target_loans {
-        let (claims, skipped) = scan_single_loan_in_tx(cx, loan_row, &mut claimed_or_excluded).await?;
+        let (claims, skipped) = scan_single_loan_in_tx(cx, loan_row, &mut claimed_or_excluded, None).await?;
         all_claims.extend(claims);
         all_skipped.extend(skipped);
     }
@@ -2087,4 +2093,100 @@ async fn scan_payments(cx: &mut Cx<'_>, input: ScanPaymentsInput) -> Result<Valu
         "payments": all_claims,
         "skipped": all_skipped,
     }))
+}
+
+/// One skipped bank row reported by [`scan_active_loans_in_tx`].
+#[derive(Debug, Clone)]
+pub(crate) struct LoanScanSkip {
+    pub transaction_id: Uuid,
+    pub code: &'static str,
+    pub error: String,
+}
+
+/// Outcome of scanning all active loans in an existing transaction (used by
+/// post-import automation step 3).
+#[derive(Debug, Clone)]
+pub(crate) struct LoanScanOutcome {
+    pub claimed_ids: Vec<Uuid>,
+    pub skipped: Vec<LoanScanSkip>,
+}
+
+/// Sweeps every active loan oldest-first inside `cx.tx`, claiming exact-tie
+/// pending bank rows while respecting `exclude_ids` and optional `only_ids`.
+pub(crate) async fn scan_active_loans_in_tx(
+    cx: &mut Cx<'_>,
+    exclude_ids: &HashSet<Uuid>,
+    only_ids: Option<&HashSet<Uuid>>,
+) -> Result<LoanScanOutcome, CommandError> {
+    if let Some(only) = only_ids
+        && only.is_empty()
+    {
+        return Ok(LoanScanOutcome {
+            claimed_ids: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+
+    let mut active = store_loans::list(&mut cx.tx, Some(LoanStatus::Active)).await?;
+    if active.is_empty() {
+        return Ok(LoanScanOutcome {
+            claimed_ids: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+    active.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+
+    let mut claimed_or_excluded = exclude_ids.clone();
+    let mut claimed_ids = Vec::new();
+    let mut skipped = Vec::new();
+
+    for loan_row in &active {
+        let (claims, loan_skips) = scan_single_loan_in_tx(cx, loan_row, &mut claimed_or_excluded, only_ids).await?;
+        for c in claims {
+            if let Some(id_str) = c.get("transaction_id").and_then(Value::as_str)
+                && let Ok(id) = Uuid::parse_str(id_str)
+            {
+                claimed_ids.push(id);
+            }
+        }
+        for s in loan_skips {
+            if let Some(id_str) = s.get("transaction_id").and_then(Value::as_str)
+                && let Ok(transaction_id) = Uuid::parse_str(id_str)
+            {
+                let code = match s.get("code").and_then(Value::as_str) {
+                    Some("period_locked") => "period_locked",
+                    Some("ledger_start_date_missing") => "ledger_start_date_missing",
+                    Some("already_paid") => "already_paid",
+                    Some("account_inactive") => "account_inactive",
+                    _ => "loan_scan_skipped",
+                };
+                let error = s
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("loan payment could not be recorded")
+                    .to_owned();
+                skipped.push(LoanScanSkip {
+                    transaction_id,
+                    code,
+                    error,
+                });
+            }
+        }
+    }
+
+    if !claimed_ids.is_empty() {
+        cx.emit(
+            "loan.payments_scanned",
+            None,
+            json!({
+                "loan_id": Value::Null,
+                "claimed": claimed_ids.len(),
+                "transaction_ids": claimed_ids,
+                "skipped_count": skipped.len(),
+            }),
+        )
+        .await?;
+    }
+
+    Ok(LoanScanOutcome { claimed_ids, skipped })
 }
