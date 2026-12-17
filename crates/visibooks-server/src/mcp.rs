@@ -86,6 +86,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "apply_customer_payment" => {
             "Record a confirmed customer payment (or apply an existing payment_id) to one or more posted invoices of the same customer, closing them in the subledger. Defaults to receipt_mode=bank_deposit (no GL entry; A/R relief comes from categorizing the bank deposit). Pass receipt_mode=clearing (or post_gl=true) only when this payment is received into clearing before deposit. Dry-run by default: previews balance before/after and flags invoices with no journal entry (gl_recorded=false)."
         }
+        "get_ar_aging" => {
+            "As-of aging of open posted invoices (from posted invoices on or before as_of and active payment applications dated on or before as_of), bucketed current / 1-30 / 31-60 / 61-90 / 91+, grouped by currency, with per-invoice rows, per-customer rollups (including counts of invoices with no journal entry), separate unapplied payments (never netted into buckets), and A/R control account tie-out. Buckets run off due_date by default rather than issue_date; check issue_date_collapsed and issue_date_top_share before trusting date_basis=issue_date. Read-only."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -744,6 +747,16 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                     "maxLength": 1000,
                     "description": "What was checked, e.g. 'on the statement closing 8/14/26' (at least 5 characters)."
                 }
+            }
+        }),
+        "get_ar_aging" => json!({
+            "type": "object",
+            "properties": {
+                "as_of": { "type": "string", "format": "date", "description": "Inclusive cutoff date (YYYY-MM-DD). Defaults to today." },
+                "date_basis": { "type": "string", "enum": ["due_date", "issue_date"], "description": "Date column used for aging buckets. Defaults to due_date." },
+                "basis": { "type": "string", "enum": ["due_date", "issue_date"], "description": "Legacy Rails alias for date_basis." },
+                "currency": { "type": "string", "minLength": 3, "maxLength": 3, "description": "Optional 3-letter ISO currency code filter. Omit to return all currencies grouped." },
+                "contact_id": { "type": "string", "format": "uuid", "description": "Optional customer contact UUID filter." }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -2273,6 +2286,47 @@ fn adapt_apply_customer_payment(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+fn adapt_get_ar_aging(args: Value) -> Result<Value, CommandError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GetArAgingArgs {
+        as_of: Option<String>,
+        date_basis: Option<String>,
+        basis: Option<String>,
+        currency: Option<String>,
+        contact_id: Option<Uuid>,
+    }
+
+    let input: GetArAgingArgs =
+        serde_json::from_value(args).map_err(|e| CommandError::Invalid(format!("invalid input: {e}")))?;
+
+    let date_basis = match (input.date_basis, input.basis) {
+        (Some(db), Some(b)) if db != b => {
+            return Err(CommandError::Invalid(
+                "date_basis and basis cannot disagree; provide only one".into(),
+            ));
+        }
+        (Some(db), _) => Some(db),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let mut out = Map::new();
+    if let Some(as_of) = input.as_of {
+        out.insert("as_of".into(), json!(as_of));
+    }
+    if let Some(db) = date_basis {
+        out.insert("date_basis".into(), json!(db));
+    }
+    if let Some(cur) = input.currency {
+        out.insert("currency".into(), json!(cur));
+    }
+    if let Some(cid) = input.contact_id {
+        out.insert("contact_id".into(), json!(cid));
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -2304,6 +2358,7 @@ async fn adapt_rails_verb_input(
         "adjust_inventory" => adapt_adjust_inventory(args),
         "count_inventory" => adapt_count_inventory(args),
         "acknowledge_transactions" => adapt_acknowledge_transactions(args),
+        "get_ar_aging" => adapt_get_ar_aging(args),
         _ => Ok(args),
     }
 }

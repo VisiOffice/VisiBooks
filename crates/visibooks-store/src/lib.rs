@@ -8,6 +8,7 @@
 pub mod access;
 pub mod accounts;
 pub mod agent_sessions;
+pub mod ar_aging;
 pub mod attachments;
 pub mod automation;
 pub mod bank_transactions;

@@ -30,11 +30,11 @@ pub use blobs::{
 pub use importers::{BoxFuture, TableImporter, default_importers, default_importers_with_copier};
 pub use report::{FlaggedItem, ImportReport, TableCounts, TableOutcome, TableReport};
 pub use verify::{
-    DifferenceClassification, ExplanationRule, GeneralLedgerAccountDifference, GeneralLedgerSnapshot,
-    GeneralLedgerVerification, MappingDifference, NotCheckedItem, PeriodVerification, TrialBalanceAmounts,
-    TrialBalanceRowDifference, TrialBalanceTotalsDifference, TrialBalanceTotalsSnapshot, TrialBalanceVerification,
-    VERIFY_REPORT_SCHEMA_VERSION, VerifyOptions, VerifyReport, VerifySummary, resolve_output_paths, run_verify,
-    run_verify_on_pools, write_verify_outputs,
+    ArAgingCurrencyDifference, ArAgingVerification, DifferenceClassification, ExplanationRule,
+    GeneralLedgerAccountDifference, GeneralLedgerSnapshot, GeneralLedgerVerification, MappingDifference,
+    NotCheckedItem, PeriodVerification, TrialBalanceAmounts, TrialBalanceRowDifference, TrialBalanceTotalsDifference,
+    TrialBalanceTotalsSnapshot, TrialBalanceVerification, VERIFY_REPORT_SCHEMA_VERSION, VerifyOptions, VerifyReport,
+    VerifySummary, resolve_output_paths, run_verify, run_verify_on_pools, write_verify_outputs,
 };
 
 /// Default `people.issuer` assigned to users imported from Rails (which has no
