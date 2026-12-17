@@ -12,7 +12,7 @@ use sqlx::{Acquire, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::fixed_asset::{
-    AcquisitionSource, AssetCategory, AssetStatus, DepreciationMethod, DisposalMethod, ScheduleInput,
+    AcquisitionSource, AssetCategory, AssetEventType, AssetStatus, DepreciationMethod, DisposalMethod, ScheduleInput,
 };
 use visibooks_domain::ledger::EntryStatus;
 
@@ -1234,4 +1234,308 @@ pub async fn import_upsert_depreciation(
     .await?;
     sp.commit().await?;
     Ok((id, UpsertOutcome::Inserted))
+}
+
+/// Parameters for marking an active fixed asset as disposed.
+pub struct DisposeFixedAsset {
+    pub disposal_date: NaiveDate,
+    pub disposal_method: DisposalMethod,
+    pub disposal_proceeds_minor: Cents,
+    pub disposal_journal_entry_id: Uuid,
+}
+
+/// Transitions an active fixed asset to `disposed` with its disposal fields
+/// and disposal journal entry link.
+pub async fn dispose(
+    tx: &mut Tx,
+    id: Uuid,
+    params: DisposeFixedAsset,
+    now: DateTime<Utc>,
+) -> Result<Option<FixedAssetRow>, WriteError> {
+    let done = sqlx::query(
+        "UPDATE fixed_assets
+         SET status = 'disposed',
+             disposal_date = $2,
+             disposal_method = $3,
+             disposal_proceeds_cents = $4,
+             disposal_journal_entry_id = $5,
+             updated_at = $6
+         WHERE id = $1 AND status = 'active'",
+    )
+    .bind(id)
+    .bind(params.disposal_date)
+    .bind(params.disposal_method.as_str())
+    .bind(params.disposal_proceeds_minor.0)
+    .bind(params.disposal_journal_entry_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+
+    if done.rows_affected() == 0 {
+        return Ok(None);
+    }
+    get(tx, id).await.map_err(WriteError::Db)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AssetEventRow {
+    pub id: Uuid,
+    pub fixed_asset_id: Uuid,
+    pub event_type: AssetEventType,
+    pub event_date: NaiveDate,
+    pub cost_minor: Option<Cents>,
+    pub vendor_contact_id: Option<Uuid>,
+    pub journal_entry_id: Option<Uuid>,
+    pub location: Option<String>,
+    pub notes: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub struct NewAssetEvent<'a> {
+    pub fixed_asset_id: Uuid,
+    pub event_type: AssetEventType,
+    pub event_date: NaiveDate,
+    pub cost_minor: Option<Cents>,
+    pub vendor_contact_id: Option<Uuid>,
+    pub journal_entry_id: Option<Uuid>,
+    pub location: Option<&'a str>,
+    pub notes: Option<&'a str>,
+}
+
+pub struct ImportAssetEvent<'a> {
+    pub fixed_asset_id: Uuid,
+    pub event_type: AssetEventType,
+    pub event_date: NaiveDate,
+    pub cost_minor: Option<Cents>,
+    pub vendor_contact_id: Option<Uuid>,
+    pub journal_entry_id: Option<Uuid>,
+    pub location: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn event_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<AssetEventRow> {
+    let raw_type: &str = r.get("event_type");
+    let event_type = AssetEventType::parse(raw_type)
+        .ok_or_else(|| anyhow::anyhow!("invalid fixed_asset_events.event_type in db: {raw_type:?}"))?;
+    Ok(AssetEventRow {
+        id: r.get("id"),
+        fixed_asset_id: r.get("fixed_asset_id"),
+        event_type,
+        event_date: r.get("event_date"),
+        cost_minor: r.get::<Option<i64>, _>("cost_cents").map(Cents),
+        vendor_contact_id: r.get("vendor_contact_id"),
+        journal_entry_id: r.get("journal_entry_id"),
+        location: r.get("location"),
+        notes: r.get("notes"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+const SELECT_EVENT_SQL: &str = "
+    SELECT id,
+           fixed_asset_id,
+           event_type,
+           event_date,
+           cost_cents,
+           vendor_contact_id,
+           journal_entry_id,
+           location,
+           notes,
+           created_at,
+           updated_at
+    FROM fixed_asset_events
+";
+
+/// Inserts a new lifecycle event for a fixed asset.
+pub async fn create_event(
+    tx: &mut Tx,
+    company_id: Uuid,
+    input: NewAssetEvent<'_>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<AssetEventRow> {
+    let id = new_id();
+    let row = sqlx::query(
+        "INSERT INTO fixed_asset_events (
+             id, company_id, fixed_asset_id, event_type, event_date,
+             cost_cents, vendor_contact_id, journal_entry_id,
+             location, notes, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+         RETURNING id, fixed_asset_id, event_type, event_date, cost_cents,
+                   vendor_contact_id, journal_entry_id, location, notes,
+                   created_at, updated_at",
+    )
+    .bind(id)
+    .bind(company_id)
+    .bind(input.fixed_asset_id)
+    .bind(input.event_type.as_str())
+    .bind(input.event_date)
+    .bind(input.cost_minor.map(|c| c.0))
+    .bind(input.vendor_contact_id)
+    .bind(input.journal_entry_id)
+    .bind(input.location)
+    .bind(input.notes)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    event_from_row(&row)
+}
+
+/// Lists lifecycle events for a fixed asset ordered newest `event_date` first.
+pub async fn list_events(
+    tx: &mut Tx,
+    fixed_asset_id: Uuid,
+    event_type: Option<AssetEventType>,
+) -> anyhow::Result<Vec<AssetEventRow>> {
+    let sql = format!(
+        "{SELECT_EVENT_SQL}
+         WHERE fixed_asset_id = $1
+           AND ($2::text IS NULL OR event_type = $2)
+         ORDER BY event_date DESC, created_at DESC, id DESC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(fixed_asset_id)
+        .bind(event_type.map(AssetEventType::as_str))
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(event_from_row).collect()
+}
+
+/// Locks (`FOR UPDATE`) and fetches one lifecycle event belonging to `fixed_asset_id`.
+pub async fn get_event_for_update(
+    tx: &mut Tx,
+    fixed_asset_id: Uuid,
+    event_id: Uuid,
+) -> anyhow::Result<Option<AssetEventRow>> {
+    let sql = format!(
+        "{SELECT_EVENT_SQL}
+         WHERE fixed_asset_id = $1 AND id = $2
+         FOR UPDATE"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(fixed_asset_id)
+        .bind(event_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(event_from_row).transpose()
+}
+
+/// Links a drafted cost journal entry to an unrecorded asset event.
+pub async fn link_event_journal_entry(
+    tx: &mut Tx,
+    event_id: Uuid,
+    journal_entry_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<AssetEventRow>> {
+    let row = sqlx::query(
+        "UPDATE fixed_asset_events
+         SET journal_entry_id = $2,
+             updated_at = $3
+         WHERE id = $1 AND journal_entry_id IS NULL
+         RETURNING id, fixed_asset_id, event_type, event_date, cost_cents,
+                   vendor_contact_id, journal_entry_id, location, notes,
+                   created_at, updated_at",
+    )
+    .bind(event_id)
+    .bind(journal_entry_id)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(event_from_row).transpose()
+}
+
+/// Inserts or updates a fixed asset lifecycle event imported from Rails inside
+/// a savepoint so a single bad row never aborts the outer import.
+pub async fn import_upsert_event(
+    tx: &mut Tx,
+    company_id: Uuid,
+    existing_id: Option<Uuid>,
+    row: ImportAssetEvent<'_>,
+) -> anyhow::Result<(AssetEventRow, UpsertOutcome)> {
+    if let Some(id) = existing_id {
+        let sql = format!("{SELECT_EVENT_SQL} WHERE id = $1");
+        if let Some(found) = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+        {
+            let before = event_from_row(&found)?;
+            let unchanged = before.fixed_asset_id == row.fixed_asset_id
+                && before.event_type == row.event_type
+                && before.event_date == row.event_date
+                && before.cost_minor == row.cost_minor
+                && before.vendor_contact_id == row.vendor_contact_id
+                && before.journal_entry_id == row.journal_entry_id
+                && before.location.as_deref() == row.location
+                && before.notes.as_deref() == row.notes;
+            if unchanged {
+                return Ok((before, UpsertOutcome::Unchanged));
+            }
+
+            let mut sp = tx.begin().await?;
+            let updated_row = sqlx::query(
+                "UPDATE fixed_asset_events
+                 SET fixed_asset_id = $2,
+                     event_type = $3,
+                     event_date = $4,
+                     cost_cents = $5,
+                     vendor_contact_id = $6,
+                     journal_entry_id = $7,
+                     location = $8,
+                     notes = $9,
+                     updated_at = $10
+                 WHERE id = $1
+                 RETURNING id, fixed_asset_id, event_type, event_date, cost_cents,
+                           vendor_contact_id, journal_entry_id, location, notes,
+                           created_at, updated_at",
+            )
+            .bind(id)
+            .bind(row.fixed_asset_id)
+            .bind(row.event_type.as_str())
+            .bind(row.event_date)
+            .bind(row.cost_minor.map(|c| c.0))
+            .bind(row.vendor_contact_id)
+            .bind(row.journal_entry_id)
+            .bind(row.location)
+            .bind(row.notes)
+            .bind(row.updated_at)
+            .fetch_one(&mut *sp)
+            .await?;
+            sp.commit().await?;
+            return Ok((event_from_row(&updated_row)?, UpsertOutcome::Updated));
+        }
+    }
+
+    let id = existing_id.unwrap_or_else(new_id);
+    let mut sp = tx.begin().await?;
+    let inserted_row = sqlx::query(
+        "INSERT INTO fixed_asset_events (
+             id, company_id, fixed_asset_id, event_type, event_date,
+             cost_cents, vendor_contact_id, journal_entry_id,
+             location, notes, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         RETURNING id, fixed_asset_id, event_type, event_date, cost_cents,
+                   vendor_contact_id, journal_entry_id, location, notes,
+                   created_at, updated_at",
+    )
+    .bind(id)
+    .bind(company_id)
+    .bind(row.fixed_asset_id)
+    .bind(row.event_type.as_str())
+    .bind(row.event_date)
+    .bind(row.cost_minor.map(|c| c.0))
+    .bind(row.vendor_contact_id)
+    .bind(row.journal_entry_id)
+    .bind(row.location)
+    .bind(row.notes)
+    .bind(row.created_at)
+    .bind(row.updated_at)
+    .fetch_one(&mut *sp)
+    .await?;
+    sp.commit().await?;
+    Ok((event_from_row(&inserted_row)?, UpsertOutcome::Inserted))
 }

@@ -124,6 +124,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(loan_payments::LoanPaymentsImporter),
         Box::new(fixed_assets::FixedAssetsImporter),
         Box::new(fixed_assets::FixedAssetDepreciationsImporter),
+        Box::new(fixed_assets::FixedAssetEventsImporter),
         Box::new(feed_csv_importer),
         Box::new(merchant_mappings::MerchantMappingsImporter),
         Box::new(inventory::InventoryItemsImporter),

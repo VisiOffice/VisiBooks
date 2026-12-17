@@ -6,23 +6,26 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::fixed_asset::{
-    self as domain, AcquisitionSource, ActivationCheckInput, AssetCategory, AssetEconomics, AssetStatus,
-    CapitalizationInput, DepreciationMethod, DraftAssetInput, FixedAssetError, OperationalMetadataInput,
+    self as domain, AcquisitionSource, ActivationCheckInput, AssetCategory, AssetEconomics, AssetEventInput,
+    AssetEventType, AssetStatus, CapitalizationInput, DepreciationMethod, DisposalCheckInput, DisposalLinesInput,
+    DisposalMethod, DraftAssetInput, EventCostCheckInput, FixedAssetError, OperationalMetadataInput,
     ScheduledDepreciation,
 };
 use visibooks_domain::ledger::{EntryKind, EntrySource, EntryType, Side};
 use visibooks_store::accounts::{self, Account};
 use visibooks_store::fixed_assets::{
-    self as store_fa, ActivateFixedAsset, DepreciationRow, FixedAssetRow, ListFilter, NewFixedAsset,
-    UpdateOperationalMetadata, WriteError,
+    self as store_fa, ActivateFixedAsset, AssetEventRow, DepreciationRow, DisposeFixedAsset, FixedAssetRow, ListFilter,
+    NewAssetEvent, NewFixedAsset, UpdateOperationalMetadata, WriteError,
 };
 use visibooks_store::journal::{
     self as store_journal, JournalEntryRow, JournalLineRow, NewJournalEntry, NewJournalLine,
 };
 use visibooks_store::loans as store_loans;
 use visibooks_store::periods::{self, PeriodError};
+use visibooks_store::settings as store_settings;
 
 use super::journal as journal_cmd;
+use super::period as period_cmd;
 use super::{CommandError, Cx, contact, ledger as ledger_cmd, parse};
 use crate::Actor;
 
@@ -36,6 +39,10 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "fixed_asset.delete" => delete(cx, parse(input)?).await,
         "fixed_asset.activate" => activate(cx, parse(input)?).await,
         "fixed_asset.post_depreciation" => post_depreciation(cx, parse(input)?).await,
+        "fixed_asset.dispose" => dispose(cx, parse(input)?).await,
+        "fixed_asset.add_event" => add_event(cx, parse(input)?).await,
+        "fixed_asset.list_events" => list_events(cx, parse(input)?).await,
+        "fixed_asset.record_event_cost" => record_event_cost(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -391,12 +398,13 @@ fn economics_for(
     as_of: NaiveDate,
 ) -> Result<AssetEconomics, CommandError> {
     let posted_dep = store_fa::active_posted_depreciation_total(depreciations);
+    let effective_as_of = asset.disposal_date.map_or(as_of, |d| as_of.min(d));
     domain::compute_economics(
         asset.status,
         &asset.schedule_input(),
         posted_dep,
         asset.loan_remaining_balance_minor,
-        as_of,
+        effective_as_of,
     )
     .map_err(fa_err)
 }
@@ -409,12 +417,14 @@ struct SerializedScheduleRow {
     cumulative_depreciation_minor: Cents,
     ending_nbv_minor: Cents,
     posted: bool,
+    skipped: bool,
     journal_entry_id: Option<Uuid>,
 }
 
 fn serialize_schedule(
     schedule: &[ScheduledDepreciation],
     depreciations: &[DepreciationRow],
+    disposal_date: Option<NaiveDate>,
 ) -> Vec<SerializedScheduleRow> {
     let by_period: HashMap<i32, &DepreciationRow> = depreciations
         .iter()
@@ -434,13 +444,16 @@ fn serialize_schedule(
                 .get(&p.period_number)
                 .or_else(|| by_date.get(&p.depreciation_date))
                 .copied();
+            let posted = linked.is_some();
+            let skipped = !posted && disposal_date.is_some_and(|d| p.depreciation_date > d);
             SerializedScheduleRow {
                 period_number: p.period_number,
                 depreciation_date: p.depreciation_date,
                 amount_minor: p.amount_minor,
                 cumulative_depreciation_minor: p.cumulative_depreciation_minor,
                 ending_nbv_minor: p.ending_nbv_minor,
-                posted: linked.is_some(),
+                posted,
+                skipped,
                 journal_entry_id: linked.map(|d| d.journal_entry_id),
             }
         })
@@ -631,7 +644,8 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
 
     let econ = economics_for(&asset, &deps, as_of)?;
     let sched = domain::build_depreciation_schedule(&asset.schedule_input()).map_err(fa_err)?;
-    let serialized_schedule = serialize_schedule(&sched, &deps);
+    let serialized_schedule = serialize_schedule(&sched, &deps, asset.disposal_date);
+    let events = store_fa::list_events(&mut cx.tx, asset.id, None).await?;
 
     let mut serialized_children = Vec::with_capacity(children.len());
     for child in &children {
@@ -646,6 +660,7 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
         "schedule": serialized_schedule,
         "depreciations": deps,
         "child_assets": serialized_children,
+        "asset_events": events.iter().map(serialize_event).collect::<Vec<_>>(),
     }))
 }
 
@@ -1474,7 +1489,7 @@ async fn activate(cx: &mut Cx<'_>, input: ActivateInput) -> Result<Value, Comman
     Ok(json!({
         "fixed_asset": serialize_detail(&activated, &econ, child_counts.get(&activated.id).copied().unwrap_or(0)),
         "capitalization_entry": serialize_journal_entry(&posted_je, &posted_lines),
-        "schedule": serialize_schedule(&sched, &[]),
+        "schedule": serialize_schedule(&sched, &[], activated.disposal_date),
     }))
 }
 
@@ -1550,7 +1565,7 @@ async fn post_depreciation_for_asset(
     let mut posted = Vec::new();
     let mut already_posted_count = 0usize;
 
-    for item in schedule.iter().filter(|p| p.depreciation_date <= through_date) {
+    for item in domain::due_depreciation_periods(&schedule, through_date, asset.disposal_date) {
         if existing_periods.contains(&item.period_number) || existing_dates.contains(&item.depreciation_date) {
             already_posted_count += 1;
             continue;
@@ -1758,5 +1773,456 @@ async fn post_depreciation(cx: &mut Cx<'_>, input: PostDepreciationInput) -> Res
         "posted": posted,
         "already_posted_count": already_posted_count,
         "errors": errors,
+    }))
+}
+
+fn serialize_event(event: &AssetEventRow) -> Value {
+    json!({
+        "id": event.id,
+        "fixed_asset_id": event.fixed_asset_id,
+        "event_type": event.event_type,
+        "event_date": event.event_date,
+        "cost_minor": event.cost_minor,
+        "vendor_contact_id": event.vendor_contact_id,
+        "journal_entry_id": event.journal_entry_id,
+        "location": event.location,
+        "notes": event.notes,
+        "created_at": event.created_at,
+        "updated_at": event.updated_at,
+    })
+}
+
+async fn load_active_account(cx: &mut Cx<'_>, field: &str, account_id: Uuid) -> Result<Account, CommandError> {
+    let acct = accounts::get_by_id(&mut cx.tx, account_id).await?.ok_or_else(|| {
+        CommandError::refused(
+            "account_not_found",
+            format!("{field} account {account_id} not found in this company"),
+        )
+    })?;
+    if !acct.active {
+        return Err(CommandError::refused(
+            "account_inactive",
+            format!("{field} account {} ({}) is inactive", acct.number, acct.name),
+        ));
+    }
+    Ok(acct)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisposeInput {
+    id: Uuid,
+    disposal_date: NaiveDate,
+    disposal_method: DisposalMethod,
+    #[serde(default)]
+    disposal_proceeds_minor: Cents,
+    proceeds_account_id: Option<Uuid>,
+    gain_loss_account_id: Option<Uuid>,
+    notes: Option<String>,
+}
+
+async fn dispose(cx: &mut Cx<'_>, input: DisposeInput) -> Result<Value, CommandError> {
+    let asset = store_fa::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("fixed_asset"))?;
+
+    let deps = store_fa::list_depreciations(&mut cx.tx, asset.id).await?;
+    let opening_accum = asset.opening_accum_depreciation_minor.unwrap_or(Cents::ZERO);
+    let posted_accum = opening_accum + store_fa::active_posted_depreciation_total(&deps);
+    let latest_posted_depreciation_date = deps
+        .iter()
+        .filter(|d| d.is_active_posted())
+        .map(|d| d.depreciation_date)
+        .max();
+
+    // Resolve gain/loss account: explicit -> asset's -> company setting (all company-scoped).
+    let resolved_gain_loss_id = if let Some(explicit_id) = input.gain_loss_account_id {
+        Some(load_active_account(cx, "gain_loss_account_id", explicit_id).await?.id)
+    } else if let Some(asset_gl_id) = asset.gain_loss_account_id {
+        Some(load_active_account(cx, "gain_loss_account_id", asset_gl_id).await?.id)
+    } else {
+        let company_settings = store_settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+        match company_settings.default_gain_loss_account_id {
+            Some(default_id) => Some(
+                load_active_account(cx, "default_gain_loss_account_id", default_id)
+                    .await?
+                    .id,
+            ),
+            None => None,
+        }
+    };
+
+    let proceeds_acct = match input.proceeds_account_id {
+        Some(pid) => Some(load_active_account(cx, "proceeds_account_id", pid).await?),
+        None => None,
+    };
+
+    load_active_account(cx, "asset_account_id", asset.asset_account_id).await?;
+    if posted_accum.is_positive()
+        && let Some(accum_id) = asset.accum_depr_account_id
+    {
+        load_active_account(cx, "accum_depr_account_id", accum_id).await?;
+    }
+
+    let custom_notes = normalize_optional_text(input.notes.as_deref());
+
+    domain::validate_disposal(&DisposalCheckInput {
+        status: asset.status,
+        already_disposed: asset.disposal_journal_entry_id.is_some(),
+        placed_in_service_date: asset.placed_in_service_date,
+        latest_posted_depreciation_date,
+        disposal_date: input.disposal_date,
+        cost_minor: asset.cost_minor,
+        posted_accum_depreciation_minor: posted_accum,
+        disposal_proceeds_minor: input.disposal_proceeds_minor,
+        asset_account_id: asset.asset_account_id,
+        accum_depr_account_id: asset.accum_depr_account_id,
+        gain_loss_account_id: resolved_gain_loss_id,
+        proceeds_account_id: proceeds_acct.as_ref().map(|a| a.id),
+        proceeds_account_type: proceeds_acct.as_ref().map(|a| a.account_type),
+        proceeds_account_sub_type: proceeds_acct.as_ref().and_then(|a| a.sub_type),
+        notes: custom_notes.as_deref(),
+    })
+    .map_err(fa_err)?;
+
+    let gain_loss_account_id = resolved_gain_loss_id.expect("validated present");
+    let effective_proceeds_account_id = if input.disposal_proceeds_minor.is_positive() {
+        proceeds_acct.as_ref().map(|a| a.id)
+    } else {
+        None
+    };
+
+    let built = domain::build_disposal_lines(&DisposalLinesInput {
+        cost_minor: asset.cost_minor,
+        posted_accum_depreciation_minor: posted_accum,
+        disposal_proceeds_minor: input.disposal_proceeds_minor,
+        asset_account_id: asset.asset_account_id,
+        accum_depr_account_id: asset.accum_depr_account_id,
+        gain_loss_account_id,
+        proceeds_account_id: effective_proceeds_account_id,
+    })
+    .map_err(fa_err)?;
+
+    let period = period_cmd::find_or_create_open_period_for_date(cx, input.disposal_date).await?;
+
+    let store_lines: Vec<NewJournalLine<'_>> = built
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| NewJournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.as_deref(),
+            contact_id: None,
+            position: (idx as i32) + 1,
+        })
+        .collect();
+
+    let memo = format!("Disposal of fixed asset: {} ({})", asset.name, asset.asset_number);
+    let draft = store_journal::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewJournalEntry {
+            period_id: period.id,
+            entry_date: input.disposal_date,
+            memo: Some(&memo),
+            entry_type: EntryType::Standard,
+            source: EntrySource::Manual,
+            kind: EntryKind::Normal,
+            contact_id: None,
+            csv_upload_id: None,
+            created_by: actor_person_id(cx.actor),
+        },
+        &store_lines,
+        cx.now,
+    )
+    .await?;
+
+    let (posted_je, totals) = journal_cmd::validate_and_post_draft(cx, &draft, &period).await?;
+    let posted_lines = store_journal::list_lines(&mut cx.tx, posted_je.id).await?;
+
+    let disposed = store_fa::dispose(
+        &mut cx.tx,
+        asset.id,
+        DisposeFixedAsset {
+            disposal_date: input.disposal_date,
+            disposal_method: input.disposal_method,
+            disposal_proceeds_minor: input.disposal_proceeds_minor,
+            disposal_journal_entry_id: posted_je.id,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(map_write_err)?
+    .ok_or_else(|| CommandError::refused("asset_not_active", "fixed asset is no longer active"))?;
+
+    let event_notes = custom_notes.unwrap_or_else(|| format!("Asset disposed via {}", input.disposal_method.as_str()));
+    let disposal_event = store_fa::create_event(
+        &mut cx.tx,
+        cx.company_id,
+        NewAssetEvent {
+            fixed_asset_id: disposed.id,
+            event_type: AssetEventType::Disposal,
+            event_date: input.disposal_date,
+            cost_minor: None,
+            vendor_contact_id: None,
+            journal_entry_id: Some(posted_je.id),
+            location: None,
+            notes: Some(&event_notes),
+        },
+        cx.now,
+    )
+    .await?;
+
+    cx.emit(
+        "journal.posted",
+        Some(posted_je.id),
+        json!({
+            "journal_entry_id": posted_je.id,
+            "period_id": posted_je.period_id,
+            "entry_date": posted_je.entry_date,
+            "memo": posted_je.memo,
+            "entry_type": posted_je.entry_type,
+            "source": posted_je.source,
+            "kind": posted_je.kind,
+            "total_debits": totals.debits,
+            "total_credits": totals.credits,
+            "fixed_asset_id": disposed.id,
+        }),
+    )
+    .await?;
+
+    cx.emit(
+        "fixed_asset.disposed",
+        Some(disposed.id),
+        json!({
+            "fixed_asset_id": disposed.id,
+            "asset_number": disposed.asset_number,
+            "disposal_date": disposed.disposal_date,
+            "disposal_method": disposed.disposal_method,
+            "disposal_proceeds_minor": disposed.disposal_proceeds_minor,
+            "net_book_value_minor": built.net_book_value_minor,
+            "gain_loss_minor": built.gain_loss_minor,
+            "disposal_journal_entry_id": posted_je.id,
+            "disposal_event_id": disposal_event.id,
+        }),
+    )
+    .await?;
+
+    let child_counts = store_fa::child_counts_for_assets(&mut cx.tx, &[disposed.id]).await?;
+    let econ = economics_for(&disposed, &deps, input.disposal_date)?;
+
+    Ok(json!({
+        "fixed_asset": serialize_detail(&disposed, &econ, child_counts.get(&disposed.id).copied().unwrap_or(0)),
+        "disposal_entry": serialize_journal_entry(&posted_je, &posted_lines),
+        "disposal_event": serialize_event(&disposal_event),
+        "summary": {
+            "cost_minor": asset.cost_minor,
+            "posted_accum_depreciation_minor": posted_accum,
+            "net_book_value_minor": built.net_book_value_minor,
+            "disposal_proceeds_minor": input.disposal_proceeds_minor,
+            "gain_loss_minor": built.gain_loss_minor,
+            "gain_loss_account_id": gain_loss_account_id,
+            "proceeds_account_id": effective_proceeds_account_id,
+        },
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddEventInput {
+    fixed_asset_id: Uuid,
+    event_type: AssetEventType,
+    event_date: NaiveDate,
+    cost_minor: Option<Cents>,
+    vendor_contact_id: Option<Uuid>,
+    location: Option<String>,
+    notes: Option<String>,
+}
+
+async fn add_event(cx: &mut Cx<'_>, input: AddEventInput) -> Result<Value, CommandError> {
+    let asset = store_fa::get(&mut cx.tx, input.fixed_asset_id)
+        .await?
+        .ok_or(CommandError::NotFound("fixed_asset"))?;
+
+    let location = normalize_optional_text(input.location.as_deref());
+    let notes = normalize_optional_text(input.notes.as_deref());
+
+    domain::validate_asset_event(&AssetEventInput {
+        cost_minor: input.cost_minor,
+        location: location.as_deref(),
+        notes: notes.as_deref(),
+    })
+    .map_err(fa_err)?;
+
+    contact::ensure_active_contacts(cx, input.vendor_contact_id).await?;
+
+    let created = store_fa::create_event(
+        &mut cx.tx,
+        cx.company_id,
+        NewAssetEvent {
+            fixed_asset_id: asset.id,
+            event_type: input.event_type,
+            event_date: input.event_date,
+            cost_minor: input.cost_minor,
+            vendor_contact_id: input.vendor_contact_id,
+            journal_entry_id: None,
+            location: location.as_deref(),
+            notes: notes.as_deref(),
+        },
+        cx.now,
+    )
+    .await?;
+
+    cx.emit(
+        "fixed_asset.event_added",
+        Some(created.id),
+        json!({
+            "event_id": created.id,
+            "fixed_asset_id": created.fixed_asset_id,
+            "event_type": created.event_type,
+            "event_date": created.event_date,
+            "cost_minor": created.cost_minor,
+            "vendor_contact_id": created.vendor_contact_id,
+        }),
+    )
+    .await?;
+
+    Ok(json!({ "asset_event": serialize_event(&created) }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListEventsInput {
+    fixed_asset_id: Uuid,
+    event_type: Option<AssetEventType>,
+}
+
+async fn list_events(cx: &mut Cx<'_>, input: ListEventsInput) -> Result<Value, CommandError> {
+    if store_fa::get(&mut cx.tx, input.fixed_asset_id).await?.is_none() {
+        return Err(CommandError::NotFound("fixed_asset"));
+    }
+    let events = store_fa::list_events(&mut cx.tx, input.fixed_asset_id, input.event_type).await?;
+    Ok(json!({
+        "asset_events": events.iter().map(serialize_event).collect::<Vec<_>>(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordEventCostInput {
+    fixed_asset_id: Uuid,
+    event_id: Uuid,
+    expense_account_id: Uuid,
+    cash_account_id: Uuid,
+}
+
+async fn record_event_cost(cx: &mut Cx<'_>, input: RecordEventCostInput) -> Result<Value, CommandError> {
+    let asset = store_fa::get(&mut cx.tx, input.fixed_asset_id)
+        .await?
+        .ok_or(CommandError::NotFound("fixed_asset"))?;
+
+    let event = store_fa::get_event_for_update(&mut cx.tx, asset.id, input.event_id)
+        .await?
+        .ok_or(CommandError::NotFound("fixed_asset_event"))?;
+
+    let expense_acct = load_active_account(cx, "expense_account_id", input.expense_account_id).await?;
+    let cash_acct = load_active_account(cx, "cash_account_id", input.cash_account_id).await?;
+
+    let cost = domain::validate_event_cost_recording(&EventCostCheckInput {
+        already_recorded: event.journal_entry_id.is_some(),
+        cost_minor: event.cost_minor,
+        expense_account_type: expense_acct.account_type,
+        cash_account_type: cash_acct.account_type,
+        cash_account_sub_type: cash_acct.sub_type,
+    })
+    .map_err(fa_err)?;
+
+    let domain_lines =
+        domain::build_event_cost_lines(event.event_type, cost, expense_acct.id, cash_acct.id).map_err(fa_err)?;
+
+    let period = period_cmd::find_or_create_open_period_for_date(cx, event.event_date).await?;
+
+    let store_lines: Vec<NewJournalLine<'_>> = domain_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| NewJournalLine {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: l.memo.as_deref(),
+            contact_id: None,
+            position: (idx as i32) + 1,
+        })
+        .collect();
+
+    let memo = format!(
+        "{} — {} ({})",
+        event.event_type.display_label(),
+        asset.name,
+        asset.asset_number
+    );
+    let draft = store_journal::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewJournalEntry {
+            period_id: period.id,
+            entry_date: event.event_date,
+            memo: Some(&memo),
+            entry_type: EntryType::Standard,
+            source: EntrySource::Manual,
+            kind: EntryKind::Normal,
+            contact_id: event.vendor_contact_id,
+            csv_upload_id: None,
+            created_by: actor_person_id(cx.actor),
+        },
+        &store_lines,
+        cx.now,
+    )
+    .await?;
+
+    let updated_event = store_fa::link_event_journal_entry(&mut cx.tx, event.id, draft.id, cx.now)
+        .await?
+        .ok_or_else(|| CommandError::refused("cost_already_recorded", "event cost has already been recorded"))?;
+    let draft_lines = store_journal::list_lines(&mut cx.tx, draft.id).await?;
+
+    cx.emit(
+        "journal.created",
+        Some(draft.id),
+        json!({
+            "journal_entry_id": draft.id,
+            "period_id": draft.period_id,
+            "entry_date": draft.entry_date,
+            "memo": draft.memo,
+            "entry_type": draft.entry_type,
+            "source": draft.source,
+            "kind": draft.kind,
+            "total_debits": cost,
+            "total_credits": cost,
+            "line_count": store_lines.len(),
+            "fixed_asset_id": asset.id,
+            "asset_event_id": updated_event.id,
+        }),
+    )
+    .await?;
+
+    cx.emit(
+        "fixed_asset.event_cost_recorded",
+        Some(updated_event.id),
+        json!({
+            "event_id": updated_event.id,
+            "fixed_asset_id": asset.id,
+            "journal_entry_id": draft.id,
+            "cost_minor": cost,
+            "expense_account_id": expense_acct.id,
+            "cash_account_id": cash_acct.id,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "asset_event": serialize_event(&updated_event),
+        "journal_entry": serialize_journal_entry(&draft, &draft_lines),
     }))
 }

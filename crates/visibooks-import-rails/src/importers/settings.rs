@@ -11,6 +11,7 @@ use visibooks_store::import::UpsertOutcome;
 use visibooks_store::settings::{self, ImportSettings, InboxTokenError};
 
 use crate::ImportContext;
+use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
 use crate::importers::people::RAILS_TABLE_USERS;
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
@@ -54,7 +55,10 @@ impl TableImporter for SettingsImporter {
                 return Ok(outcome);
             }
 
-            let rows = sqlx::query(
+            let has_default_gain_loss = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "default_gain_loss_account_id")
+                .await?;
+            let select_sql = if has_default_gain_loss {
                 "SELECT id,
                         default_basis,
                         books_kept_elsewhere,
@@ -66,17 +70,39 @@ impl TableImporter for SettingsImporter {
                         segmentation_enabled,
                         require_full_classification,
                         ledger_start_date,
+                        default_gain_loss_account_id,
                         inbox_token,
                         created_at::timestamptz AS created_at,
                         updated_at::timestamptz AS updated_at
                  FROM books_settings
                  WHERE owner_type = $1 AND owner_id = $2
-                 ORDER BY id",
-            )
-            .bind(cx.rails_owner_type)
-            .bind(cx.rails_company_id)
-            .fetch_all(&mut *cx.rails_tx)
-            .await?;
+                 ORDER BY id"
+            } else {
+                "SELECT id,
+                        default_basis,
+                        books_kept_elsewhere,
+                        ai_enabled,
+                        ai_categorization_enabled,
+                        ai_narratives_enabled,
+                        agents_paused_at::timestamptz AS agents_paused_at,
+                        agents_paused_by_id,
+                        segmentation_enabled,
+                        require_full_classification,
+                        ledger_start_date,
+                        NULL::bigint AS default_gain_loss_account_id,
+                        inbox_token,
+                        created_at::timestamptz AS created_at,
+                        updated_at::timestamptz AS updated_at
+                 FROM books_settings
+                 WHERE owner_type = $1 AND owner_id = $2
+                 ORDER BY id"
+            };
+
+            let rows = sqlx::query(select_sql)
+                .bind(cx.rails_owner_type)
+                .bind(cx.rails_company_id)
+                .fetch_all(&mut *cx.rails_tx)
+                .await?;
 
             if rows.is_empty() {
                 return Ok(outcome);
@@ -109,6 +135,7 @@ impl TableImporter for SettingsImporter {
             let segmentation_enabled: bool = row.get("segmentation_enabled");
             let require_full_classification: bool = row.get("require_full_classification");
             let ledger_start_date: Option<NaiveDate> = row.get("ledger_start_date");
+            let rails_default_gain_loss_account_id: Option<i64> = row.get("default_gain_loss_account_id");
             let raw_inbox_token: Option<String> = row.get("inbox_token");
             let created_at: DateTime<Utc> = row.get("created_at");
             let updated_at: DateTime<Utc> = row.get("updated_at");
@@ -155,6 +182,24 @@ impl TableImporter for SettingsImporter {
                 _ => None,
             };
 
+            let default_gain_loss_account_id = match rails_default_gain_loss_account_id {
+                None => None,
+                Some(rails_acct_id) => match cx.lookup_id(RAILS_TABLE_ACCOUNTS, rails_acct_id).await? {
+                    Some(account_id) => Some(account_id),
+                    None => {
+                        outcome.flag(
+                            rails_id,
+                            "missing_default_gain_loss_account",
+                            format!(
+                                "Rails books_settings {rails_id} has default_gain_loss_account_id={rails_acct_id} \
+                                 which was not found in imported accounts; cleared"
+                            ),
+                        );
+                        None
+                    }
+                },
+            };
+
             let imported = ImportSettings {
                 default_basis,
                 books_kept_elsewhere,
@@ -167,6 +212,7 @@ impl TableImporter for SettingsImporter {
                 segmentation_enabled,
                 require_full_classification,
                 ledger_start_date,
+                default_gain_loss_account_id,
                 created_at,
                 updated_at,
             };

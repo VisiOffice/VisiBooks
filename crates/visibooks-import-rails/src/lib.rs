@@ -119,6 +119,24 @@ impl ImportContext {
             .flatten();
         Ok(oid.is_some())
     }
+
+    /// Returns whether `column` exists on `table` in the Rails transaction's `search_path`.
+    pub async fn rails_column_exists(&mut self, table: &str, column: &str) -> anyhow::Result<bool> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM pg_attribute
+                 WHERE attrelid = to_regclass($1)
+                   AND attname = $2
+                   AND attnum > 0
+                   AND NOT attisdropped
+             )",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&mut *self.rails_tx)
+        .await?;
+        Ok(exists)
+    }
 }
 
 /// Validates that a Postgres schema name is a plain SQL identifier.
