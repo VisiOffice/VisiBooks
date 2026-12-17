@@ -60,6 +60,7 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "default_gain_loss_account_id": null,
                 "ap_account_id": null,
                 "payment_clearing_account_id": null,
+                "auto_send_on_post": false,
             })
         );
     }

@@ -32,6 +32,7 @@ pub mod ledger_exports;
 pub mod lineage;
 pub mod loan_payments;
 pub mod loans;
+pub mod mail;
 pub mod merchant_mappings;
 pub mod mutation_decisions;
 pub mod opening_balances;

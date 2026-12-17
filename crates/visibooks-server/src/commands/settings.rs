@@ -117,6 +117,7 @@ struct UpdateSettings {
     ap_account_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     payment_clearing_account_id: Option<Option<Uuid>>,
+    auto_send_on_post: Option<bool>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -326,6 +327,15 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             );
             next.payment_clearing_account_id = v;
         }
+    }
+    if let Some(v) = input.auto_send_on_post
+        && v != before.auto_send_on_post
+    {
+        changes.insert(
+            "auto_send_on_post".into(),
+            json!({ "from": before.auto_send_on_post, "to": v }),
+        );
+        next.auto_send_on_post = v;
     }
 
     if changes.is_empty() {

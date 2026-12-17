@@ -58,4 +58,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "invoice.pdf",
+        summary: "Render a customer invoice as a PDF (including billing address, lines, subtotal, discount, tax with rate label, total, paid, balance due, and notes) and return a short-lived signed download URL.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "invoice.send",
+        summary: "Email a posted customer invoice (with its rendered PDF attached by default) to the contact's email and email_recipients or an explicit recipient list. Refuses non-posted invoices, empty recipients, or sends over the company's daily email cap. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"to":{"type":["array","null"],"items":{"type":"string"},"description":"Optional explicit recipient email addresses overriding contact email and email_recipients."},"attach_pdf":{"type":"boolean","description":"Attach the rendered invoice PDF (default true)."}}}"#,
+    },
 ];

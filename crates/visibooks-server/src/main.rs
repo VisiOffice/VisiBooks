@@ -5,12 +5,14 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::entitlement::SuiteEntitlement;
+use visibooks_server::mailer::{MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::Store;
 
 const DEFAULT_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET";
 const DEFAULT_S3_SECRET_ENV: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
+const DEFAULT_SES_SECRET_ENV: &str = "VISIBOOKS_SES_SECRET_ACCESS_KEY";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -99,6 +101,42 @@ struct Args {
     /// Use path-style S3 URLs (`true` by default for R2/MinIO compatibility).
     #[arg(long, env = "VISIBOOKS_S3_PATH_STYLE", default_value_t = true)]
     s3_path_style: bool,
+
+    /// Mail transport backend: `recording` (in-memory dev/test, default) or `ses` (SEAM(#72-ses)).
+    #[arg(long, env = "VISIBOOKS_MAIL_BACKEND", default_value = "recording")]
+    mail_backend: String,
+    /// Sender email address used in outbound `From` headers.
+    #[arg(
+        long,
+        env = "VISIBOOKS_MAIL_FROM",
+        default_value = visibooks_domain::mail::DEFAULT_FROM_EMAIL
+    )]
+    mail_from: String,
+    /// Public API origin used in outbound invoice view/pay links (falls back to `--auth-public-origin`).
+    #[arg(long, env = "VISIBOOKS_MAIL_PUBLIC_ORIGIN")]
+    mail_public_origin: Option<String>,
+    /// Frontend app origin used in fallback invoice email links.
+    #[arg(long, env = "VISIBOOKS_MAIL_APP_ORIGIN", default_value = "http://localhost:5174")]
+    mail_app_origin: String,
+    /// AWS SES region (`--mail-backend=ses`, SEAM(#72-ses)).
+    #[arg(long, env = "VISIBOOKS_SES_REGION")]
+    ses_region: Option<String>,
+    /// AWS SES access key ID (`--mail-backend=ses`, SEAM(#72-ses)).
+    #[arg(long, env = "VISIBOOKS_SES_ACCESS_KEY_ID")]
+    ses_access_key_id: Option<String>,
+    /// Name of the env var holding the AWS SES secret access key (defaults to `VISIBOOKS_SES_SECRET_ACCESS_KEY`).
+    #[arg(long, env = "VISIBOOKS_SES_SECRET_ACCESS_KEY_ENV")]
+    ses_secret_access_key_env: Option<String>,
+    /// Optional SES configuration set name sent in `X-SES-CONFIGURATION-SET`.
+    #[arg(
+        long,
+        env = "VISIBOOKS_SES_CONFIGURATION_SET",
+        default_value = visibooks_domain::mail::DEFAULT_SES_CONFIGURATION_SET
+    )]
+    ses_configuration_set: String,
+    /// Optional custom SES endpoint URL (`--mail-backend=ses`).
+    #[arg(long, env = "VISIBOOKS_SES_ENDPOINT")]
+    ses_endpoint: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -226,6 +264,59 @@ fn parse_blob_store(
     }
 }
 
+fn parse_mailer(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn Mailer>, String)> {
+    let from_email = args.mail_from.trim();
+    if from_email.is_empty() {
+        bail!("--mail-from (VISIBOOKS_MAIL_FROM) must not be empty");
+    }
+    let public_origin = non_empty(args.mail_public_origin.as_deref())
+        .or_else(|| non_empty(args.auth_public_origin.as_deref()))
+        .unwrap_or_else(|| format!("http://{}", args.bind));
+    let app_origin = args.mail_app_origin.trim().to_owned();
+    let ses_configuration_set = non_empty(Some(&args.ses_configuration_set));
+    let mail_config = MailConfig {
+        from_email: from_email.to_owned(),
+        public_origin,
+        app_origin,
+        ses_configuration_set,
+    };
+
+    match args.mail_backend.trim().to_ascii_lowercase().as_str() {
+        "recording" => {
+            let summary = format!("recording (from={})", mail_config.from_email);
+            Ok((Arc::new(RecordingMailer::new(mail_config)), summary))
+        }
+        "ses" => {
+            let region = non_empty(args.ses_region.as_deref())
+                .context("--ses-region (VISIBOOKS_SES_REGION) is required when --mail-backend=ses")?;
+            let access_key_id = non_empty(args.ses_access_key_id.as_deref())
+                .context("--ses-access-key-id (VISIBOOKS_SES_ACCESS_KEY_ID) is required when --mail-backend=ses")?;
+            let secret_env_name = non_empty(args.ses_secret_access_key_env.as_deref())
+                .unwrap_or_else(|| DEFAULT_SES_SECRET_ENV.to_owned());
+            let secret_access_key = read_env(&secret_env_name)
+                .with_context(|| format!("SES secret access key env var {secret_env_name:?} is not set"))?;
+            if secret_access_key.is_empty() {
+                bail!("SES secret access key env var {secret_env_name:?} must not be empty");
+            }
+            let mailer = SesMailer::new(
+                mail_config,
+                SesConfig {
+                    region,
+                    access_key_id,
+                    secret_access_key,
+                    endpoint: non_empty(args.ses_endpoint.as_deref()),
+                },
+            )?;
+            let summary = format!("ses (region={}, config-only SEAM(#72-ses))", mailer.region());
+            Ok((Arc::new(mailer), summary))
+        }
+        other => bail!("unsupported --mail-backend {other:?}; expected 'recording' or 'ses'"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -244,9 +335,12 @@ async fn main() -> anyhow::Result<()> {
         None => ConfirmKey::random(),
     };
     let (blob_store, blob_summary) = parse_blob_store(&args, &confirm, |name| std::env::var(name))?;
+    let (mailer, mail_summary) = parse_mailer(&args, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
+    state.mailer = mailer;
     tracing::info!(storage = %blob_summary, "blob storage configured");
+    tracing::info!(mailer = %mail_summary, "mailer configured");
     state.dev_auth = args.dev_auth;
     let inbox_domain = args.inbox_domain.trim();
     if !inbox_domain.is_empty() {
@@ -315,6 +409,15 @@ mod tests {
             s3_access_key_id: None,
             s3_secret_access_key_env: None,
             s3_path_style: true,
+            mail_backend: "recording".into(),
+            mail_from: visibooks_domain::mail::DEFAULT_FROM_EMAIL.into(),
+            mail_public_origin: None,
+            mail_app_origin: "http://localhost:5174".into(),
+            ses_region: None,
+            ses_access_key_id: None,
+            ses_secret_access_key_env: None,
+            ses_configuration_set: visibooks_domain::mail::DEFAULT_SES_CONFIGURATION_SET.into(),
+            ses_endpoint: None,
         }
     }
 
@@ -426,5 +529,30 @@ mod tests {
         .unwrap();
         assert_eq!(s3_summary, "s3 (bucket=books, region=auto)");
         assert!(!s3_summary.contains(secret));
+    }
+
+    #[test]
+    fn mailer_config_defaults_to_recording_and_validates_ses_secret_env() {
+        let (_, summary) = parse_mailer(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(summary, "recording (from=hello@visibooks.app)");
+
+        let mut ses_missing_secret = base_args();
+        ses_missing_secret.mail_backend = "ses".into();
+        ses_missing_secret.ses_region = Some("us-east-1".into());
+        ses_missing_secret.ses_access_key_id = Some("AKIA123".into());
+        ses_missing_secret.ses_secret_access_key_env = Some("MY_SES_SECRET".into());
+        let err = parse_mailer(&ses_missing_secret, |_| Err(std::env::VarError::NotPresent))
+            .err()
+            .expect("missing SES secret must fail");
+        assert!(err.to_string().contains("MY_SES_SECRET"));
+
+        let secret = "never-expose-ses-secret";
+        let (_, ses_summary) = parse_mailer(&ses_missing_secret, |name| match name {
+            "MY_SES_SECRET" => Ok(secret.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(ses_summary.contains("us-east-1"));
+        assert!(!ses_summary.contains(secret));
     }
 }
