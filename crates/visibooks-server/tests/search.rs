@@ -314,7 +314,15 @@ async fn queries_under_two_chars_after_trim_return_empty_not_error() {
     for raw in ["", "   ", "a", "  a  ", "1", "é"] {
         let res = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": raw })).await);
         assert_eq!(res["query"], raw.trim());
-        for key in ["accounts", "journal_entries", "segments", "segment_types", "periods"] {
+        for key in [
+            "contacts",
+            "accounts",
+            "journal_entries",
+            "bank_transactions",
+            "segments",
+            "segment_types",
+            "periods",
+        ] {
             assert_eq!(
                 res["results"][key].as_array().unwrap().len(),
                 0,
@@ -475,6 +483,16 @@ async fn results_are_company_isolated_by_rls() {
     enable_segmentation(&app, &alice, c2).await;
 
     // Seed matching records of every type in both companies using the shared token "Atlas".
+    let ct1 = TestApp::ok(
+        app.run(
+            &alice,
+            c1,
+            "contact.create",
+            json!({ "name": "Atlas Supply C1", "contact_type": "vendor", "email": "ap@atlas-c1.test" }),
+        )
+        .await,
+    )["contact"]
+        .clone();
     let a1_cash = create_account(&app, &alice, c1, "1000", "Atlas Cash C1", "asset").await;
     let a1_rev = create_account(&app, &alice, c1, "4000", "Revenue C1", "revenue").await;
     let je1 = create_journal_entry(
@@ -487,10 +505,55 @@ async fn results_are_company_isolated_by_rls() {
         Some("Atlas memo C1"),
     )
     .await;
+    let conn1 = TestApp::ok(
+        app.run(
+            &alice,
+            c1,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [a1_cash["id"]] }),
+        )
+        .await,
+    );
+    let bt1_id = {
+        let mut tx = app.store.begin(c1).await.unwrap();
+        let out = visibooks_store::bank_transactions::insert_imported(
+            &mut tx,
+            c1,
+            &visibooks_store::bank_transactions::NewImportedTransaction {
+                connection_id: Uuid::parse_str(conn1["connection"]["id"].as_str().unwrap()).unwrap(),
+                feed_account_id: Uuid::parse_str(conn1["connection"]["feed_accounts"][0]["id"].as_str().unwrap())
+                    .unwrap(),
+                external_id: "atlas-c1-1",
+                posted_on: chrono::NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
+                description: Some("Atlas Card Charge C1"),
+                amount: visibooks_domain::Cents(-4_250),
+                currency: "USD",
+                raw_payload: &json!({}),
+                memo: None,
+                contact_id: None,
+                batch_ref: None,
+            },
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        out.into_transaction().id
+    };
     let st1 = create_segment_type(&app, &alice, c1, "Atlas Dimension C1", "atlas_dim", 0).await;
     let seg1 = create_segment(&app, &alice, c1, st1["id"].as_str().unwrap(), "Atlas Unit C1", "u1").await;
     let p1 = create_period(&app, &alice, c1, "Atlas Period C1", "2026-03-01", "2026-03-31").await;
 
+    let ct2 = TestApp::ok(
+        app.run(
+            &alice,
+            c2,
+            "contact.create",
+            json!({ "name": "Atlas Supply C2", "contact_type": "customer", "email": "ar@atlas-c2.test" }),
+        )
+        .await,
+    )["contact"]
+        .clone();
     let a2_cash = create_account(&app, &alice, c2, "1000", "Atlas Cash C2", "asset").await;
     let a2_rev = create_account(&app, &alice, c2, "4000", "Revenue C2", "revenue").await;
     let je2 = create_journal_entry(
@@ -503,15 +566,54 @@ async fn results_are_company_isolated_by_rls() {
         Some("Atlas memo C2"),
     )
     .await;
+    let conn2 = TestApp::ok(
+        app.run(
+            &alice,
+            c2,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [a2_cash["id"]] }),
+        )
+        .await,
+    );
+    let bt2_id = {
+        let mut tx = app.store.begin(c2).await.unwrap();
+        let out = visibooks_store::bank_transactions::insert_imported(
+            &mut tx,
+            c2,
+            &visibooks_store::bank_transactions::NewImportedTransaction {
+                connection_id: Uuid::parse_str(conn2["connection"]["id"].as_str().unwrap()).unwrap(),
+                feed_account_id: Uuid::parse_str(conn2["connection"]["feed_accounts"][0]["id"].as_str().unwrap())
+                    .unwrap(),
+                external_id: "atlas-c2-1",
+                posted_on: chrono::NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
+                description: Some("Atlas Card Charge C2"),
+                amount: visibooks_domain::Cents(-4_250),
+                currency: "USD",
+                raw_payload: &json!({}),
+                memo: None,
+                contact_id: None,
+                batch_ref: None,
+            },
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        out.into_transaction().id
+    };
     let st2 = create_segment_type(&app, &alice, c2, "Atlas Dimension C2", "atlas_dim", 0).await;
     let seg2 = create_segment(&app, &alice, c2, st2["id"].as_str().unwrap(), "Atlas Unit C2", "u2").await;
     let p2 = create_period(&app, &alice, c2, "Atlas Period C2", "2026-03-01", "2026-03-31").await;
 
     let r1 = TestApp::ok(app.run(&alice, c1, "search.query", json!({ "q": "atlas" })).await);
+    assert_eq!(r1["results"]["contacts"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["results"]["contacts"][0]["id"], ct1["id"]);
     assert_eq!(r1["results"]["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(r1["results"]["accounts"][0]["id"], a1_cash["id"]);
     assert_eq!(r1["results"]["journal_entries"].as_array().unwrap().len(), 1);
     assert_eq!(r1["results"]["journal_entries"][0]["id"], je1["id"]);
+    assert_eq!(r1["results"]["bank_transactions"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["results"]["bank_transactions"][0]["id"], bt1_id.to_string());
     assert_eq!(r1["results"]["segments"].as_array().unwrap().len(), 1);
     assert_eq!(r1["results"]["segments"][0]["id"], seg1["id"]);
     assert_eq!(r1["results"]["segment_types"].as_array().unwrap().len(), 1);
@@ -520,10 +622,14 @@ async fn results_are_company_isolated_by_rls() {
     assert_eq!(r1["results"]["periods"][0]["id"], p1["id"]);
 
     let r2 = TestApp::ok(app.run(&alice, c2, "search.query", json!({ "q": "atlas" })).await);
+    assert_eq!(r2["results"]["contacts"].as_array().unwrap().len(), 1);
+    assert_eq!(r2["results"]["contacts"][0]["id"], ct2["id"]);
     assert_eq!(r2["results"]["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(r2["results"]["accounts"][0]["id"], a2_cash["id"]);
     assert_eq!(r2["results"]["journal_entries"].as_array().unwrap().len(), 1);
     assert_eq!(r2["results"]["journal_entries"][0]["id"], je2["id"]);
+    assert_eq!(r2["results"]["bank_transactions"].as_array().unwrap().len(), 1);
+    assert_eq!(r2["results"]["bank_transactions"][0]["id"], bt2_id.to_string());
     assert_eq!(r2["results"]["segments"].as_array().unwrap().len(), 1);
     assert_eq!(r2["results"]["segments"][0]["id"], seg2["id"]);
     assert_eq!(r2["results"]["segment_types"].as_array().unwrap().len(), 1);
@@ -643,4 +749,285 @@ async fn permissions_agents_and_mcp_exposure() {
         .unwrap()
         .len();
     assert_eq!(events_after, events_before);
+}
+
+#[tokio::test]
+async fn search_contacts_by_name_or_email_never_tax_id_with_escaping_and_cap() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let alpha = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({
+                "name": "Acme Logistics",
+                "contact_type": "vendor",
+                "email": "billing@acmelogistics.test",
+                "tax_id": "99-8877665",
+            }),
+        )
+        .await,
+    )["contact"]
+        .clone();
+
+    let beta = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({
+                "name": "Beacon Studio",
+                "contact_type": "customer",
+                "email": "acme-partner@beacon.test",
+                "tax_id": "12-3456789",
+            }),
+        )
+        .await,
+    )["contact"]
+        .clone();
+
+    let pct_contact = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({
+                "name": "100% Natural Goods",
+                "contact_type": "both",
+            }),
+        )
+        .await,
+    )["contact"]
+        .clone();
+    let _non_pct = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({
+                "name": "1000 Natural Goods",
+                "contact_type": "vendor",
+            }),
+        )
+        .await,
+    );
+
+    // Case-insensitive match across name and email, ordered case-insensitively by name ASC.
+    let res = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "ACME" })).await);
+    let hits = res["results"]["contacts"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        hits[0],
+        json!({
+            "type": "contact",
+            "id": alpha["id"],
+            "label": "Acme Logistics",
+            "sublabel": "vendor",
+        })
+    );
+    assert_eq!(
+        hits[1],
+        json!({
+            "type": "contact",
+            "id": beta["id"],
+            "label": "Beacon Studio",
+            "sublabel": "customer",
+        })
+    );
+
+    // tax_id MUST NEVER match search.query (neither full value nor substring).
+    for secret in ["99-8877665", "8877", "12-3456789", "3456"] {
+        let tax_res = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": secret })).await);
+        assert_eq!(
+            tax_res["results"]["contacts"].as_array().unwrap().len(),
+            0,
+            "tax_id fragment {secret:?} must never match contacts"
+        );
+    }
+
+    // LIKE wildcard escaping works literally on contact names.
+    let pct_res = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "100%" })).await);
+    let pct_hits = pct_res["results"]["contacts"].as_array().unwrap();
+    assert_eq!(pct_hits.len(), 1);
+    assert_eq!(pct_hits[0]["id"], pct_contact["id"]);
+
+    // Per-type cap defaults to 5 and honors limit_per_type.
+    for i in 1..=7 {
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "contact.create",
+                json!({
+                    "name": format!("CapVendor {i:02}"),
+                    "contact_type": "vendor",
+                }),
+            )
+            .await,
+        );
+    }
+    let cap_default = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "capvendor" })).await);
+    assert_eq!(cap_default["results"]["contacts"].as_array().unwrap().len(), 5);
+    let cap_two = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "search.query",
+            json!({ "q": "capvendor", "limit_per_type": 2 }),
+        )
+        .await,
+    );
+    assert_eq!(cap_two["results"]["contacts"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn search_bank_transactions_by_description_memo_and_amount_with_escaping_and_cap() {
+    use chrono::NaiveDate;
+    use visibooks_domain::Cents;
+    use visibooks_store::bank_transactions::{self, NewImportedTransaction};
+
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let bank = create_account(&app, &owner, c, "1010", "Checking", "asset").await;
+    let conn = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [bank["id"]] }),
+        )
+        .await,
+    );
+    let conn_id = Uuid::parse_str(conn["connection"]["id"].as_str().unwrap()).unwrap();
+    let feed_id = Uuid::parse_str(conn["connection"]["feed_accounts"][0]["id"].as_str().unwrap()).unwrap();
+
+    let insert_bt = |ext: &str, date: &str, amount_cents: i64, desc: Option<&str>, memo: Option<&str>| {
+        let store = app.store.clone();
+        let now = app.now();
+        let ext = ext.to_owned();
+        let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        let desc = desc.map(str::to_owned);
+        let memo = memo.map(str::to_owned);
+        async move {
+            let mut tx = store.begin(c).await.unwrap();
+            let out = bank_transactions::insert_imported(
+                &mut tx,
+                c,
+                &NewImportedTransaction {
+                    connection_id: conn_id,
+                    feed_account_id: feed_id,
+                    external_id: &ext,
+                    posted_on: date,
+                    description: desc.as_deref(),
+                    amount: Cents(amount_cents),
+                    currency: "USD",
+                    raw_payload: &json!({}),
+                    memo: memo.as_deref(),
+                    contact_id: None,
+                    batch_ref: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            out.into_transaction().id
+        }
+    };
+
+    let long_desc = "Bluebottle Specialty Coffee Roasters Downtown Enterprise Catering Order";
+    assert!(long_desc.chars().count() > 60);
+    let bt_outflow = insert_bt("bt-1", "2026-02-10", -4_599, Some(long_desc), Some("Team coffee")).await;
+    let bt_inflow = insert_bt("bt-2", "2026-02-15", 4_599, None, Some("Refund for coffee order")).await;
+    let bt_big = insert_bt("bt-3", "2026-02-20", -125_000, Some("Office_Rent 50%"), None).await;
+    let _bt_other = insert_bt("bt-4", "2026-02-21", -12_500, Some("OfficeXRent 500"), None).await;
+
+    // 1. Description + memo search (case-insensitive, newest posted_on first, 60-char truncation, memo fallback).
+    let coffee = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "COFFEE" })).await);
+    let coffee_hits = coffee["results"]["bank_transactions"].as_array().unwrap();
+    assert_eq!(coffee_hits.len(), 2);
+    assert_eq!(
+        coffee_hits[0],
+        json!({
+            "type": "bank_transaction",
+            "id": bt_inflow.to_string(),
+            "label": "Refund for coffee order",
+            "sublabel": "2026-02-15 · $45.99",
+        })
+    );
+    let expected_trunc = format!("{}...", long_desc.chars().take(57).collect::<String>());
+    assert_eq!(
+        coffee_hits[1],
+        json!({
+            "type": "bank_transaction",
+            "id": bt_outflow.to_string(),
+            "label": expected_trunc,
+            "sublabel": "2026-02-10 · -$45.99",
+        })
+    );
+
+    // 2. Amount search: unsigned matches both +$45.99 and -$45.99; signed matches exact sign only.
+    let unsigned_amt = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "45.99" })).await);
+    let u_ids: Vec<&str> = unsigned_amt["results"]["bank_transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(u_ids, vec![bt_inflow.to_string(), bt_outflow.to_string()]);
+
+    let neg_amt = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "-$45.99" })).await);
+    let neg_hits = neg_amt["results"]["bank_transactions"].as_array().unwrap();
+    assert_eq!(neg_hits.len(), 1);
+    assert_eq!(neg_hits[0]["id"], bt_outflow.to_string());
+
+    let pos_amt = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "+45.99" })).await);
+    let pos_hits = pos_amt["results"]["bank_transactions"].as_array().unwrap();
+    assert_eq!(pos_hits.len(), 1);
+    assert_eq!(pos_hits[0]["id"], bt_inflow.to_string());
+
+    // Currency symbol + comma formatting + integer dollars all work.
+    for q in ["$1,250.00", "1250", "-1250.00"] {
+        let res = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": q })).await);
+        let hits = res["results"]["bank_transactions"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "query {q:?} should hit bt_big");
+        assert_eq!(hits[0]["id"], bt_big.to_string());
+    }
+
+    // 3. LIKE wildcards (`%`, `_`) are escaped and match literally.
+    let wild = TestApp::ok(
+        app.run(&owner, c, "search.query", json!({ "q": "office_rent 50%" }))
+            .await,
+    );
+    let wild_hits = wild["results"]["bank_transactions"].as_array().unwrap();
+    assert_eq!(wild_hits.len(), 1);
+    assert_eq!(wild_hits[0]["id"], bt_big.to_string());
+
+    // 4. Per-type cap defaults to 5 and honors limit_per_type.
+    for i in 1..=7 {
+        insert_bt(
+            &format!("cap-{i}"),
+            &format!("2026-03-{i:02}"),
+            -1_000,
+            Some(&format!("CapTxn {i:02}")),
+            None,
+        )
+        .await;
+    }
+    let cap_default = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "captxn" })).await);
+    assert_eq!(cap_default["results"]["bank_transactions"].as_array().unwrap().len(), 5);
+    let cap_two = TestApp::ok(
+        app.run(&owner, c, "search.query", json!({ "q": "captxn", "limit_per_type": 2 }))
+            .await,
+    );
+    assert_eq!(cap_two["results"]["bank_transactions"].as_array().unwrap().len(), 2);
 }

@@ -595,3 +595,57 @@ async fn permissions_and_mcp_boundaries_for_chart_setup_and_bulk_import() {
     );
     assert_eq!(imported["created_count"], 1);
 }
+
+#[tokio::test]
+async fn setup_status_tracks_has_connections_per_company() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c1 = app.company(&owner).await;
+    let c2 = app.company(&owner).await;
+
+    let before_c1 = TestApp::ok(app.run(&owner, c1, "setup.status", empty()).await);
+    let before_c2 = TestApp::ok(app.run(&owner, c2, "setup.status", empty()).await);
+    assert_eq!(before_c1["has_connections"], false);
+    assert_eq!(before_c2["has_connections"], false);
+
+    // Create a bank account and a CSV connection in c1.
+    let checking = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "account.create",
+            json!({ "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
+        )
+        .await,
+    )["account"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let created = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [checking] }),
+        )
+        .await,
+    );
+    let conn_id = created["connection"]["id"].as_str().unwrap().to_owned();
+
+    // c1 now reports has_connections == true; c2 remains false under RLS.
+    let after_create_c1 = TestApp::ok(app.run(&owner, c1, "setup.status", empty()).await);
+    let after_create_c2 = TestApp::ok(app.run(&owner, c2, "setup.status", empty()).await);
+    assert_eq!(after_create_c1["has_connections"], true);
+    assert_eq!(after_create_c2["has_connections"], false);
+
+    // Deleting the only connection flips has_connections back to false.
+    TestApp::ok(
+        app.confirm(&owner, c1, "connection.delete", json!({ "id": conn_id }))
+            .await,
+    );
+    let after_delete_c1 = TestApp::ok(app.run(&owner, c1, "setup.status", empty()).await);
+    assert_eq!(after_delete_c1["has_connections"], false);
+}

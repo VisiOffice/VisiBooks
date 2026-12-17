@@ -972,6 +972,11 @@ async fn categorize_enforces_books_open_period_lifecycle_ar_ap_and_company_isola
     );
 
     // 7. Close March 2026 -> categorizing a March row fails with period_locked (auto and explicit).
+    // The close gate (#13) refuses while March has pending rows, so clear the unmapped-feed row first.
+    TestApp::ok(
+        app.run(&alice, co_a, "bank_transaction.ignore", json!({ "id": unmapped_txn }))
+            .await,
+    );
     TestApp::ok(
         app.run(&alice, co_a, "period.close", json!({ "id": mar_period_id }))
             .await,

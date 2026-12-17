@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use visibooks_store::{access, accounts};
+use visibooks_store::{access, accounts, connections};
 
 use super::{CommandError, Cx, parse};
 
@@ -30,9 +30,7 @@ async fn status(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     .await
     .map_err(|e| CommandError::Internal(e.into()))?;
 
-    // Seam for issue #40 (bank connections and feed accounts): true once the
-    // company has at least one bank connection.
-    let has_connections = false;
+    let has_connections = connections::has_any(&mut cx.tx).await?;
 
     Ok(json!({
         "has_accounts": has_accounts,
