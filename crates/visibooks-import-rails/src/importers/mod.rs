@@ -10,6 +10,7 @@ pub mod connections;
 pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
+pub mod fixed_assets;
 pub mod grants;
 pub mod imported_transactions;
 pub mod invoices;
@@ -107,5 +108,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(invoices::InvoicesImporter),
         Box::new(escrow_changes_importer),
         Box::new(loan_payments::LoanPaymentsImporter),
+        Box::new(fixed_assets::FixedAssetsImporter),
+        Box::new(fixed_assets::FixedAssetDepreciationsImporter),
     ]
 }
