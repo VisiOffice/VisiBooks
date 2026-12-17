@@ -748,6 +748,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     )
     .await?;
     validate_connectors(cx, None, input.vendor_contact_id, input.loan_id, input.parent_asset_id).await?;
+    ensure_purchase_bill(cx, input.purchase_bill_id).await?;
 
     let asset_number = match explicit_number {
         Some(n) => n.to_owned(),
@@ -1017,6 +1018,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     )
     .await?;
     validate_connectors(cx, Some(before.id), vendor_contact_id, loan_id, parent_asset_id).await?;
+    ensure_purchase_bill(cx, purchase_bill_id).await?;
 
     let updated = store_fa::update_draft(
         &mut cx.tx,
@@ -2225,4 +2227,19 @@ async fn record_event_cost(cx: &mut Cx<'_>, input: RecordEventCostInput) -> Resu
         "asset_event": serialize_event(&updated_event),
         "journal_entry": serialize_journal_entry(&draft, &draft_lines),
     }))
+}
+
+/// `fixed_assets.purchase_bill_id` references `bills` (#86); refuse an unknown
+/// bill cleanly instead of surfacing the foreign-key violation as an internal
+/// error.
+async fn ensure_purchase_bill(cx: &mut Cx<'_>, purchase_bill_id: Option<Uuid>) -> Result<(), CommandError> {
+    if let Some(bid) = purchase_bill_id
+        && visibooks_store::bills::get_by_id(&mut cx.tx, bid).await?.is_none()
+    {
+        return Err(CommandError::refused(
+            "bill_not_found",
+            format!("bill {bid} not found in this company"),
+        ));
+    }
+    Ok(())
 }

@@ -113,6 +113,8 @@ struct UpdateSettings {
     default_revenue_account_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     default_gain_loss_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    ap_account_id: Option<Option<Uuid>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -287,6 +289,22 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             json!({ "from": before.default_gain_loss_account_id, "to": v }),
         );
         next.default_gain_loss_account_id = v;
+    }
+    if let Some(v) = input.ap_account_id {
+        if let Some(id) = v {
+            validate_settings_account(cx, id, AccountType::Liability, "invalid_ap_account", "accounts payable").await?;
+            let sub_type = accounts::get_by_id(&mut cx.tx, id).await?.and_then(|a| a.sub_type);
+            if sub_type != Some(AccountSubType::AccountsPayable) {
+                return Err(CommandError::refused(
+                    "invalid_ap_account",
+                    "accounts payable account must have sub_type accounts_payable",
+                ));
+            }
+        }
+        if v != before.ap_account_id {
+            changes.insert("ap_account_id".into(), json!({ "from": before.ap_account_id, "to": v }));
+            next.ap_account_id = v;
+        }
     }
 
     if changes.is_empty() {

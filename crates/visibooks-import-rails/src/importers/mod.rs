@@ -7,6 +7,8 @@ pub mod agent_keys;
 pub mod agent_proposals;
 pub mod agent_sessions;
 pub mod attachments;
+pub mod bill_sequences;
+pub mod bills;
 pub mod business_contexts;
 pub mod connections;
 pub mod contacts;
@@ -135,6 +137,8 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(feed_csv_importer),
         Box::new(merchant_mappings::MerchantMappingsImporter),
         Box::new(inventory::InventoryItemsImporter),
+        Box::new(bills::BillsImporter),
+        Box::new(bill_sequences::BillSequencesImporter),
         Box::new(inventory::InventoryMovementsImporter),
         Box::new(transaction_matches::TransactionMatchesImporter),
         Box::new(reconciliations::ReconciliationsImporter),
