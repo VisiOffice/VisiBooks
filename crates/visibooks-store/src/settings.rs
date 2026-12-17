@@ -36,6 +36,7 @@ pub struct CompanySettings {
     pub default_revenue_account_id: Option<Uuid>,
     pub default_gain_loss_account_id: Option<Uuid>,
     pub ap_account_id: Option<Uuid>,
+    pub payment_clearing_account_id: Option<Uuid>,
 }
 
 impl Default for CompanySettings {
@@ -60,6 +61,7 @@ impl Default for CompanySettings {
             default_revenue_account_id: None,
             default_gain_loss_account_id: None,
             ap_account_id: None,
+            payment_clearing_account_id: None,
         }
     }
 }
@@ -81,6 +83,7 @@ pub struct SettingsValues {
     pub default_revenue_account_id: Option<Uuid>,
     pub default_gain_loss_account_id: Option<Uuid>,
     pub ap_account_id: Option<Uuid>,
+    pub payment_clearing_account_id: Option<Uuid>,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -100,6 +103,7 @@ impl From<&CompanySettings> for SettingsValues {
             default_revenue_account_id: s.default_revenue_account_id,
             default_gain_loss_account_id: s.default_gain_loss_account_id,
             ap_account_id: s.ap_account_id,
+            payment_clearing_account_id: s.payment_clearing_account_id,
         }
     }
 }
@@ -119,6 +123,7 @@ pub struct ImportSettings {
     pub require_full_classification: bool,
     pub ledger_start_date: Option<NaiveDate>,
     pub default_gain_loss_account_id: Option<Uuid>,
+    pub payment_clearing_account_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -152,6 +157,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         default_revenue_account_id: r.get("default_revenue_account_id"),
         default_gain_loss_account_id: r.get("default_gain_loss_account_id"),
         ap_account_id: r.get("ap_account_id"),
+        payment_clearing_account_id: r.get("payment_clearing_account_id"),
     })
 }
 
@@ -175,7 +181,8 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.sales_discounts_account_id,
            cs.default_revenue_account_id,
            cs.default_gain_loss_account_id,
-           cs.ap_account_id
+           cs.ap_account_id,
+           cs.payment_clearing_account_id
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -229,10 +236,11 @@ pub async fn upsert_settings(
              default_revenue_account_id,
              default_gain_loss_account_id,
              ap_account_id,
+             payment_clearing_account_id,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -248,6 +256,7 @@ pub async fn upsert_settings(
              default_revenue_account_id = EXCLUDED.default_revenue_account_id,
              default_gain_loss_account_id = EXCLUDED.default_gain_loss_account_id,
              ap_account_id = EXCLUDED.ap_account_id,
+             payment_clearing_account_id = EXCLUDED.payment_clearing_account_id,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -265,6 +274,7 @@ pub async fn upsert_settings(
     .bind(values.default_revenue_account_id)
     .bind(values.default_gain_loss_account_id)
     .bind(values.ap_account_id)
+    .bind(values.payment_clearing_account_id)
     .bind(now)
     .execute(&mut **tx)
     .await?;
@@ -361,7 +371,8 @@ pub async fn upsert_imported_settings(
             && existing.segmentation_enabled == input.segmentation_enabled
             && existing.require_full_classification == input.require_full_classification
             && existing.ledger_start_date == input.ledger_start_date
-            && existing.default_gain_loss_account_id == input.default_gain_loss_account_id;
+            && existing.default_gain_loss_account_id == input.default_gain_loss_account_id
+            && existing.payment_clearing_account_id == input.payment_clearing_account_id;
         if same {
             return Ok(UpsertOutcome::Unchanged);
         }
@@ -380,7 +391,8 @@ pub async fn upsert_imported_settings(
                  require_full_classification = $11,
                  ledger_start_date = $12,
                  default_gain_loss_account_id = $13,
-                 updated_at = $14
+                 payment_clearing_account_id = $14,
+                 updated_at = $15
              WHERE company_id = $1",
         )
         .bind(company_id)
@@ -396,6 +408,7 @@ pub async fn upsert_imported_settings(
         .bind(input.require_full_classification)
         .bind(input.ledger_start_date)
         .bind(input.default_gain_loss_account_id)
+        .bind(input.payment_clearing_account_id)
         .bind(input.updated_at)
         .execute(&mut **tx)
         .await?;
@@ -417,10 +430,11 @@ pub async fn upsert_imported_settings(
              require_full_classification,
              ledger_start_date,
              default_gain_loss_account_id,
+             payment_clearing_account_id,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
     )
     .bind(company_id)
     .bind(input.default_basis.as_str())
@@ -435,6 +449,7 @@ pub async fn upsert_imported_settings(
     .bind(input.require_full_classification)
     .bind(input.ledger_start_date)
     .bind(input.default_gain_loss_account_id)
+    .bind(input.payment_clearing_account_id)
     .bind(input.created_at)
     .bind(input.updated_at)
     .execute(&mut **tx)

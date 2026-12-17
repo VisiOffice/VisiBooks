@@ -27,6 +27,7 @@ pub mod loan_payments;
 pub mod loans;
 pub mod merchant_mappings;
 pub mod opening_balance_versions;
+pub mod payments;
 pub mod people;
 pub mod periods;
 pub mod reconciliations;
@@ -148,5 +149,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(tax_documents_importer),
         Box::new(business_contexts::BusinessContextsImporter),
         Box::new(feed_overlap_decisions::FeedOverlapDecisionsImporter),
+        Box::new(payments::PaymentsImporter),
+        Box::new(payments::PaymentApplicationsImporter),
     ]
 }

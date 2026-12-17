@@ -35,6 +35,7 @@ mod ledger_export;
 mod loan;
 mod merchant_mapping;
 mod opening_balance;
+mod payment;
 mod period;
 mod proposal;
 mod reconciliation;
@@ -106,6 +107,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     loan::COMMANDS,
     merchant_mapping::COMMANDS,
     opening_balance::COMMANDS,
+    payment::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
     reconciliation::COMMANDS,

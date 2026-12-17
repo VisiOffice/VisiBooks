@@ -1143,14 +1143,23 @@ pub struct ActiveInvoiceApplications {
 /// Checks whether any active payment or credit application references
 /// `invoice_id`.
 ///
-/// SEAM(#73, #74): `payment_applications` (#74) and `credit_applications` /
-/// `credit_note_applications` (#73) do not exist on `main` yet. Until those
-/// issues land, this probes `to_regclass(...)` dynamically and returns `false`
-/// when a table is absent; once they land, #73/#74 should replace the dynamic
-/// table probe with direct typed queries (and honor any void/deleted filter if
-/// soft-deleted rows exist).
+/// Active customer payment applications are queried directly from
+/// `payment_applications` (`status = 'active'`, #74).
+///
+/// SEAM(#73): `credit_applications` / `credit_note_applications` (#73) do not
+/// exist on `main` yet. Until #73 lands, the credit half probes
+/// `to_regclass(...)` dynamically and returns `false` when absent.
 pub async fn active_applications(tx: &mut Tx, invoice_id: Uuid) -> anyhow::Result<ActiveInvoiceApplications> {
-    let has_payment_applications = table_has_invoice_reference(tx, "public.payment_applications", invoice_id).await?;
+    let has_payment_applications: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM payment_applications
+             WHERE invoice_id = $1 AND status = 'active'
+         )",
+    )
+    .bind(invoice_id)
+    .fetch_one(&mut **tx)
+    .await?;
     let has_credit_applications = table_has_invoice_reference(tx, "public.credit_applications", invoice_id).await?
         || table_has_invoice_reference(tx, "public.credit_note_applications", invoice_id).await?;
     Ok(ActiveInvoiceApplications {
@@ -1262,4 +1271,48 @@ pub async fn upsert_imported_sequence(
     .await?;
 
     Ok(UpsertOutcome::Inserted)
+}
+
+// ── Customer payment balance updates (#74) ────────────────────────────────────
+
+/// Locks the requested invoices in deterministic UUID order (`ORDER BY id ASC`)
+/// to prevent deadlocks during concurrent payment applications or voids.
+pub async fn get_many_for_update(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Invoice>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {INVOICE_COLS} FROM invoices WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(invoice_from_row).collect()
+}
+
+/// Updates only `amount_paid_cents`, `balance_due_cents`, and `updated_at` on a
+/// posted invoice (never touches document totals).
+pub async fn update_payment_balances(
+    tx: &mut Tx,
+    id: Uuid,
+    amount_paid_cents: Cents,
+    balance_due_cents: Cents,
+    now: DateTime<Utc>,
+) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET amount_paid_cents = $2, \
+             balance_due_cents = $3, \
+             updated_at = $4 \
+         WHERE id = $1 AND status = 'posted' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(amount_paid_cents.0)
+        .bind(balance_due_cents.0)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
 }

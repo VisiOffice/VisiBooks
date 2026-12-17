@@ -28,7 +28,7 @@ use visibooks_domain::invariants::{
 };
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
-use visibooks_store::{Tx, accounts, feed_health, inventory, journal, reports, settings};
+use visibooks_store::{Tx, accounts, feed_health, inventory, journal, payments, reports, settings};
 
 /// Read-only context supplied to each invariant check inside its savepoint.
 pub struct CheckContext<'a> {
@@ -81,10 +81,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         issue: 91,
         reason: "vendor payments and credit on account are not yet available",
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
-        issue: 74,
-        reason: "customer and vendor payment GL postings are not yet available (#74, #89)",
+        run: applied_payments_reached_the_ledger,
     },
     RegisteredCheck::NotYetAvailable {
         name: CHECK_CLEARING_COMES_BACK_TO_ZERO,
@@ -439,6 +438,27 @@ pub fn disconnected_feed<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
         let inputs = feed_health::load_connection_health_inputs(cx.tx).await?;
         Ok(domain_feed_health::check_disconnected_feed(&inputs, cx.now))
+    })
+}
+
+/// `applied_payments_reached_the_ledger`: flags any non-void clearing payment
+/// whose GL posting failed so the subledger never silently diverges from A/R.
+///
+/// SEAM(#89): Add the vendor payments bucket here once `vendor_payments` (#89)
+/// lands.
+pub fn applied_payments_reached_the_ledger<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let customer = payments::failed_gl_summary(cx.tx).await?;
+        let buckets = [visibooks_domain::payment::FailedPaymentGlBucket {
+            label: "customer payments",
+            count: customer.count,
+            total_cents: customer.total_cents,
+            oldest_at: customer.oldest_at,
+            reasons: customer.reasons,
+        }];
+        Ok(visibooks_domain::payment::check_applied_payments_reached_the_ledger(
+            &buckets,
+        ))
     })
 }
 

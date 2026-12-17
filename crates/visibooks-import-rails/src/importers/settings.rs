@@ -58,26 +58,20 @@ impl TableImporter for SettingsImporter {
             let has_default_gain_loss = cx
                 .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "default_gain_loss_account_id")
                 .await?;
-            let select_sql = if has_default_gain_loss {
-                "SELECT id,
-                        default_basis,
-                        books_kept_elsewhere,
-                        ai_enabled,
-                        ai_categorization_enabled,
-                        ai_narratives_enabled,
-                        agents_paused_at::timestamptz AS agents_paused_at,
-                        agents_paused_by_id,
-                        segmentation_enabled,
-                        require_full_classification,
-                        ledger_start_date,
-                        default_gain_loss_account_id,
-                        inbox_token,
-                        created_at::timestamptz AS created_at,
-                        updated_at::timestamptz AS updated_at
-                 FROM books_settings
-                 WHERE owner_type = $1 AND owner_id = $2
-                 ORDER BY id"
+            let has_payment_clearing = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "payment_clearing_account_id")
+                .await?;
+            let gain_loss_expr = if has_default_gain_loss {
+                "default_gain_loss_account_id"
             } else {
+                "NULL::bigint AS default_gain_loss_account_id"
+            };
+            let clearing_expr = if has_payment_clearing {
+                "payment_clearing_account_id"
+            } else {
+                "NULL::bigint AS payment_clearing_account_id"
+            };
+            let select_sql = format!(
                 "SELECT id,
                         default_basis,
                         books_kept_elsewhere,
@@ -89,16 +83,17 @@ impl TableImporter for SettingsImporter {
                         segmentation_enabled,
                         require_full_classification,
                         ledger_start_date,
-                        NULL::bigint AS default_gain_loss_account_id,
+                        {gain_loss_expr},
+                        {clearing_expr},
                         inbox_token,
                         created_at::timestamptz AS created_at,
                         updated_at::timestamptz AS updated_at
                  FROM books_settings
                  WHERE owner_type = $1 AND owner_id = $2
                  ORDER BY id"
-            };
+            );
 
-            let rows = sqlx::query(select_sql)
+            let rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
                 .bind(cx.rails_owner_type)
                 .bind(cx.rails_company_id)
                 .fetch_all(&mut *cx.rails_tx)
@@ -136,6 +131,7 @@ impl TableImporter for SettingsImporter {
             let require_full_classification: bool = row.get("require_full_classification");
             let ledger_start_date: Option<NaiveDate> = row.get("ledger_start_date");
             let rails_default_gain_loss_account_id: Option<i64> = row.get("default_gain_loss_account_id");
+            let rails_payment_clearing_account_id: Option<i64> = row.get("payment_clearing_account_id");
             let raw_inbox_token: Option<String> = row.get("inbox_token");
             let created_at: DateTime<Utc> = row.get("created_at");
             let updated_at: DateTime<Utc> = row.get("updated_at");
@@ -200,6 +196,24 @@ impl TableImporter for SettingsImporter {
                 },
             };
 
+            let payment_clearing_account_id = match rails_payment_clearing_account_id {
+                None => None,
+                Some(rails_acct_id) => match cx.lookup_id(RAILS_TABLE_ACCOUNTS, rails_acct_id).await? {
+                    Some(account_id) => Some(account_id),
+                    None => {
+                        outcome.flag(
+                            rails_id,
+                            "missing_payment_clearing_account",
+                            format!(
+                                "Rails books_settings {rails_id} has payment_clearing_account_id={rails_acct_id} \
+                                 which was not found in imported accounts; cleared"
+                            ),
+                        );
+                        None
+                    }
+                },
+            };
+
             let imported = ImportSettings {
                 default_basis,
                 books_kept_elsewhere,
@@ -213,6 +227,7 @@ impl TableImporter for SettingsImporter {
                 require_full_classification,
                 ledger_start_date,
                 default_gain_loss_account_id,
+                payment_clearing_account_id,
                 created_at,
                 updated_at,
             };

@@ -10,10 +10,11 @@ use tower::ServiceExt;
 use uuid::Uuid;
 use visibooks_domain::commands::{CommandSpec, NO_INPUT, RiskTier};
 use visibooks_domain::invariants::{
-    CHECK_BALANCE_CHECK_UNAVAILABLE, CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BANK_BALANCE_DRIFT,
-    CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
-    CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS, CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST,
-    CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_TRIAL_BALANCE_TIES,
+    CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER, CHECK_BALANCE_CHECK_UNAVAILABLE, CHECK_BALANCES_VISIBLE_IN_REPORTS,
+    CHECK_BANK_BALANCE_DRIFT, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT,
+    CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
+    CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST, CHECK_PROVIDER_AGREES_WITH_THE_ROW,
+    CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::{self, CommandError, Mode};
@@ -152,6 +153,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
         r["passed"],
         json!([
             CHECK_TRIAL_BALANCE_TIES,
+            CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
             CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
             CHECK_BALANCES_VISIBLE_IN_REPORTS,
@@ -169,7 +171,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
 
     // All remaining catalog checks are explicitly reported in `skipped` with their issue number.
     let skipped = r["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 8);
+    assert_eq!(skipped.len(), 7);
     for item in skipped {
         assert!(!item["check"].as_str().unwrap().is_empty());
         assert!(!item["reason"].as_str().unwrap().is_empty());
