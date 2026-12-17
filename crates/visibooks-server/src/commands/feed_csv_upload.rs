@@ -17,7 +17,7 @@ use visibooks_store::connections;
 use visibooks_store::feed_csv_uploads::{self, CreatePreviewOutcome, FeedCsvUploadRow, MarkImported, NewFeedCsvUpload};
 use visibooks_store::new_id;
 
-use super::{CommandError, Cx, parse};
+use super::{CommandError, Cx, automation, parse};
 use crate::Actor;
 use crate::storage::SignedDownloadRequest;
 
@@ -110,55 +110,57 @@ fn normalized_download_filename(original_filename: &str) -> String {
     format!("{stem}.normalized.json")
 }
 
-/// Outcome of the post-import automation hook (transfer matching + auto-apply
-/// categorization rules, owned by issue #55).
+/// Outcome of the post-import automation hook (owned by issue #55).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostImportOutcome {
+    pub run_id: Option<Uuid>,
     pub transfer_matches: usize,
+    pub check_matched: usize,
+    pub loan_matched: usize,
+    pub stripe_payout_matched: usize,
     pub auto_applied: usize,
+    pub merchant_applied: usize,
+    pub pending_count: i64,
     pub failed: bool,
 }
 
-/// Executes a post-import automation callback in isolation so any failure is
-/// logged and reported as `failed: true` without aborting or rolling back a
-/// committed CSV import.
-///
-/// Seam for issue #55 (post-import transfer matching and rule auto-apply).
-pub fn isolate_post_import_result(upload_id: Uuid, res: Result<(usize, usize), anyhow::Error>) -> PostImportOutcome {
-    match res {
-        Ok((transfer_matches, auto_applied)) => PostImportOutcome {
-            transfer_matches,
-            auto_applied,
-            failed: false,
-        },
-        Err(err) => {
-            tracing::error!(
-                feed_csv_upload_id = %upload_id,
-                error = %err,
-                "post-import automation failed after CSV confirm; import remains committed"
-            );
-            PostImportOutcome {
-                transfer_matches: 0,
-                auto_applied: 0,
-                failed: true,
-            }
+impl From<automation::PostImportOutcome> for PostImportOutcome {
+    fn from(o: automation::PostImportOutcome) -> Self {
+        Self {
+            run_id: o.run_id,
+            transfer_matches: o.transfer_matches,
+            check_matched: o.check_matched,
+            loan_matched: o.loan_matched,
+            stripe_payout_matched: o.stripe_payout_matched,
+            auto_applied: o.auto_applied,
+            merchant_applied: o.merchant_applied,
+            pending_count: o.pending_count,
+            failed: o.failed,
         }
     }
 }
 
-/// Seam for issue #55: post-import transfer matching and categorization rule
-/// auto-apply over the company's pending bank inbox backlog.
-///
-/// Currently a no-op returning zero matches/auto-applied; issue #55 will plug
-/// in the post-import processor here (running in a savepoint or after commit so
-/// failures never fail or roll back the CSV import).
+/// Runs the post-import automation pipeline over the company's pending bank
+/// inbox backlog inside an isolated savepoint so any failure is recorded and
+/// reported (`post_import_failed: true`) without failing the CSV import.
 async fn run_post_import_hook(
-    _cx: &mut Cx<'_>,
+    cx: &mut Cx<'_>,
     _feed_account_id: Uuid,
     upload_id: Uuid,
-    _imported_count: usize,
+    imported_count: usize,
 ) -> PostImportOutcome {
-    isolate_post_import_result(upload_id, Ok((0, 0)))
+    automation::run_post_import_isolated(
+        cx,
+        automation::PostImportOptions {
+            only_ids: None,
+            exclude_ids: None,
+            imported_count,
+            trigger: "feed_csv_upload.confirm",
+            source_entity_id: Some(upload_id),
+        },
+    )
+    .await
+    .into()
 }
 
 #[derive(Deserialize)]
@@ -601,7 +603,13 @@ async fn confirm(cx: &mut Cx<'_>, input: ConfirmInput) -> Result<Value, CommandE
         "error_count": updated.error_count,
         "imported_transaction_ids": created_ids,
         "transfer_matches": post_import.transfer_matches,
+        "check_matched": post_import.check_matched,
+        "loan_matched": post_import.loan_matched,
+        "stripe_payout_matched": post_import.stripe_payout_matched,
         "auto_applied": post_import.auto_applied,
+        "merchant_applied": post_import.merchant_applied,
+        "pending_count": post_import.pending_count,
+        "automation_run_id": post_import.run_id,
         "post_import_failed": post_import.failed,
         "idempotent_replay": false,
     }))
@@ -687,33 +695,4 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
     let rows = feed_csv_uploads::list(&mut cx.tx, input.feed_account_id, input.status, limit).await?;
     let serialized: Vec<Value> = rows.iter().map(serialize_upload).collect();
     Ok(json!({ "feed_csv_uploads": serialized }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn post_import_isolation_catches_errors_without_failing_import() {
-        let upload_id = Uuid::now_v7();
-        let ok = isolate_post_import_result(upload_id, Ok((2, 5)));
-        assert_eq!(
-            ok,
-            PostImportOutcome {
-                transfer_matches: 2,
-                auto_applied: 5,
-                failed: false,
-            }
-        );
-
-        let err = isolate_post_import_result(upload_id, Err(anyhow::anyhow!("post-import boom")));
-        assert_eq!(
-            err,
-            PostImportOutcome {
-                transfer_matches: 0,
-                auto_applied: 0,
-                failed: true,
-            }
-        );
-    }
 }
