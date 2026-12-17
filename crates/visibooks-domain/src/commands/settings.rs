@@ -12,11 +12,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "settings.update",
-        summary: "Update company-wide ledger and AI settings. Use agents.pause / agents.resume to pause or resume agents.",
+        summary: "Update company-wide ledger, AI, and receivables posting account settings. Use agents.pause / agents.resume to pause or resume agents.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"default_basis":{"type":"string","enum":["accrual","cash"]},"books_kept_elsewhere":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"ai_categorization_enabled":{"type":"boolean"},"ai_narratives_enabled":{"type":"boolean"},"segmentation_enabled":{"type":"boolean"},"require_full_classification":{"type":"boolean"},"transfer_match_window_days":{"type":"integer","minimum":0,"maximum":365,"description":"Maximum calendar days between opposite-signed feed rows to auto-suggest a transfer match (default 3)."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"default_basis":{"type":"string","enum":["accrual","cash"]},"books_kept_elsewhere":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"ai_categorization_enabled":{"type":"boolean"},"ai_narratives_enabled":{"type":"boolean"},"segmentation_enabled":{"type":"boolean"},"require_full_classification":{"type":"boolean"},"transfer_match_window_days":{"type":"integer","minimum":0,"maximum":365,"description":"Maximum calendar days between opposite-signed feed rows to auto-suggest a transfer match (default 3)."},"ar_account_id":{"type":["string","null"],"format":"uuid","description":"Accounts Receivable asset account used when posting invoices."},"tax_payable_account_id":{"type":["string","null"],"format":"uuid","description":"Default Tax Payable liability account used when posting invoice sales tax."},"sales_discounts_account_id":{"type":["string","null"],"format":"uuid","description":"Sales Discounts contra-revenue account used when posting discounted invoices."},"default_revenue_account_id":{"type":["string","null"],"format":"uuid","description":"Default Revenue account used for invoice lines with no explicit revenue_account_id."}}}"#,
     },
     CommandSpec {
         name: "agents.pause",

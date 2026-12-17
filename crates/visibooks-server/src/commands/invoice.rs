@@ -6,16 +6,23 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::invoice::{
-    self, InvoiceCalculationError, InvoiceLineCalcInput, InvoiceStatus, InvoiceValidationError, MAX_EXTERNAL_CHARS,
+    self, InvoiceCalculationError, InvoiceLineCalcInput, InvoicePostingAccounts, InvoicePostingError,
+    InvoicePostingInput, InvoicePostingLine, InvoiceStatus, InvoiceValidationError, MAX_EXTERNAL_CHARS,
     MAX_INVOICE_NUMBER_CHARS, MAX_NOTES_CHARS, Quantity,
 };
+use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::service::InvoiceLineOverrides;
+use visibooks_domain::tax_rate::{self, TaxAccountDestination, TaxRateAccounts, TaxSide};
 use visibooks_store::invoices::{
-    self, Invoice, InvoiceFilter, InvoiceLine, NewDraftInvoice, NewInvoiceLine, UpdateDraftInvoice, WriteError,
+    self, Invoice, InvoiceFilter, InvoiceLine, InvoiceLinePostUpdate, NewDraftInvoice, NewInvoiceLine,
+    PostInvoiceUpdate, UpdateDraftInvoice, WriteError,
 };
-use visibooks_store::{accounts, contacts, segments, services, tax_rates};
+use visibooks_store::{accounts, contacts, journal, periods, segments, services, settings, tax_rates};
 
+use super::journal as journal_cmd;
+use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
+use crate::Actor;
 
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const MAX_LIST_LIMIT: i64 = 500;
@@ -27,6 +34,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "invoice.create" => create(cx, parse(input)?).await,
         "invoice.update" => update(cx, parse(input)?).await,
         "invoice.delete" => delete(cx, parse(input)?).await,
+        "invoice.post" => post(cx, parse(input)?).await,
+        "invoice.void" => void(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -99,6 +108,7 @@ struct SerializedInvoice {
     posted_at: Option<DateTime<Utc>>,
     voided_at: Option<DateTime<Utc>>,
     last_sent_at: Option<DateTime<Utc>>,
+    payment_token: Option<String>,
     notes: Option<String>,
     reminder_policy_id: Option<Uuid>,
     reminders_paused: bool,
@@ -157,6 +167,7 @@ fn serialize_invoice(inv: Invoice, contact_name: String) -> SerializedInvoice {
         posted_at: inv.posted_at,
         voided_at: inv.voided_at,
         last_sent_at: inv.last_sent_at,
+        payment_token: inv.payment_token,
         notes: inv.notes,
         reminder_policy_id: inv.reminder_policy_id,
         reminders_paused: inv.reminders_paused,
@@ -1043,4 +1054,452 @@ fn record_change<T: PartialEq + Serialize>(changes: &mut Map<String, Value>, fie
     if before != after {
         changes.insert(field.to_owned(), json!({ "from": before, "to": after }));
     }
+}
+
+// ── Posting & voiding (#71) ───────────────────────────────────────────────────
+
+fn posting_err(e: InvoicePostingError) -> CommandError {
+    CommandError::refused(e.code(), e.to_string())
+}
+
+fn new_payment_token() -> String {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).expect("random bytes");
+    hex::encode(bytes)
+}
+
+/// Result of [`post_invoice_in_tx`], shared by `invoice.post` and
+/// `proposal.create` / `proposal.approve` (`invoice_post`).
+pub(crate) struct PostedInvoiceOutcome {
+    pub(crate) invoice: Invoice,
+    pub(crate) detail: Value,
+    pub(crate) journal_entry: Value,
+    pub(crate) journal_entry_id: Uuid,
+}
+
+/// Posts a draft customer invoice in the caller's transaction:
+/// locks the invoice row, recalculates totals (unless externally sourced),
+/// snapshots line tax rates, assigns the next gapless sequence number if blank,
+/// builds the balanced journal entry via [`invoice::build_posting_entry`],
+/// resolves/creates the open period via
+/// [`period_cmd::find_or_create_open_period_for_date`], posts the entry via
+/// [`journal_cmd::create_and_post_entry_in_tx`], always issues a
+/// `payment_token`, marks the invoice posted, and emits `invoice.posted`.
+pub(crate) async fn post_invoice_in_tx(
+    cx: &mut Cx<'_>,
+    invoice_id: Uuid,
+) -> Result<PostedInvoiceOutcome, CommandError> {
+    let before = invoices::get_for_update(&mut cx.tx, invoice_id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if !before.status.is_draft() {
+        return Err(CommandError::conflict_with(
+            "invoice_not_draft",
+            format!("invoice is not a draft (current status: {})", before.status),
+            Map::new(),
+        ));
+    }
+
+    let existing_lines = invoices::list_lines(&mut cx.tx, before.id).await?;
+    if existing_lines.is_empty() {
+        return Err(posting_err(InvoicePostingError::EmptyInvoice));
+    }
+
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    let Some(ledger_start_date) = company_settings.ledger_start_date else {
+        return Err(CommandError::refused(
+            "ledger_start_date_missing",
+            "opening balances must be saved before posting invoices",
+        ));
+    };
+
+    let contact = contacts::get_by_id(&mut cx.tx, before.contact_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("contact_not_found", "contact not found"))?;
+
+    // Resolve tax rates for snapshotting and per-rate collected account lookup.
+    struct ResolvedTax {
+        rate_millipercent: i32,
+        collected_account_id: Option<Uuid>,
+    }
+    let mut tax_cache: HashMap<Uuid, ResolvedTax> = HashMap::new();
+    let mut rate_lookup: HashMap<Uuid, i32> = HashMap::new();
+
+    for line in &existing_lines {
+        if let Some(tid) = line.tax_rate_id
+            && !tax_cache.contains_key(&tid)
+        {
+            let Some(tr) = tax_rates::get_by_id(&mut cx.tx, tid).await? else {
+                return Err(CommandError::refused("tax_rate_not_found", "tax rate not found"));
+            };
+            let dest = tax_rate::tax_account_for(
+                TaxRateAccounts {
+                    kind: tr.kind,
+                    recoverable: tr.recoverable,
+                    collected_account_id: tr.collected_account_id,
+                    reclaimable_account_id: tr.reclaimable_account_id,
+                },
+                TaxSide::Sales,
+            )
+            .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+            let collected_account_id = match dest {
+                TaxAccountDestination::Account(id) => Some(id),
+                TaxAccountDestination::DefaultTaxPayable | TaxAccountDestination::NonRecoverablePurchaseTax => None,
+            };
+            rate_lookup.insert(tid, tr.rate_millipercent);
+            tax_cache.insert(
+                tid,
+                ResolvedTax {
+                    rate_millipercent: tr.rate_millipercent,
+                    collected_account_id,
+                },
+            );
+        }
+    }
+
+    // Recalculate totals unless the invoice came from an external source (in
+    // which case the source's stored totals are trusted verbatim).
+    let is_external = before.source.is_some();
+    let (subtotal_cents, tax_cents, total_cents, balance_due_cents, line_updates, line_amounts, line_taxes) =
+        if is_external {
+            let mut updates = Vec::with_capacity(existing_lines.len());
+            let mut amounts = Vec::with_capacity(existing_lines.len());
+            let mut taxes = Vec::with_capacity(existing_lines.len());
+            for line in &existing_lines {
+                let snapshot = line
+                    .tax_rate_id
+                    .and_then(|tid| tax_cache.get(&tid).map(|t| t.rate_millipercent))
+                    .or(line.tax_rate_millipercent_snapshot);
+                updates.push(InvoiceLinePostUpdate {
+                    id: line.id,
+                    amount_cents: line.amount_cents,
+                    tax_rate_millipercent_snapshot: snapshot,
+                    tax_amount_cents: line.tax_amount_cents,
+                });
+                amounts.push(line.amount_cents);
+                taxes.push(line.tax_amount_cents);
+            }
+            (
+                before.subtotal_cents,
+                before.tax_cents,
+                before.total_cents,
+                before.balance_due_cents,
+                updates,
+                amounts,
+                taxes,
+            )
+        } else {
+            let calc_inputs: Vec<InvoiceLineCalcInput> = existing_lines
+                .iter()
+                .map(|line| InvoiceLineCalcInput {
+                    quantity: line.quantity,
+                    unit_price: line.unit_price_cents,
+                    tax_rate_millipercent: line
+                        .tax_rate_id
+                        .and_then(|tid| tax_cache.get(&tid).map(|t| t.rate_millipercent)),
+                })
+                .collect();
+            let computed = invoice::calculate_totals(
+                &calc_inputs,
+                before.discount_cents,
+                before.amount_paid_cents,
+                InvoiceStatus::Posted,
+            )
+            .map_err(calc_err)?;
+
+            let mut updates = Vec::with_capacity(existing_lines.len());
+            let mut amounts = Vec::with_capacity(existing_lines.len());
+            let mut taxes = Vec::with_capacity(existing_lines.len());
+            for (line, comp) in existing_lines.iter().zip(computed.lines.iter()) {
+                let snapshot = line
+                    .tax_rate_id
+                    .and_then(|tid| tax_cache.get(&tid).map(|t| t.rate_millipercent));
+                updates.push(InvoiceLinePostUpdate {
+                    id: line.id,
+                    amount_cents: comp.amount,
+                    tax_rate_millipercent_snapshot: snapshot,
+                    tax_amount_cents: comp.tax_amount,
+                });
+                amounts.push(comp.amount);
+                taxes.push(comp.tax_amount);
+            }
+            (
+                computed.subtotal,
+                computed.tax,
+                computed.total,
+                computed.balance_due,
+                updates,
+                amounts,
+                taxes,
+            )
+        };
+
+    // Resolve optional segment -> (segment_type_id, segment_id) for each line.
+    let mut segment_type_by_id: HashMap<Uuid, Uuid> = HashMap::new();
+    for line in &existing_lines {
+        if let Some(seg_id) = line.segment_id
+            && !segment_type_by_id.contains_key(&seg_id)
+        {
+            let Some(seg) = segments::get_segment_by_id(&mut cx.tx, seg_id).await? else {
+                return Err(CommandError::refused("segment_not_found", "segment not found"));
+            };
+            segment_type_by_id.insert(seg_id, seg.segment_type_id);
+        }
+    }
+
+    // Assign sequential number (locked FOR UPDATE) only when blank.
+    let invoice_number = match before.invoice_number {
+        Some(existing) => existing,
+        None => invoices::next_invoice_number(&mut cx.tx, cx.company_id, cx.now)
+            .await
+            .map_err(write_err)?,
+    };
+
+    let posting_lines: Vec<InvoicePostingLine> = existing_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| InvoicePostingLine {
+            description: line.description.clone(),
+            amount_cents: line_amounts[idx],
+            tax_amount_cents: line_taxes[idx],
+            tax_collected_account_id: line
+                .tax_rate_id
+                .and_then(|tid| tax_cache.get(&tid).and_then(|t| t.collected_account_id)),
+            revenue_account_id: line.revenue_account_id,
+            segment: line.segment_id.map(|seg_id| (segment_type_by_id[&seg_id], seg_id)),
+        })
+        .collect();
+
+    let built = invoice::build_posting_entry(&InvoicePostingInput {
+        invoice_number: &invoice_number,
+        customer_name: &contact.name,
+        contact_id: before.contact_id,
+        issue_date: before.issue_date,
+        ledger_start_date,
+        discount_cents: before.discount_cents,
+        total_cents,
+        fallback_tax_cents: if is_external { tax_cents } else { Cents::ZERO },
+        lines: &posting_lines,
+        accounts: InvoicePostingAccounts {
+            ar_account_id: company_settings.ar_account_id,
+            default_revenue_account_id: company_settings.default_revenue_account_id,
+            tax_payable_account_id: company_settings.tax_payable_account_id,
+            sales_discounts_account_id: company_settings.sales_discounts_account_id,
+        },
+    })
+    .map_err(posting_err)?;
+
+    // Single period rule: open period covering effective entry date, or create
+    // the calendar-month open period; refuses closed periods with `period_locked`.
+    let period = period_cmd::find_or_create_open_period_for_date(cx, built.entry_date).await?;
+
+    let je_lines: Vec<journal_cmd::LineInput> = built
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| journal_cmd::LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: Some(l.memo.clone()),
+            contact_id: None,
+            position: Some((idx as i32) + 1),
+            segments: l
+                .segments
+                .iter()
+                .map(|&(segment_type_id, segment_id)| journal_cmd::LineSegmentInput {
+                    segment_type_id,
+                    segment_id,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let entry_source = if matches!(cx.actor, Actor::System) {
+        EntrySource::Import
+    } else {
+        EntrySource::Manual
+    };
+
+    let (posted_je, totals) = journal_cmd::create_and_post_entry_in_tx(
+        cx,
+        journal_cmd::PostEntryParams {
+            period,
+            entry_date: built.entry_date,
+            memo: Some(built.memo.clone()),
+            entry_type: EntryType::Standard,
+            source: entry_source,
+            contact_id: Some(built.contact_id),
+            lines: je_lines,
+        },
+    )
+    .await?;
+
+    // Persist line snapshots & recalculated amounts while invoice is still draft.
+    invoices::update_lines_for_posting(&mut cx.tx, &line_updates, cx.now)
+        .await
+        .map_err(write_err)?;
+
+    // Always issue a public payment token (never gated on payment processor setup).
+    let payment_token = before.payment_token.unwrap_or_else(new_payment_token);
+
+    let posted = invoices::mark_posted(
+        &mut cx.tx,
+        before.id,
+        PostInvoiceUpdate {
+            invoice_number: &invoice_number,
+            subtotal_cents,
+            tax_cents,
+            total_cents,
+            balance_due_cents,
+            journal_entry_id: posted_je.id,
+            payment_token: &payment_token,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| CommandError::conflict_with("invoice_not_draft", "invoice is no longer a draft", Map::new()))?;
+
+    let stored_lines = invoices::list_lines(&mut cx.tx, posted.id).await?;
+    let detail = serde_json::to_value(SerializedInvoiceDetail {
+        invoice: serialize_invoice(posted.clone(), contact.name),
+        lines: stored_lines
+            .into_iter()
+            .map(|l| serialize_line(l, &rate_lookup))
+            .collect(),
+    })
+    .map_err(|e| CommandError::Internal(e.into()))?;
+
+    let je_summary = json!({
+        "id": posted_je.id,
+        "period_id": posted_je.period_id,
+        "entry_date": posted_je.entry_date,
+        "memo": posted_je.memo,
+        "status": posted_je.status,
+        "entry_type": posted_je.entry_type,
+        "source": posted_je.source,
+        "contact_id": posted_je.contact_id,
+        "total_debits": totals.debits,
+        "total_credits": totals.credits,
+        "lines": built.lines.iter().enumerate().map(|(idx, l)| json!({
+            "position": idx + 1,
+            "account_id": l.account_id,
+            "side": l.side,
+            "amount": l.amount,
+            "memo": l.memo,
+            "segments": l.segments.iter().map(|(st, s)| json!({
+                "segment_type_id": st,
+                "segment_id": s,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    });
+
+    cx.emit(
+        "invoice.posted",
+        Some(posted.id),
+        json!({
+            "invoice_id": posted.id,
+            "invoice_number": posted.invoice_number,
+            "contact_id": posted.contact_id,
+            "journal_entry_id": posted_je.id,
+            "entry_date": posted_je.entry_date,
+            "total_cents": posted.total_cents,
+            "balance_due_cents": posted.balance_due_cents,
+        }),
+    )
+    .await?;
+
+    Ok(PostedInvoiceOutcome {
+        invoice: posted,
+        detail,
+        journal_entry: je_summary,
+        journal_entry_id: posted_je.id,
+    })
+}
+
+async fn post(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let outcome = post_invoice_in_tx(cx, input.id).await?;
+    Ok(json!({
+        "invoice": outcome.detail,
+        "journal_entry": outcome.journal_entry,
+        "would_debit_ar_minor": outcome.invoice.total_cents,
+    }))
+}
+
+async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let before = invoices::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if before.status != InvoiceStatus::Posted {
+        return Err(CommandError::conflict_with(
+            "invoice_not_posted",
+            format!("only posted invoices can be voided (current status: {})", before.status),
+            Map::new(),
+        ));
+    }
+
+    let apps = invoices::active_applications(&mut cx.tx, before.id).await?;
+    if apps.has_payment_applications || before.amount_paid_cents.is_positive() {
+        return Err(CommandError::refused(
+            "invoice_has_payments",
+            "invoice has payments applied; unapply payments first",
+        ));
+    }
+    if apps.has_credit_applications {
+        return Err(CommandError::refused(
+            "invoice_has_credits",
+            "invoice has credits applied; unapply credits first",
+        ));
+    }
+
+    let mut reversal_entry_id = None;
+    if let Some(je_id) = before.journal_entry_id
+        && let Some(je) = journal::get_for_update(&mut cx.tx, je_id).await?
+        && je.status == EntryStatus::Posted
+        && je.reversed_by_id.is_none()
+    {
+        let orig_period = periods::get_for_update(&mut cx.tx, je.period_id)
+            .await?
+            .ok_or(CommandError::NotFound("period"))?;
+        let (_updated_orig, reversal) = journal_cmd::reverse_entry_in_tx(cx, je, &orig_period, None).await?;
+        reversal_entry_id = Some(reversal.id);
+    }
+
+    let voided = invoices::mark_void(&mut cx.tx, before.id, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or_else(|| CommandError::conflict_with("invoice_not_posted", "invoice is no longer posted", Map::new()))?;
+
+    let contact_name = contacts::get_by_id(&mut cx.tx, voided.contact_id)
+        .await?
+        .map(|c| c.name)
+        .unwrap_or_default();
+    let lines = invoices::list_lines(&mut cx.tx, voided.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let detail = SerializedInvoiceDetail {
+        invoice: serialize_invoice(voided.clone(), contact_name),
+        lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
+    };
+
+    cx.emit(
+        "invoice.voided",
+        Some(voided.id),
+        json!({
+            "invoice_id": voided.id,
+            "invoice_number": voided.invoice_number,
+            "contact_id": voided.contact_id,
+            "journal_entry_id": voided.journal_entry_id,
+            "reversal_entry_id": reversal_entry_id,
+            "voided_at": voided.voided_at,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "invoice": detail,
+        "reversal_entry_id": reversal_entry_id,
+    }))
 }

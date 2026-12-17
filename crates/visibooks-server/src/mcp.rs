@@ -59,6 +59,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "match_transaction" => {
             "Link a pending bank transaction to an existing posted journal entry under policy MATCH_EXISTING_ENTRY_V1 (no new entry is created). Use get_match_candidates first; only match when the entry genuinely represents this bank line."
         }
+        "post_invoice" => {
+            "Preview posting a draft customer invoice (returning would_debit_ar_minor and the exact journal entry that would post). Passing dry_run=false queues an invoice_post proposal for human approval; nothing posts to the ledger until a person approves."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -268,6 +271,24 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "q": { "type": "string", "description": "Case-insensitive invoice_number or contact name substring search (Rails alias for query)." },
                 "query": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+            }
+        }),
+        "post_invoice" => json!({
+            "type": "object",
+            "required": ["invoice_id"],
+            "properties": {
+                "invoice_id": { "type": "string", "format": "uuid", "description": "Draft customer invoice UUID to preview or propose for posting." },
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Optional short summary for review screens."
+                },
+                "rationale": {
+                    "type": ["string", "null"],
+                    "minLength": 10,
+                    "maxLength": 2000,
+                    "description": "Optional explanation for the human reviewer (10-2000 characters)."
+                }
             }
         }),
         "record_loan_payment" => json!({
@@ -1516,6 +1537,35 @@ fn adapt_draft_reconciliation(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostInvoiceInput {
+    invoice_id: Uuid,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    rationale: Option<String>,
+}
+
+fn adapt_post_invoice(args: Value, preview: bool) -> Result<Value, CommandError> {
+    let input: PostInvoiceInput = crate::commands::parse(args)?;
+    let rationale = match input.rationale {
+        Some(r) => r,
+        None if preview => {
+            "Dry-run invoice posting preview; pass dry_run=false to queue a proposal for human approval.".to_owned()
+        }
+        None => format!("Queue invoice {} for posting upon human review.", input.invoice_id),
+    };
+    Ok(json!({
+        "kind": "invoice_post",
+        "title": input.title,
+        "rationale": rationale,
+        "payload": {
+            "invoice_id": input.invoice_id,
+        }
+    }))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1534,6 +1584,7 @@ async fn adapt_rails_verb_input(
         "find_contacts" => adapt_find_contacts(args),
         "get_loan" => adapt_get_loan(args),
         "list_customer_invoices" => adapt_list_customer_invoices(args),
+        "post_invoice" => adapt_post_invoice(args, preview),
         "record_loan_payment" => adapt_record_loan_payment(args),
         "create_item" => adapt_create_item(args),
         "get_match_candidates" | "match_transaction" => adapt_transaction_id_to_id(args),

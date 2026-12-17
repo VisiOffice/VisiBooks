@@ -15,6 +15,7 @@ pub mod fixed_assets;
 pub mod grants;
 pub mod imported_transactions;
 pub mod inventory;
+pub mod invoice_sequences;
 pub mod invoices;
 pub mod journal_entries;
 pub mod loan_payments;
@@ -118,6 +119,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(imported_transactions::ImportedTransactionsImporter),
         Box::new(imported_transactions::TransactionPostingsImporter),
         Box::new(invoices::InvoicesImporter),
+        Box::new(invoice_sequences::InvoiceSequencesImporter),
         Box::new(escrow_changes_importer),
         Box::new(loan_payments::LoanPaymentsImporter),
         Box::new(fixed_assets::FixedAssetsImporter),

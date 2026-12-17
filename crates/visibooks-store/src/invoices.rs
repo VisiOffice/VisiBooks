@@ -953,3 +953,313 @@ pub async fn import_upsert_in_savepoint(
         }
     }
 }
+
+// ── Posting, numbering sequences, and voiding (#71) ───────────────────────────
+
+/// Stored per-company invoice & credit-note numbering sequence row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceSequence {
+    pub company_id: Uuid,
+    pub prefix: String,
+    pub next_number: i32,
+    pub cn_prefix: String,
+    pub cn_next_number: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn sequence_from_row(r: &sqlx::postgres::PgRow) -> InvoiceSequence {
+    InvoiceSequence {
+        company_id: r.get("company_id"),
+        prefix: r.get("prefix"),
+        next_number: r.get("next_number"),
+        cn_prefix: r.get("cn_prefix"),
+        cn_next_number: r.get("cn_next_number"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    }
+}
+
+/// Fetches the company's sequence row if one has been created.
+pub async fn get_sequence(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<Option<InvoiceSequence>> {
+    let row = sqlx::query(
+        "SELECT company_id, prefix, next_number, cn_prefix, cn_next_number, created_at, updated_at
+         FROM invoice_sequences
+         WHERE company_id = $1",
+    )
+    .bind(company_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.as_ref().map(sequence_from_row))
+}
+
+/// Race-safely ensures the company's `invoice_sequences` row exists, locks it
+/// `FOR UPDATE`, formats the next zero-padded invoice number, and increments
+/// `next_number` inside the caller's transaction.
+///
+/// Rolling back the transaction (e.g., preview mode or a posting refusal) also
+/// rolls back the increment, keeping numbering gapless.
+pub async fn next_invoice_number(tx: &mut Tx, company_id: Uuid, now: DateTime<Utc>) -> Result<String, WriteError> {
+    sqlx::query(
+        "INSERT INTO invoice_sequences (company_id, created_at, updated_at)
+         VALUES ($1, $2, $2)
+         ON CONFLICT (company_id) DO NOTHING",
+    )
+    .bind(company_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+
+    let row = sqlx::query(
+        "SELECT prefix, next_number
+         FROM invoice_sequences
+         WHERE company_id = $1
+         FOR UPDATE",
+    )
+    .bind(company_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+
+    let prefix: String = row.get("prefix");
+    let current: i32 = row.get("next_number");
+    let formatted = visibooks_domain::invoice::format_invoice_number(&prefix, current)
+        .map_err(|e| WriteError::Db(anyhow::anyhow!(e)))?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| WriteError::Db(anyhow::anyhow!("invoice sequence overflow")))?;
+
+    sqlx::query(
+        "UPDATE invoice_sequences
+         SET next_number = $2, updated_at = $3
+         WHERE company_id = $1",
+    )
+    .bind(company_id)
+    .bind(next)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_write_err)?;
+
+    Ok(formatted)
+}
+
+/// Per-line recalculated amounts and tax-rate snapshot written just before
+/// transitioning a draft invoice to `posted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvoiceLinePostUpdate {
+    pub id: Uuid,
+    pub amount_cents: Cents,
+    pub tax_rate_millipercent_snapshot: Option<i32>,
+    pub tax_amount_cents: Cents,
+}
+
+/// Updates line amounts, tax amounts, and `tax_rate_millipercent_snapshot`
+/// while the parent invoice is still `draft`.
+pub async fn update_lines_for_posting(
+    tx: &mut Tx,
+    updates: &[InvoiceLinePostUpdate],
+    now: DateTime<Utc>,
+) -> Result<(), WriteError> {
+    for u in updates {
+        sqlx::query(
+            "UPDATE invoice_lines
+             SET amount_cents = $2,
+                 tax_rate_millipercent_snapshot = $3,
+                 tax_amount_cents = $4,
+                 updated_at = $5
+             WHERE id = $1",
+        )
+        .bind(u.id)
+        .bind(u.amount_cents.0)
+        .bind(u.tax_rate_millipercent_snapshot)
+        .bind(u.tax_amount_cents.0)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    }
+    Ok(())
+}
+
+/// Fields persisted when transitioning a draft invoice to `posted`.
+pub struct PostInvoiceUpdate<'a> {
+    pub invoice_number: &'a str,
+    pub subtotal_cents: Cents,
+    pub tax_cents: Cents,
+    pub total_cents: Cents,
+    pub balance_due_cents: Cents,
+    pub journal_entry_id: Uuid,
+    pub payment_token: &'a str,
+}
+
+/// Transitions a draft invoice to `posted`, assigning its number, totals,
+/// journal entry link, `posted_at`, and `payment_token`.
+pub async fn mark_posted(
+    tx: &mut Tx,
+    id: Uuid,
+    upd: PostInvoiceUpdate<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET invoice_number = $2, \
+             status = 'posted', \
+             subtotal_cents = $3, \
+             tax_cents = $4, \
+             total_cents = $5, \
+             balance_due_cents = $6, \
+             journal_entry_id = $7, \
+             posted_at = $8, \
+             payment_token = $9, \
+             updated_at = $8 \
+         WHERE id = $1 AND status = 'draft' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(upd.invoice_number)
+        .bind(upd.subtotal_cents.0)
+        .bind(upd.tax_cents.0)
+        .bind(upd.total_cents.0)
+        .bind(upd.balance_due_cents.0)
+        .bind(upd.journal_entry_id)
+        .bind(now)
+        .bind(upd.payment_token)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
+}
+
+/// Active payment and credit applications blocking `invoice.void`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActiveInvoiceApplications {
+    pub has_payment_applications: bool,
+    pub has_credit_applications: bool,
+}
+
+/// Checks whether any active payment or credit application references
+/// `invoice_id`.
+///
+/// SEAM(#73, #74): `payment_applications` (#74) and `credit_applications` /
+/// `credit_note_applications` (#73) do not exist on `main` yet. Until those
+/// issues land, this probes `to_regclass(...)` dynamically and returns `false`
+/// when a table is absent; once they land, #73/#74 should replace the dynamic
+/// table probe with direct typed queries (and honor any void/deleted filter if
+/// soft-deleted rows exist).
+pub async fn active_applications(tx: &mut Tx, invoice_id: Uuid) -> anyhow::Result<ActiveInvoiceApplications> {
+    let has_payment_applications = table_has_invoice_reference(tx, "public.payment_applications", invoice_id).await?;
+    let has_credit_applications = table_has_invoice_reference(tx, "public.credit_applications", invoice_id).await?
+        || table_has_invoice_reference(tx, "public.credit_note_applications", invoice_id).await?;
+    Ok(ActiveInvoiceApplications {
+        has_payment_applications,
+        has_credit_applications,
+    })
+}
+
+async fn table_has_invoice_reference(
+    tx: &mut Tx,
+    qualified_table: &'static str,
+    invoice_id: Uuid,
+) -> anyhow::Result<bool> {
+    let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+        .bind(qualified_table)
+        .fetch_one(&mut **tx)
+        .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {qualified_table} WHERE invoice_id = $1)");
+    let has_ref: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(invoice_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(has_ref)
+}
+
+/// Transitions a posted invoice to `void`, stamping `voided_at` and clearing
+/// `balance_due_cents` to `0`.
+pub async fn mark_void(tx: &mut Tx, id: Uuid, now: DateTime<Utc>) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET status = 'void', \
+             voided_at = $2, \
+             balance_due_cents = 0, \
+             updated_at = $2 \
+         WHERE id = $1 AND status = 'posted' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
+}
+
+/// Complete sequence payload used by `visibooks-import-rails`.
+pub struct ImportInvoiceSequence<'a> {
+    pub prefix: &'a str,
+    pub next_number: i32,
+    pub cn_prefix: &'a str,
+    pub cn_next_number: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Idempotent upsert of a company's `invoice_sequences` row for
+/// `visibooks-import-rails`.
+pub async fn upsert_imported_sequence(
+    tx: &mut Tx,
+    company_id: Uuid,
+    imp: &ImportInvoiceSequence<'_>,
+) -> anyhow::Result<UpsertOutcome> {
+    if let Some(existing) = get_sequence(tx, company_id).await? {
+        if existing.prefix == imp.prefix
+            && existing.next_number == imp.next_number
+            && existing.cn_prefix == imp.cn_prefix
+            && existing.cn_next_number == imp.cn_next_number
+        {
+            return Ok(UpsertOutcome::Unchanged);
+        }
+
+        sqlx::query(
+            "UPDATE invoice_sequences
+             SET prefix = $2,
+                 next_number = $3,
+                 cn_prefix = $4,
+                 cn_next_number = $5,
+                 updated_at = $6
+             WHERE company_id = $1",
+        )
+        .bind(company_id)
+        .bind(imp.prefix)
+        .bind(imp.next_number)
+        .bind(imp.cn_prefix)
+        .bind(imp.cn_next_number)
+        .bind(imp.updated_at)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(UpsertOutcome::Updated);
+    }
+
+    sqlx::query(
+        "INSERT INTO invoice_sequences (
+             company_id, prefix, next_number, cn_prefix, cn_next_number, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(company_id)
+    .bind(imp.prefix)
+    .bind(imp.next_number)
+    .bind(imp.cn_prefix)
+    .bind(imp.cn_next_number)
+    .bind(imp.created_at)
+    .bind(imp.updated_at)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(UpsertOutcome::Inserted)
+}

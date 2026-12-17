@@ -24,12 +24,14 @@
 use std::fmt;
 use std::str::FromStr;
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::Cents;
 use crate::account::ParseEnumError;
+use crate::ledger::Side;
 use crate::service::{InvoiceLineOverrides, ServiceLineDefaults, resolve_invoice_line_defaults};
 use crate::tax_rate::{self, TaxCalculationError};
 
@@ -38,6 +40,10 @@ pub const MAX_NOTES_CHARS: usize = 10_000;
 pub const MAX_DESCRIPTION_CHARS: usize = 2_000;
 pub const MAX_EXTERNAL_CHARS: usize = 200;
 pub const DEFAULT_CURRENCY: &str = "USD";
+pub const DEFAULT_INVOICE_PREFIX: &str = "INV-";
+pub const DEFAULT_CREDIT_NOTE_PREFIX: &str = "CN-";
+pub const MAX_SEQUENCE_PREFIX_CHARS: usize = 32;
+pub const INVOICE_NUMBER_PAD_WIDTH: usize = 5;
 
 /// Fixed-point scale for [`Quantity`] (4 decimal places, matching Postgres `numeric(12, 4)`).
 pub const QUANTITY_SCALE: i64 = 10_000;
@@ -452,6 +458,351 @@ pub fn calculate_totals(
     })
 }
 
+/// Errors produced when validating or building the posting journal entry for a
+/// customer invoice.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum InvoicePostingError {
+    #[error("invoice must have at least one line to post")]
+    EmptyInvoice,
+    #[error("accounts receivable account is not configured in company settings")]
+    MissingArAccount,
+    #[error("default revenue account is not configured in company settings")]
+    MissingDefaultRevenueAccount,
+    #[error("tax payable account is not configured in company settings")]
+    MissingTaxPayableAccount,
+    #[error("sales discounts account is not configured in company settings")]
+    MissingSalesDiscountsAccount,
+    #[error("discount_cents must be zero or positive")]
+    NegativeDiscount,
+    #[error("invoice total cannot be negative; issue a credit note instead")]
+    NegativeTotal,
+    #[error("invoice produces no non-zero journal lines to post")]
+    ZeroEntry,
+    #[error("invoice posting entry does not balance (debits={debits}, credits={credits})")]
+    UnbalancedEntry { debits: Cents, credits: Cents },
+    #[error("invoice sequence prefix or next number is invalid")]
+    InvalidSequence,
+    #[error("invoice posting calculation overflowed Cents range")]
+    Overflow,
+}
+
+impl InvoicePostingError {
+    /// Stable error code returned by commands when invoice posting refuses.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            InvoicePostingError::EmptyInvoice => "invoice_has_no_lines",
+            InvoicePostingError::MissingArAccount => "ar_account_not_configured",
+            InvoicePostingError::MissingDefaultRevenueAccount => "default_revenue_account_not_configured",
+            InvoicePostingError::MissingTaxPayableAccount => "tax_payable_account_not_configured",
+            InvoicePostingError::MissingSalesDiscountsAccount => "sales_discounts_account_not_configured",
+            InvoicePostingError::NegativeDiscount => "negative_discount",
+            InvoicePostingError::NegativeTotal => "negative_invoice_total",
+            InvoicePostingError::ZeroEntry => "invoice_entry_empty",
+            InvoicePostingError::UnbalancedEntry { .. } => "unbalanced_invoice_entry",
+            InvoicePostingError::InvalidSequence => "invalid_invoice_sequence",
+            InvoicePostingError::Overflow => "amount_overflow",
+        }
+    }
+}
+
+/// Formats a sequential invoice number as `<prefix><zero-padded 5-digit number>`
+/// (e.g. `("INV-", 1)` -> `"INV-00001"`, `("INV-", 123456)` -> `"INV-123456"`).
+pub fn format_invoice_number(prefix: &str, number: i32) -> Result<String, InvoicePostingError> {
+    let trimmed = prefix.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > MAX_SEQUENCE_PREFIX_CHARS || number <= 0 {
+        return Err(InvoicePostingError::InvalidSequence);
+    }
+    Ok(format!("{trimmed}{number:0width$}", width = INVOICE_NUMBER_PAD_WIDTH))
+}
+
+/// Computes the effective journal entry date for posting an invoice:
+/// `issue_date`, or `ledger_start_date` when the invoice predates the ledger
+/// start (so the invoice keeps its historical `issue_date` for aging while the
+/// ledger entry stays inside the active books window).
+pub fn effective_posting_date(issue_date: NaiveDate, ledger_start_date: NaiveDate) -> NaiveDate {
+    if issue_date < ledger_start_date {
+        ledger_start_date
+    } else {
+        issue_date
+    }
+}
+
+/// Company-level posting accounts configured in `company_settings`.
+/// No account is ever created on the fly during posting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InvoicePostingAccounts {
+    pub ar_account_id: Option<Uuid>,
+    pub default_revenue_account_id: Option<Uuid>,
+    pub tax_payable_account_id: Option<Uuid>,
+    pub sales_discounts_account_id: Option<Uuid>,
+}
+
+/// One resolved invoice line passed into [`build_posting_entry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoicePostingLine {
+    pub description: String,
+    pub amount_cents: Cents,
+    pub tax_amount_cents: Cents,
+    /// Explicit tax-collected account from the line's tax rate (resolved via
+    /// [`tax_rate::tax_account_for`] on [`tax_rate::TaxSide::Sales`]). `None`
+    /// falls back to [`InvoicePostingAccounts::tax_payable_account_id`].
+    pub tax_collected_account_id: Option<Uuid>,
+    /// Explicit revenue account on the line (or from its service). `None` falls
+    /// back to [`InvoicePostingAccounts::default_revenue_account_id`].
+    pub revenue_account_id: Option<Uuid>,
+    /// Optional `(segment_type_id, segment_id)` carried as a journal line segment.
+    pub segment: Option<(Uuid, Uuid)>,
+}
+
+/// Inputs to the single pure invoice posting journal-entry builder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoicePostingInput<'a> {
+    pub invoice_number: &'a str,
+    pub customer_name: &'a str,
+    pub contact_id: Uuid,
+    pub issue_date: NaiveDate,
+    pub ledger_start_date: NaiveDate,
+    pub discount_cents: Cents,
+    pub total_cents: Cents,
+    /// Fallback invoice-level tax when every line has `tax_amount_cents == 0`
+    /// (for externally-sourced invoices whose totals are trusted verbatim).
+    pub fallback_tax_cents: Cents,
+    pub lines: &'a [InvoicePostingLine],
+    pub accounts: InvoicePostingAccounts,
+}
+
+/// One balanced journal line produced by [`build_posting_entry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltInvoiceJournalLine {
+    pub account_id: Uuid,
+    pub side: Side,
+    pub amount: Cents,
+    pub memo: String,
+    pub segments: Vec<(Uuid, Uuid)>,
+}
+
+/// Complete journal entry blueprint produced by [`build_posting_entry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltInvoiceEntry {
+    pub entry_date: NaiveDate,
+    pub memo: String,
+    pub contact_id: Uuid,
+    pub lines: Vec<BuiltInvoiceJournalLine>,
+}
+
+/// The single pure domain function that builds the double-entry journal entry
+/// for posting a customer invoice.
+///
+/// Rules:
+/// - Refuses empty invoices, negative discounts, negative totals, and any
+///   missing required account from `company_settings` (never creates accounts).
+/// - Dated `max(issue_date, ledger_start_date)`.
+/// - Memo `"Invoice <number> - <customer>"`, with `contact_id` set.
+/// - Cr Revenue grouped by `(revenue_account_id, segment)` in first-seen order
+///   (Dr if a group's net amount is negative; zero groups omitted).
+/// - Cr Tax Payable (or the tax rate's `collected_account_id`) for line tax
+///   (falling back to `fallback_tax_cents` when all line taxes are zero).
+/// - Dr Sales Discounts for `discount_cents > 0`.
+/// - Dr Accounts Receivable for `total_cents > 0`.
+/// - Verifies the resulting entry has at least two strictly positive lines and
+///   balances (`total_debits == total_credits`).
+pub fn build_posting_entry(input: &InvoicePostingInput<'_>) -> Result<BuiltInvoiceEntry, InvoicePostingError> {
+    if input.lines.is_empty() {
+        return Err(InvoicePostingError::EmptyInvoice);
+    }
+    if input.discount_cents.is_negative() {
+        return Err(InvoicePostingError::NegativeDiscount);
+    }
+    if input.total_cents.is_negative() {
+        return Err(InvoicePostingError::NegativeTotal);
+    }
+    let ar_account_id = input
+        .accounts
+        .ar_account_id
+        .ok_or(InvoicePostingError::MissingArAccount)?;
+
+    let number = input.invoice_number.trim();
+    let customer = input.customer_name.trim();
+    let entry_date = effective_posting_date(input.issue_date, input.ledger_start_date);
+    let memo = format!("Invoice {number} - {customer}");
+
+    let mut journal_lines: Vec<BuiltInvoiceJournalLine> = Vec::new();
+
+    // 1. Cr Revenue grouped by (resolved revenue account, optional segment),
+    // preserving first-seen order for deterministic output.
+    struct RevenueGroup<'a> {
+        account_id: Uuid,
+        segment: Option<(Uuid, Uuid)>,
+        total: Cents,
+        count: usize,
+        first_description: &'a str,
+    }
+    let mut rev_groups: Vec<RevenueGroup<'_>> = Vec::new();
+
+    for line in input.lines {
+        let account_id = match line.revenue_account_id {
+            Some(id) => id,
+            None => input
+                .accounts
+                .default_revenue_account_id
+                .ok_or(InvoicePostingError::MissingDefaultRevenueAccount)?,
+        };
+        if let Some(group) = rev_groups
+            .iter_mut()
+            .find(|g| g.account_id == account_id && g.segment == line.segment)
+        {
+            group.total = group
+                .total
+                .checked_add(line.amount_cents)
+                .ok_or(InvoicePostingError::Overflow)?;
+            group.count += 1;
+        } else {
+            rev_groups.push(RevenueGroup {
+                account_id,
+                segment: line.segment,
+                total: line.amount_cents,
+                count: 1,
+                first_description: line.description.trim(),
+            });
+        }
+    }
+
+    for group in rev_groups {
+        if group.total.is_zero() {
+            continue;
+        }
+        let (side, amount) = if group.total.is_positive() {
+            (Side::Credit, group.total)
+        } else {
+            let neg = group.total.0.checked_neg().ok_or(InvoicePostingError::Overflow)?;
+            (Side::Debit, Cents(neg))
+        };
+        let line_memo = if group.count == 1 {
+            if group.first_description.is_empty() {
+                "Invoice line".to_owned()
+            } else {
+                group.first_description.to_owned()
+            }
+        } else {
+            format!("{} line items", group.count)
+        };
+        let segments = group.segment.into_iter().collect();
+        journal_lines.push(BuiltInvoiceJournalLine {
+            account_id: group.account_id,
+            side,
+            amount,
+            memo: line_memo,
+            segments,
+        });
+    }
+
+    // 2. Cr Tax Payable (grouped by resolved tax account in first-seen order).
+    let mut tax_groups: Vec<(Uuid, Cents)> = Vec::new();
+    let mut any_line_tax = false;
+
+    for line in input.lines {
+        if line.tax_amount_cents.is_zero() {
+            continue;
+        }
+        any_line_tax = true;
+        let tax_account_id = match line.tax_collected_account_id {
+            Some(id) => id,
+            None => input
+                .accounts
+                .tax_payable_account_id
+                .ok_or(InvoicePostingError::MissingTaxPayableAccount)?,
+        };
+        if let Some((_, sum)) = tax_groups.iter_mut().find(|(id, _)| *id == tax_account_id) {
+            *sum = sum
+                .checked_add(line.tax_amount_cents)
+                .ok_or(InvoicePostingError::Overflow)?;
+        } else {
+            tax_groups.push((tax_account_id, line.tax_amount_cents));
+        }
+    }
+
+    if !any_line_tax && !input.fallback_tax_cents.is_zero() {
+        let tax_account_id = input
+            .accounts
+            .tax_payable_account_id
+            .ok_or(InvoicePostingError::MissingTaxPayableAccount)?;
+        tax_groups.push((tax_account_id, input.fallback_tax_cents));
+    }
+
+    for (tax_account_id, tax_sum) in tax_groups {
+        if tax_sum.is_zero() {
+            continue;
+        }
+        let (side, amount) = if tax_sum.is_positive() {
+            (Side::Credit, tax_sum)
+        } else {
+            let neg = tax_sum.0.checked_neg().ok_or(InvoicePostingError::Overflow)?;
+            (Side::Debit, Cents(neg))
+        };
+        journal_lines.push(BuiltInvoiceJournalLine {
+            account_id: tax_account_id,
+            side,
+            amount,
+            memo: format!("Tax on Invoice {number}"),
+            segments: Vec::new(),
+        });
+    }
+
+    // 3. Dr Sales Discounts when discount_cents > 0.
+    if input.discount_cents.is_positive() {
+        let discount_account_id = input
+            .accounts
+            .sales_discounts_account_id
+            .ok_or(InvoicePostingError::MissingSalesDiscountsAccount)?;
+        journal_lines.push(BuiltInvoiceJournalLine {
+            account_id: discount_account_id,
+            side: Side::Debit,
+            amount: input.discount_cents,
+            memo: format!("Discount on Invoice {number}"),
+            segments: Vec::new(),
+        });
+    }
+
+    // 4. Dr Accounts Receivable for total_cents > 0.
+    if input.total_cents.is_positive() {
+        journal_lines.push(BuiltInvoiceJournalLine {
+            account_id: ar_account_id,
+            side: Side::Debit,
+            amount: input.total_cents,
+            memo: format!("Invoice {number}"),
+            segments: Vec::new(),
+        });
+    }
+
+    let mut debits = Cents::ZERO;
+    let mut credits = Cents::ZERO;
+    for l in &journal_lines {
+        match l.side {
+            Side::Debit => {
+                debits = debits.checked_add(l.amount).ok_or(InvoicePostingError::Overflow)?;
+            }
+            Side::Credit => {
+                credits = credits.checked_add(l.amount).ok_or(InvoicePostingError::Overflow)?;
+            }
+        }
+    }
+
+    if journal_lines.len() < 2 || debits.is_zero() {
+        return Err(InvoicePostingError::ZeroEntry);
+    }
+    if debits != credits {
+        return Err(InvoicePostingError::UnbalancedEntry { debits, credits });
+    }
+
+    Ok(BuiltInvoiceEntry {
+        entry_date,
+        memo,
+        contact_id: input.contact_id,
+        lines: journal_lines,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,5 +1102,355 @@ mod tests {
                 }
             }
         }
+
+        #[test]
+        fn build_posting_entry_always_balances_for_valid_invoices(
+            raw_lines in prop::collection::vec(
+                (
+                    1i64..=100_000i64,
+                    0i64..=100_000i64,
+                    prop::option::of(0i32..=15_000i32),
+                    0u8..3,
+                    0u8..3,
+                ),
+                1..8
+            ),
+            discount_share_pct in 0i64..=50i64,
+        ) {
+            let ar = Uuid::from_u128(100);
+            let def_rev = Uuid::from_u128(200);
+            let rev_a = Uuid::from_u128(201);
+            let rev_b = Uuid::from_u128(202);
+            let tax_pay = Uuid::from_u128(300);
+            let disc_acct = Uuid::from_u128(400);
+            let seg_type = Uuid::from_u128(500);
+            let seg_a = Uuid::from_u128(501);
+            let seg_b = Uuid::from_u128(502);
+            let contact = Uuid::from_u128(600);
+
+            let calc_inputs: Vec<InvoiceLineCalcInput> = raw_lines
+                .iter()
+                .map(|&(q, p, r, _, _)| InvoiceLineCalcInput {
+                    quantity: Quantity::from_scaled(q).unwrap(),
+                    unit_price: Cents(p),
+                    tax_rate_millipercent: r,
+                })
+                .collect();
+            let base = calculate_totals(&calc_inputs, Cents::ZERO, Cents::ZERO, InvoiceStatus::Draft).unwrap();
+            prop_assume!(base.subtotal.is_positive());
+
+            let discount = Cents((base.subtotal.0 * discount_share_pct) / 100);
+            let totals = calculate_totals(&calc_inputs, discount, Cents::ZERO, InvoiceStatus::Posted).unwrap();
+            prop_assume!(!totals.total.is_negative());
+
+            let posting_lines: Vec<InvoicePostingLine> = raw_lines
+                .iter()
+                .zip(totals.lines.iter())
+                .enumerate()
+                .map(|(i, (&(_, _, _, rev_idx, seg_idx), computed))| {
+                    let revenue_account_id = match rev_idx {
+                        0 => None,
+                        1 => Some(rev_a),
+                        _ => Some(rev_b),
+                    };
+                    let segment = match seg_idx {
+                        0 => None,
+                        1 => Some((seg_type, seg_a)),
+                        _ => Some((seg_type, seg_b)),
+                    };
+                    InvoicePostingLine {
+                        description: format!("Item {i}"),
+                        amount_cents: computed.amount,
+                        tax_amount_cents: computed.tax_amount,
+                        tax_collected_account_id: None,
+                        revenue_account_id,
+                        segment,
+                    }
+                })
+                .collect();
+
+            let built = build_posting_entry(&InvoicePostingInput {
+                invoice_number: "INV-00042",
+                customer_name: "Acme Corp",
+                contact_id: contact,
+                issue_date: NaiveDate::from_ymd_opt(2026, 2, 10).unwrap(),
+                ledger_start_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                discount_cents: totals.discount,
+                total_cents: totals.total,
+                fallback_tax_cents: Cents::ZERO,
+                lines: &posting_lines,
+                accounts: InvoicePostingAccounts {
+                    ar_account_id: Some(ar),
+                    default_revenue_account_id: Some(def_rev),
+                    tax_payable_account_id: Some(tax_pay),
+                    sales_discounts_account_id: Some(disc_acct),
+                },
+            })
+            .unwrap();
+
+            prop_assert!(built.lines.len() >= 2);
+            let debits: Cents = built.lines.iter().filter(|l| l.side == Side::Debit).map(|l| l.amount).sum();
+            let credits: Cents = built.lines.iter().filter(|l| l.side == Side::Credit).map(|l| l.amount).sum();
+            prop_assert_eq!(debits, credits);
+            prop_assert!(debits.is_positive());
+            prop_assert!(built.lines.iter().all(|l| l.amount.is_positive()));
+        }
+    }
+
+    #[test]
+    fn sequence_formatting_and_effective_posting_date() {
+        assert_eq!(format_invoice_number("INV-", 1).unwrap(), "INV-00001");
+        assert_eq!(format_invoice_number("INV-", 42).unwrap(), "INV-00042");
+        assert_eq!(format_invoice_number("INV-", 99_999).unwrap(), "INV-99999");
+        assert_eq!(format_invoice_number("INV-", 100_000).unwrap(), "INV-100000");
+        assert_eq!(format_invoice_number("  ACME- ", 7).unwrap(), "ACME-00007");
+        assert_eq!(format_invoice_number("", 1), Err(InvoicePostingError::InvalidSequence));
+        assert_eq!(
+            format_invoice_number("INV-", 0),
+            Err(InvoicePostingError::InvalidSequence)
+        );
+        assert_eq!(
+            format_invoice_number("INV-", -5),
+            Err(InvoicePostingError::InvalidSequence)
+        );
+
+        let start = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let before = NaiveDate::from_ymd_opt(2025, 12, 19).unwrap();
+        let after = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        assert_eq!(effective_posting_date(before, start), start);
+        assert_eq!(effective_posting_date(start, start), start);
+        assert_eq!(effective_posting_date(after, start), after);
+    }
+
+    #[test]
+    fn build_posting_entry_groups_revenue_segments_tax_and_discounts() {
+        let ar = Uuid::from_u128(1);
+        let def_rev = Uuid::from_u128(2);
+        let rev_consulting = Uuid::from_u128(3);
+        let tax_pay = Uuid::from_u128(4);
+        let custom_tax = Uuid::from_u128(5);
+        let disc = Uuid::from_u128(6);
+        let seg_type = Uuid::from_u128(7);
+        let seg_east = Uuid::from_u128(8);
+        let seg_west = Uuid::from_u128(9);
+        let contact = Uuid::from_u128(10);
+
+        let lines = vec![
+            InvoicePostingLine {
+                description: "Design A".into(),
+                amount_cents: Cents(10_000),
+                tax_amount_cents: Cents(825),
+                tax_collected_account_id: None,
+                revenue_account_id: Some(rev_consulting),
+                segment: Some((seg_type, seg_east)),
+            },
+            InvoicePostingLine {
+                description: "Design B".into(),
+                amount_cents: Cents(5_000),
+                tax_amount_cents: Cents(413),
+                tax_collected_account_id: None,
+                revenue_account_id: Some(rev_consulting),
+                segment: Some((seg_type, seg_east)),
+            },
+            InvoicePostingLine {
+                description: "West retainer".into(),
+                amount_cents: Cents(20_000),
+                tax_amount_cents: Cents(1_000),
+                tax_collected_account_id: Some(custom_tax),
+                revenue_account_id: None,
+                segment: Some((seg_type, seg_west)),
+            },
+        ];
+
+        // subtotal = 35_000, tax = 2_238, discount = 1_500 -> total = 35_738
+        let built = build_posting_entry(&InvoicePostingInput {
+            invoice_number: "INV-00001",
+            customer_name: "Acme Corp",
+            contact_id: contact,
+            issue_date: NaiveDate::from_ymd_opt(2025, 12, 19).unwrap(),
+            ledger_start_date: NaiveDate::from_ymd_opt(2026, 3, 1).unwrap(),
+            discount_cents: Cents(1_500),
+            total_cents: Cents(35_738),
+            fallback_tax_cents: Cents::ZERO,
+            lines: &lines,
+            accounts: InvoicePostingAccounts {
+                ar_account_id: Some(ar),
+                default_revenue_account_id: Some(def_rev),
+                tax_payable_account_id: Some(tax_pay),
+                sales_discounts_account_id: Some(disc),
+            },
+        })
+        .unwrap();
+
+        assert_eq!(built.entry_date, NaiveDate::from_ymd_opt(2026, 3, 1).unwrap());
+        assert_eq!(built.memo, "Invoice INV-00001 - Acme Corp");
+        assert_eq!(built.contact_id, contact);
+        assert_eq!(built.lines.len(), 6);
+
+        // Group 1: rev_consulting + seg_east (2 items -> 15_000 Cr)
+        assert_eq!(built.lines[0].account_id, rev_consulting);
+        assert_eq!(built.lines[0].side, Side::Credit);
+        assert_eq!(built.lines[0].amount, Cents(15_000));
+        assert_eq!(built.lines[0].memo, "2 line items");
+        assert_eq!(built.lines[0].segments, vec![(seg_type, seg_east)]);
+
+        // Group 2: default revenue + seg_west (1 item -> 20_000 Cr)
+        assert_eq!(built.lines[1].account_id, def_rev);
+        assert_eq!(built.lines[1].side, Side::Credit);
+        assert_eq!(built.lines[1].amount, Cents(20_000));
+        assert_eq!(built.lines[1].memo, "West retainer");
+        assert_eq!(built.lines[1].segments, vec![(seg_type, seg_west)]);
+
+        // Tax Payable (825 + 413 = 1238 Cr)
+        assert_eq!(built.lines[2].account_id, tax_pay);
+        assert_eq!(built.lines[2].side, Side::Credit);
+        assert_eq!(built.lines[2].amount, Cents(1_238));
+        assert_eq!(built.lines[2].memo, "Tax on Invoice INV-00001");
+
+        // Custom tax collected account (1000 Cr)
+        assert_eq!(built.lines[3].account_id, custom_tax);
+        assert_eq!(built.lines[3].side, Side::Credit);
+        assert_eq!(built.lines[3].amount, Cents(1_000));
+
+        // Sales Discounts (1500 Dr)
+        assert_eq!(built.lines[4].account_id, disc);
+        assert_eq!(built.lines[4].side, Side::Debit);
+        assert_eq!(built.lines[4].amount, Cents(1_500));
+        assert_eq!(built.lines[4].memo, "Discount on Invoice INV-00001");
+
+        // Accounts Receivable (35_738 Dr)
+        assert_eq!(built.lines[5].account_id, ar);
+        assert_eq!(built.lines[5].side, Side::Debit);
+        assert_eq!(built.lines[5].amount, Cents(35_738));
+        assert_eq!(built.lines[5].memo, "Invoice INV-00001");
+    }
+
+    #[test]
+    fn build_posting_entry_refuses_missing_configured_accounts_without_creating() {
+        let ar = Uuid::from_u128(1);
+        let rev = Uuid::from_u128(2);
+        let contact = Uuid::from_u128(10);
+        let d = NaiveDate::from_ymd_opt(2026, 1, 15).unwrap();
+
+        let base_line = InvoicePostingLine {
+            description: "Service".into(),
+            amount_cents: Cents(10_000),
+            tax_amount_cents: Cents::ZERO,
+            tax_collected_account_id: None,
+            revenue_account_id: None,
+            segment: None,
+        };
+
+        // Missing AR
+        assert_eq!(
+            build_posting_entry(&InvoicePostingInput {
+                invoice_number: "INV-00001",
+                customer_name: "Acme",
+                contact_id: contact,
+                issue_date: d,
+                ledger_start_date: d,
+                discount_cents: Cents::ZERO,
+                total_cents: Cents(10_000),
+                fallback_tax_cents: Cents::ZERO,
+                lines: std::slice::from_ref(&base_line),
+                accounts: InvoicePostingAccounts::default(),
+            })
+            .unwrap_err(),
+            InvoicePostingError::MissingArAccount
+        );
+
+        // Missing default revenue when a line has no revenue_account_id
+        assert_eq!(
+            build_posting_entry(&InvoicePostingInput {
+                invoice_number: "INV-00001",
+                customer_name: "Acme",
+                contact_id: contact,
+                issue_date: d,
+                ledger_start_date: d,
+                discount_cents: Cents::ZERO,
+                total_cents: Cents(10_000),
+                fallback_tax_cents: Cents::ZERO,
+                lines: std::slice::from_ref(&base_line),
+                accounts: InvoicePostingAccounts {
+                    ar_account_id: Some(ar),
+                    ..Default::default()
+                },
+            })
+            .unwrap_err(),
+            InvoicePostingError::MissingDefaultRevenueAccount
+        );
+
+        // Missing tax payable when tax > 0
+        let taxed_line = InvoicePostingLine {
+            revenue_account_id: Some(rev),
+            tax_amount_cents: Cents(800),
+            ..base_line.clone()
+        };
+        assert_eq!(
+            build_posting_entry(&InvoicePostingInput {
+                invoice_number: "INV-00001",
+                customer_name: "Acme",
+                contact_id: contact,
+                issue_date: d,
+                ledger_start_date: d,
+                discount_cents: Cents::ZERO,
+                total_cents: Cents(10_800),
+                fallback_tax_cents: Cents::ZERO,
+                lines: &[taxed_line],
+                accounts: InvoicePostingAccounts {
+                    ar_account_id: Some(ar),
+                    ..Default::default()
+                },
+            })
+            .unwrap_err(),
+            InvoicePostingError::MissingTaxPayableAccount
+        );
+
+        // Missing sales discounts when discount > 0
+        let untaxed_rev_line = InvoicePostingLine {
+            revenue_account_id: Some(rev),
+            ..base_line.clone()
+        };
+        assert_eq!(
+            build_posting_entry(&InvoicePostingInput {
+                invoice_number: "INV-00001",
+                customer_name: "Acme",
+                contact_id: contact,
+                issue_date: d,
+                ledger_start_date: d,
+                discount_cents: Cents(500),
+                total_cents: Cents(9_500),
+                fallback_tax_cents: Cents::ZERO,
+                lines: &[untaxed_rev_line],
+                accounts: InvoicePostingAccounts {
+                    ar_account_id: Some(ar),
+                    ..Default::default()
+                },
+            })
+            .unwrap_err(),
+            InvoicePostingError::MissingSalesDiscountsAccount
+        );
+
+        // Empty lines
+        assert_eq!(
+            build_posting_entry(&InvoicePostingInput {
+                invoice_number: "INV-00001",
+                customer_name: "Acme",
+                contact_id: contact,
+                issue_date: d,
+                ledger_start_date: d,
+                discount_cents: Cents::ZERO,
+                total_cents: Cents::ZERO,
+                fallback_tax_cents: Cents::ZERO,
+                lines: &[],
+                accounts: InvoicePostingAccounts {
+                    ar_account_id: Some(ar),
+                    default_revenue_account_id: Some(rev),
+                    ..Default::default()
+                },
+            })
+            .unwrap_err(),
+            InvoicePostingError::EmptyInvoice
+        );
     }
 }
