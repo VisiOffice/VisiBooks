@@ -105,6 +105,7 @@ pub enum ProposalKind {
     Categorization,
     Automation,
     TransferLink,
+    InvoicePost,
 }
 
 impl ProposalKind {
@@ -116,6 +117,7 @@ impl ProposalKind {
             ProposalKind::Categorization => "categorization",
             ProposalKind::Automation => "automation",
             ProposalKind::TransferLink => "transfer_link",
+            ProposalKind::InvoicePost => "invoice_post",
         }
     }
 
@@ -127,6 +129,7 @@ impl ProposalKind {
             "categorization" => ProposalKind::Categorization,
             "automation" => ProposalKind::Automation,
             "transfer_link" => ProposalKind::TransferLink,
+            "invoice_post" => ProposalKind::InvoicePost,
             _ => return None,
         })
     }
@@ -349,6 +352,7 @@ mod tests {
             ProposalKind::Categorization,
             ProposalKind::Automation,
             ProposalKind::TransferLink,
+            ProposalKind::InvoicePost,
         ] {
             assert_eq!(ProposalKind::from_str(k.as_str()).unwrap(), k);
         }

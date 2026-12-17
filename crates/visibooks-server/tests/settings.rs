@@ -53,6 +53,10 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "require_full_classification": false,
                 "transfer_match_window_days": 3,
                 "ledger_start_date": null,
+                "ar_account_id": null,
+                "tax_payable_account_id": null,
+                "sales_discounts_account_id": null,
+                "default_revenue_account_id": null,
             })
         );
     }

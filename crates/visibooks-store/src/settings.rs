@@ -30,6 +30,10 @@ pub struct CompanySettings {
     pub require_full_classification: bool,
     pub transfer_match_window_days: i32,
     pub ledger_start_date: Option<NaiveDate>,
+    pub ar_account_id: Option<Uuid>,
+    pub tax_payable_account_id: Option<Uuid>,
+    pub sales_discounts_account_id: Option<Uuid>,
+    pub default_revenue_account_id: Option<Uuid>,
 }
 
 impl Default for CompanySettings {
@@ -48,6 +52,10 @@ impl Default for CompanySettings {
             require_full_classification: false,
             transfer_match_window_days: DEFAULT_TRANSFER_MATCH_WINDOW_DAYS,
             ledger_start_date: None,
+            ar_account_id: None,
+            tax_payable_account_id: None,
+            sales_discounts_account_id: None,
+            default_revenue_account_id: None,
         }
     }
 }
@@ -63,6 +71,10 @@ pub struct SettingsValues {
     pub segmentation_enabled: bool,
     pub require_full_classification: bool,
     pub transfer_match_window_days: i32,
+    pub ar_account_id: Option<Uuid>,
+    pub tax_payable_account_id: Option<Uuid>,
+    pub sales_discounts_account_id: Option<Uuid>,
+    pub default_revenue_account_id: Option<Uuid>,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -76,6 +88,10 @@ impl From<&CompanySettings> for SettingsValues {
             segmentation_enabled: s.segmentation_enabled,
             require_full_classification: s.require_full_classification,
             transfer_match_window_days: s.transfer_match_window_days,
+            ar_account_id: s.ar_account_id,
+            tax_payable_account_id: s.tax_payable_account_id,
+            sales_discounts_account_id: s.sales_discounts_account_id,
+            default_revenue_account_id: s.default_revenue_account_id,
         }
     }
 }
@@ -121,6 +137,10 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         require_full_classification: r.get("require_full_classification"),
         transfer_match_window_days: r.get("transfer_match_window_days"),
         ledger_start_date: r.get("ledger_start_date"),
+        ar_account_id: r.get("ar_account_id"),
+        tax_payable_account_id: r.get("tax_payable_account_id"),
+        sales_discounts_account_id: r.get("sales_discounts_account_id"),
+        default_revenue_account_id: r.get("default_revenue_account_id"),
     })
 }
 
@@ -138,7 +158,11 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.segmentation_enabled,
            cs.require_full_classification,
            cs.transfer_match_window_days,
-           cs.ledger_start_date
+           cs.ledger_start_date,
+           cs.ar_account_id,
+           cs.tax_payable_account_id,
+           cs.sales_discounts_account_id,
+           cs.default_revenue_account_id
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -186,10 +210,14 @@ pub async fn upsert_settings(
              segmentation_enabled,
              require_full_classification,
              transfer_match_window_days,
+             ar_account_id,
+             tax_payable_account_id,
+             sales_discounts_account_id,
+             default_revenue_account_id,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -199,6 +227,10 @@ pub async fn upsert_settings(
              segmentation_enabled = EXCLUDED.segmentation_enabled,
              require_full_classification = EXCLUDED.require_full_classification,
              transfer_match_window_days = EXCLUDED.transfer_match_window_days,
+             ar_account_id = EXCLUDED.ar_account_id,
+             tax_payable_account_id = EXCLUDED.tax_payable_account_id,
+             sales_discounts_account_id = EXCLUDED.sales_discounts_account_id,
+             default_revenue_account_id = EXCLUDED.default_revenue_account_id,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -210,6 +242,10 @@ pub async fn upsert_settings(
     .bind(values.segmentation_enabled)
     .bind(values.require_full_classification)
     .bind(values.transfer_match_window_days)
+    .bind(values.ar_account_id)
+    .bind(values.tax_payable_account_id)
+    .bind(values.sales_discounts_account_id)
+    .bind(values.default_revenue_account_id)
     .bind(now)
     .execute(&mut **tx)
     .await?;

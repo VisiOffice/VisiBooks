@@ -19,6 +19,7 @@ use visibooks_store::proposals::{self, AgentProposalRow, NewProposal};
 use visibooks_store::{accounts, bank_transactions, connections, contacts, journal, periods, reports, rules};
 
 use super::bank_transaction as bank_txn_cmd;
+use super::invoice as invoice_cmd;
 use super::journal as journal_cmd;
 use super::rule as rule_cmd;
 use super::transfer as transfer_cmd;
@@ -113,6 +114,7 @@ async fn prepare_for_kind(
         ProposalKind::Categorization => prepare_categorization(cx, payload).await,
         ProposalKind::Automation => prepare_automation(cx, payload).await,
         ProposalKind::TransferLink => prepare_transfer_link(cx, payload).await,
+        ProposalKind::InvoicePost => prepare_invoice_post(cx, payload).await,
     }
 }
 
@@ -130,6 +132,7 @@ async fn execute_for_kind(
         ProposalKind::Categorization => execute_categorization(cx, proposal_id, payload).await,
         ProposalKind::Automation => execute_automation(cx, proposal_id, payload).await,
         ProposalKind::TransferLink => execute_transfer_link(cx, proposal_id, payload).await,
+        ProposalKind::InvoicePost => execute_invoice_post(cx, payload).await,
     }
 }
 
@@ -1380,6 +1383,53 @@ async fn prepare_transfer_link(cx: &mut Cx<'_>, payload: Value) -> Result<Prepar
     })
 }
 
+// ── invoice_post (#71) ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvoicePostPayload {
+    invoice_id: Uuid,
+}
+
+async fn prepare_invoice_post(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let parsed: InvoicePostPayload = parse(payload)?;
+    let invoice_id = parsed.invoice_id;
+    let is_preview = cx.preview;
+
+    let outcome = cx
+        .in_preview_savepoint("proposal_preview", move |cx| {
+            Box::pin(invoice_cmd::post_invoice_in_tx(cx, invoice_id))
+        })
+        .await?;
+
+    let stored_payload = json!({ "invoice_id": invoice_id });
+    let preview = json!({
+        "posts_to_ledger": true,
+        "would_debit_ar_minor": outcome.invoice.total_cents,
+        "invoice": outcome.detail,
+        "journal_entry": outcome.journal_entry,
+    });
+
+    let mut extra_response_fields = Map::new();
+    extra_response_fields.insert("dry_run".into(), json!(is_preview));
+    extra_response_fields.insert("posts_to_ledger".into(), json!(true));
+    extra_response_fields.insert("would_debit_ar_minor".into(), json!(outcome.invoice.total_cents));
+    extra_response_fields.insert("invoice".into(), outcome.detail);
+    extra_response_fields.insert("journal_entry".into(), outcome.journal_entry);
+
+    let mut extra_event_fields = Map::new();
+    extra_event_fields.insert("invoice_id".into(), json!(invoice_id));
+    extra_event_fields.insert("would_debit_ar_minor".into(), json!(outcome.invoice.total_cents));
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::InvoicePost,
+        stored_payload,
+        preview,
+        extra_response_fields,
+        extra_event_fields,
+    })
+}
+
 async fn execute_transfer_link(
     cx: &mut Cx<'_>,
     proposal_id: Uuid,
@@ -1399,5 +1449,20 @@ async fn execute_transfer_link(
     result_fields.insert("journal_entry_id".into(), json!(outcome.journal_entry.id));
     result_fields.insert("left_transaction_id".into(), json!(outcome.left_transaction.id));
     result_fields.insert("right_transaction_id".into(), json!(outcome.right_transaction.id));
+
+    Ok(ExecutionOutput { result_fields })
+}
+
+async fn execute_invoice_post(cx: &mut Cx<'_>, payload: Value) -> Result<ExecutionOutput, CommandError> {
+    let _reviewer_id = require_person_id(cx.actor, "proposal.approve")?;
+    let parsed: InvoicePostPayload = parse(payload)?;
+    let outcome = invoice_cmd::post_invoice_in_tx(cx, parsed.invoice_id).await?;
+
+    let mut result_fields = Map::new();
+    result_fields.insert("invoice_id".into(), json!(outcome.invoice.id));
+    result_fields.insert("invoice_number".into(), json!(outcome.invoice.invoice_number));
+    result_fields.insert("journal_entry_id".into(), json!(outcome.journal_entry_id));
+    result_fields.insert("total_cents".into(), json!(outcome.invoice.total_cents));
+
     Ok(ExecutionOutput { result_fields })
 }

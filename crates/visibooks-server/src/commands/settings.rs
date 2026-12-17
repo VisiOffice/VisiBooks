@@ -1,6 +1,9 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
+use visibooks_domain::account::{AccountSubType, AccountType};
 use visibooks_domain::settings::{self as domain_settings, AccountingBasis};
+use visibooks_store::accounts;
 use visibooks_store::settings::{self, InboxTokenError, SettingsValues};
 
 use super::{CommandError, Cx, parse};
@@ -50,6 +53,45 @@ async fn get_settings(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     Ok(json!({ "settings": current }))
 }
 
+fn deserialize_patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+async fn validate_settings_account(
+    cx: &mut Cx<'_>,
+    account_id: Uuid,
+    expected_type: AccountType,
+    wrong_type_code: &'static str,
+    label: &'static str,
+) -> Result<(), CommandError> {
+    let Some(acct) = accounts::get_by_id(&mut cx.tx, account_id).await? else {
+        return Err(CommandError::refused(
+            "account_not_found",
+            format!("{label} account not found"),
+        ));
+    };
+    if !acct.active {
+        return Err(CommandError::refused(
+            "account_inactive",
+            format!("{label} account '{}' is inactive", acct.name),
+        ));
+    }
+    if acct.account_type != expected_type {
+        return Err(CommandError::refused(
+            wrong_type_code,
+            format!(
+                "{label} account '{}' has type {}, expected {}",
+                acct.name, acct.account_type, expected_type
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateSettings {
@@ -61,6 +103,14 @@ struct UpdateSettings {
     segmentation_enabled: Option<bool>,
     require_full_classification: Option<bool>,
     transfer_match_window_days: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    ar_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    tax_payable_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    sales_discounts_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    default_revenue_account_id: Option<Option<Uuid>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -133,6 +183,81 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
                 json!({ "from": before.transfer_match_window_days, "to": valid }),
             );
             next.transfer_match_window_days = valid;
+        }
+    }
+    if let Some(v) = input.ar_account_id {
+        if let Some(id) = v {
+            validate_settings_account(cx, id, AccountType::Asset, "invalid_ar_account", "accounts receivable").await?;
+            // AR must be the receivable control account: a plain asset (a bank
+            // account) would silently take receivable postings.
+            let sub_type = accounts::get_by_id(&mut cx.tx, id).await?.and_then(|a| a.sub_type);
+            if sub_type != Some(AccountSubType::AccountsReceivable) {
+                return Err(CommandError::refused(
+                    "invalid_ar_account",
+                    "accounts receivable account must have sub_type accounts_receivable",
+                ));
+            }
+        }
+        if v != before.ar_account_id {
+            changes.insert("ar_account_id".into(), json!({ "from": before.ar_account_id, "to": v }));
+            next.ar_account_id = v;
+        }
+    }
+    if let Some(v) = input.tax_payable_account_id {
+        if let Some(id) = v {
+            validate_settings_account(
+                cx,
+                id,
+                AccountType::Liability,
+                "invalid_tax_payable_account",
+                "tax payable",
+            )
+            .await?;
+        }
+        if v != before.tax_payable_account_id {
+            changes.insert(
+                "tax_payable_account_id".into(),
+                json!({ "from": before.tax_payable_account_id, "to": v }),
+            );
+            next.tax_payable_account_id = v;
+        }
+    }
+    if let Some(v) = input.sales_discounts_account_id {
+        if let Some(id) = v {
+            validate_settings_account(
+                cx,
+                id,
+                AccountType::Revenue,
+                "invalid_sales_discounts_account",
+                "sales discounts",
+            )
+            .await?;
+        }
+        if v != before.sales_discounts_account_id {
+            changes.insert(
+                "sales_discounts_account_id".into(),
+                json!({ "from": before.sales_discounts_account_id, "to": v }),
+            );
+            next.sales_discounts_account_id = v;
+        }
+    }
+    if let Some(v) = input.default_revenue_account_id {
+        if let Some(id) = v {
+            validate_settings_account(
+                cx,
+                id,
+                AccountType::Revenue,
+                "invalid_default_revenue_account",
+                "default revenue",
+            )
+            .await?;
+        }
+        if v != before.default_revenue_account_id {
+            changes.insert(
+                "default_revenue_account_id".into(),
+                json!({ "from": before.default_revenue_account_id, "to": v }),
+            );
+            next.default_revenue_account_id = v;
         }
     }
 

@@ -42,4 +42,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "invoice.post",
+        summary: "Post a draft customer invoice to the general ledger: assigns a sequential number if blank, snapshots line tax rates, posts the balanced AR/revenue/tax/discount journal entry, generates a payment token, and marks the invoice posted. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "invoice.void",
+        summary: "Void a posted customer invoice, reversing its posted journal entry and clearing its balance due. Refuses non-posted invoices and invoices with active payment or credit applications. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
 ];
