@@ -10,6 +10,7 @@ pub mod attachments;
 pub mod bill_sequences;
 pub mod bills;
 pub mod business_contexts;
+pub mod company_policies;
 pub mod connections;
 pub mod contacts;
 pub mod csv_uploads;
@@ -91,9 +92,13 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Some(c) => loan_payments::EscrowChangesImporter::with_copier(c),
         None => loan_payments::EscrowChangesImporter::new(),
     };
-    let tax_documents_importer = match copier {
+    let tax_documents_importer = match copier.clone() {
         Some(c) => tax_documents::TaxDocumentsImporter::with_copier(c),
         None => tax_documents::TaxDocumentsImporter::new(),
+    };
+    let company_policy_documents_importer = match copier {
+        Some(c) => company_policies::CompanyPolicyDocumentsImporter::with_copier(c),
+        None => company_policies::CompanyPolicyDocumentsImporter::new(),
     };
     vec![
         Box::new(people::PeopleImporter),
@@ -151,5 +156,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(feed_overlap_decisions::FeedOverlapDecisionsImporter),
         Box::new(payments::PaymentsImporter),
         Box::new(payments::PaymentApplicationsImporter),
+        Box::new(company_policies::CompanyPoliciesImporter),
+        Box::new(company_policy_documents_importer),
     ]
 }

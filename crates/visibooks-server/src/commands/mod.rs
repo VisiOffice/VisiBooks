@@ -25,6 +25,7 @@ mod existing_entry_match;
 mod feed_csv_upload;
 pub(crate) mod feed_overlap;
 mod fixed_asset;
+mod insurance_policy;
 mod inventory_item;
 mod invoice;
 mod journal;
@@ -699,6 +700,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "invoice" => invoice::run(cx, name, input).await,
         "escrow_change" => escrow_change::run(cx, name, input).await,
         "fixed_asset" => fixed_asset::run(cx, name, input).await,
+        "insurance_policy" => insurance_policy::run(cx, name, input).await,
         "inventory_item" => inventory_item::run(cx, name, input).await,
         "feed_csv_upload" => feed_csv_upload::run(cx, name, input).await,
         "feed_overlap" => feed_overlap::run(cx, name, input).await,
