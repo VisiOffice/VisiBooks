@@ -141,12 +141,11 @@ impl PostImportOutcome {
     }
 }
 
-/// Seam for CSV-to-live overlap review deferral: returns transaction IDs held
-/// by an unresolved overlap so every automation step skips them.
-async fn overlap_review_deferred_ids(_cx: &mut Cx<'_>) -> Result<Vec<Uuid>, CommandError> {
-    // SEAM(overlap-review): query unresolved CSV-to-live overlap deferred rows
-    // once overlap review lands.
-    Ok(Vec::new())
+/// Returns transaction IDs held by an unresolved CSV-to-live overlap (both
+/// sides: the incoming live row and any pending CSV candidate rows) from the
+/// persisted overlap-hold tables so every automation step skips them.
+async fn overlap_review_deferred_ids(cx: &mut Cx<'_>) -> Result<Vec<Uuid>, CommandError> {
+    super::feed_overlap::deferred_transaction_ids_in_tx(cx).await
 }
 
 /// Runs the ONE ordered post-import automation pipeline inside `cx.tx`.
