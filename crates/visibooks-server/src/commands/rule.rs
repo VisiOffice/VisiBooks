@@ -510,9 +510,9 @@ async fn apply_categorize_row(
     let row = bank_transactions::get_for_update(&mut cx.tx, txn_id)
         .await?
         .ok_or(CommandError::NotFound("bank_transaction"))?;
-    let account_id = rule.category_account_id.ok_or_else(|| {
-        CommandError::refused("category_account_required", "categorize rule has no category account")
-    })?;
+    let account_id = rule
+        .category_account_id
+        .ok_or_else(|| CommandError::refused("category_account_required", "categorize rule has no category account"))?;
     let memo = row.description.clone();
     let outcome = bank_txn_cmd::categorize_row(
         cx,
@@ -626,9 +626,7 @@ pub async fn apply_rule_in_tx(
                 Box::pin(async move {
                     match rule_clone.rule_action {
                         RuleAction::Ignore => apply_ignore_row(cx, &rule_clone, &version_clone, txn_id).await,
-                        RuleAction::Categorize => {
-                            apply_categorize_row(cx, &rule_clone, &version_clone, txn_id).await
-                        }
+                        RuleAction::Categorize => apply_categorize_row(cx, &rule_clone, &version_clone, txn_id).await,
                     }
                 })
             })
