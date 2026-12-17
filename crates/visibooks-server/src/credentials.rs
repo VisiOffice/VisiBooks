@@ -100,6 +100,17 @@ impl CredentialCipher {
 
         serde_json::from_slice(&plaintext).context("deserialize decrypted credentials")
     }
+
+    /// Derives a domain-separated 32-byte HMAC-SHA256 subkey for feature-scoped
+    /// signed tokens (e.g. feed overlap preview tokens).
+    pub fn derive_purpose_key(&self, purpose: &[u8]) -> [u8; 32] {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("hmac key");
+        mac.update(purpose);
+        mac.finalize().into_bytes().into()
+    }
 }
 
 #[cfg(test)]

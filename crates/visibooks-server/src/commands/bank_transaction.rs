@@ -22,7 +22,7 @@ use visibooks_store::bank_transactions::{
 };
 use visibooks_store::events::ActorKind;
 use visibooks_store::journal::JournalEntryRow;
-use visibooks_store::{connections, journal, merchant_mappings, periods, segments};
+use visibooks_store::{connections, feed_overlaps, journal, merchant_mappings, periods, segments};
 
 use super::{CommandError, Cx, contact, journal as journal_cmd, merchant_mapping, parse, period as period_cmd};
 use crate::Actor;
@@ -415,15 +415,49 @@ async fn bulk_ignore(cx: &mut Cx<'_>, input: BulkIdsInput) -> Result<Value, Comm
 // ── bank_transaction.restore ──────────────────────────────────────────────────
 
 async fn restore(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    // Lock the feed's mapped GL account before locking the transaction row so
+    // lock order matches `feed_overlap.decide` (`accounts` -> `imported_transactions`).
+    if let Some(existing) = bank_transactions::get(&mut cx.tx, input.id).await?
+        && let Some(gl_account_id) = existing.feed_account_gl_account_id
+    {
+        feed_overlaps::lock_account(&mut cx.tx, gl_account_id).await?;
+    }
+
     let before = bank_transactions::get_for_update(&mut cx.tx, input.id)
         .await?
         .ok_or(CommandError::NotFound("bank_transaction"))?;
     domain::validate_restore(before.status).map_err(domain_err)?;
 
-    let updated = bank_transactions::restore_to_pending(&mut cx.tx, before.id, cx.now)
+    let saved_decision = feed_overlaps::find_decision_for_incoming(&mut cx.tx, before.id).await?;
+    let is_overlap_excluded = saved_decision.is_some()
+        || before.resolution_type.as_deref() == Some(visibooks_domain::feed_overlap::RESOLUTION_FEED_OVERLAP_DUPLICATE);
+
+    if is_overlap_excluded && !matches!(cx.actor, Actor::Person { .. }) {
+        return Err(CommandError::PersonOnly("bank_transaction.restore"));
+    }
+
+    if saved_decision.is_some() {
+        feed_overlaps::delete_decision_for_incoming(&mut cx.tx, before.id).await?;
+    }
+
+    let updated = feed_overlaps::restore_transaction_clearing_overlap(&mut cx.tx, before.id, cx.now)
         .await
         .map_err(write_err)?
         .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+    if is_overlap_excluded {
+        cx.emit(
+            "feed_overlap_reviewed",
+            Some(updated.id),
+            json!({
+                "decision": "restore",
+                "incoming_transaction_id": updated.id,
+                "original_transaction_id": saved_decision.as_ref().and_then(|d| d.original_transaction_id),
+                "previous_decision": saved_decision.as_ref().map(|d| d.decision),
+            }),
+        )
+        .await?;
+    }
 
     cx.emit(
         "bank_transaction.restored",

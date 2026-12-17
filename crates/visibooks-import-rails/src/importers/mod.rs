@@ -15,6 +15,7 @@ pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
 pub mod feed_csv_uploads;
+pub mod feed_overlap_decisions;
 pub mod fixed_assets;
 pub mod grants;
 pub mod imported_transactions;
@@ -146,5 +147,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(agent_sessions::AgentSessionsImporter),
         Box::new(tax_documents_importer),
         Box::new(business_contexts::BusinessContextsImporter),
+        Box::new(feed_overlap_decisions::FeedOverlapDecisionsImporter),
     ]
 }
