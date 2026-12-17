@@ -761,7 +761,7 @@ async fn mcp_create_item_is_idempotent_and_get_inventory_on_hand_reports_valuati
     assert!(read_names.contains(&"get_inventory_on_hand"));
     assert!(!read_names.contains(&"create_item"));
     assert!(!read_names.contains(&"inventory_item_receive"));
-    // Issue #120 verbs must remain unmapped.
+    // Read-only key must not see posting verbs.
     for v120 in ["issue_to_job", "count_inventory", "adjust_inventory"] {
         assert!(!read_names.contains(&v120));
     }

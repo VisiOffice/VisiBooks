@@ -479,6 +479,8 @@ pub fn resolve_receipt_cost(
 pub enum CostingError {
     #[error("outbound quantity must be strictly positive")]
     NonPositiveQuantity,
+    #[error("unit cost must be strictly positive")]
+    NonPositiveUnitCost,
     #[error("no cost basis for {item_name}: nothing has been received and the item has no default cost")]
     NoCostBasis { item_name: String },
     #[error(
@@ -497,6 +499,7 @@ impl CostingError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NonPositiveQuantity => "non_positive_quantity",
+            Self::NonPositiveUnitCost => "non_positive_cost",
             Self::NoCostBasis { .. } => "no_cost_basis",
             Self::BackdatedOutbound { .. } => "backdated_outbound",
             Self::Overflow => "valuation_overflow",
@@ -864,6 +867,76 @@ pub fn check_empty_shelf_deficits(
         fix_hint: "Either the receipt has not been entered yet, or the issue was wrong. \
                    Until one of them is fixed, the cost on those jobs is a guess."
             .to_owned(),
+    })
+}
+
+/// Maximum length of a required adjustment reason.
+pub const MAX_REASON_CHARS: usize = 500;
+
+/// Result of valuing stock arriving through a positive inventory adjustment
+/// (found stock, positive physical count variance, or opening-stock adjustment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboundAdjustmentCost {
+    /// Positive total value added to the shelf.
+    pub value: Cents,
+    /// Unit cost snapshot in integer cents per base unit.
+    pub unit_cost: Cents,
+    /// `true` only when valued from the item's standing default cost estimate
+    /// (stated unit cost and the shelf's own weighted average are both certain).
+    pub provisional: bool,
+}
+
+/// Prices `quantity` (> 0) units arriving via a positive inventory adjustment.
+///
+/// Precedence (matching Rails `Books::Inventory::Adjust#arriving_unit_cost`):
+/// 1. Explicit `stated_unit_cost` (`provisional = false`).
+/// 2. Current shelf weighted-average unit cost when `shelf.quantity > 0`
+///    and average > 0 (`provisional = false`).
+/// 3. Item's standing `default_cost` (`provisional = true`).
+/// 4. Otherwise refuses with [`CostingError::NoCostBasis`].
+pub fn cost_adjustment_in(
+    item_name: &str,
+    shelf: ShelfState,
+    quantity: StockQuantity,
+    stated_unit_cost: Option<Cents>,
+    default_cost: Option<Cents>,
+) -> Result<InboundAdjustmentCost, CostingError> {
+    if !quantity.is_positive() {
+        return Err(CostingError::NonPositiveQuantity);
+    }
+
+    let (unit_cost, provisional) = if let Some(stated) = stated_unit_cost {
+        if stated.0 <= 0 {
+            return Err(CostingError::NonPositiveUnitCost);
+        }
+        (stated, false)
+    } else if shelf.quantity.is_positive()
+        && let Some(avg) = shelf.unit_cost_cents()?
+        && avg.0 > 0
+    {
+        (avg, false)
+    } else if let Some(default) = default_cost {
+        if default.0 <= 0 {
+            return Err(CostingError::NoCostBasis {
+                item_name: item_name.to_owned(),
+            });
+        }
+        (default, true)
+    } else {
+        return Err(CostingError::NoCostBasis {
+            item_name: item_name.to_owned(),
+        });
+    };
+
+    let value = value_from_unit_cost(unit_cost, quantity)?;
+    if value.0 <= 0 {
+        return Err(CostingError::NonPositiveUnitCost);
+    }
+
+    Ok(InboundAdjustmentCost {
+        value,
+        unit_cost,
+        provisional,
     })
 }
 
@@ -1353,5 +1426,86 @@ mod tests {
                 day = day.succ_opt().unwrap();
             }
         }
+
+        #[test]
+        fn cost_adjustment_in_precedence_and_provisional_flag(
+            qty_units in 1i64..=1_000i64,
+            shelf_qty_units in 0i64..=1_000i64,
+            shelf_unit in 1i64..=100_000i64,
+            stated in prop::option::of(1i64..=100_000i64),
+            default in prop::option::of(1i64..=100_000i64),
+        ) {
+            let qty = StockQuantity::from_scaled(qty_units * QUANTITY_SCALE);
+            let shelf = ShelfState {
+                quantity: StockQuantity::from_scaled(shelf_qty_units * QUANTITY_SCALE),
+                value: Cents(shelf_qty_units * shelf_unit),
+            };
+            let res = cost_adjustment_in(
+                "Condenser",
+                shelf,
+                qty,
+                stated.map(Cents),
+                default.map(Cents),
+            );
+            if let Some(u) = stated {
+                let c = res.unwrap();
+                prop_assert_eq!(c.unit_cost, Cents(u));
+                prop_assert_eq!(c.value, Cents(u * qty_units));
+                prop_assert!(!c.provisional);
+            } else if shelf_qty_units > 0 {
+                let c = res.unwrap();
+                prop_assert_eq!(c.unit_cost, Cents(shelf_unit));
+                prop_assert_eq!(c.value, Cents(shelf_unit * qty_units));
+                prop_assert!(!c.provisional);
+            } else if let Some(d_cost) = default {
+                let c = res.unwrap();
+                prop_assert_eq!(c.unit_cost, Cents(d_cost));
+                prop_assert_eq!(c.value, Cents(d_cost * qty_units));
+                prop_assert!(c.provisional);
+            } else {
+                prop_assert!(
+                    matches!(res, Err(CostingError::NoCostBasis { .. })),
+                    "expected NoCostBasis, got {res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cost_adjustment_in_edge_cases() {
+        let shelf = ShelfState {
+            quantity: qty("10"),
+            value: Cents(1_200_000),
+        };
+        // Stated unit cost overrides shelf average and is not provisional.
+        let stated = cost_adjustment_in("Condenser", shelf, qty("2"), Some(Cents(90_000)), None).unwrap();
+        assert_eq!(stated.value, Cents(180_000));
+        assert_eq!(stated.unit_cost, Cents(90_000));
+        assert!(!stated.provisional);
+
+        // Shelf average is used when no stated cost is given and is NOT provisional.
+        let from_shelf = cost_adjustment_in("Condenser", shelf, qty("2"), None, Some(Cents(50_000))).unwrap();
+        assert_eq!(from_shelf.value, Cents(240_000));
+        assert_eq!(from_shelf.unit_cost, Cents(120_000));
+        assert!(!from_shelf.provisional);
+
+        // Empty shelf falls back to default cost and IS provisional.
+        let from_default =
+            cost_adjustment_in("Condenser", ShelfState::EMPTY, qty("2"), None, Some(Cents(99_000))).unwrap();
+        assert_eq!(from_default.value, Cents(198_000));
+        assert_eq!(from_default.unit_cost, Cents(99_000));
+        assert!(from_default.provisional);
+
+        // Empty shelf with no basis refuses.
+        assert!(matches!(
+            cost_adjustment_in("Condenser", ShelfState::EMPTY, qty("2"), None, None),
+            Err(CostingError::NoCostBasis { .. })
+        ));
+
+        // Non-positive stated unit cost refuses.
+        assert!(matches!(
+            cost_adjustment_in("Condenser", shelf, qty("2"), Some(Cents(0)), None),
+            Err(CostingError::NonPositiveUnitCost)
+        ));
     }
 }

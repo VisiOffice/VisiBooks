@@ -93,10 +93,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
         run: inventory_ties_to_its_movements,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
-        issue: 120,
-        reason: "inventory issue-to-job tracking is not yet available",
+        run: nothing_is_issued_from_an_empty_shelf,
     },
     RegisteredCheck::Active {
         name: CHECK_BALANCES_VISIBLE_IN_REPORTS,
@@ -336,6 +335,23 @@ pub fn inventory_ties_to_its_movements<'a>(cx: &'a mut CheckContext<'_>) -> Chec
             movements_value,
             movement_count,
             labels,
+        ))
+    })
+}
+
+/// `nothing_is_issued_from_an_empty_shelf`: flags items in negative on-hand or
+/// carrying unreversed provisional movements, escalating from `warning` to
+/// `critical` once the oldest unresolved movement is more than 7 days old.
+pub fn nothing_is_issued_from_an_empty_shelf<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let snapshot = inventory::empty_shelf_snapshot(cx.tx).await?;
+        Ok(visibooks_domain::inventory::check_empty_shelf_deficits(
+            &snapshot.deficits,
+            snapshot.provisional_count,
+            snapshot.provisional_value_abs,
+            snapshot.affected_item_count,
+            snapshot.oldest_on,
+            cx.now.date_naive(),
         ))
     })
 }

@@ -524,3 +524,263 @@ pub async fn count_draft_entries(tx: &mut Tx) -> anyhow::Result<i64> {
         .await?;
     Ok(count)
 }
+
+// ── Job transactions view (issue #121) ────────────────────────────────────────
+
+/// Filter parameters for `report.job_transactions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTransactionsFilter {
+    pub segment_type_id: Uuid,
+    pub segment_id: Uuid,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+}
+
+/// One posted journal line tagged with the queried job/segment, hydrated with
+/// account, contact, and source document columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobTransactionLineRow {
+    pub id: Uuid,
+    pub entry_date: NaiveDate,
+    pub journal_entry_id: Uuid,
+    pub account_id: Uuid,
+    pub account_number: String,
+    pub account_name: String,
+    pub account_type: visibooks_domain::account::AccountType,
+    pub side: Side,
+    pub amount: Cents,
+    pub line_memo: Option<String>,
+    pub entry_memo: Option<String>,
+    pub contact_id: Option<Uuid>,
+    pub contact_name: Option<String>,
+    // SEAM(#86): add `bill_id` and `bill_number` once `bills` lands.
+    pub invoice_id: Option<Uuid>,
+    pub invoice_number: Option<String>,
+    pub imported_transaction_id: Option<Uuid>,
+    pub imported_transaction_description: Option<String>,
+}
+
+/// Shared WHERE predicate for `report.job_transactions` page, totals, and
+/// vendor-summary queries so all three evaluate the exact same set of lines.
+///
+/// Follows VisiBooks' single report inclusion rule (`POSTED_LINES_INCLUSION_WHERE`)
+/// and drops reversal pairs whose original (`status = 'reversed'`) and
+/// reversing (`entry_type = 'reversing'`) entries both fall inside the queried
+/// `[from, to]` date window, so pairs cancel out without inflating counts or
+/// debit/credit totals while cross-range void-reversals stay on their own dates
+/// and match `report.profit_loss` / `report.trial_balance`.
+fn job_transactions_where_sql() -> String {
+    format!(
+        "{POSTED_LINES_INCLUSION_WHERE}
+         AND EXISTS (
+             SELECT 1 FROM line_segments ls
+             WHERE ls.journal_line_id = jl.id
+               AND ls.segment_type_id = $1
+               AND ls.segment_id = $2
+         )
+         AND ($3::date IS NULL OR je.entry_date >= $3)
+         AND ($4::date IS NULL OR je.entry_date <= $4)
+         AND NOT (
+             je.status = 'reversed'
+             AND je.reversed_by_id IS NOT NULL
+             AND EXISTS (
+                 SELECT 1 FROM journal_entries rev
+                 WHERE rev.id = je.reversed_by_id
+                   AND rev.status IN ('posted', 'reversed')
+                   AND ($3::date IS NULL OR rev.entry_date >= $3)
+                   AND ($4::date IS NULL OR rev.entry_date <= $4)
+             )
+         )
+         AND NOT (
+             je.entry_type = 'reversing'
+             AND je.reversal_of_id IS NOT NULL
+             AND EXISTS (
+                 SELECT 1 FROM journal_entries orig
+                 WHERE orig.id = je.reversal_of_id
+                   AND orig.status IN ('posted', 'reversed')
+                   AND ($3::date IS NULL OR orig.entry_date >= $3)
+                   AND ($4::date IS NULL OR orig.entry_date <= $4)
+             )
+         )"
+    )
+}
+
+/// Loads one newest-first page (`ORDER BY je.entry_date DESC, jl.id DESC`) of
+/// journal lines tagged with the segment in `filter`, with keyset `cursor` and
+/// `limit`.
+pub async fn job_transactions_page(
+    tx: &mut Tx,
+    filter: &JobTransactionsFilter,
+    cursor: Option<visibooks_domain::job_transactions::JobTransactionsCursor>,
+    limit: i64,
+) -> anyhow::Result<Vec<JobTransactionLineRow>> {
+    let where_sql = job_transactions_where_sql();
+    // SEAM(#86): add a LEFT JOIN LATERAL on `bills` (WHERE b.journal_entry_id = je.id)
+    // and select `b.id AS bill_id, b.bill_number` once AP bills land.
+    let sql = format!(
+        "SELECT
+             jl.id,
+             je.entry_date,
+             jl.journal_entry_id,
+             jl.account_id,
+             a.number AS account_number,
+             a.name AS account_name,
+             a.account_type,
+             jl.side,
+             jl.amount_cents,
+             jl.memo AS line_memo,
+             je.memo AS entry_memo,
+             c.id AS contact_id,
+             c.name AS contact_name,
+             inv.id AS invoice_id,
+             inv.invoice_number,
+             bt.id AS imported_transaction_id,
+             bt.description AS imported_transaction_description
+         {POSTED_LINES_FROM}
+         JOIN accounts a ON a.id = jl.account_id
+         LEFT JOIN contacts c ON c.id = COALESCE(jl.contact_id, je.contact_id)
+         LEFT JOIN LATERAL (
+             SELECT i.id, i.invoice_number
+             FROM invoices i
+             WHERE i.journal_entry_id = je.id
+             ORDER BY i.id ASC
+             LIMIT 1
+         ) inv ON TRUE
+         LEFT JOIN LATERAL (
+             SELECT it.id, it.description
+             FROM imported_transactions it
+             WHERE it.journal_entry_id = je.id
+             ORDER BY it.id ASC
+             LIMIT 1
+         ) bt ON TRUE
+         WHERE {where_sql}
+           AND (
+               $5::date IS NULL
+               OR je.entry_date < $5
+               OR (je.entry_date = $5 AND jl.id < $6)
+           )
+         ORDER BY je.entry_date DESC, jl.id DESC
+         LIMIT $7"
+    );
+
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(cursor.map(|c| c.entry_date))
+        .bind(cursor.map(|c| c.line_id))
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side =
+                Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+            let raw_acct_type: &str = r.get("account_type");
+            let account_type = visibooks_domain::account::AccountType::parse(raw_acct_type)
+                .ok_or_else(|| anyhow::anyhow!("invalid account_type in db: {raw_acct_type}"))?;
+            Ok(JobTransactionLineRow {
+                id: r.get("id"),
+                entry_date: r.get("entry_date"),
+                journal_entry_id: r.get("journal_entry_id"),
+                account_id: r.get("account_id"),
+                account_number: r.get("account_number"),
+                account_name: r.get("account_name"),
+                account_type,
+                side,
+                amount: Cents(r.get("amount_cents")),
+                line_memo: r.get("line_memo"),
+                entry_memo: r.get("entry_memo"),
+                contact_id: r.get("contact_id"),
+                contact_name: r.get("contact_name"),
+                invoice_id: r.get("invoice_id"),
+                invoice_number: r.get("invoice_number"),
+                imported_transaction_id: r.get("imported_transaction_id"),
+                imported_transaction_description: r.get("imported_transaction_description"),
+            })
+        })
+        .collect()
+}
+
+/// Computes whole-range debit, credit, net, and count totals for
+/// `report.job_transactions` over the entire date range (independent of paging).
+pub async fn job_transactions_totals(
+    tx: &mut Tx,
+    filter: &JobTransactionsFilter,
+) -> anyhow::Result<visibooks_domain::job_transactions::JobTransactionTotals> {
+    let where_sql = job_transactions_where_sql();
+    let sql = format!(
+        "SELECT
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS debit_total_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS credit_total_cents,
+             COUNT(*)::bigint AS transaction_count
+         {POSTED_LINES_FROM}
+         WHERE {where_sql}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .bind(filter.from)
+        .bind(filter.to)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    let debit = Cents(row.get("debit_total_cents"));
+    let credit = Cents(row.get("credit_total_cents"));
+    let net = debit
+        .checked_sub(credit)
+        .ok_or_else(|| anyhow::anyhow!("job transactions net total overflow"))?;
+    Ok(visibooks_domain::job_transactions::JobTransactionTotals {
+        debit_total_cents: debit,
+        credit_total_cents: credit,
+        net_cents: net,
+        transaction_count: row.get("transaction_count"),
+    })
+}
+
+/// Computes whole-range per-contact/vendor summaries for `report.job_transactions`
+/// directly in SQL over the entire date range (never truncated by page `limit`),
+/// sorted by total volume (`debit_total_cents + credit_total_cents DESC`).
+pub async fn job_transactions_vendor_summaries(
+    tx: &mut Tx,
+    filter: &JobTransactionsFilter,
+) -> anyhow::Result<Vec<visibooks_domain::job_transactions::JobVendorSummary>> {
+    let where_sql = job_transactions_where_sql();
+    let sql = format!(
+        "SELECT
+             c.id AS contact_id,
+             c.name AS contact_name,
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS debit_total_cents,
+             COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)::bigint AS credit_total_cents,
+             COUNT(*)::bigint AS transaction_count
+         {POSTED_LINES_FROM}
+         JOIN contacts c ON c.id = COALESCE(jl.contact_id, je.contact_id)
+         WHERE {where_sql}
+         GROUP BY c.id, c.name
+         ORDER BY (
+             COALESCE(SUM(CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END), 0)
+             + COALESCE(SUM(CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END), 0)
+         ) DESC, c.name ASC, c.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .bind(filter.from)
+        .bind(filter.to)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    Ok(rows
+        .iter()
+        .map(|r| visibooks_domain::job_transactions::JobVendorSummary {
+            contact_id: r.get("contact_id"),
+            contact_name: r.get("contact_name"),
+            debit_total_cents: Cents(r.get("debit_total_cents")),
+            credit_total_cents: Cents(r.get("credit_total_cents")),
+            transaction_count: r.get("transaction_count"),
+        })
+        .collect())
+}

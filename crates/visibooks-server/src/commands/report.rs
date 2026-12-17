@@ -33,6 +33,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.general_ledger" => general_ledger(cx, parse(input)?).await,
         "report.account_activity" => account_activity(cx, parse(input)?).await,
         "report.close_readiness" => close_readiness(cx, parse(input)?).await,
+        "report.job_transactions" => job_transactions(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1137,4 +1138,181 @@ async fn close_readiness(cx: &mut Cx<'_>, input: CloseReadinessInput) -> Result<
             .await?;
 
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
+}
+
+// ── Job cost transactions view (issue #121) ───────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobTransactionsInput {
+    segment_type_id: Option<Uuid>,
+    segment_id: Uuid,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+async fn job_transactions(cx: &mut Cx<'_>, input: JobTransactionsInput) -> Result<Value, CommandError> {
+    use visibooks_domain::job_transactions::{
+        JOB_TRANSACTIONS_DEFAULT_LIMIT, JOB_TRANSACTIONS_MAX_LIMIT, JobTransactionSourceInputs, JobTransactionsCursor,
+        resolve_source_document,
+    };
+    use visibooks_domain::ledger::Side;
+
+    if let (Some(from), Some(to)) = (input.from, input.to)
+        && from > to
+    {
+        return Err(CommandError::Invalid("from date must be on or before to date".into()));
+    }
+
+    let limit = match input.limit {
+        Some(n) if n < 1 || n > JOB_TRANSACTIONS_MAX_LIMIT as i64 => {
+            return Err(CommandError::Invalid(format!(
+                "limit must be between 1 and {JOB_TRANSACTIONS_MAX_LIMIT}"
+            )));
+        }
+        Some(n) => n as usize,
+        None => JOB_TRANSACTIONS_DEFAULT_LIMIT,
+    };
+
+    let cursor = match input.cursor.as_deref() {
+        Some(raw) => {
+            Some(JobTransactionsCursor::decode(raw).map_err(|_| CommandError::Invalid("invalid cursor".into()))?)
+        }
+        None => None,
+    };
+
+    if let Some(type_id) = input.segment_type_id
+        && segments::get_type_by_id(&mut cx.tx, type_id).await?.is_none()
+    {
+        return Err(CommandError::NotFound("segment_type"));
+    }
+
+    let seg = segments::get_segment_by_id(&mut cx.tx, input.segment_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment"))?;
+    if let Some(type_id) = input.segment_type_id
+        && seg.segment_type_id != type_id
+    {
+        return Err(CommandError::refused(
+            "segment_wrong_type",
+            "segment does not belong to the given segment_type_id",
+        ));
+    }
+
+    let seg_type = segments::get_type_by_id(&mut cx.tx, seg.segment_type_id)
+        .await?
+        .ok_or(CommandError::NotFound("segment_type"))?;
+
+    let filter = reports::JobTransactionsFilter {
+        segment_type_id: seg.segment_type_id,
+        segment_id: seg.id,
+        from: input.from,
+        to: input.to,
+    };
+
+    // Fetch limit + 1 rows so we know deterministically whether another page exists.
+    let mut rows = reports::job_transactions_page(&mut cx.tx, &filter, cursor, (limit + 1) as i64).await?;
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|r| {
+            JobTransactionsCursor {
+                entry_date: r.entry_date,
+                line_id: r.id,
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+
+    // Totals and vendor summaries are always computed in SQL over the entire
+    // queried date range, never from the truncated page.
+    let totals = reports::job_transactions_totals(&mut cx.tx, &filter).await?;
+    let vendors = reports::job_transactions_vendor_summaries(&mut cx.tx, &filter).await?;
+
+    let transactions: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            let (debit_cents, credit_cents) = match row.side {
+                Side::Debit => (row.amount, visibooks_domain::Cents::ZERO),
+                Side::Credit => (visibooks_domain::Cents::ZERO, row.amount),
+            };
+            let memo = general_ledger::effective_line_memo(row.line_memo.as_deref(), row.entry_memo.as_deref());
+            let source = resolve_source_document(JobTransactionSourceInputs {
+                journal_entry_id: row.journal_entry_id,
+                // SEAM(#86): pass bill_id and bill_number once AP bills land.
+                bill_id: None,
+                bill_number: None,
+                invoice_id: row.invoice_id,
+                invoice_number: row.invoice_number.as_deref(),
+                imported_transaction_id: row.imported_transaction_id,
+                imported_transaction_description: row.imported_transaction_description.as_deref(),
+            });
+            json!({
+                "id": row.id,
+                "entry_date": row.entry_date,
+                "journal_entry_id": row.journal_entry_id,
+                "account_id": row.account_id,
+                "account_number": row.account_number,
+                "account_name": row.account_name,
+                "account_type": row.account_type,
+                "debit_cents": debit_cents,
+                "credit_cents": credit_cents,
+                "memo": memo,
+                "contact_id": row.contact_id,
+                "contact_name": row.contact_name,
+                "source_type": source.source_type,
+                "source_label": source.source_label,
+                "source_id": source.source_id,
+            })
+        })
+        .collect();
+
+    let mut params = Map::new();
+    params.insert("segment_type_id".into(), json!(seg.segment_type_id));
+    params.insert("segment_id".into(), json!(seg.id));
+    if let Some(from) = input.from {
+        params.insert("from".into(), json!(from));
+    }
+    if let Some(to) = input.to {
+        params.insert("to".into(), json!(to));
+    }
+    params.insert("limit".into(), json!(limit));
+    if let Some(raw_cursor) = input.cursor {
+        params.insert("cursor".into(), json!(raw_cursor));
+    }
+
+    Ok(json!({
+        "segment_type": {
+            "id": seg_type.id,
+            "code": seg_type.code,
+            "name": seg_type.name,
+        },
+        "segment": {
+            "id": seg.id,
+            "code": seg.code,
+            "name": seg.name,
+            "status": seg.status,
+            "active": seg.active,
+        },
+        "from": input.from,
+        "to": input.to,
+        "transactions": transactions,
+        "page_count": transactions.len(),
+        "total_count": totals.transaction_count,
+        "totals": totals,
+        "vendors": vendors,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "meta": {
+            "generated_at": cx.now,
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "params": params,
+        },
+    }))
 }

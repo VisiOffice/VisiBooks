@@ -21,9 +21,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 2 | 21 | 8 | no |
 | Phase 3 | 8 | 4 | no |
 | Phase 4 | 2 | 0 | no |
-| Phase 5 | 15 | 10 | no |
+| Phase 5 | 15 | 13 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **61** | **31** | |
+| **Total** | **61** | **34** | |
 
 ## Verb table
 
@@ -42,9 +42,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `propose_automation` | 2 | `carried` | `proposal.create` (`automation`) | `proposal` |  | `agent:categorize` | `POST /api/v1/books/agent/propose_automation` |
 | `create_item` | 5 | `carried` | `inventory_item.create` | `direct` |  | `agent:configure` | `POST /api/v1/books/agent/create_item` |
 | `get_inventory_on_hand` | 5 | `carried` | `inventory_item.on_hand` | `read` |  | `agent:read` | `GET /api/v1/books/agent/inventory_on_hand` |
-| `issue_to_job` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/issue_to_job` |
-| `count_inventory` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/count_inventory` |
-| `adjust_inventory` | 5 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/adjust_inventory` |
+| `issue_to_job` | 5 | `carried` | `inventory_item.issue` | `direct` | yes | `agent:journal` | `POST /api/v1/books/agent/issue_to_job` |
+| `count_inventory` | 5 | `carried` | `inventory_item.count` | `direct` | yes | `agent:journal` | `POST /api/v1/books/agent/count_inventory` |
+| `adjust_inventory` | 5 | `carried` | `inventory_item.adjust` | `direct` | yes | `agent:journal` | `POST /api/v1/books/agent/adjust_inventory` |
 | `get_clearing_candidates` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/clearing_candidates` |
 | `settle_clearing` | 2 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/settle_clearing` |
 | `get_match_candidates` | 2 | `carried` | `bank_transaction.match_candidates` | `read` |  | `agent:read` | `GET /api/v1/books/agent/match_candidates` |
