@@ -37,6 +37,49 @@ struct Fixture {
     feed_unmapped: Uuid,
 }
 
+/// Completes a reconciliation of `account_id` through `end_date` that clears every
+/// uncleared line, at the balance those lines imply.
+async fn reconcile_all_through(app: &TestApp, f: &Fixture, account_id: Uuid, end_date: &str) {
+    let preview = TestApp::ok(
+        app.preview(
+            &f.owner,
+            f.company,
+            "reconciliation.draft",
+            json!({ "account_id": account_id, "end_date": end_date, "ending_balance_cents": 0 }),
+        )
+        .await,
+    );
+    let mut line_ids = Vec::new();
+    let mut delta: i64 = 0;
+    for l in preview["uncleared_lines"].as_array().unwrap() {
+        line_ids.push(l["id"].clone());
+        delta += l["debit_cents"].as_i64().unwrap() - l["credit_cents"].as_i64().unwrap();
+    }
+    let rec = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "reconciliation.draft",
+            json!({
+                "account_id": account_id,
+                "end_date": end_date,
+                "ending_balance_cents": delta,
+                "journal_line_ids": line_ids
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "reconciliation.complete",
+            json!({ "id": rec["reconciliation_id"] }),
+        )
+        .await,
+    );
+}
+
 async fn setup_fixture(app: &TestApp) -> Fixture {
     let owner = app.person("Owner").await;
     let company = app.company(&owner).await;
@@ -675,7 +718,29 @@ async fn confirm_refuses_stale_match_unmapped_feed_and_closed_period() {
             .await,
     );
 
-    // Close March 2026 (no pending rows left in March!).
+    // Close March 2026 (no pending rows left in March, and the #60 reconciliation
+    // gate needs every feed-backed cash account reconciled through the period end).
+    // Earlier cases leave unmatched pending rows on these feeds; set them aside.
+    let pending = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "bank_transaction.list",
+            json!({ "status": "pending" }),
+        )
+        .await,
+    );
+    for t in pending["transactions"].as_array().unwrap() {
+        if t["posted_on"].as_str().unwrap() <= "2026-03-31" {
+            TestApp::ok(
+                app.run(&f.owner, f.company, "bank_transaction.ignore", json!({ "id": t["id"] }))
+                    .await,
+            );
+        }
+    }
+    for gl in [f.checking_gl, f.savings_gl] {
+        reconcile_all_through(&app, &f, gl, "2026-03-31").await;
+    }
     TestApp::ok(
         app.run(&f.owner, f.company, "period.close", json!({ "id": mar_period_id }))
             .await,
