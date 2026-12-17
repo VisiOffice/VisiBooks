@@ -1018,6 +1018,25 @@ async fn inventory_item_lines_capitalization_direct_to_job_cash_basis_and_revers
     assert_eq!(dtj_lines[1]["amount"], 12_000);
     assert_eq!(dtj_lines[1]["segments"][0]["segment_id"], job_seg.to_string());
 
+    // The job cost report shows the bill as the source document of its job lines.
+    let job_report = TestApp::ok(
+        app.run(
+            &owner,
+            fx.company,
+            "report.job_transactions",
+            json!({ "segment_id": job_seg }),
+        )
+        .await,
+    );
+    let bill_number = posted_dtj["bill"]["bill_number"].as_str().unwrap().to_owned();
+    let job_txns = job_report["transactions"].as_array().unwrap();
+    let from_bill: Vec<&Value> = job_txns.iter().filter(|t| t["source_type"] == "bill").collect();
+    assert_eq!(from_bill.len(), 2, "{job_txns:?}");
+    for t in from_bill {
+        assert_eq!(t["source_id"], dtj_id.to_string());
+        assert_eq!(t["source_label"], format!("Bill {bill_number}"));
+    }
+
     // Ensure Inventory GL account balance is 0 after all stock reversals and direct-to-job post.
     assert_eq!(
         gl_credit_minus_debit_as_of(&app, fx.company, inv_acct, "2026-03-31").await,
