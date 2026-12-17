@@ -42,6 +42,7 @@ use std::sync::Arc;
 mod segment;
 mod setup;
 mod tax_rate;
+pub mod transfer;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -709,6 +710,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         "setup" => setup::run(cx, name, input).await,
         "tax_rate" => tax_rate::run(cx, name, input).await,
+        "transfer" => transfer::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }

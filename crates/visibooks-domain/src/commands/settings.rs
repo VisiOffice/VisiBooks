@@ -16,7 +16,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"default_basis":{"type":"string","enum":["accrual","cash"]},"books_kept_elsewhere":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"ai_categorization_enabled":{"type":"boolean"},"ai_narratives_enabled":{"type":"boolean"},"segmentation_enabled":{"type":"boolean"},"require_full_classification":{"type":"boolean"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"default_basis":{"type":"string","enum":["accrual","cash"]},"books_kept_elsewhere":{"type":"boolean"},"ai_enabled":{"type":"boolean"},"ai_categorization_enabled":{"type":"boolean"},"ai_narratives_enabled":{"type":"boolean"},"segmentation_enabled":{"type":"boolean"},"require_full_classification":{"type":"boolean"},"transfer_match_window_days":{"type":"integer","minimum":0,"maximum":365,"description":"Maximum calendar days between opposite-signed feed rows to auto-suggest a transfer match (default 3)."}}}"#,
     },
     CommandSpec {
         name: "agents.pause",

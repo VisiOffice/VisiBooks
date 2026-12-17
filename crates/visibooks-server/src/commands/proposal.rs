@@ -21,6 +21,7 @@ use visibooks_store::{accounts, bank_transactions, connections, contacts, journa
 use super::bank_transaction as bank_txn_cmd;
 use super::journal as journal_cmd;
 use super::rule as rule_cmd;
+use super::transfer as transfer_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
 
@@ -111,6 +112,7 @@ async fn prepare_for_kind(
         ProposalKind::ClosingEntry => prepare_closing_entry(cx, payload).await,
         ProposalKind::Categorization => prepare_categorization(cx, payload).await,
         ProposalKind::Automation => prepare_automation(cx, payload).await,
+        ProposalKind::TransferLink => prepare_transfer_link(cx, payload).await,
     }
 }
 
@@ -127,6 +129,7 @@ async fn execute_for_kind(
         ProposalKind::Reversal => execute_reversal(cx, payload).await,
         ProposalKind::Categorization => execute_categorization(cx, proposal_id, payload).await,
         ProposalKind::Automation => execute_automation(cx, proposal_id, payload).await,
+        ProposalKind::TransferLink => execute_transfer_link(cx, proposal_id, payload).await,
     }
 }
 
@@ -1298,5 +1301,103 @@ async fn execute_automation(
     result_fields.insert("rule_version".into(), json!(version.version_number));
     result_fields.insert("definition_sha256".into(), json!(version.definition_sha256));
 
+    Ok(ExecutionOutput { result_fields })
+}
+
+// ── transfer_link ─────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferLinkPayload {
+    left_transaction_id: Uuid,
+    right_transaction_id: Uuid,
+}
+
+async fn prepare_transfer_link(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let input: TransferLinkPayload = parse(payload)?;
+    let (left_id, right_id) =
+        visibooks_domain::transfer::canonical_pair(input.left_transaction_id, input.right_transaction_id)
+            .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    let (m, je, lines) = cx
+        .in_preview_savepoint("proposal_transfer_preview", move |cx| {
+            Box::pin(async move {
+                let outcome = transfer_cmd::create_and_confirm_in_tx(cx, left_id, right_id, None).await?;
+                let lines = journal::list_lines(&mut cx.tx, outcome.journal_entry.id).await?;
+                Ok((outcome.transaction_match, outcome.journal_entry, lines))
+            })
+        })
+        .await?;
+
+    let would_post_lines: Vec<Value> = lines
+        .into_iter()
+        .map(|l| {
+            json!({
+                "position": l.position,
+                "account_id": l.account_id,
+                "account_number": l.account_number,
+                "account_name": l.account_name,
+                "side": l.side,
+                "amount": l.amount,
+            })
+        })
+        .collect();
+
+    let preview = json!({
+        "left_transaction": m.left_transaction,
+        "right_transaction": m.right_transaction,
+        "amount_cents": m.amount_cents,
+        "date_distance_days": m.date_distance_days,
+        "would_post": {
+            "entry_date": je.entry_date,
+            "memo": je.memo,
+            "lines": would_post_lines,
+        },
+    });
+
+    let stored_payload = json!({
+        "left_transaction_id": left_id,
+        "right_transaction_id": right_id,
+    });
+
+    let mut extra_response_fields = Map::new();
+    extra_response_fields.insert("left_transaction_id".into(), json!(left_id));
+    extra_response_fields.insert("right_transaction_id".into(), json!(right_id));
+    extra_response_fields.insert("amount_cents".into(), json!(m.amount_cents));
+    extra_response_fields.insert("would_post".into(), preview["would_post"].clone());
+
+    let mut extra_event_fields = Map::new();
+    extra_event_fields.insert("left_transaction_id".into(), json!(left_id));
+    extra_event_fields.insert("right_transaction_id".into(), json!(right_id));
+    extra_event_fields.insert("amount_cents".into(), json!(m.amount_cents));
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::TransferLink,
+        stored_payload,
+        preview,
+        extra_response_fields,
+        extra_event_fields,
+    })
+}
+
+async fn execute_transfer_link(
+    cx: &mut Cx<'_>,
+    proposal_id: Uuid,
+    payload: Value,
+) -> Result<ExecutionOutput, CommandError> {
+    let input: TransferLinkPayload = parse(payload)?;
+    let outcome = transfer_cmd::create_and_confirm_in_tx(
+        cx,
+        input.left_transaction_id,
+        input.right_transaction_id,
+        Some(proposal_id),
+    )
+    .await?;
+
+    let mut result_fields = Map::new();
+    result_fields.insert("transaction_match_id".into(), json!(outcome.transaction_match.id));
+    result_fields.insert("journal_entry_id".into(), json!(outcome.journal_entry.id));
+    result_fields.insert("left_transaction_id".into(), json!(outcome.left_transaction.id));
+    result_fields.insert("right_transaction_id".into(), json!(outcome.right_transaction.id));
     Ok(ExecutionOutput { result_fields })
 }

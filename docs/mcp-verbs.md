@@ -10,7 +10,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 - **Tool names:** `tools/list` advertises every mapped command under its Rails verb name (for example `get_snapshot`). `tools/call` accepts both the Rails verb name and the generated `<area>_<verb>` command name (for example `report_snapshot`). Commands not in this table continue to appear under their generated `<area>_<verb>` name.
 - **`entity` argument:** In Rails, API keys could span multiple entities, so every tool accepted an `entity` parameter. In VisiBooks, every agent key is scoped to a single company; the MCP server accepts and ignores `entity` on mapped Rails verbs.
 - **Dry-run defaults:** Mutating verbs marked `yes` under **Dry run default** run in preview mode when neither `dry_run` nor `preview` is passed. Pass `dry_run: false` (or `preview: false`) to execute.
-- **Adapted inputs:** `propose_journal_entry`, `propose_reversal`, `propose_closing_entry`, `categorize_transactions`, and `propose_automation` adapt their flat Rails inputs into `proposal.create` (`journal_entry`, `reversal`, `closing_entry`, `categorization`, and `automation` kinds). `get_close_readiness` requires `period_id` because close readiness is evaluated per accounting period in the rebuild.
+- **Adapted inputs:** `propose_journal_entry`, `propose_reversal`, `propose_closing_entry`, `categorize_transactions`, `propose_automation`, and `transfer_link` adapt their flat Rails inputs into `proposal.create` (`journal_entry`, `reversal`, `closing_entry`, `categorization`, `automation`, and `transfer_link` kinds). `get_close_readiness` requires `period_id` because close readiness is evaluated per accounting period in the rebuild.
 
 ## Phase summary
 
@@ -18,12 +18,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---:|---:|---|
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
-| Phase 2 | 20 | 3 | no |
+| Phase 2 | 20 | 4 | no |
 | Phase 3 | 8 | 3 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 7 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **22** | |
+| **Total** | **60** | **23** | |
 
 ## Verb table
 
@@ -49,7 +49,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `settle_clearing` | 2 | `carried` | — | `direct` |  | `agent:journal` | `POST /api/v1/books/agent/settle_clearing` |
 | `get_match_candidates` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/match_candidates` |
 | `match_transaction` | 2 | `carried` | — | `specialized` |  | `agent:categorize` | `POST /api/v1/books/agent/match_transaction` |
-| `transfer_link` | 2 | `carried` | — | `direct` |  | `agent:categorize` | `POST /api/v1/books/agent/transfer_link` |
+| `transfer_link` | 2 | `carried` | `proposal.create` (`transfer_link`) | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/transfer_link` |
 | `propose_journal_entry` | 1 | `carried` | `proposal.create` (`journal_entry`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_journal_entry` |
 | `propose_reversal` | 1 | `carried` | `proposal.create` (`reversal`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_reversal` |
 | `propose_closing_entry` | 1 | `carried` | `proposal.create` (`closing_entry`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_closing_entry` |
