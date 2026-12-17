@@ -62,6 +62,15 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "post_invoice" => {
             "Preview posting a draft customer invoice (returning would_debit_ar_minor and the exact journal entry that would post). Passing dry_run=false queues an invoice_post proposal for human approval; nothing posts to the ledger until a person approves."
         }
+        "get_business_context" => {
+            "Read business facts previously supplied by the owner. Call before repeating a question or making a judgment that depends on owner intent. Without context_key, returns only reusable entity-wide memory. With an exact context_key, also returns a pending question or once-only answer so you can poll a decision you requested."
+        }
+        "ask_owner" => {
+            "Queue one concise, owner-language question in VisiBooks Review when a real business fact changes the accounting treatment and cannot be learned from the books or remembered context. Do not guess. Use a stable context_key so retries deduplicate, explain why_it_matters, and poll get_business_context with that key for the answer."
+        }
+        "record_owner_decision" => {
+            "Record business context ONLY after the owner directly stated the answer in the current conversation. Never infer or manufacture owner intent. source_note must say where/when it was stated; provenance remains visibly agent_reported. Use entity memory for a durable policy-like fact, or once for a single decision."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -477,6 +486,136 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                     "type": ["array", "null"],
                     "items": { "type": "string", "format": "uuid" },
                     "description": "Optional full set of journal line ids to clear; omit to preserve existing ticks, pass [] to clear all ticks."
+                }
+            }
+        }),
+        "get_business_context" => json!({
+            "type": "object",
+            "properties": {
+                "context_key": {
+                    "type": ["string", "null"],
+                    "description": "Exact stable key used by ask_owner or record_owner_decision."
+                },
+                "status": {
+                    "type": ["string", "null"],
+                    "enum": ["pending", "answered", "dismissed", "superseded", null]
+                },
+                "q": {
+                    "type": ["string", "null"],
+                    "description": "Search questions, answers, and keys."
+                },
+                "query": {
+                    "type": ["string", "null"],
+                    "description": "Alias for q."
+                },
+                "limit": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Default 50, max 200."
+                }
+            }
+        }),
+        "ask_owner" => json!({
+            "type": "object",
+            "required": ["context_key", "question", "why_it_matters"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Short plain-English summary shown first in VisiBooks Review."
+                },
+                "context_key": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 120,
+                    "description": "Stable lowercase identifier, e.g. vendor:acme:business-purpose."
+                },
+                "question": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 1000
+                },
+                "why_it_matters": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 2000,
+                    "description": "Which accounting treatment depends on this answer."
+                },
+                "options": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": { "type": "string" },
+                    "description": "Optional short choices; owner can still answer freely."
+                },
+                "resources": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "required": ["type", "id"],
+                        "properties": {
+                            "type": { "type": "string" },
+                            "id": { "type": ["string", "integer"] },
+                            "label": { "type": ["string", "null"] }
+                        }
+                    }
+                }
+            }
+        }),
+        "record_owner_decision" => json!({
+            "type": "object",
+            "required": ["context_key", "question", "answer", "source_note"],
+            "properties": {
+                "title": {
+                    "type": ["string", "null"],
+                    "maxLength": 120,
+                    "description": "Short plain-English summary of the decision."
+                },
+                "context_key": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 120,
+                    "description": "Stable lowercase identifier."
+                },
+                "question": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 1000,
+                    "description": "The business question the answer resolves."
+                },
+                "answer": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "The owner's directly stated answer."
+                },
+                "memory_scope": {
+                    "type": ["string", "null"],
+                    "enum": ["once", "entity", null],
+                    "description": "Defaults to entity."
+                },
+                "why_it_matters": {
+                    "type": ["string", "null"],
+                    "maxLength": 2000
+                },
+                "source_note": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 1000,
+                    "description": "Conversation and date/time where the owner stated this."
+                },
+                "resources": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "required": ["type", "id"],
+                        "properties": {
+                            "type": { "type": "string" },
+                            "id": { "type": ["string", "integer"] },
+                            "label": { "type": ["string", "null"] }
+                        }
+                    }
                 }
             }
         }),
@@ -1570,6 +1709,126 @@ fn adapt_post_invoice(args: Value, preview: bool) -> Result<Value, CommandError>
     }))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetBusinessContextVerbInput {
+    #[serde(default)]
+    context_key: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+fn adapt_get_business_context(args: Value) -> Result<Value, CommandError> {
+    let input: GetBusinessContextVerbInput = crate::commands::parse(args)?;
+    let q = match (input.q, input.query) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid("pass either q or query, not both".into()));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    let mut out = Map::new();
+    if let Some(k) = input.context_key {
+        out.insert("context_key".into(), json!(k));
+    }
+    if let Some(s) = input.status {
+        out.insert("status".into(), json!(s));
+    }
+    if let Some(q) = q {
+        out.insert("q".into(), json!(q));
+    }
+    if let Some(limit) = input.limit {
+        out.insert("limit".into(), json!(limit));
+    }
+    Ok(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskOwnerVerbInput {
+    context_key: String,
+    #[serde(default)]
+    title: Option<String>,
+    question: String,
+    #[serde(default)]
+    why_it_matters: Option<String>,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+    #[serde(default)]
+    resources: Option<Value>,
+}
+
+fn adapt_ask_owner(args: Value) -> Result<Value, CommandError> {
+    let input: AskOwnerVerbInput = crate::commands::parse(args)?;
+    let mut out = Map::new();
+    out.insert("context_key".into(), json!(input.context_key));
+    if let Some(title) = input.title {
+        out.insert("title".into(), json!(title));
+    }
+    out.insert("question".into(), json!(input.question));
+    if let Some(why) = input.why_it_matters {
+        out.insert("why_it_matters".into(), json!(why));
+    }
+    if let Some(options) = input.options {
+        out.insert("options".into(), json!(options));
+    }
+    if let Some(resources) = input.resources {
+        out.insert("resources".into(), resources);
+    }
+    Ok(Value::Object(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordOwnerDecisionVerbInput {
+    context_key: String,
+    #[serde(default)]
+    title: Option<String>,
+    question: String,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    memory_scope: Option<String>,
+    #[serde(default)]
+    why_it_matters: Option<String>,
+    #[serde(default)]
+    source_note: Option<String>,
+    #[serde(default)]
+    resources: Option<Value>,
+}
+
+fn adapt_record_owner_decision(args: Value) -> Result<Value, CommandError> {
+    let input: RecordOwnerDecisionVerbInput = crate::commands::parse(args)?;
+    let mut out = Map::new();
+    out.insert("context_key".into(), json!(input.context_key));
+    if let Some(title) = input.title {
+        out.insert("title".into(), json!(title));
+    }
+    out.insert("question".into(), json!(input.question));
+    if let Some(answer) = input.answer {
+        out.insert("answer".into(), json!(answer));
+    }
+    if let Some(scope) = input.memory_scope {
+        out.insert("memory_scope".into(), json!(scope));
+    }
+    if let Some(why) = input.why_it_matters {
+        out.insert("why_it_matters".into(), json!(why));
+    }
+    if let Some(note) = input.source_note {
+        out.insert("source_note".into(), json!(note));
+    }
+    if let Some(resources) = input.resources {
+        out.insert("resources".into(), resources);
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1593,6 +1852,9 @@ async fn adapt_rails_verb_input(
         "create_item" => adapt_create_item(args),
         "get_match_candidates" | "match_transaction" => adapt_transaction_id_to_id(args),
         "draft_reconciliation" => adapt_draft_reconciliation(args),
+        "get_business_context" => adapt_get_business_context(args),
+        "ask_owner" => adapt_ask_owner(args),
+        "record_owner_decision" => adapt_record_owner_decision(args),
         _ => Ok(args),
     }
 }

@@ -21,9 +21,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 2 | 21 | 8 | no |
 | Phase 3 | 8 | 4 | no |
 | Phase 4 | 2 | 0 | no |
-| Phase 5 | 15 | 7 | no |
+| Phase 5 | 15 | 10 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **61** | **28** | |
+| **Total** | **61** | **31** | |
 
 ## Verb table
 
@@ -32,9 +32,9 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `list_entities` | 0 | `carried` | `company.get` | `read` |  | `agent:read` | `GET /api/v1/books/agent/entities` |
 | `get_snapshot` | 1 | `carried` | `report.snapshot` | `read` |  | `agent:read` | `GET /api/v1/books/agent/snapshot` |
 | `list_pending_transactions` | 2 | `carried` | `bank_transaction.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/pending_transactions` |
-| `get_business_context` | 5 | `carried` | — | `read` |  | `agent:context` | `GET /api/v1/books/agent/business_context` |
-| `ask_owner` | 5 | `carried` | — | `direct` |  | `agent:context` | `POST /api/v1/books/agent/ask_owner` |
-| `record_owner_decision` | 5 | `carried` | — | `direct` |  | `agent:context` | `POST /api/v1/books/agent/record_owner_decision` |
+| `get_business_context` | 5 | `carried` | `business_context.get_context` | `read` |  | `agent:context` | `GET /api/v1/books/agent/business_context` |
+| `ask_owner` | 5 | `carried` | `business_context.ask` | `direct` |  | `agent:context` | `POST /api/v1/books/agent/ask_owner` |
+| `record_owner_decision` | 5 | `carried` | `business_context.record_decision` | `direct` |  | `agent:context` | `POST /api/v1/books/agent/record_owner_decision` |
 | `list_invoice_documents` | Not carried (Payvy) | `not_carried_payvy` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/invoice_documents` |
 | `allocate_invoice_document` | Not carried (Payvy) | `not_carried_payvy` | — | `direct` |  | `agent:allocate` | `POST /api/v1/books/agent/allocate_invoice_document` |
 | `get_account_activity` | 1 | `carried` | `report.account_activity` | `read` |  | `agent:read` | `GET /api/v1/books/agent/account_activity` |
