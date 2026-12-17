@@ -821,3 +821,18 @@ pub async fn upsert_rule_for_import_on_conn(
 
     Ok((id, UpsertOutcome::Inserted))
 }
+
+/// Lists active categorization rules that have a linked contact, ordered
+/// deterministically (`applied_count DESC, created_at ASC, id ASC`), for
+/// `bank_transaction.suggest` Layer 2.
+pub async fn list_active_with_contact(tx: &mut Tx) -> anyhow::Result<Vec<CategorizationRuleRow>> {
+    let sql = format!(
+        "{RULE_SELECT}
+         WHERE r.active = true
+           AND r.contact_id IS NOT NULL
+           AND ct.id IS NOT NULL
+         ORDER BY r.applied_count DESC, r.created_at ASC, r.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
+    rows.iter().map(rule_from_row).collect()
+}

@@ -1676,3 +1676,330 @@ async fn agent_categorization_proposal_mcp_dry_run_approval_and_atomic_rollback(
     let inv = TestApp::ok(app.run(&owner, co, "ledger.check_invariants", empty()).await);
     assert_eq!(inv["ok"], true, "invariants failed: {inv}");
 }
+
+#[tokio::test]
+async fn categorization_proposal_dry_run_returns_per_item_results_while_commit_stays_strict() {
+    use axum::http::StatusCode;
+
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 2, 20, 12, 0, 0).unwrap());
+
+    let owner = app.person("Alice Owner").await;
+    let outsider = app.person("Bob Outsider").await;
+    let co = app.company(&owner).await;
+    let co_other = app.company(&outsider).await;
+    app.open_books(&owner, co, "2026-01-01").await;
+
+    let bank = create_account(
+        &app,
+        &owner,
+        co,
+        json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let expense = create_account(
+        &app,
+        &owner,
+        co,
+        json!({ "number": "5010", "name": "Office Supplies", "account_type": "expense" }),
+    )
+    .await;
+    let ar = create_account(
+        &app,
+        &owner,
+        co,
+        json!({ "number": "1200", "name": "Accounts Receivable", "account_type": "asset", "sub_type": "accounts_receivable" }),
+    )
+    .await;
+    let outside_acct = create_account(
+        &app,
+        &outsider,
+        co_other,
+        json!({ "number": "5010", "name": "Outside Expense", "account_type": "expense" }),
+    )
+    .await;
+
+    let (conn, feed) = setup_csv_feed(&app, &owner, co, bank).await;
+    let (_agent, raw_key) = app.agent(co, &owner, &[Permission::Read, Permission::Prepare]).await;
+
+    let ok_1 = insert_txn(&app, co, conn, feed, "dr_1", "2026-02-10", -4_200, Some("STAPLES")).await;
+    let ok_2 = insert_txn(&app, co, conn, feed, "dr_2", "2026-02-11", -1_800, Some("OFFICE DEPOT")).await;
+    let ignored = insert_txn(&app, co, conn, feed, "dr_ign", "2026-02-12", -900, Some("IGNORED")).await;
+    TestApp::ok(
+        app.run(&owner, co, "bank_transaction.ignore", json!({ "id": ignored }))
+            .await,
+    );
+    let for_cross_acct = insert_txn(&app, co, conn, feed, "dr_x", "2026-02-13", -500, Some("CROSS")).await;
+    let for_ar = insert_txn(&app, co, conn, feed, "dr_ar", "2026-02-14", -700, Some("AR ROW")).await;
+    let for_bad_sel = insert_txn(&app, co, conn, feed, "dr_sel", "2026-02-15", -600, Some("NO ACCT")).await;
+    let missing_id = Uuid::now_v7();
+
+    let mixed_items = json!([
+        { "transaction_id": ok_1, "account_number": "5010", "memo": "Staples order" },
+        { "transaction_id": missing_id, "account_number": "5010" },
+        { "transaction_id": ignored, "account_number": "5010" },
+        { "transaction_id": for_cross_acct, "account_id": outside_acct },
+        { "transaction_id": for_ar, "account_id": ar },
+        { "transaction_id": ok_1, "account_number": "5010" },
+        { "transaction_id": for_bad_sel },
+        { "transaction_id": ok_2, "account_id": expense }
+    ]);
+
+    // 1. REST `proposal.create` with preview: true returns HTTP 200 with per-item results in input order.
+    let rest_req = Request::post(format!("/api/companies/{co}/commands/proposal.create"))
+        .header("authorization", format!("Bearer {raw_key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "preview": true,
+                "input": {
+                    "kind": "categorization",
+                    "rationale": "Dry-run batch check across mixed valid and invalid rows.",
+                    "payload": { "items": mixed_items }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let rest_res = visibooks_server::router(app.state.clone())
+        .oneshot(rest_req)
+        .await
+        .unwrap();
+    assert_eq!(rest_res.status(), StatusCode::OK);
+    let rest_body: Value = serde_json::from_slice(&rest_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rest_body["preview"], true);
+    assert_eq!(rest_body["ok"], false);
+    assert_eq!(rest_body["transaction_count"], 8);
+    assert_eq!(rest_body["ok_count"], 2);
+    assert_eq!(rest_body["failed_count"], 6);
+    assert!(rest_body.get("proposal").is_none());
+
+    let results = rest_body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[0]["transaction_id"], ok_1.to_string());
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["would_post"]["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(results[0]["would_post"]["lines"][1]["account_number"], "5010");
+    assert_eq!(results[1]["transaction_id"], missing_id.to_string());
+    assert_eq!(results[1]["ok"], false);
+    assert_eq!(results[1]["code"], "not_found");
+    assert!(results[1]["error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(results[2]["transaction_id"], ignored.to_string());
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[2]["code"], "transaction_not_pending");
+    assert_eq!(results[3]["transaction_id"], for_cross_acct.to_string());
+    assert_eq!(results[3]["ok"], false);
+    assert_eq!(results[3]["code"], "account_not_found");
+    assert_eq!(results[4]["transaction_id"], for_ar.to_string());
+    assert_eq!(results[4]["ok"], false);
+    assert_eq!(results[4]["code"], "control_account_not_allowed");
+    assert_eq!(results[5]["transaction_id"], ok_1.to_string());
+    assert_eq!(results[5]["ok"], false);
+    assert_eq!(results[5]["code"], "duplicate_transaction_id");
+    assert_eq!(results[6]["transaction_id"], for_bad_sel.to_string());
+    assert_eq!(results[6]["ok"], false);
+    assert_eq!(results[6]["code"], "invalid_input");
+    assert_eq!(results[7]["transaction_id"], ok_2.to_string());
+    assert_eq!(results[7]["ok"], true);
+    assert_eq!(results[7]["would_post"]["lines"][1]["amount"], 1_800);
+
+    // 2. MCP `categorize_transactions` defaults to dry_run (even with blank rationale) and returns the same per-item results.
+    let mcp_dry = mcp(
+        &app,
+        &raw_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "categorize_transactions",
+                "arguments": {
+                    "rationale": "",
+                    "items": mixed_items
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(
+        mcp_dry["result"]["isError"], true,
+        "MCP dry run must succeed: {mcp_dry}"
+    );
+    let sc = &mcp_dry["result"]["structuredContent"];
+    assert_eq!(sc["preview"], true);
+    assert_eq!(sc["ok"], false);
+    assert_eq!(sc["ok_count"], 2);
+    assert_eq!(sc["failed_count"], 6);
+    assert_eq!(sc["results"].as_array().unwrap().len(), 8);
+    assert_eq!(sc["results"][0]["ok"], true);
+    assert_eq!(sc["results"][1]["ok"], false);
+    assert_eq!(sc["results"][1]["code"], "not_found");
+    assert_eq!(sc["results"][7]["ok"], true);
+
+    // Dry run must leave zero proposals, zero journal entries, zero events, and no leaked February period.
+    assert!(
+        TestApp::ok(app.run(&owner, co, "proposal.list", empty()).await)["proposals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        TestApp::ok(app.run(&owner, co, "journal.list", empty()).await)["journal_entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let periods = TestApp::ok(app.run(&owner, co, "period.list", empty()).await);
+    assert!(
+        !periods["periods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "February 2026")
+    );
+    let events = TestApp::ok(
+        app.run(&owner, co, "event.list", json!({ "kind": "proposal.previewed" }))
+            .await,
+    );
+    assert!(events["events"].as_array().unwrap().is_empty());
+
+    // 3. Commit stays strict on both REST and MCP when any item fails.
+    let strict_items = json!([
+        { "transaction_id": ok_1, "account_number": "5010" },
+        { "transaction_id": missing_id, "account_number": "5010" }
+    ]);
+    let rest_commit_req = Request::post(format!("/api/companies/{co}/commands/proposal.create"))
+        .header("authorization", format!("Bearer {raw_key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "preview": false,
+                "input": {
+                    "kind": "categorization",
+                    "rationale": "Commit attempt with one failing item must be refused strictly.",
+                    "payload": { "items": strict_items }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let rest_commit_res = visibooks_server::router(app.state.clone())
+        .oneshot(rest_commit_req)
+        .await
+        .unwrap();
+    assert_eq!(rest_commit_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let rest_commit_body: Value =
+        serde_json::from_slice(&rest_commit_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(rest_commit_body["error"]["code"], "invalid_categorization_proposal");
+
+    let mcp_commit = mcp(
+        &app,
+        &raw_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "categorize_transactions",
+                "arguments": {
+                    "dry_run": false,
+                    "rationale": "Commit attempt with one failing item must be refused strictly.",
+                    "items": strict_items
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(parse_tool_error(&mcp_commit)["code"], "invalid_categorization_proposal");
+
+    // 4. All-failing dry run also returns 200 with ok: false and ok_count: 0.
+    let all_bad = mcp(
+        &app,
+        &raw_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "categorize_transactions",
+                "arguments": {
+                    "items": [{ "transaction_id": missing_id, "account_number": "5010" }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(all_bad["result"]["isError"], true);
+    assert_eq!(all_bad["result"]["structuredContent"]["ok"], false);
+    assert_eq!(all_bad["result"]["structuredContent"]["ok_count"], 0);
+    assert_eq!(all_bad["result"]["structuredContent"]["failed_count"], 1);
+    assert_eq!(
+        all_bad["result"]["structuredContent"]["results"][0]["code"],
+        "not_found"
+    );
+
+    // 5. After fixing to only valid items, dry run succeeds with ok: true and commit queues + approves cleanly.
+    let fixed_items = json!([
+        { "transaction_id": ok_1, "account_number": "5010" },
+        { "transaction_id": ok_2, "account_id": expense }
+    ]);
+    let clean_dry = mcp(
+        &app,
+        &raw_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "categorize_transactions",
+                "arguments": { "items": fixed_items }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(clean_dry["result"]["structuredContent"]["ok"], true);
+    assert_eq!(clean_dry["result"]["structuredContent"]["ok_count"], 2);
+    assert_eq!(clean_dry["result"]["structuredContent"]["failed_count"], 0);
+
+    let committed = mcp(
+        &app,
+        &raw_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "categorize_transactions",
+                "arguments": {
+                    "dry_run": false,
+                    "rationale": "Both office supply transactions verified after dry run.",
+                    "items": fixed_items
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(committed["result"]["isError"], true);
+    let prop_id: Uuid = committed["result"]["structuredContent"]["proposal"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let approved = TestApp::ok(app.run(&owner, co, "proposal.approve", json!({ "id": prop_id })).await);
+    assert_eq!(approved["proposal"]["status"], "approved");
+
+    // Verify `proposal.approved` event records transaction_ids and journal_entry_ids (#64).
+    let approved_events = TestApp::ok(
+        app.run(
+            &owner,
+            co,
+            "event.list",
+            json!({ "kind": "proposal.approved", "entity_id": prop_id }),
+        )
+        .await,
+    );
+    let ev = &approved_events["events"][0];
+    assert_eq!(ev["payload"]["kind"], "categorization");
+    assert_eq!(ev["payload"]["transaction_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(ev["payload"]["journal_entry_ids"].as_array().unwrap().len(), 2);
+}

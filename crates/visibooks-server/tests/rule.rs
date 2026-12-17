@@ -1198,3 +1198,184 @@ async fn contact_merge_reassigns_categorization_rules_contact_id() {
     let after = TestApp::ok(app.run(&owner, c, "rule.get", json!({ "id": rule_id })).await);
     assert_eq!(after["rule"]["contact_id"], survivor.to_string());
 }
+
+#[tokio::test]
+async fn automation_proposal_preview_cap_409_conflict_and_approval_event() {
+    use axum::http::StatusCode;
+
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Owner").await;
+    let other_owner = app.person("Other").await;
+    let c = app.company(&owner).await;
+    let other_c = app.company(&other_owner).await;
+    let now = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+
+    let (_, prep_key) = app.agent(c, &owner, &[Permission::Read, Permission::Prepare]).await;
+    let card = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "2010", "name": "Card", "account_type": "liability", "sub_type": "credit_card" }),
+    )
+    .await;
+    let expense = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5010", "name": "Supplies", "account_type": "expense" }),
+    )
+    .await;
+    let other_card = create_account(
+        &app,
+        &other_owner,
+        other_c,
+        json!({ "number": "2010", "name": "Other Card", "account_type": "liability", "sub_type": "credit_card" }),
+    )
+    .await;
+
+    let (conn, card_feed) = setup_csv_feed(&app, &owner, c, card, "Card CSV").await;
+    let (_other_conn, other_feed) = setup_csv_feed(&app, &other_owner, other_c, other_card, "Other CSV").await;
+
+    // Seed 12 matching pending transactions to verify preview caps sample_transactions at 10 newest.
+    for day in 1..=12u32 {
+        insert_txn(
+            &app,
+            c,
+            conn,
+            card_feed,
+            &format!("st-{day:02}"),
+            &format!("2026-02-{day:02}"),
+            -1_500,
+            Some(&format!("STAPLES ORDER #{day}")),
+            now,
+        )
+        .await;
+    }
+
+    // Cross-company feed_account_id is refused.
+    let bad_feed_req = Request::post(format!("/api/companies/{c}/commands/proposal.create"))
+        .header("authorization", format!("Bearer {prep_key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "input": {
+                    "kind": "automation",
+                    "rationale": "Cross-company feed account must be refused before queuing.",
+                    "payload": {
+                        "name": "Staples cross-feed",
+                        "description_pattern": "STAPLES",
+                        "rule_action": "categorize",
+                        "category_account_id": expense,
+                        "feed_account_id": other_feed
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let bad_feed_res = visibooks_server::router(app.state.clone())
+        .oneshot(bad_feed_req)
+        .await
+        .unwrap();
+    assert_eq!(bad_feed_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_feed_body: Value =
+        serde_json::from_slice(&bad_feed_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bad_feed_body["error"]["code"], "feed_account_not_found");
+
+    // Create valid automation proposal -> matching_count = 12, sample_transactions capped at 10 newest.
+    let create_req = Request::post(format!("/api/companies/{c}/commands/proposal.create"))
+        .header("authorization", format!("Bearer {prep_key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "input": {
+                    "kind": "automation",
+                    "rationale": "All 12 Staples charges are confirmed office supplies.",
+                    "payload": {
+                        "name": "Staples is office supplies",
+                        "description_pattern": "STAPLES",
+                        "rule_action": "categorize",
+                        "category_account_number": "5010",
+                        "feed_account_id": card_feed
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let create_res = visibooks_server::router(app.state.clone())
+        .oneshot(create_req)
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::OK);
+    let created: Value = serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(created["matching_count"], 12);
+    let samples = created["proposal"]["preview"]["sample_transactions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(samples.len(), 10);
+    assert_eq!(samples[0]["posted_on"], "2026-02-12");
+    assert_eq!(samples[9]["posted_on"], "2026-02-03");
+    let proposal_id: Uuid = created["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Approve -> creates rule + emits proposal.approved with automation metadata and matching_count_at_proposal.
+    let approved = TestApp::ok(
+        app.run(&owner, c, "proposal.approve", json!({ "id": proposal_id }))
+            .await,
+    );
+    let rule_id: Uuid = approved["proposal"]["result"]["automation_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        approved["proposal"]["result"]["automation_name"],
+        "Staples is office supplies"
+    );
+    assert_eq!(approved["proposal"]["result"]["matching_count_at_proposal"], 12);
+
+    let ev_list = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "event.list",
+            json!({ "kind": "proposal.approved", "entity_id": proposal_id }),
+        )
+        .await,
+    );
+    let ev = &ev_list["events"][0];
+    assert_eq!(ev["payload"]["kind"], "automation");
+    assert_eq!(ev["payload"]["automation_id"], rule_id.to_string());
+    assert_eq!(ev["payload"]["automation_name"], "Staples is office supplies");
+    assert_eq!(ev["payload"]["matching_count_at_proposal"], 12);
+
+    // Proposing an equivalent automation over REST returns HTTP 409 Conflict with `automation_exists`.
+    let dup_req = Request::post(format!("/api/companies/{c}/commands/proposal.create"))
+        .header("authorization", format!("Bearer {prep_key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "input": {
+                    "kind": "automation",
+                    "rationale": "Duplicate Staples automation must return HTTP 409 conflict.",
+                    "payload": {
+                        "name": "Duplicate Staples",
+                        "description_pattern": "staples",
+                        "rule_action": "categorize",
+                        "category_account_id": expense,
+                        "feed_account_id": card_feed
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let dup_res = visibooks_server::router(app.state.clone())
+        .oneshot(dup_req)
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+    let dup_body: Value = serde_json::from_slice(&dup_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_body["error"]["code"], "automation_exists");
+    assert_eq!(dup_body["error"]["existing_rule_id"], rule_id.to_string());
+}

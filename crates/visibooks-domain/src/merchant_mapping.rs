@@ -646,9 +646,51 @@ pub fn token_overlap(query_tokens: &[&str], candidate_name: &str) -> usize {
         .count()
 }
 
+/// Lightweight projection of an active categorization rule with a linked
+/// contact used by the pure suggestion engine (Layer 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleCandidate {
+    pub description_pattern: String,
+    pub contact_id: Uuid,
+    pub contact_name: String,
+    pub category_account_id: Option<Uuid>,
+    pub category_account_name: Option<String>,
+    pub applied_count: i32,
+}
+
+/// Builds up to [`MAX_SUGGESTIONS`] Layer-2 suggestions from active
+/// categorization rules that have a contact and whose `description_pattern`
+/// appears in `description` (case-insensitive literal substring match).
+pub fn match_rule_suggestions(description: Option<&str>, rules: &[RuleCandidate]) -> Vec<MerchantSuggestion> {
+    let Some(desc) = description else {
+        return Vec::new();
+    };
+    let desc_lower = desc.to_lowercase();
+    if desc_lower.trim().is_empty() {
+        return Vec::new();
+    }
+    rules
+        .iter()
+        .filter(|r| !r.description_pattern.is_empty() && desc_lower.contains(&r.description_pattern.to_lowercase()))
+        .take(MAX_SUGGESTIONS)
+        .map(|r| MerchantSuggestion {
+            contact_id: Some(r.contact_id),
+            contact_name: Some(r.contact_name.clone()),
+            account_id: r.category_account_id,
+            account_name: r.category_account_name.clone(),
+            source: SuggestionSource::Rule,
+            confidence: RULE_CONFIDENCE,
+            use_count: r.applied_count.max(0),
+            receipt_context_matched: false,
+            receipt_context_reason: None,
+        })
+        .collect()
+}
+
 /// Assembles up to [`MAX_SUGGESTIONS`] (5) ranked suggestions in layer order:
 /// 1. Exact merchant mapping match (confidence = mapping's `confidence_score`)
-/// 2. Categorization rule matches (seam for #52; confidence = 0.9)
+/// 2. Active categorization rules with a contact whose pattern is in the
+///    description (confidence = 0.9)
 /// 3. Fuzzy merchant mapping matches filtered by [`token_overlap`] (confidence = 0.5)
 pub fn assemble_suggestions(
     normalized: &str,
@@ -673,7 +715,7 @@ pub fn assemble_suggestions(
         });
     }
 
-    // Layer 2: Categorization rule matches (populated once #52 lands)
+    // Layer 2: Active categorization rules with a contact
     if suggestions.len() < MAX_SUGGESTIONS {
         for r in rule_suggestions {
             if suggestions.len() >= MAX_SUGGESTIONS {
@@ -1136,6 +1178,45 @@ mod tests {
 
         // No matches -> None.
         assert_eq!(compute_top_suggestion("UNKNOWN", &[]), None);
+    }
+
+    #[test]
+    fn match_rule_suggestions_matches_case_insensitively_and_caps_at_max() {
+        let c1 = Uuid::from_u128(101);
+        let a1 = Uuid::from_u128(201);
+        let rules: Vec<RuleCandidate> = (0..7)
+            .map(|i| RuleCandidate {
+                description_pattern: if i == 0 {
+                    "blue_bottle 50%".into()
+                } else {
+                    "blue".into()
+                },
+                contact_id: c1,
+                contact_name: format!("Vendor {i}"),
+                category_account_id: Some(a1),
+                category_account_name: Some("Coffee".into()),
+                applied_count: 10 - i,
+            })
+            .collect();
+
+        // Literal substring match (wildcards `%` and `_` are literal, not SQL LIKE).
+        let literal = match_rule_suggestions(Some("BLUE_BOTTLE 50% CAFE"), &rules);
+        assert_eq!(literal.len(), MAX_SUGGESTIONS);
+        assert_eq!(literal[0].source, SuggestionSource::Rule);
+        assert_eq!(literal[0].confidence, RULE_CONFIDENCE);
+        assert_eq!(literal[0].contact_id, Some(c1));
+        assert_eq!(literal[0].contact_name.as_deref(), Some("Vendor 0"));
+        assert_eq!(literal[0].account_id, Some(a1));
+        assert_eq!(literal[0].use_count, 10);
+
+        // `BLUEXBOTTLE 500` does not match `"blue_bottle 50%"`, only `"blue"`.
+        let non_wild = match_rule_suggestions(Some("BLUEXBOTTLE 500"), &rules);
+        assert_eq!(non_wild.len(), MAX_SUGGESTIONS);
+        assert_eq!(non_wild[0].contact_name.as_deref(), Some("Vendor 1"));
+
+        // Blank or missing description yields empty.
+        assert!(match_rule_suggestions(None, &rules).is_empty());
+        assert!(match_rule_suggestions(Some("   "), &rules).is_empty());
     }
 
     proptest! {

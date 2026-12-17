@@ -10,8 +10,8 @@ use sqlx::Row;
 use visibooks_domain::Cents;
 use visibooks_domain::search::{
     AmountSearch, JOURNAL_MEMO_MAX_CHARS, MAX_LIMIT_PER_TYPE, SearchResult, SearchResultType, SearchResults,
-    format_account_label, format_bank_transaction_label, format_bank_transaction_sublabel, is_searchable,
-    like_substring_pattern, parse_amount_query, truncate_label,
+    format_account_label, format_bank_transaction_label, format_bank_transaction_sublabel, format_invoice_label,
+    is_searchable, like_substring_pattern, parse_amount_query, truncate_label,
 };
 
 use crate::Tx;
@@ -29,6 +29,7 @@ pub async fn query_all(tx: &mut Tx, trimmed_query: &str, limit_per_type: i64) ->
     Ok(SearchResults {
         contacts: search_contacts(tx, &pattern, limit).await?,
         accounts: search_accounts(tx, &pattern, limit).await?,
+        invoices: search_invoices(tx, &pattern, limit).await?,
         journal_entries: search_journal_entries(tx, &pattern, limit).await?,
         bank_transactions: search_bank_transactions(tx, &pattern, amount, limit).await?,
         segments: search_segments(tx, &pattern, limit).await?,
@@ -233,6 +234,36 @@ async fn search_bank_transactions(
                 id: r.get("id"),
                 label: format_bank_transaction_label(description.as_deref(), memo.as_deref(), amount),
                 sublabel: Some(format_bank_transaction_sublabel(posted_on, amount)),
+            }
+        })
+        .collect())
+}
+
+async fn search_invoices(tx: &mut Tx, pattern: &str, limit: i64) -> Result<Vec<SearchResult>, sqlx::Error> {
+    let rows = sqlx::query(
+        r#"SELECT i.id, i.invoice_number, c.name AS contact_name
+           FROM invoices i
+           JOIN contacts c ON c.id = i.contact_id
+           WHERE i.invoice_number ILIKE $1 ESCAPE '\'
+              OR i.notes ILIKE $1 ESCAPE '\'
+              OR c.name ILIKE $1 ESCAPE '\'
+           ORDER BY i.issue_date DESC, i.created_at DESC, i.id DESC
+           LIMIT $2"#,
+    )
+    .bind(pattern)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let invoice_number: Option<String> = r.get("invoice_number");
+            SearchResult {
+                kind: SearchResultType::Invoice,
+                id: r.get("id"),
+                label: format_invoice_label(invoice_number.as_deref()),
+                sublabel: Some(r.get("contact_name")),
             }
         })
         .collect())

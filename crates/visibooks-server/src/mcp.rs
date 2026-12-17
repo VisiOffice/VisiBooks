@@ -45,7 +45,7 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
             "Compute and queue a year-end closing entry zeroing P&L accounts through close_date and allocating net income to equity splits summing to 100%. Nothing posts until approved by a person."
         }
         "categorize_transactions" => {
-            "Propose categorizations for 1-200 pending bank transactions (each pairing transaction_id with account_number or account_id, plus optional memo/contact_id). Validates every item and previews exact would_post journal lines; passing dry_run=false with a rationale queues a categorization proposal for human approval (nothing posts until approved)."
+            "Propose categorizations for 1-200 pending bank transactions (each pairing transaction_id with account_number or account_id, plus optional memo/contact_id). Dry run (default) returns per-item results[] carrying ok: true + would_post lines or ok: false + code/error; passing dry_run=false with a rationale requires every item to pass and queues a categorization proposal for human approval (nothing posts until approved)."
         }
         "propose_automation" => {
             "Propose a deterministic categorization rule (categorize or ignore) for human review. Validates the rule, previews current pending matches, and queues it in Review; approval activates the exact rule with auto_apply enabled."
@@ -1162,16 +1162,20 @@ struct CategorizeTransactionsInput {
 
 fn adapt_categorize_transactions(args: Value, preview: bool) -> Result<Value, CommandError> {
     let input: CategorizeTransactionsInput = crate::commands::parse(args)?;
-    let rationale = match input.rationale {
-        Some(r) => r,
-        None if preview => {
-            "Dry-run categorization preview; pass dry_run=false with a rationale to queue a proposal.".to_owned()
+    let rationale = if preview {
+        match input.rationale {
+            Some(ref r) if r.trim().chars().count() >= visibooks_domain::proposal::RATIONALE_MIN => r.clone(),
+            _ => "Dry-run categorization preview; pass dry_run=false with a rationale to queue a proposal.".to_owned(),
         }
-        None => {
-            return Err(CommandError::refused(
-                "invalid_rationale",
-                "rationale is required when dry_run is false (10-2000 characters)",
-            ));
+    } else {
+        match input.rationale {
+            Some(r) => r,
+            None => {
+                return Err(CommandError::refused(
+                    "invalid_rationale",
+                    "rationale is required when dry_run is false (10-2000 characters)",
+                ));
+            }
         }
     };
 
