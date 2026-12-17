@@ -1284,3 +1284,117 @@ async fn automation_stats_aggregates_windows_inbox_zero_rails_events_and_rls() {
     assert_eq!(b_stats["current"]["total_transactions"], 0);
     assert_eq!(b_stats["last_import_at"], Value::Null);
 }
+
+#[tokio::test]
+async fn transfer_pairs_are_claimed_before_rules_and_autopilot_confirms_unambiguous_pairs() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Owner").await;
+    let (company, accts) = setup_company_with_feed(&app, &owner, true).await;
+
+    let savings = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "account.create",
+            json!({ "name": "Reserve Savings", "account_type": "asset", "sub_type": "cash" }),
+        )
+        .await,
+    );
+    let savings_id = Uuid::parse_str(savings["account"]["id"].as_str().unwrap()).unwrap();
+    let conn = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [savings_id] }),
+        )
+        .await,
+    );
+    let savings_conn = Uuid::parse_str(conn["connection"]["id"].as_str().unwrap()).unwrap();
+    // The company's CSV connection is shared, so pick the feed mapped to savings.
+    let savings_feed = conn["connection"]["feed_accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["account_id"] == savings_id.to_string())
+        .map(|f| Uuid::parse_str(f["id"].as_str().unwrap()).unwrap())
+        .expect("savings feed");
+
+    // A catch-all rule that would otherwise categorize both sides.
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "rule.create",
+            json!({
+                "name": "Transfer catch-all",
+                "description_pattern": "transfer",
+                "rule_action": "categorize",
+                "category_account_id": accts.office_id,
+                "active": true,
+                "auto_apply": true,
+            }),
+        )
+        .await,
+    );
+
+    let out_txn = seed_bank_txn(
+        &app,
+        company,
+        &accts,
+        "t-out",
+        "2026-03-10",
+        "Online transfer to savings",
+        -25_000,
+    )
+    .await;
+    let mut tx = app.store.begin(company).await.unwrap();
+    let in_txn = bank_transactions::insert_imported(
+        &mut tx,
+        company,
+        &NewImportedTransaction {
+            connection_id: savings_conn,
+            feed_account_id: savings_feed,
+            external_id: "t-in",
+            posted_on: NaiveDate::from_ymd_opt(2026, 3, 11).unwrap(),
+            description: Some("Online transfer from checking"),
+            amount: Cents(25_000),
+            currency: "USD",
+            raw_payload: &json!({}),
+            memo: None,
+            contact_id: None,
+            batch_ref: None,
+        },
+        app.now(),
+    )
+    .await
+    .unwrap()
+    .into_transaction()
+    .id;
+    tx.commit().await.unwrap();
+
+    let res = TestApp::ok(
+        app.run(&owner, company, "automation.run", json!({ "imported_count": 2 }))
+            .await,
+    );
+    assert_eq!(res["transfer_matches"], 1);
+    assert_eq!(res["auto_applied"], 0);
+    for id in [out_txn, in_txn] {
+        let t = TestApp::ok(
+            app.run(&owner, company, "bank_transaction.get", json!({ "id": id }))
+                .await,
+        );
+        assert_eq!(t["transaction"]["status"], "pending");
+    }
+
+    // Nightly: the only two rows carrying 250.00 inside the window -> confirmed.
+    let res = TestApp::ok(app.run(&Actor::System, company, "automation.autopilot", empty()).await);
+    assert_eq!(res["transfers_confirmed"], 1);
+    for id in [out_txn, in_txn] {
+        let t = TestApp::ok(
+            app.run(&owner, company, "bank_transaction.get", json!({ "id": id }))
+                .await,
+        );
+        assert_eq!(t["transaction"]["status"], "matched");
+    }
+}

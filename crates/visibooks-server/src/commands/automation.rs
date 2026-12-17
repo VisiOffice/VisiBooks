@@ -20,10 +20,13 @@ use visibooks_domain::automation::{
 use visibooks_domain::bank_transaction::TransactionStatus;
 use visibooks_domain::ledger::EntrySource;
 use visibooks_domain::merchant_mapping as domain_mm;
+use visibooks_domain::transfer::{MatchStatus, MatchType};
 use visibooks_store::events::ActorKind;
-use visibooks_store::{automation as store_auto, bank_transactions, merchant_mappings, new_id, rules, settings};
+use visibooks_store::{
+    automation as store_auto, bank_transactions, merchant_mappings, new_id, rules, settings, transfers,
+};
 
-use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, loan, parse, rule};
+use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, loan, parse, rule, transfer};
 use crate::Actor;
 
 static SYSTEM_ACTOR: Actor = Actor::System;
@@ -191,7 +194,7 @@ async fn run_post_import_as_system(
         skip_ids.extend(extra.iter().copied());
     }
 
-    let transfer_matches: usize = 0;
+    let mut transfer_matches: usize = 0;
     let check_matched: usize = 0;
     let mut loan_matched: usize = 0;
     let stripe_payout_matched: usize = 0;
@@ -204,10 +207,19 @@ async fn run_post_import_as_system(
     for &step in POST_IMPORT_PIPELINE {
         match step {
             PipelineStep::TransferMatching => {
-                // SEAM(#57): run transfer matching (skipping `skip_ids`), collect
-                // all transaction IDs participating in active (suggested or
-                // confirmed) transfer matches, and insert them into `skip_ids` so
-                // later steps never categorize transfer sides.
+                // Transfer pairs first, so later steps never categorize either side.
+                let exclude: Vec<Uuid> = skip_ids.iter().copied().collect();
+                let outcome = transfer::suggest_transfers_in_tx(
+                    cx,
+                    transfer::SuggestOptions {
+                        window_days: None,
+                        exclude_ids: &exclude,
+                        focus_ids: only_ids_deduped.as_deref(),
+                    },
+                )
+                .await?;
+                transfer_matches = outcome.matches.len();
+                skip_ids.extend(transfers::list_active_transaction_ids(&mut cx.tx).await?);
             }
             PipelineStep::PrintedCheckMatch => {
                 // SEAM(checks): printed checks are not yet built. Once check
@@ -638,18 +650,14 @@ async fn autopilot_as_system(
         }));
     }
 
-    let transfers_confirmed: usize = 0;
+    let mut transfers_confirmed: usize = 0;
     let clearing_settled: usize = 0;
     let mut processed: Option<PostImportReport> = None;
 
     for &phase in AUTOPILOT_PHASES {
         match phase {
             AutopilotPhase::TransferConfirm => {
-                // SEAM(#57): re-run transfer matching (skipping overlap-held
-                // rows) and confirm suggested transfer pairs that are
-                // unambiguous (both pending, exact opposite amounts, and
-                // exactly two pending rows in the company carry those amounts
-                // inside the matcher window).
+                transfers_confirmed = confirm_unambiguous_transfers(cx).await?;
             }
             AutopilotPhase::ClearingSettle => {
                 // SEAM(clearing): settle clearing when one pending bank row and
@@ -715,4 +723,67 @@ async fn stats(cx: &mut Cx<'_>, _input: EmptyInput) -> Result<Value, CommandErro
     let since_30d = cx.now - Duration::days(30);
     let summary = store_auto::fetch_automation_stats(&mut cx.tx, since_30d).await?;
     serde_json::to_value(summary).map_err(|e| CommandError::Internal(e.into()))
+}
+
+/// Nightly transfer step: re-run the matcher over the whole backlog, then
+/// confirm each suggested pair that is unambiguous: both rows still pending,
+/// exact opposite amounts, and exactly two pending rows in the company carry
+/// that amount inside the matcher window around the pair. Anything else stays
+/// suggested for a person.
+async fn confirm_unambiguous_transfers(cx: &mut Cx<'_>) -> Result<usize, CommandError> {
+    let held = overlap_review_deferred_ids(cx).await?;
+    let suggested_run = transfer::suggest_transfers_in_tx(
+        cx,
+        transfer::SuggestOptions {
+            window_days: None,
+            exclude_ids: &held,
+            focus_ids: None,
+        },
+    )
+    .await?;
+    let window = Duration::days(i64::from(suggested_run.window_days));
+    let pending = transfers::list_pending_candidates(&mut cx.tx, &held).await?;
+    let suggested = transfers::list(
+        &mut cx.tx,
+        &transfers::ListFilter {
+            status: Some(MatchStatus::Suggested),
+            match_type: Some(MatchType::Transfer),
+            limit: 10_000,
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let mut confirmed = 0;
+    for m in suggested {
+        let (l, r) = (&m.left_transaction, &m.right_transaction);
+        if l.status != TransactionStatus::Pending
+            || r.status != TransactionStatus::Pending
+            || l.amount_cents.0 != -r.amount_cents.0
+        {
+            continue;
+        }
+        let from = l.posted_on.min(r.posted_on) - window;
+        let to = l.posted_on.max(r.posted_on) + window;
+        let abs = l.amount_cents.0.abs();
+        let carriers = pending
+            .iter()
+            .filter(|c| c.amount.0.abs() == abs && c.posted_on >= from && c.posted_on <= to)
+            .count();
+        if carriers != 2 {
+            continue;
+        }
+        let id = m.id;
+        match cx
+            .in_savepoint("autopilot_transfer_confirm", move |cx| {
+                Box::pin(async move { transfer::confirm_by_id_in_tx(cx, id, None).await })
+            })
+            .await
+        {
+            Ok(_) => confirmed += 1,
+            Err(CommandError::Internal(e)) => return Err(CommandError::Internal(e)),
+            Err(_) => {}
+        }
+    }
+    Ok(confirmed)
 }

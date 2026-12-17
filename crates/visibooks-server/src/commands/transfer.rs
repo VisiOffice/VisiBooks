@@ -399,7 +399,7 @@ async fn confirm_locked_match_in_tx(
     })
 }
 
-async fn confirm_by_id_in_tx(
+pub(crate) async fn confirm_by_id_in_tx(
     cx: &mut Cx<'_>,
     id: Uuid,
     proposal_id: Option<Uuid>,
