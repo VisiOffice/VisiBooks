@@ -22,9 +22,9 @@ use visibooks_store::bank_transactions::{
 };
 use visibooks_store::events::ActorKind;
 use visibooks_store::journal::JournalEntryRow;
-use visibooks_store::{connections, journal, periods, segments};
+use visibooks_store::{connections, journal, merchant_mappings, periods, segments};
 
-use super::{CommandError, Cx, contact, journal as journal_cmd, parse, period as period_cmd};
+use super::{CommandError, Cx, contact, journal as journal_cmd, merchant_mapping, parse, period as period_cmd};
 use crate::Actor;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -1217,12 +1217,26 @@ pub(crate) async fn categorize_row(
     cx.emit("bank_transaction.categorized", Some(updated.id), event_payload)
         .await?;
 
-    // Seam for issue #53 (merchant memory learning): once merchant_mappings
-    // lands, invoke merchant memory learning here when
-    // `categorization.learn_merchant_memory && !cx.preview`, passing
-    // `row.description`, the single category account (if any), and
-    // `categorization.contact_id`.
-    let _ = categorization.learn_merchant_memory;
+    // Merchant memory (#53) learns inside the categorize transaction, so a
+    // failure rolls the categorization back instead of being swallowed. Splits
+    // learn the contact only.
+    if categorization.learn_merchant_memory {
+        let learned_account = match &categorization.target {
+            CategorizationTarget::Single { account_id } => Some(*account_id),
+            CategorizationTarget::Splits(_) => None,
+        };
+        merchant_mappings::learn_from_description(
+            &mut cx.tx,
+            cx.company_id,
+            row.description.as_deref(),
+            categorization.contact_id,
+            learned_account,
+            merchant_mapping::actor_ref(cx.actor),
+            cx.now,
+        )
+        .await
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("merchant memory learning failed: {e}")))?;
+    }
 
     // Seam for issue #54 (AI suggestion outcomes): once ai_suggestions lands,
     // record `accepted` if the chosen account matches the live pending

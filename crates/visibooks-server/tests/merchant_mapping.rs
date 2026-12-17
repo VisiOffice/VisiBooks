@@ -899,3 +899,50 @@ async fn contact_merge_reassigns_merchant_mappings_and_contact_delete_guards_the
     assert_eq!(after["merchant_mapping"]["contact_id"], survivor.to_string());
     assert_eq!(after["merchant_mapping"]["contact_name"], "Acme Supplies");
 }
+
+#[tokio::test]
+async fn categorizing_a_row_learns_merchant_memory() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Alice").await;
+    let c = app.company(&owner).await;
+
+    let bank = create_account(&app, &owner, c, "1010", "Checking", "asset").await;
+    let hosting = create_account(&app, &owner, c, "5100", "Cloud Hosting", "expense").await;
+    let vendor = create_contact(&app, &owner, c, "Cloud Vendor").await;
+    app.open_books(&owner, c, "2026-01-01").await;
+    let (conn, feed) = setup_csv_feed(&app, &owner, c, bank).await;
+
+    let first = insert_txn(&app, c, conn, feed, "m1", "2026-03-10", -4_200, Some("SQ *CLOUDCO LLC")).await;
+    let second = insert_txn(&app, c, conn, feed, "m2", "2026-03-12", -4_200, Some("CLOUDCO INC")).await;
+
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bank_transaction.categorize",
+            json!({ "id": first, "account_id": hosting, "contact_id": vendor }),
+        )
+        .await,
+    );
+    let listed = TestApp::ok(app.run(&owner, c, "merchant_mapping.list", empty()).await);
+    let mappings = listed["merchant_mappings"].as_array().unwrap();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0]["normalized_merchant_name"], "CLOUDCO");
+    assert_eq!(mappings[0]["contact_id"], vendor.to_string());
+    assert_eq!(mappings[0]["default_account_id"], hosting.to_string());
+    assert_eq!(mappings[0]["use_count"], 1);
+
+    // The same merchant under another processor/suffix agrees and counts up.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bank_transaction.categorize",
+            json!({ "id": second, "account_id": hosting }),
+        )
+        .await,
+    );
+    let listed = TestApp::ok(app.run(&owner, c, "merchant_mapping.list", empty()).await);
+    assert_eq!(listed["merchant_mappings"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["merchant_mappings"][0]["use_count"], 2);
+}

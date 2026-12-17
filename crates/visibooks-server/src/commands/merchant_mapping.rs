@@ -26,7 +26,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
     }
 }
 
-fn actor_ref(actor: &Actor) -> ActorRef {
+pub(crate) fn actor_ref(actor: &Actor) -> ActorRef {
     match actor {
         Actor::Person { person_id } => ActorRef::person(*person_id),
         Actor::Agent { key_id, .. } => ActorRef::agent(*key_id),
