@@ -972,10 +972,53 @@ async fn categorize_enforces_books_open_period_lifecycle_ar_ap_and_company_isola
     );
 
     // 7. Close March 2026 -> categorizing a March row fails with period_locked (auto and explicit).
-    // The close gate (#13) refuses while March has pending rows, so clear the unmapped-feed row first.
+    // The close gates (#13/#60) refuse while March has pending rows or unreconciled feed-backed lines,
+    // so ignore the remaining pending rows and complete the March bank reconciliation first.
+    TestApp::ok(
+        app.run(&alice, co_a, "bank_transaction.ignore", json!({ "id": pre_start }))
+            .await,
+    );
     TestApp::ok(
         app.run(&alice, co_a, "bank_transaction.ignore", json!({ "id": unmapped_txn }))
             .await,
+    );
+    let mar_rec_preview = TestApp::ok(
+        app.preview(
+            &alice,
+            co_a,
+            "reconciliation.draft",
+            json!({ "account_id": bank_a, "end_date": "2026-03-31", "ending_balance_cents": 0 }),
+        )
+        .await,
+    );
+    let mut mar_line_ids = Vec::new();
+    let mut mar_delta: i64 = 0;
+    for l in mar_rec_preview["uncleared_lines"].as_array().unwrap() {
+        mar_line_ids.push(l["id"].clone());
+        mar_delta += l["debit_cents"].as_i64().unwrap() - l["credit_cents"].as_i64().unwrap();
+    }
+    let mar_rec = TestApp::ok(
+        app.run(
+            &alice,
+            co_a,
+            "reconciliation.draft",
+            json!({
+                "account_id": bank_a,
+                "end_date": "2026-03-31",
+                "ending_balance_cents": mar_delta,
+                "journal_line_ids": mar_line_ids
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &alice,
+            co_a,
+            "reconciliation.complete",
+            json!({ "id": mar_rec["reconciliation_id"] }),
+        )
+        .await,
     );
     TestApp::ok(
         app.run(&alice, co_a, "period.close", json!({ "id": mar_period_id }))

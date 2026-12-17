@@ -18,12 +18,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---:|---:|---|
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
-| Phase 2 | 20 | 6 | no |
+| Phase 2 | 21 | 8 | no |
 | Phase 3 | 8 | 3 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 7 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **60** | **25** | |
+| **Total** | **61** | **27** | |
 
 ## Verb table
 
@@ -54,7 +54,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `propose_reversal` | 1 | `carried` | `proposal.create` (`reversal`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_reversal` |
 | `propose_closing_entry` | 1 | `carried` | `proposal.create` (`closing_entry`) | `proposal` |  | `agent:journal` | `POST /api/v1/books/agent/propose_closing_entry` |
 | `get_close_readiness` | 1 | `carried` | `report.close_readiness` | `read` |  | `agent:read` | `GET /api/v1/books/agent/close_readiness` |
-| `get_reconciliation_status` | 2 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/reconciliation_status` |
+| `get_reconciliation_status` | 2 | `carried` | `reconciliation.status` | `read` |  | `agent:read` | `GET /api/v1/books/agent/reconciliation_status` |
 | `get_lineage` | 1 | `carried` | `ledger.lineage` | `read` |  | `agent:read` | `GET /api/v1/books/agent/lineage` |
 | `import_transactions` | 2 | `carried` | — | `direct` |  | `agent:import` | `POST /api/v1/books/agent/import_transactions` |
 | `dedupe_feeds` | 2 | `carried` | — | `direct` | yes | `agent:import` | `POST /api/v1/books/agent/dedupe_feeds` |
@@ -89,3 +89,4 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `bulk_allocate_transactions` | 2 | `carried` | — | `direct` |  | `agent:allocate` | `POST /api/books/transactions/bulk_allocate` (personal ledger) |
 | `unresolve_transaction` | 2 | `carried` | — | `direct` |  | `agent:allocate` | `POST /api/books/transactions/:id/unresolve` (personal ledger) |
 | `reconcile_stripe_feed` | 2 | `carried` | — | `direct` |  | `agent:categorize` | `POST /api/v1/books/agent/reconcile_stripe_feed` |
+| `draft_reconciliation` | 2 | `carried` | `reconciliation.draft` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/draft_reconciliation` |

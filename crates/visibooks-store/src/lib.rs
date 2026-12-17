@@ -29,6 +29,7 @@ pub mod mutation_decisions;
 pub mod opening_balances;
 pub mod periods;
 pub mod proposals;
+pub mod reconciliations;
 pub mod recurring;
 pub mod reports;
 pub mod rules;

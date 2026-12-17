@@ -7,14 +7,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::close_readiness::{
-    self, CODE_DRAFT_ENTRIES, CODE_INVARIANT_ERRORED, CODE_LEDGER_INVARIANT_FAILED, CODE_OVERDUE_SCHEDULED_ENTRIES,
-    CODE_PENDING_TRANSACTIONS, CloseFinding, CloseReadinessPeriod, CloseReadinessReport, FindingSeverity,
+    self, CODE_DRAFT_ENTRIES, CODE_INVALIDATED_RECONCILIATIONS, CODE_INVARIANT_ERRORED, CODE_LEDGER_INVARIANT_FAILED,
+    CODE_OVERDUE_SCHEDULED_ENTRIES, CODE_PENDING_TRANSACTIONS, CODE_UNRECONCILED_ACCOUNTS, CloseFinding,
+    CloseReadinessPeriod, CloseReadinessReport, FindingSeverity,
 };
 use visibooks_domain::invariants::InvariantReport;
 use visibooks_domain::period::{self, PeriodStatus};
 use visibooks_store::Tx;
 use visibooks_store::periods::{self, Period, PeriodError};
-use visibooks_store::{access, bank_transactions, journal, recurring};
+use visibooks_store::{access, bank_transactions, journal, reconciliations, recurring};
 
 use super::{CommandError, Cx, parse};
 use crate::invariants::RegisteredCheck;
@@ -266,21 +267,121 @@ impl CloseCheck for OverdueScheduledEntriesCheck {
     }
 }
 
+/// Blocks period close while any reconciliation for the period is `invalidated`.
+pub struct InvalidatedReconciliationsCheck;
+
+impl CloseCheck for InvalidatedReconciliationsCheck {
+    fn name(&self) -> &'static str {
+        "invalidated_reconciliations"
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        FindingSeverity::Blocking
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        _company_id: Uuid,
+        period: &'a Period,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let (count, sample) =
+                reconciliations::count_and_sample_invalidated_in_period(tx, period.id, EVIDENCE_SAMPLE_LIMIT).await?;
+            if count == 0 {
+                return Ok(CloseCheckOutput::default());
+            }
+            let suffix = if count == 1 { "" } else { "s" };
+            Ok(CloseCheckOutput {
+                findings: vec![CloseFinding {
+                    code: Cow::Borrowed(CODE_INVALIDATED_RECONCILIATIONS),
+                    category: CODE_INVALIDATED_RECONCILIATIONS.to_owned(),
+                    severity: FindingSeverity::Blocking,
+                    title: format!("{count} invalidated reconciliation{suffix}"),
+                    count: usize::try_from(count).unwrap_or(usize::MAX),
+                    evidence: json!({
+                        "period_id": period.id,
+                        "count": count,
+                        "reconciliations": sample,
+                    }),
+                    fix_hint: "Re-complete each invalidated reconciliation.".to_owned(),
+                    resolve_path: Some("/reconciliation".to_owned()),
+                    fix_action: None,
+                }],
+                invariant_report: None,
+            })
+        })
+    }
+}
+
+/// Blocks period close while any feed-backed asset/liability account has posted,
+/// non-reversing journal lines in the period not cleared by a completed
+/// reconciliation.
+pub struct UnreconciledAccountsCheck;
+
+impl CloseCheck for UnreconciledAccountsCheck {
+    fn name(&self) -> &'static str {
+        "unreconciled_accounts"
+    }
+
+    fn severity(&self) -> FindingSeverity {
+        FindingSeverity::Blocking
+    }
+
+    fn check<'a>(
+        &'a self,
+        tx: &'a mut Tx,
+        _company_id: Uuid,
+        period: &'a Period,
+        _now: DateTime<Utc>,
+    ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let accounts =
+                reconciliations::list_unreconciled_feed_accounts_in_period(tx, period.start_date, period.end_date)
+                    .await?;
+            if accounts.is_empty() {
+                return Ok(CloseCheckOutput::default());
+            }
+            let count = accounts.len();
+            let sample: Vec<_> = accounts.into_iter().take(EVIDENCE_SAMPLE_LIMIT as usize).collect();
+            let suffix = if count == 1 { "" } else { "s" };
+            Ok(CloseCheckOutput {
+                findings: vec![CloseFinding {
+                    code: Cow::Borrowed(CODE_UNRECONCILED_ACCOUNTS),
+                    category: CODE_UNRECONCILED_ACCOUNTS.to_owned(),
+                    severity: FindingSeverity::Blocking,
+                    title: format!("{count} account{suffix} with uncleared lines"),
+                    count,
+                    evidence: json!({
+                        "period_id": period.id,
+                        "count": count,
+                        "accounts": sample,
+                    }),
+                    fix_hint: "Complete reconciliation for each account.".to_owned(),
+                    resolve_path: Some("/reconciliation".to_owned()),
+                    fix_action: None,
+                }],
+                invariant_report: None,
+            })
+        })
+    }
+}
+
 /// Ordered list of close checks evaluated by both `report.close_readiness`
 /// and `period.close`.
 ///
 /// Ledger invariants always run first (books correctness before chores),
-/// followed by blocking period checks in Rails close order (future #60
-/// reconciliation gates, then pending bank transactions, then draft journal
-/// entries), then warning checks (overdue scheduled recurring entries). Future
-/// phase checks (invalidated reconciliations, unreconciled accounts,
-/// out-of-sync fixed assets, unposted loan payments, overdue scheduled
-/// invoices, overdue bills) register here as their areas land.
+/// followed by blocking period checks in Rails close order (invalidated
+/// reconciliations, unreconciled accounts, pending bank transactions, draft
+/// journal entries), then warning checks (overdue scheduled recurring entries).
+/// Future phase checks (out-of-sync fixed assets, unposted loan payments,
+/// overdue scheduled invoices, overdue bills) register here as their areas land.
 pub fn close_checks() -> Vec<Box<dyn CloseCheck>> {
     vec![
         Box::new(LedgerInvariantsCheck::default()),
-        // Seam for issue #60 (reconciliations): register reconciliation close
-        // gates here, before `PendingTransactionsCheck`, to match Rails order.
+        Box::new(InvalidatedReconciliationsCheck),
+        Box::new(UnreconciledAccountsCheck),
         Box::new(PendingTransactionsCheck),
         Box::new(DraftEntriesCheck),
         Box::new(OverdueScheduledEntriesCheck),
@@ -582,12 +683,11 @@ async fn reopen_impact(cx: &mut Cx<'_>, input: ById) -> Result<Value, CommandErr
     period::can_reopen(period.status).map_err(|e| CommandError::Conflict(e.to_string()))?;
 
     let downstream_periods = periods::list_downstream_closed(&mut cx.tx, period.end_date).await?;
+    let affected_reconciliations = super::reconciliation::list_affected_by_period_reopen(&mut cx.tx, &period).await?;
 
     Ok(json!({
         "period": period,
-        // Reconciliations are not built yet; once they exist, completed
-        // reconciliations of this period will be listed here.
-        "affected_reconciliations": Vec::<Value>::new(),
+        "affected_reconciliations": affected_reconciliations,
         "downstream_periods": downstream_periods,
     }))
 }
@@ -600,11 +700,7 @@ async fn reopen(cx: &mut Cx<'_>, input: ById) -> Result<Value, CommandError> {
     period::can_reopen(before.status).map_err(|e| CommandError::Conflict(e.to_string()))?;
 
     let downstream_periods = periods::list_downstream_closed(&mut cx.tx, before.end_date).await?;
-
-    // Reconciliations are not built yet; once they exist, completed
-    // reconciliations of this period will be invalidated here with
-    // stale_reason = "period_reopened".
-    let affected_reconciliations: Vec<Value> = Vec::new();
+    let affected_reconciliations = super::reconciliation::invalidate_on_period_reopen(cx, &before).await?;
     let invalidated_reconciliation_count = affected_reconciliations.len();
 
     let reopened = periods::set_status(&mut cx.tx, before.id, PeriodStatus::Open, cx.now)

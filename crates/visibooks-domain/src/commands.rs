@@ -32,6 +32,7 @@ mod merchant_mapping;
 mod opening_balance;
 mod period;
 mod proposal;
+mod reconciliation;
 mod recurring;
 mod report;
 mod rule;
@@ -96,6 +97,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     opening_balance::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
+    reconciliation::COMMANDS,
     recurring::COMMANDS,
     report::COMMANDS,
     rule::COMMANDS,

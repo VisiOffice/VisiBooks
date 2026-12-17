@@ -23,6 +23,7 @@ pub mod merchant_mappings;
 pub mod opening_balance_versions;
 pub mod people;
 pub mod periods;
+pub mod reconciliations;
 pub mod recurring;
 pub mod rules;
 pub mod segments;
@@ -126,5 +127,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(inventory::InventoryItemsImporter),
         Box::new(inventory::InventoryMovementsImporter),
         Box::new(transaction_matches::TransactionMatchesImporter),
+        Box::new(reconciliations::ReconciliationsImporter),
+        Box::new(reconciliations::ReconciliationItemsImporter),
     ]
 }

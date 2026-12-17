@@ -18,6 +18,8 @@ pub const CLOSE_READINESS_SCHEMA_VERSION: u32 = 1;
 pub const CODE_LEDGER_INVARIANT_FAILED: &str = "ledger_invariant_failed";
 pub const CODE_LEDGER_INVARIANT_WARNING: &str = "ledger_invariant_warning";
 pub const CODE_INVARIANT_ERRORED: &str = "invariant_errored";
+pub const CODE_INVALIDATED_RECONCILIATIONS: &str = "invalidated_reconciliations";
+pub const CODE_UNRECONCILED_ACCOUNTS: &str = "unreconciled_accounts";
 pub const CODE_PENDING_TRANSACTIONS: &str = "pending_transactions";
 pub const CODE_DRAFT_ENTRIES: &str = "draft_entries";
 pub const CODE_OVERDUE_SCHEDULED_ENTRIES: &str = "overdue_scheduled_entries";
@@ -72,6 +74,8 @@ impl CloseFinding {
                 CODE_LEDGER_INVARIANT_FAILED => CODE_LEDGER_INVARIANT_FAILED,
                 CODE_LEDGER_INVARIANT_WARNING => CODE_LEDGER_INVARIANT_WARNING,
                 CODE_INVARIANT_ERRORED => CODE_INVARIANT_ERRORED,
+                CODE_INVALIDATED_RECONCILIATIONS => CODE_INVALIDATED_RECONCILIATIONS,
+                CODE_UNRECONCILED_ACCOUNTS => CODE_UNRECONCILED_ACCOUNTS,
                 CODE_PENDING_TRANSACTIONS => CODE_PENDING_TRANSACTIONS,
                 CODE_DRAFT_ENTRIES => CODE_DRAFT_ENTRIES,
                 CODE_OVERDUE_SCHEDULED_ENTRIES => CODE_OVERDUE_SCHEDULED_ENTRIES,
