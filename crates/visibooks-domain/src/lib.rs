@@ -2,6 +2,7 @@
 //! deterministic and tested without a database.
 
 pub mod account;
+pub mod agent_session;
 pub mod attachment;
 pub mod automation;
 pub mod bank_transaction;

@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod adjustment_requests;
 pub mod agent_keys;
 pub mod agent_proposals;
+pub mod agent_sessions;
 pub mod attachments;
 pub mod connections;
 pub mod contacts;
@@ -132,5 +133,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(transaction_matches::TransactionMatchesImporter),
         Box::new(reconciliations::ReconciliationsImporter),
         Box::new(reconciliations::ReconciliationItemsImporter),
+        Box::new(agent_sessions::AgentSessionsImporter),
     ]
 }
