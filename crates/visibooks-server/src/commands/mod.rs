@@ -19,6 +19,7 @@ mod chart;
 mod company;
 mod connection;
 mod contact;
+mod credit_note;
 mod csv_import;
 mod escrow_change;
 mod existing_entry_match;
@@ -704,6 +705,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "contact" => contact::run(cx, name, input).await,
+        "credit_note" => credit_note::run(cx, name, input).await,
         "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
         "invoice" => invoice::run(cx, name, input).await,

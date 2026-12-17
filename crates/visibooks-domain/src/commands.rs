@@ -21,6 +21,7 @@ mod chart;
 mod company;
 mod connection;
 mod contact;
+mod credit_note;
 mod csv_import;
 mod escrow_change;
 mod existing_entry_match;
@@ -96,6 +97,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     company::COMMANDS,
     connection::COMMANDS,
     contact::COMMANDS,
+    credit_note::COMMANDS,
     csv_import::COMMANDS,
     escrow_change::COMMANDS,
     existing_entry_match::COMMANDS,

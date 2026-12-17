@@ -19,7 +19,7 @@ use visibooks_store::payments::{
     self, NewPayment, NewPaymentApplication, Payment, PaymentApplication, PaymentApplicationWithInvoice, PaymentFilter,
     UpdatePayment, WriteError,
 };
-use visibooks_store::{contacts, journal, periods, settings};
+use visibooks_store::{contacts, credit_notes, journal, periods, settings};
 
 use super::journal as journal_cmd;
 use super::period as period_cmd;
@@ -304,12 +304,14 @@ async fn ensure_fee_account(cx: &mut Cx<'_>, account_id: Uuid, allow_inactive: b
 }
 
 /// Recomputes and persists `amount_paid_cents` and `balance_due_cents` on a
-/// locked posted invoice strictly from its active applications (never its
-/// document totals).
-async fn recompute_and_save_invoice_balances(cx: &mut Cx<'_>, inv: &Invoice) -> Result<Invoice, CommandError> {
+/// locked posted invoice strictly from its active payment and credit
+/// applications (never its document totals).
+pub(crate) async fn recompute_and_save_invoice_balances(
+    cx: &mut Cx<'_>,
+    inv: &Invoice,
+) -> Result<Invoice, CommandError> {
     let active_payments = payments::active_applied_sum_for_invoice(&mut cx.tx, inv.id).await?;
-    // SEAM(#73): add active credit_applications sum once credit notes (#73) land.
-    let active_credits = Cents::ZERO;
+    let active_credits = credit_notes::active_applied_sum_for_invoice(&mut cx.tx, inv.id).await?;
     let recomputed = payment::recompute_invoice_balances(inv.total_cents, inv.status, active_payments, active_credits)
         .map_err(validation_err)?;
     let updated = invoices::update_payment_balances(
