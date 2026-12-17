@@ -527,6 +527,8 @@ mod tests {
     fn squash_drops_combining_marks_produced_by_upper_casing() {
         assert_eq!(squash_contact_name("\u{1E96}"), "H");
         assert_eq!(squash_contact_name("Stra\u{DF}e Co."), "STRASSECO");
+        assert_eq!(squash_contact_name("\u{1F52}"), "\u{03A5}");
+        assert_eq!(squash_contact_name(&squash_contact_name("\u{1F52}")), "\u{03A5}");
     }
 
     proptest! {
