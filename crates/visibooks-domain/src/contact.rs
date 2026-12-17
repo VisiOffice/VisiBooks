@@ -224,9 +224,11 @@ pub fn summarize_lines(lines: &[ContactJournalLineInput]) -> ContactSummary {
 /// Squashes a contact name for duplicate detection and fuzzy search:
 /// uppercase and strip all non-alphanumeric characters.
 pub fn squash_contact_name(name: &str) -> String {
+    // Upper-case first, then filter: some characters upper-case into a letter
+    // plus a combining mark (e.g. U+1E96 -> "H" + U+0331), and the mark must go.
     name.chars()
-        .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_uppercase)
+        .filter(|c| c.is_alphanumeric())
         .collect()
 }
 
@@ -519,6 +521,12 @@ mod tests {
         assert_eq!(summary.journal_line_count, 3);
         assert_eq!(summary.total_debits, Cents(12_500));
         assert_eq!(summary.total_credits, Cents(10_000));
+    }
+
+    #[test]
+    fn squash_drops_combining_marks_produced_by_upper_casing() {
+        assert_eq!(squash_contact_name("\u{1E96}"), "H");
+        assert_eq!(squash_contact_name("Stra\u{DF}e Co."), "STRASSECO");
     }
 
     proptest! {
