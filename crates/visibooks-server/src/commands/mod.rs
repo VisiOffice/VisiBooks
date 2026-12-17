@@ -14,6 +14,7 @@ mod attachment;
 pub mod automation;
 mod bank_transaction;
 mod business_context;
+mod bill;
 mod chart;
 mod company;
 mod connection;
@@ -687,6 +688,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "bank_transaction" if name == "bank_transaction.suggest" => merchant_mapping::run(cx, name, input).await,
         "bank_transaction" => bank_transaction::run(cx, name, input).await,
         "business_context" => business_context::run(cx, name, input).await,
+        "bill" => bill::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "contact" => contact::run(cx, name, input).await,

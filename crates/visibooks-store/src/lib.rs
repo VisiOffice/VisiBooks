@@ -12,6 +12,7 @@ pub mod attachments;
 pub mod automation;
 pub mod bank_transactions;
 pub mod business_contexts;
+pub mod bills;
 pub mod connections;
 pub mod contacts;
 pub mod csv_uploads;

@@ -35,6 +35,7 @@ pub struct CompanySettings {
     pub sales_discounts_account_id: Option<Uuid>,
     pub default_revenue_account_id: Option<Uuid>,
     pub default_gain_loss_account_id: Option<Uuid>,
+    pub ap_account_id: Option<Uuid>,
 }
 
 impl Default for CompanySettings {
@@ -58,6 +59,7 @@ impl Default for CompanySettings {
             sales_discounts_account_id: None,
             default_revenue_account_id: None,
             default_gain_loss_account_id: None,
+            ap_account_id: None,
         }
     }
 }
@@ -78,6 +80,7 @@ pub struct SettingsValues {
     pub sales_discounts_account_id: Option<Uuid>,
     pub default_revenue_account_id: Option<Uuid>,
     pub default_gain_loss_account_id: Option<Uuid>,
+    pub ap_account_id: Option<Uuid>,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -96,6 +99,7 @@ impl From<&CompanySettings> for SettingsValues {
             sales_discounts_account_id: s.sales_discounts_account_id,
             default_revenue_account_id: s.default_revenue_account_id,
             default_gain_loss_account_id: s.default_gain_loss_account_id,
+            ap_account_id: s.ap_account_id,
         }
     }
 }
@@ -147,6 +151,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         sales_discounts_account_id: r.get("sales_discounts_account_id"),
         default_revenue_account_id: r.get("default_revenue_account_id"),
         default_gain_loss_account_id: r.get("default_gain_loss_account_id"),
+        ap_account_id: r.get("ap_account_id"),
     })
 }
 
@@ -169,7 +174,8 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.tax_payable_account_id,
            cs.sales_discounts_account_id,
            cs.default_revenue_account_id,
-           cs.default_gain_loss_account_id
+           cs.default_gain_loss_account_id,
+           cs.ap_account_id
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -222,10 +228,11 @@ pub async fn upsert_settings(
              sales_discounts_account_id,
              default_revenue_account_id,
              default_gain_loss_account_id,
+             ap_account_id,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -240,6 +247,7 @@ pub async fn upsert_settings(
              sales_discounts_account_id = EXCLUDED.sales_discounts_account_id,
              default_revenue_account_id = EXCLUDED.default_revenue_account_id,
              default_gain_loss_account_id = EXCLUDED.default_gain_loss_account_id,
+             ap_account_id = EXCLUDED.ap_account_id,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -256,6 +264,7 @@ pub async fn upsert_settings(
     .bind(values.sales_discounts_account_id)
     .bind(values.default_revenue_account_id)
     .bind(values.default_gain_loss_account_id)
+    .bind(values.ap_account_id)
     .bind(now)
     .execute(&mut **tx)
     .await?;
