@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::cash_flow::{self, CashFlowAccount};
+use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::general_ledger::{
     self, ACCOUNT_ACTIVITY_DEFAULT_LIMIT, ACCOUNT_ACTIVITY_MAX_LIMIT, ActivityCursor, GENERAL_LEDGER_MAX_LINES,
     GeneralLedgerError,
@@ -16,7 +17,7 @@ use visibooks_domain::profit_loss::{
 };
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::reports::{RangeLineFilter, ReportLineFilter, SegmentFilter};
-use visibooks_store::{accounts, contacts, periods, reports, segments, settings};
+use visibooks_store::{accounts, contacts, feed_health as store_feed_health, periods, reports, segments, settings};
 
 use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
@@ -34,6 +35,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.account_activity" => account_activity(cx, parse(input)?).await,
         "report.close_readiness" => close_readiness(cx, parse(input)?).await,
         "report.job_transactions" => job_transactions(cx, parse(input)?).await,
+        "report.feed_health" => feed_health(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1315,4 +1317,31 @@ async fn job_transactions(cx: &mut Cx<'_>, input: JobTransactionsInput) -> Resul
             "params": params,
         },
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyReportInput {}
+
+async fn feed_health(cx: &mut Cx<'_>, _input: EmptyReportInput) -> Result<Value, CommandError> {
+    let drift_inputs = store_feed_health::load_balance_drift_inputs(&mut cx.tx).await?;
+    let unavailable_inputs = store_feed_health::load_balance_check_unavailable_inputs(&mut cx.tx).await?;
+    let conn_inputs = store_feed_health::load_connection_health_inputs(&mut cx.tx).await?;
+    let (stale_candidates, last_by_feed, pending_rows) = store_feed_health::load_stale_feeds_inputs(&mut cx.tx).await?;
+
+    let balance_drift = domain_feed_health::evaluate_bank_balance_drift(&drift_inputs, cx.now);
+    let balance_check_unavailable = domain_feed_health::evaluate_balance_check_unavailable(&unavailable_inputs);
+    let disconnected_feeds = domain_feed_health::evaluate_disconnected_feeds(&conn_inputs, cx.now);
+    let stale_report =
+        domain_feed_health::evaluate_stale_feeds(&stale_candidates, &last_by_feed, &pending_rows, cx.now.date_naive());
+
+    let report = domain_feed_health::build_feed_health_report(
+        balance_drift,
+        balance_check_unavailable,
+        disconnected_feeds,
+        stale_report.stale_feeds,
+        cx.now,
+    );
+
+    serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
 }

@@ -16,8 +16,10 @@ use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::bank_transaction::{PostingLifecycleStatus, TransactionStatus};
 use visibooks_domain::connection as domain_conn;
+use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_store::bank_transactions::{self, ImportPostingRow, ImportTransactionRow, WriteError};
 use visibooks_store::events::ActorKind;
+use visibooks_store::feed_health::{self as store_feed_health, NewProviderAcknowledgement};
 
 use crate::ImportContext;
 use crate::importers::agent_keys::RAILS_TABLE_API_KEYS;
@@ -156,6 +158,7 @@ impl TableImporter for ImportedTransactionsImporter {
             let feed_map = cx.load_id_map(RAILS_TABLE_FEED_ACCOUNTS).await?;
             let contact_map = cx.load_id_map(RAILS_TABLE_CONTACTS).await?;
             let je_map = cx.load_id_map(RAILS_TABLE_JOURNAL_ENTRIES).await?;
+            let users_map = cx.load_id_map(RAILS_TABLE_USERS).await?;
             let existing_map = cx.load_id_map(RAILS_TABLE_IMPORTED_TRANSACTIONS).await?;
 
             for row in &rows {
@@ -305,7 +308,15 @@ impl TableImporter for ImportedTransactionsImporter {
 
                 let batch_ref = trim_non_empty(raw_batch_ref);
                 let resolution_type = trim_non_empty(raw_resolution_type);
-                let payload = raw_payload.unwrap_or_else(|| json!({}));
+                let mut payload = raw_payload.unwrap_or_else(|| json!({}));
+                let legacy_ack = domain_feed_health::extract_legacy_rails_ack(&payload);
+                if legacy_ack.is_some()
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    // Issue #46: keep raw_payload strictly what the provider said;
+                    // migrate legacy Rails `visibooks` acknowledgements to their own table.
+                    obj.remove("visibooks");
+                }
                 let existing_id = existing_map.get(&rails_id).copied();
 
                 let imp = ImportTransactionRow {
@@ -338,6 +349,40 @@ impl TableImporter for ImportedTransactionsImporter {
                     Ok((new_id, upsert)) => {
                         cx.record_id(RAILS_TABLE_IMPORTED_TRANSACTIONS, rails_id, new_id)
                             .await?;
+                        if let Some(ack) = legacy_ack {
+                            let already = store_feed_health::has_matching_latest_acknowledgement(
+                                &mut cx.target_tx,
+                                new_id,
+                                &ack.provider_status,
+                                ack.provider_amount_cents,
+                            )
+                            .await?;
+                            if !already {
+                                let (actor_kind, actor_id) = match ack
+                                    .acknowledged_by_rails_user_id
+                                    .and_then(|uid| users_map.get(&uid).copied())
+                                {
+                                    Some(person_id) => (ActorKind::Person, Some(person_id)),
+                                    None => (ActorKind::System, None),
+                                };
+                                let ack_at = ack.acknowledged_at.unwrap_or(updated_at);
+                                store_feed_health::insert_acknowledgement(
+                                    &mut cx.target_tx,
+                                    cx.company_id,
+                                    &NewProviderAcknowledgement {
+                                        imported_transaction_id: new_id,
+                                        provider_status: &ack.provider_status,
+                                        provider_amount_cents: ack.provider_amount_cents,
+                                        note: &ack.note,
+                                        actor_kind,
+                                        actor_id,
+                                        acknowledged_at: ack_at,
+                                    },
+                                    ack_at,
+                                )
+                                .await?;
+                            }
+                        }
                         outcome.record_upsert(upsert);
                     }
                     Err(WriteError::DuplicateExternalId) => {

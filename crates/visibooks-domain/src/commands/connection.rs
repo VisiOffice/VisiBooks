@@ -58,4 +58,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Admin,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","account_id"],"properties":{"id":{"type":"string","format":"uuid"},"account_id":{"type":["string","null"],"format":"uuid"},"force":{"type":"boolean"},"reason":{"type":["string","null"],"minLength":1,"maxLength":500}}}"#,
     },
+    CommandSpec {
+        name: "feed_account.stale",
+        summary: "Detect mapped active feeds whose last row is older than 21 days while the company had feed activity within the last 7 days, with advisory cross-feed waiting-row hints.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"as_of":{"type":"string","format":"date","description":"Optional evaluation date (YYYY-MM-DD). Defaults to today."}}}"#,
+    },
 ];

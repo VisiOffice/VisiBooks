@@ -13,8 +13,10 @@ use visibooks_domain::close_readiness::{
     CODE_OVERDUE_SCHEDULED_ENTRIES,
 };
 use visibooks_domain::invariants::{
-    CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
-    CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_TRIAL_BALANCE_TIES,
+    CHECK_BALANCE_CHECK_UNAVAILABLE, CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BANK_BALANCE_DRIFT,
+    CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
+    CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS, CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST,
+    CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::period::{
@@ -144,7 +146,14 @@ async fn clean_open_period_returns_complete_payload_ready_score_100_and_closes()
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
             CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
             CHECK_BALANCES_VISIBLE_IN_REPORTS,
+            CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
+            CHECK_FEEDS_ARE_CURRENT,
+            CHECK_PENDING_ROWS_CAN_POST,
+            CHECK_PROVIDER_AGREES_WITH_THE_ROW,
             CHECK_BASIS_MATCHES_THE_BOOKS,
+            CHECK_BANK_BALANCE_DRIFT,
+            CHECK_BALANCE_CHECK_UNAVAILABLE,
+            CHECK_DISCONNECTED_FEED,
         ])
     );
     assert_eq!(r["meta"]["generated_at"], json!(t1));
@@ -257,7 +266,8 @@ async fn period_id_required_unknown_refuses_and_closed_period_reports_as_such() 
     assert_eq!(r_closed["already_closed"], true);
     assert_eq!(r_closed["ready"], false);
     assert_eq!(r_closed["books_ok"], true);
-    assert_eq!(r_closed["readiness_score"], 100);
+    // Unfed funded bank account carries a warning-only `funded_accounts_have_feeds` (-5).
+    assert_eq!(r_closed["readiness_score"], 95);
     assert_eq!(r_closed["blockers"], json!([]));
 
     // `period.close` also refuses an already-closed period (409 conflict).
@@ -419,7 +429,8 @@ async fn invariants_outrank_chores_and_separate_books_ok_from_work_left() {
     );
     assert_eq!(r_chore["ready"], false);
     assert_eq!(r_chore["books_ok"], true);
-    assert_eq!(r_chore["readiness_score"], 75);
+    // Draft blocker (-25) + unfed funded bank account warning (-5) = 70.
+    assert_eq!(r_chore["readiness_score"], 70);
     assert_eq!(r_chore["blockers"].as_array().unwrap().len(), 1);
     assert_eq!(r_chore["blockers"][0]["code"], CODE_DRAFT_ENTRIES);
     assert_eq!(r_chore["blockers"][0]["count"], 1);
@@ -443,7 +454,7 @@ async fn invariants_outrank_chores_and_separate_books_ok_from_work_left() {
     );
     assert_eq!(r_ready["ready"], true);
     assert_eq!(r_ready["books_ok"], true);
-    assert_eq!(r_ready["readiness_score"], 100);
+    assert_eq!(r_ready["readiness_score"], 95);
     TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": mar })).await);
 }
 
@@ -649,8 +660,15 @@ async fn overdue_scheduled_entries_warn_with_quick_fix_and_do_not_block_close() 
             .await,
     );
     assert_eq!(r_clear["ready"], true);
-    assert_eq!(r_clear["readiness_score"], 100);
-    assert_eq!(r_clear["warnings"], json!([]));
+    // Overdue scheduled entry warning is gone; only the unfed funded bank account warning (-5) remains.
+    assert_eq!(r_clear["readiness_score"], 95);
+    assert!(
+        !r_clear["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == CODE_OVERDUE_SCHEDULED_ENTRIES)
+    );
 }
 
 /// Warning-level invariant (`basis_matches_the_books`) appears in `warnings`,
@@ -1031,6 +1049,7 @@ async fn draft_entries_block_their_period_only_and_clearing_unblocks_close() {
             .await,
     );
     assert_eq!(r_mar_clear["ready"], true);
-    assert_eq!(r_mar_clear["readiness_score"], 100);
+    // Posted d1 funded the unfed cash account, leaving only the warning-only `funded_accounts_have_feeds` (-5).
+    assert_eq!(r_mar_clear["readiness_score"], 95);
     TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": mar })).await);
 }

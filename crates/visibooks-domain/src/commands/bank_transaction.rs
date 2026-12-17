@@ -122,4 +122,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["ids","account_id"],"properties":{"ids":{"type":"array","minItems":1,"maxItems":1000,"items":{"type":"string","format":"uuid"}},"account_id":{"type":"string","format":"uuid","description":"Target category GL account ID."},"memo":{"type":["string","null"],"maxLength":500},"contact_id":{"type":["string","null"],"format":"uuid"},"segment_id":{"type":["string","null"],"format":"uuid"},"segments":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["segment_type_id","segment_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid"}}}}}}"#,
     },
+    CommandSpec {
+        name: "bank_transaction.acknowledge_provider",
+        summary: "Acknowledge a provider status/amount disagreement on one imported transaction (id) or a batch (ids, up to 200) with a note of at least 5 characters. Silences provider_agrees_with_the_row only for that exact provider status and amount.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["note"],"properties":{"id":{"type":"string","format":"uuid","description":"Single imported bank transaction ID to acknowledge (provide id or ids, not both)."},"ids":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","format":"uuid"},"description":"Batch of imported bank transaction IDs to acknowledge (provide ids or id, not both)."},"note":{"type":"string","minLength":5,"maxLength":1000,"description":"What was checked (e.g. statement date or receipt; at least 5 characters)."}}}"#,
+    },
 ];

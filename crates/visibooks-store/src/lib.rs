@@ -19,6 +19,7 @@ pub mod csv_uploads;
 pub mod events;
 pub mod existing_entry_match;
 pub mod feed_csv_uploads;
+pub mod feed_health;
 pub mod feed_overlaps;
 pub mod fixed_assets;
 pub mod import;

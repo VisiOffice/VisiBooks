@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -7,8 +8,10 @@ use visibooks_domain::account::{self as domain_account, AccountSubType, AccountT
 use visibooks_domain::connection::{
     self as domain_conn, ConnectionRuleError, ConnectionStatus, FeedAccountKind, Provider, RemapDecision,
 };
+use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_store::accounts::{self, NewAccount};
 use visibooks_store::connections::{self, Connection, FeedAccount, NewConnection, NewFeedAccount, WriteError};
+use visibooks_store::feed_health as store_feed_health;
 
 use super::{CommandError, Cx, parse};
 use crate::provider::ProviderError;
@@ -22,6 +25,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "connection.rotate_credentials" => rotate_credentials(cx, parse(input)?).await,
         "connection.delete" => delete(cx, parse(input)?).await,
         "feed_account.map" => map_feed_account(cx, parse(input)?).await,
+        "feed_account.stale" => stale_feed_accounts(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -717,4 +721,29 @@ async fn map_feed_account(cx: &mut Cx<'_>, input: MapFeedAccountInput) -> Result
     .await?;
 
     Ok(json!({ "feed_account": updated }))
+}
+
+// ── feed_account.stale ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaleFeedAccountsInput {
+    as_of: Option<NaiveDate>,
+}
+
+async fn stale_feed_accounts(cx: &mut Cx<'_>, input: StaleFeedAccountsInput) -> Result<Value, CommandError> {
+    let today = input.as_of.unwrap_or_else(|| cx.now.date_naive());
+    let (candidates, last_by_feed, pending_rows) = store_feed_health::load_stale_feeds_inputs(&mut cx.tx).await?;
+    let report = domain_feed_health::evaluate_stale_feeds(&candidates, &last_by_feed, &pending_rows, today);
+
+    Ok(json!({
+        "as_of": report.as_of,
+        "company_active": report.company_active,
+        "stale_feeds": report.stale_feeds,
+        "meta": {
+            "generated_at": cx.now,
+            "stale_after_days": domain_feed_health::STALE_FEED_AFTER_DAYS,
+            "active_within_days": domain_feed_health::STALE_COMPANY_ACTIVE_WITHIN_DAYS,
+        },
+    }))
 }
