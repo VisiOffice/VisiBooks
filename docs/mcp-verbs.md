@@ -18,12 +18,12 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 |---|---:|---:|---|
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
-| Phase 2 | 21 | 8 | no |
+| Phase 2 | 21 | 9 | no |
 | Phase 3 | 8 | 4 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 13 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **61** | **34** | |
+| **Total** | **61** | **35** | |
 
 ## Verb table
 
@@ -78,7 +78,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `get_vendor` | 4 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/vendor` |
 | `find_contacts` | 3 | `carried` | `contact.duplicates` | `read` |  | `agent:read` | `GET /api/v1/books/agent/contacts` |
 | `merge_contacts` | 3 | `carried` | `contact.merge` | `direct` | yes | `agent:configure` | `POST /api/v1/books/agent/merge_contacts` |
-| `acknowledge_transactions` | 2 | `carried` | — | `direct` |  | `agent:categorize` | `POST /api/v1/books/agent/acknowledge_transactions` |
+| `acknowledge_transactions` | 2 | `carried` | `bank_transaction.acknowledge_provider` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/acknowledge_transactions` |
 | `get_loan` | 5 | `carried` | `loan.get` | `read` |  | `agent:read` | `GET /api/v1/books/agent/loan` |
 | `scan_loan_payments` | 5 | `carried` | `loan.scan_payments` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/scan_loan_payments` |
 | `record_loan_payment` | 5 | `carried` | `loan.record_payment` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/record_loan_payment` |

@@ -14,7 +14,7 @@ use visibooks_import_rails::importers::imported_transactions::{
 };
 use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
 use visibooks_store::events::ActorKind;
-use visibooks_store::{Store, bank_transactions, import};
+use visibooks_store::{Store, bank_transactions, feed_health, import};
 
 static DB_URL: OnceLock<Option<String>> = OnceLock::new();
 static INITIALIZED: Mutex<bool> = Mutex::new(false);
@@ -598,4 +598,213 @@ async fn imports_transactions_and_postings_flags_dirty_rows_and_is_idempotent() 
     assert_eq!(post_outcome2.imported, 0);
     assert_eq!(post_outcome2.updated, 0);
     assert_eq!(post_outcome2.skipped, 3);
+}
+
+#[tokio::test]
+async fn imports_legacy_provider_acknowledgements_out_of_raw_payload_idempotently() {
+    let Some(db) = setup_db().await else {
+        return;
+    };
+
+    let team_id = next_id();
+    let user_id = next_id();
+    let bank_acct_id = next_id();
+    let exp_acct_id = next_id();
+    let period_id = next_id();
+    let je_id = next_id();
+    let conn_id = next_id();
+    let feed_id = next_id();
+    let txn_id = next_id();
+    let ts = fixed_now().naive_utc();
+
+    sqlx::query(
+        "INSERT INTO rails.teams (id, name, slug, currency, fiscal_year_start_month, created_at, updated_at)
+         VALUES ($1, 'Ack Import LLC', $2, 'USD', 1, $3, $3)",
+    )
+    .bind(team_id)
+    .bind(format!("ack-import-{team_id}"))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.users (id, email, name, slug, created_at, updated_at)
+         VALUES ($1, $2, 'Reviewer', $3, $4, $4)",
+    )
+    .bind(user_id)
+    .bind(format!("rev-{user_id}@example.test"))
+    .bind(format!("rev-{user_id}"))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.memberships (id, team_id, user_id, role, books_role, created_at, updated_at)
+         VALUES ($1, $2, $3, 1, 2, $4, $4)",
+    )
+    .bind(next_id())
+    .bind(team_id)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.books_accounts (id, owner_type, owner_id, number, name, account_type, sub_type, normal_balance, active, created_at, updated_at)
+         VALUES ($1, 'Team', $2, '1010', 'Checking', 0, 'bank', 0, true, $3, $3),
+                ($4, 'Team', $2, '6100', 'Hosting', 4, 'other_expense', 0, true, $3, $3)",
+    )
+    .bind(bank_acct_id)
+    .bind(team_id)
+    .bind(ts)
+    .bind(exp_acct_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.books_periods (id, owner_type, owner_id, name, start_date, end_date, status, created_at, updated_at)
+         VALUES ($1, 'Team', $2, 'Aug 2026', '2026-08-01', '2026-08-31', 0, $3, $3)",
+    )
+    .bind(period_id)
+    .bind(team_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.books_journal_entries (id, owner_type, owner_id, period_id, entry_date, memo, status, entry_type, source, kind, created_by_user_id, posted_at, created_at, updated_at)
+         VALUES ($1, 'Team', $2, $3, '2026-08-05', 'Acme Cloud', 1, 0, 1, 'normal', $4, $5, $5, $5)",
+    )
+    .bind(je_id)
+    .bind(team_id)
+    .bind(period_id)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.books_journal_lines (id, journal_entry_id, account_id, debit_amount_minor, credit_amount_minor, position, created_at, updated_at)
+         VALUES ($1, $2, $3, 18500, 0, 1, $5, $5),
+                ($6, $2, $4, 0, 18500, 2, $5, $5)",
+    )
+    .bind(next_id())
+    .bind(je_id)
+    .bind(exp_acct_id)
+    .bind(bank_acct_id)
+    .bind(ts)
+    .bind(next_id())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.books_connections (id, owner_type, owner_id, name, provider, status, created_at, updated_at)
+         VALUES ($1, 'Team', $2, 'Stripe', 2, 0, $3, $3)",
+    )
+    .bind(conn_id)
+    .bind(team_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails.books_feed_accounts (id, connection_id, account_id, external_account_id, name, kind, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'Stripe Checking', 0, $5, $5)",
+    )
+    .bind(feed_id)
+    .bind(conn_id)
+    .bind(bank_acct_id)
+    .bind(format!("fca-ack-{feed_id}"))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let legacy_payload = json!({
+        "status": "void",
+        "amount": -18500,
+        "visibooks": {
+            "acknowledged_status": "void",
+            "acknowledged_amount_minor": -18500,
+            "acknowledged_at": "2026-08-15T10:00:00Z",
+            "acknowledged_by": user_id,
+            "note": "on the statement closing 8/14/26"
+        }
+    });
+
+    sqlx::query(
+        "INSERT INTO rails.books_imported_transactions
+         (id, owner_type, owner_id, connection_id, feed_account_id, external_id, posted_on, description, amount_minor, currency, raw_payload, memo, journal_entry_id, status, created_at, updated_at)
+         VALUES ($1, 'Team', $2, $3, $4, 'tx_void_ack', '2026-08-05', 'Acme Cloud', -18500, 'USD', $5, 'Confirmed: on the statement closing 8/14/26', $6, 1, $7, $7)",
+    )
+    .bind(txn_id)
+    .bind(team_id)
+    .bind(conn_id)
+    .bind(feed_id)
+    .bind(&legacy_payload)
+    .bind(je_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let opts = ImportOptions {
+        rails_url: db.url.clone(),
+        target_url: db.url.clone(),
+        rails_company_id: team_id,
+        issuer: DEFAULT_ISSUER.to_owned(),
+        rails_schema: Some("rails".to_owned()),
+        dry_run: false,
+        now: fixed_now(),
+    };
+
+    let report1 = run_import_on_pools(&db.pool, &db.store, &opts, default_importers())
+        .await
+        .expect("import succeeds");
+
+    let mut tx = db.store.begin(report1.company_id).await.unwrap();
+    let imported_txn_id = import::lookup_id(&mut tx, report1.company_id, RAILS_TABLE_IMPORTED_TRANSACTIONS, txn_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let imported = bank_transactions::get(&mut tx, imported_txn_id).await.unwrap().unwrap();
+    // Legacy `visibooks` key was stripped out of raw_payload.
+    assert_eq!(imported.raw_payload, json!({ "status": "void", "amount": -18500 }));
+
+    // Acknowledgement lives in provider_acknowledgements and silences provider_agrees_with_the_row.
+    let acks = feed_health::list_acknowledgements_for_transaction(&mut tx, imported_txn_id)
+        .await
+        .unwrap();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].provider_status, "void");
+    assert_eq!(acks[0].provider_amount_cents, Some(Cents(-18500)));
+    assert_eq!(acks[0].actor_kind, ActorKind::Person);
+    assert_eq!(acks[0].note, "on the statement closing 8/14/26");
+
+    let agreement_rows = feed_health::load_provider_agreement_rows(&mut tx).await.unwrap();
+    assert_eq!(
+        visibooks_domain::feed_health::check_provider_agrees_with_the_row(&agreement_rows),
+        visibooks_domain::invariants::CheckOutcome::Passed
+    );
+    tx.commit().await.unwrap();
+
+    // Re-importing is idempotent: does not duplicate the acknowledgement row.
+    run_import_on_pools(&db.pool, &db.store, &opts, default_importers())
+        .await
+        .expect("second import succeeds");
+    let mut tx = db.store.begin(report1.company_id).await.unwrap();
+    let acks_after = feed_health::list_acknowledgements_for_transaction(&mut tx, imported_txn_id)
+        .await
+        .unwrap();
+    assert_eq!(acks_after.len(), 1);
+    tx.commit().await.unwrap();
 }

@@ -10,8 +10,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 use visibooks_domain::commands::{CommandSpec, NO_INPUT, RiskTier};
 use visibooks_domain::invariants::{
-    CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
-    CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_TRIAL_BALANCE_TIES,
+    CHECK_BALANCE_CHECK_UNAVAILABLE, CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BANK_BALANCE_DRIFT,
+    CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
+    CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS, CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST,
+    CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::{self, CommandError, Mode};
@@ -36,6 +38,18 @@ async fn set_ledger_start(app: &TestApp, company: Uuid, date: NaiveDate) {
 async fn create_account(app: &TestApp, actor: &visibooks_server::Actor, company: Uuid, input: Value) -> Uuid {
     let v = TestApp::ok(app.run(actor, company, "account.create", input).await);
     Uuid::parse_str(v["account"]["id"].as_str().unwrap()).unwrap()
+}
+
+async fn attach_csv_feeds(app: &TestApp, actor: &visibooks_server::Actor, company: Uuid, account_ids: &[Uuid]) {
+    TestApp::ok(
+        app.run(
+            actor,
+            company,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": account_ids }),
+        )
+        .await,
+    );
 }
 
 async fn post_entry(
@@ -105,6 +119,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
         json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
     )
     .await;
+    attach_csv_feeds(&app, &owner, co, &[bank]).await;
     let cogs = create_account(
         &app,
         &owner,
@@ -140,14 +155,21 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
             CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
             CHECK_BALANCES_VISIBLE_IN_REPORTS,
+            CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
+            CHECK_FEEDS_ARE_CURRENT,
+            CHECK_PENDING_ROWS_CAN_POST,
+            CHECK_PROVIDER_AGREES_WITH_THE_ROW,
             CHECK_BASIS_MATCHES_THE_BOOKS,
+            CHECK_BANK_BALANCE_DRIFT,
+            CHECK_BALANCE_CHECK_UNAVAILABLE,
+            CHECK_DISCONNECTED_FEED,
         ])
     );
     assert_eq!(r["meta"]["generated_at"], json!(t1));
 
     // All remaining catalog checks are explicitly reported in `skipped` with their issue number.
     let skipped = r["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 12);
+    assert_eq!(skipped.len(), 8);
     for item in skipped {
         assert!(!item["check"].as_str().unwrap().is_empty());
         assert!(!item["reason"].as_str().unwrap().is_empty());
@@ -184,6 +206,7 @@ async fn catches_inactive_account_carrying_balance() {
         json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
     )
     .await;
+    attach_csv_feeds(&app, &owner, co, &[bank]).await;
     let cogs = create_account(
         &app,
         &owner,
@@ -269,6 +292,7 @@ async fn questions_cash_basis_company_carrying_ar_or_ap() {
         json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
     )
     .await;
+    attach_csv_feeds(&app, &owner, co, &[bank]).await;
     let ar = create_account(
         &app,
         &owner,
@@ -397,6 +421,7 @@ async fn erroring_check_is_isolated_in_savepoint_and_other_checks_still_report()
         json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
     )
     .await;
+    attach_csv_feeds(&app, &owner, co, &[bank]).await;
     let ap = create_account(
         &app,
         &owner,
@@ -559,6 +584,7 @@ async fn random_balanced_ledger_passes_and_double_entry_integrity_holds() {
             .await,
         );
     }
+    attach_csv_feeds(&app, &owner, co, &[acct_ids[0], acct_ids[1]]).await;
 
     // Deterministic xorshift64 seeded identically on every run (mirrors random_ledger_invariants_spec.rb).
     let mut state: u64 = 12_345;
@@ -841,6 +867,7 @@ async fn reversed_and_reversing_entries_are_excluded_from_trial_balance_and_net_
         json!({ "number": "1010", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
     )
     .await;
+    attach_csv_feeds(&app, &owner, co, &[bank]).await;
     let ap = create_account(
         &app,
         &owner,

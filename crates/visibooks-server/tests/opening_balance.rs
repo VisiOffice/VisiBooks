@@ -965,6 +965,15 @@ async fn correct_opening_balances_after_posting_reverses_replaces_previews_and_r
         json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
     )
     .await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [cash] }),
+        )
+        .await,
+    );
 
     // 1. Save initial opening balances (v1): Cash 50k, AR 12k, AP 8k -> OE 54k.
     let v1_res = TestApp::ok(
@@ -1431,6 +1440,15 @@ async fn start_fresh_then_post_then_add_and_clear_opening_balances_via_reversal(
         json!({ "name": "Revenue", "number": "4000", "account_type": "revenue" }),
     )
     .await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "connection.create",
+            json!({ "provider": "csv", "account_ids": [cash] }),
+        )
+        .await,
+    );
 
     // 1. Open books starting fresh (no opening entry).
     TestApp::ok(

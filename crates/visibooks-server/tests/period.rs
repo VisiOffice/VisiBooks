@@ -1077,7 +1077,8 @@ async fn close_refuses_failing_ledger_invariants_and_allows_warnings() {
     );
     let report = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
     assert_eq!(report["ok"], true);
-    assert_eq!(report["warning_count"], 1);
+    // `basis_matches_the_books` + `funded_accounts_have_feeds` are both warning-only.
+    assert_eq!(report["warning_count"], 2);
 
     let closed = TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_id })).await);
     assert_eq!(closed["period"]["status"], "closed");

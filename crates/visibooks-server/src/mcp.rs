@@ -80,6 +80,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "adjust_inventory" => {
             "Adjust stock quantity up or down under an item lock (shrinkage, damage, found stock). Negative removes stock at weighted-average shelf cost; positive adds stock at unit_cost_minor/unit_cost_cents, else current shelf average, else item default cost. Defaults offset to Inventory Adjustments (never an inventory account)."
         }
+        "acknowledge_transactions" => {
+            "Acknowledge provider status/amount disagreements on handled bank/card transactions (e.g. an authorization hold the provider later reported as void or settled at another amount) after verifying against the statement. Silences provider_agrees_with_the_row only for that exact provider status and amount."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -673,6 +676,37 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "unit_cost_cents": { "type": ["integer", "null"], "minimum": 1, "description": "Unit cost in integer cents for positive adjustments." },
                 "offset_account_id": { "type": ["string", "null"], "format": "uuid" },
                 "memo": { "type": ["string", "null"], "maxLength": 2000 }
+            }
+        }),
+        "acknowledge_transactions" => json!({
+            "type": "object",
+            "required": ["note"],
+            "properties": {
+                "transaction_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": { "type": "string", "format": "uuid" },
+                    "description": "Imported bank transaction IDs to acknowledge (Rails alias for ids)."
+                },
+                "ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": { "type": "string", "format": "uuid" },
+                    "description": "Imported bank transaction IDs to acknowledge (native batch style)."
+                },
+                "id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Single imported bank transaction ID to acknowledge (native single style)."
+                },
+                "note": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 1000,
+                    "description": "What was checked, e.g. 'on the statement closing 8/14/26' (at least 5 characters)."
+                }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -2014,6 +2048,39 @@ fn adapt_count_inventory(args: Value) -> Result<Value, CommandError> {
     Ok(Value::Object(out))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgeTransactionsVerbInput {
+    #[serde(default)]
+    id: Option<Uuid>,
+    #[serde(default)]
+    ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    transaction_ids: Option<Vec<Uuid>>,
+    note: String,
+}
+
+fn adapt_acknowledge_transactions(args: Value) -> Result<Value, CommandError> {
+    let input: AcknowledgeTransactionsVerbInput = crate::commands::parse(args)?;
+    let batch_ids = match (input.transaction_ids, input.ids) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either transaction_ids or ids, not both".into(),
+            ));
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+    match (input.id, batch_ids) {
+        (Some(_), Some(_)) => Err(CommandError::Invalid(
+            "provide either id or transaction_ids/ids, not both".into(),
+        )),
+        (None, None) => Err(CommandError::Invalid("transaction_ids (or id/ids) is required".into())),
+        (Some(id), None) => Ok(json!({ "id": id, "note": input.note })),
+        (None, Some(ids)) => Ok(json!({ "ids": ids, "note": input.note })),
+    }
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -2043,6 +2110,7 @@ async fn adapt_rails_verb_input(
         "issue_to_job" => adapt_issue_to_job(args),
         "adjust_inventory" => adapt_adjust_inventory(args),
         "count_inventory" => adapt_count_inventory(args),
+        "acknowledge_transactions" => adapt_acknowledge_transactions(args),
         _ => Ok(args),
     }
 }

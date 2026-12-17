@@ -15,18 +15,20 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType};
+use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::invariants::{
-    self as domain, AccountBalanceSnapshot, CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
-    CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_BLOCKED_DOCUMENTS_GET_LOOKED_AT,
-    CHECK_CLEARING_COMES_BACK_TO_ZERO, CHECK_CONTACTS_ARE_DISTINCT, CHECK_DISPUTES_GET_SETTLED,
-    CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS, CHECK_INTERCOMPANY_BALANCES_AGREE,
-    CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS, CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST,
-    CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES,
-    CHECK_VENDORS_HOLD_CREDIT, CheckOutcome, InvariantReport, ReportEntity,
+    self as domain, AccountBalanceSnapshot, CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER, CHECK_BALANCE_CHECK_UNAVAILABLE,
+    CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BANK_BALANCE_DRIFT, CHECK_BASIS_MATCHES_THE_BOOKS,
+    CHECK_BLOCKED_DOCUMENTS_GET_LOOKED_AT, CHECK_CLEARING_COMES_BACK_TO_ZERO, CHECK_CONTACTS_ARE_DISTINCT,
+    CHECK_DISCONNECTED_FEED, CHECK_DISPUTES_GET_SETTLED, CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
+    CHECK_INTERCOMPANY_BALANCES_AGREE, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
+    CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST, CHECK_PROVIDER_AGREES_WITH_THE_ROW,
+    CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES, CHECK_VENDORS_HOLD_CREDIT, CheckOutcome,
+    InvariantReport, ReportEntity,
 };
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
-use visibooks_store::{Tx, accounts, inventory, journal, reports, settings};
+use visibooks_store::{Tx, accounts, feed_health, inventory, journal, reports, settings};
 
 /// Read-only context supplied to each invariant check inside its savepoint.
 pub struct CheckContext<'a> {
@@ -101,25 +103,21 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_BALANCES_VISIBLE_IN_REPORTS,
         run: balances_visible_in_reports,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
-        issue: 46,
-        reason: "bank and card feeds are not yet available",
+        run: funded_accounts_have_feeds,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_FEEDS_ARE_CURRENT,
-        issue: 46,
-        reason: "bank and card feeds are not yet available",
+        run: feeds_are_current,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_PENDING_ROWS_CAN_POST,
-        issue: 48,
-        reason: "imported feed transactions are not yet available",
+        run: pending_rows_can_post,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_PROVIDER_AGREES_WITH_THE_ROW,
-        issue: 46,
-        reason: "bank and card feed syncs are not yet available",
+        run: provider_agrees_with_the_row,
     },
     RegisteredCheck::NotYetAvailable {
         name: CHECK_DISPUTES_GET_SETTLED,
@@ -144,6 +142,18 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_INTERCOMPANY_BALANCES_AGREE,
         issue: 109,
         reason: "intercompany balance comparison and consolidation are not yet available",
+    },
+    RegisteredCheck::Active {
+        name: CHECK_BANK_BALANCE_DRIFT,
+        run: bank_balance_drift,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_BALANCE_CHECK_UNAVAILABLE,
+        run: balance_check_unavailable,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_DISCONNECTED_FEED,
+        run: disconnected_feed,
     },
 ];
 
@@ -356,6 +366,82 @@ pub fn nothing_is_issued_from_an_empty_shelf<'a>(cx: &'a mut CheckContext<'_>) -
     })
 }
 
+/// `funded_accounts_have_feeds`: warns on bank, cash, or credit-card GL
+/// accounts carrying a non-zero posted balance with no mapped feed.
+pub fn funded_accounts_have_feeds<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let all_accounts = accounts::list(cx.tx, None, None).await?;
+        let balances = journal::account_balances(cx.tx, None).await?;
+        let fed_ids = feed_health::load_fed_account_ids(cx.tx).await?;
+        let snapshots = to_snapshots(all_accounts, &balances);
+        Ok(domain_feed_health::check_funded_accounts_have_feeds(
+            &snapshots, &fed_ids,
+        ))
+    })
+}
+
+/// `feeds_are_current`: warns when any feed with >= 5 distinct posting dates
+/// has gone quiet past `max(4 * median_gap, 10)` days.
+pub fn feeds_are_current<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let inputs = feed_health::load_feed_cadence_inputs(cx.tx).await?;
+        Ok(domain_feed_health::check_feeds_are_current(
+            &inputs,
+            cx.now.date_naive(),
+        ))
+    })
+}
+
+/// `pending_rows_can_post`: warns when pending feed rows predate
+/// `company_settings.ledger_start_date` and can never post.
+pub fn pending_rows_can_post<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let company_settings = settings::get_or_default(cx.tx, cx.company_id).await?;
+        let Some(start) = company_settings.ledger_start_date else {
+            return Ok(CheckOutcome::Passed);
+        };
+        let rows = feed_health::load_pre_ledger_pending_rows(cx.tx, start).await?;
+        Ok(domain_feed_health::check_pending_rows_can_post(Some(start), &rows))
+    })
+}
+
+/// `provider_agrees_with_the_row`: flags non-pending, non-ignored rows whose
+/// provider payload now reports `void` (critical) or `posted` at a different
+/// amount (warning), excluding rows acknowledged for that exact status + amount.
+pub fn provider_agrees_with_the_row<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let rows = feed_health::load_provider_agreement_rows(cx.tx).await?;
+        Ok(domain_feed_health::check_provider_agrees_with_the_row(&rows))
+    })
+}
+
+/// `bank_balance_drift`: warns when a mapped feed with a stored balance at most
+/// 3 days old disagrees with `(posted GL balance + pending feed rows)` by > 1¢.
+pub fn bank_balance_drift<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let inputs = feed_health::load_balance_drift_inputs(cx.tx).await?;
+        Ok(domain_feed_health::check_bank_balance_drift(&inputs, cx.now))
+    })
+}
+
+/// `balance_check_unavailable`: warns when a mapped feed's `balance_error` is
+/// `balances_permission_missing`.
+pub fn balance_check_unavailable<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let inputs = feed_health::load_balance_check_unavailable_inputs(cx.tx).await?;
+        Ok(domain_feed_health::check_balance_check_unavailable(&inputs))
+    })
+}
+
+/// `disconnected_feed`: critical when a non-disabled connection is in `error`,
+/// warning when it has not synced in 5+ days.
+pub fn disconnected_feed<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let inputs = feed_health::load_connection_health_inputs(cx.tx).await?;
+        Ok(domain_feed_health::check_disconnected_feed(&inputs, cx.now))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -373,6 +459,6 @@ mod tests {
                 assert!(!reason.trim().is_empty(), "skipped check {name} must state a reason");
             }
         }
-        assert_eq!(DEFAULT_CHECKS.len(), 17);
+        assert_eq!(DEFAULT_CHECKS.len(), 20);
     }
 }

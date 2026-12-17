@@ -14,6 +14,7 @@ use visibooks_domain::categorization::{
     self, BankRowInput, CategorizationAccount, CategorizationError, CategorizationSpec, SplitLineSpec,
 };
 use visibooks_domain::connection::Provider;
+use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::segment::LineSegmentAssignment;
 use visibooks_store::accounts::{self, Account};
@@ -21,6 +22,7 @@ use visibooks_store::bank_transactions::{
     self, ClosePostingLink, ImportedTransaction, ListFilter, OpenPostingLink, TransactionPosting, WriteError,
 };
 use visibooks_store::events::ActorKind;
+use visibooks_store::feed_health::{self as store_feed_health, NewProviderAcknowledgement, ProviderAcknowledgement};
 use visibooks_store::journal::JournalEntryRow;
 use visibooks_store::{connections, feed_overlaps, journal, merchant_mappings, periods, segments};
 
@@ -44,6 +46,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "bank_transaction.bulk_delete" => bulk_delete(cx, parse(input)?).await,
         "bank_transaction.categorize" => categorize(cx, parse(input)?).await,
         "bank_transaction.bulk_categorize" => bulk_categorize(cx, parse(input)?).await,
+        "bank_transaction.acknowledge_provider" => acknowledge_provider(cx, parse(input)?).await,
         "bank_transaction.match_candidates" | "bank_transaction.match" => {
             super::existing_entry_match::run(cx, name, input).await
         }
@@ -274,10 +277,13 @@ async fn get(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         .await?
         .ok_or(CommandError::NotFound("bank_transaction"))?;
     let postings = bank_transactions::list_postings_for_transaction(&mut cx.tx, txn.id).await?;
+    let provider_acknowledgements =
+        store_feed_health::list_acknowledgements_for_transaction(&mut cx.tx, txn.id).await?;
 
     Ok(json!({
         "transaction": BankTransactionDetailView::from(txn),
         "postings": postings,
+        "provider_acknowledgements": provider_acknowledgements,
     }))
 }
 
@@ -1506,4 +1512,146 @@ async fn bulk_categorize(cx: &mut Cx<'_>, input: BulkCategorizeInput) -> Result<
 
 pub(crate) fn serialize_transaction_view(txn: ImportedTransaction) -> Result<Value, CommandError> {
     serde_json::to_value(BankTransactionView::from(txn)).map_err(|e| CommandError::Internal(e.into()))
+}
+
+// ── bank_transaction.acknowledge_provider ────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgeProviderInput {
+    id: Option<Uuid>,
+    ids: Option<Vec<Uuid>>,
+    note: String,
+}
+
+async fn acknowledge_one(
+    cx: &mut Cx<'_>,
+    id: Uuid,
+    note: &str,
+) -> Result<(ImportedTransaction, ProviderAcknowledgement), CommandError> {
+    let before = bank_transactions::get_for_update(&mut cx.tx, id)
+        .await?
+        .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+    let verdict = domain_feed_health::extract_provider_verdict(&before.raw_payload).ok_or_else(|| {
+        let err = domain_feed_health::AcknowledgeError::NothingToAcknowledge;
+        CommandError::refused(err.code(), err.to_string())
+    })?;
+
+    let (actor_kind_opt, actor_id) = actor_identity(cx.actor);
+    let actor_kind = actor_kind_opt.unwrap_or(ActorKind::System);
+
+    let ack = store_feed_health::insert_acknowledgement(
+        &mut cx.tx,
+        cx.company_id,
+        &NewProviderAcknowledgement {
+            imported_transaction_id: before.id,
+            provider_status: &verdict.status,
+            provider_amount_cents: verdict.amount_cents,
+            note,
+            actor_kind,
+            actor_id,
+            acknowledged_at: cx.now,
+        },
+        cx.now,
+    )
+    .await?;
+
+    let next_memo = domain_feed_health::append_confirmed_memo(before.memo.as_deref(), note);
+    let updated =
+        bank_transactions::update_metadata(&mut cx.tx, before.id, Some(&next_memo), before.contact_id, cx.now)
+            .await
+            .map_err(write_err)?
+            .ok_or(CommandError::NotFound("bank_transaction"))?;
+
+    cx.emit(
+        "feed.provider_status_acknowledged",
+        Some(updated.id),
+        json!({
+            "imported_transaction_id": updated.id,
+            "feed_account_id": updated.feed_account_id,
+            "acknowledgement_id": ack.id,
+            "provider_status": verdict.status,
+            "provider_amount_minor": verdict.amount_cents,
+            "row_amount_minor": updated.amount_cents,
+            "note": note,
+        }),
+    )
+    .await?;
+
+    Ok((updated, ack))
+}
+
+async fn acknowledge_provider(cx: &mut Cx<'_>, input: AcknowledgeProviderInput) -> Result<Value, CommandError> {
+    let note = domain_feed_health::validate_acknowledge_note(&input.note)
+        .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    match (input.id, input.ids) {
+        (Some(_), Some(_)) | (None, None) => Err(CommandError::Invalid("provide exactly one of id or ids".into())),
+        (Some(id), None) => {
+            let (updated, ack) = acknowledge_one(cx, id, &note).await?;
+            Ok(json!({
+                "transaction": BankTransactionDetailView::from(updated),
+                "acknowledgement": ack,
+            }))
+        }
+        (None, Some(raw_ids)) => {
+            if raw_ids.is_empty() || raw_ids.len() > domain_feed_health::MAX_ACKNOWLEDGE_BATCH {
+                return Err(CommandError::Invalid(format!(
+                    "ids must contain 1..={} transaction ids",
+                    domain_feed_health::MAX_ACKNOWLEDGE_BATCH
+                )));
+            }
+            let ids = dedupe_ids(raw_ids);
+            let mut acknowledged = 0usize;
+            let mut results = Vec::with_capacity(ids.len());
+
+            for id in ids {
+                let note_owned = note.clone();
+                match cx
+                    .in_savepoint("ack_provider", move |cx| {
+                        Box::pin(async move { acknowledge_one(cx, id, &note_owned).await })
+                    })
+                    .await
+                {
+                    Ok((updated, ack)) => {
+                        acknowledged += 1;
+                        results.push(json!({
+                            "transaction_id": id,
+                            "ok": true,
+                            "provider_status": ack.provider_status,
+                            "provider_amount_minor": ack.provider_amount_cents,
+                            "memo": updated.memo,
+                            "acknowledgement": ack,
+                        }));
+                    }
+                    Err(CommandError::Internal(err)) => return Err(CommandError::Internal(err)),
+                    Err(err) => {
+                        results.push(json!({
+                            "transaction_id": id,
+                            "ok": false,
+                            "error": err.code(),
+                            "message": err.to_string(),
+                        }));
+                    }
+                }
+            }
+
+            if acknowledged == 0 {
+                let mut extra = Map::new();
+                extra.insert("acknowledged".into(), json!(0));
+                extra.insert("results".into(), json!(results));
+                return Err(CommandError::conflict_with(
+                    "no_change",
+                    "bank_transaction.acknowledge_provider changed nothing",
+                    extra,
+                ));
+            }
+
+            Ok(json!({
+                "acknowledged": acknowledged,
+                "results": results,
+            }))
+        }
+    }
 }
