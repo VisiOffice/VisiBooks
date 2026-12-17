@@ -99,6 +99,19 @@ struct ExecutionOutput {
     result_fields: Map<String, Value>,
 }
 
+/// Output produced by a kind-specific preparation/preview handler on
+/// `proposal.create`.
+enum PreparedOutcome {
+    Ready(PreparedProposal),
+    /// Dry-run-only result returned with HTTP 200 without queuing a proposal
+    /// (for example, a categorization dry run where one or more items failed
+    /// validation).
+    PreviewOnly {
+        response: Value,
+        event_payload: Value,
+    },
+}
+
 /// Validates input and computes the stored payload + preview for one proposal
 /// kind. Any database validation writes happen inside a rolled-back preview
 /// savepoint so nothing is persisted until the proposal row itself is inserted.
@@ -106,15 +119,15 @@ async fn prepare_for_kind(
     cx: &mut Cx<'_>,
     kind: ProposalKind,
     payload: Value,
-) -> Result<PreparedProposal, CommandError> {
+) -> Result<PreparedOutcome, CommandError> {
     match kind {
-        ProposalKind::JournalEntry => prepare_journal_entry(cx, payload).await,
-        ProposalKind::Reversal => prepare_reversal(cx, payload).await,
-        ProposalKind::ClosingEntry => prepare_closing_entry(cx, payload).await,
+        ProposalKind::JournalEntry => prepare_journal_entry(cx, payload).await.map(PreparedOutcome::Ready),
+        ProposalKind::Reversal => prepare_reversal(cx, payload).await.map(PreparedOutcome::Ready),
+        ProposalKind::ClosingEntry => prepare_closing_entry(cx, payload).await.map(PreparedOutcome::Ready),
         ProposalKind::Categorization => prepare_categorization(cx, payload).await,
-        ProposalKind::Automation => prepare_automation(cx, payload).await,
-        ProposalKind::TransferLink => prepare_transfer_link(cx, payload).await,
-        ProposalKind::InvoicePost => prepare_invoice_post(cx, payload).await,
+        ProposalKind::Automation => prepare_automation(cx, payload).await.map(PreparedOutcome::Ready),
+        ProposalKind::TransferLink => prepare_transfer_link(cx, payload).await.map(PreparedOutcome::Ready),
+        ProposalKind::InvoicePost => prepare_invoice_post(cx, payload).await.map(PreparedOutcome::Ready),
     }
 }
 
@@ -125,12 +138,13 @@ async fn execute_for_kind(
     proposal_id: Uuid,
     kind: ProposalKind,
     payload: Value,
+    preview: Value,
 ) -> Result<ExecutionOutput, CommandError> {
     match kind {
         ProposalKind::JournalEntry | ProposalKind::ClosingEntry => execute_journal_entry(cx, payload).await,
         ProposalKind::Reversal => execute_reversal(cx, payload).await,
         ProposalKind::Categorization => execute_categorization(cx, proposal_id, payload).await,
-        ProposalKind::Automation => execute_automation(cx, proposal_id, payload).await,
+        ProposalKind::Automation => execute_automation(cx, proposal_id, payload, &preview).await,
         ProposalKind::TransferLink => execute_transfer_link(cx, proposal_id, payload).await,
         ProposalKind::InvoicePost => execute_invoice_post(cx, payload).await,
     }
@@ -521,7 +535,17 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         return Err(CommandError::Invalid("payload must be a JSON object".into()));
     }
 
-    let prepared = prepare_for_kind(cx, input.kind, input.payload).await?;
+    let prepared = match prepare_for_kind(cx, input.kind, input.payload).await? {
+        PreparedOutcome::Ready(prepared) => prepared,
+        PreparedOutcome::PreviewOnly {
+            response,
+            event_payload,
+        } => {
+            debug_assert!(cx.preview, "PreviewOnly must only be returned in preview mode");
+            cx.emit("proposal.previewed", None, event_payload).await?;
+            return Ok(response);
+        }
+    };
     let payload_sha256 = proposal::payload_sha256(&prepared.stored_payload);
     let proposed_by = match cx.actor {
         Actor::Agent { key_id, .. } => Some(*key_id),
@@ -660,10 +684,11 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
     let prev_decision_id = cx.mutation_decision_id.replace(recorded_decision.id);
 
     let stored_payload = row.payload.clone();
+    let stored_preview = row.preview.clone();
     let proposal_id = row.id;
     let exec_res = cx
         .in_savepoint("proposal_execute", move |cx| {
-            Box::pin(execute_for_kind(cx, proposal_id, kind, stored_payload))
+            Box::pin(execute_for_kind(cx, proposal_id, kind, stored_payload, stored_preview))
         })
         .await;
 
@@ -817,7 +842,7 @@ struct StoredCategorizationPayload {
     items: Vec<StoredCategorizationItem>,
 }
 
-async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedOutcome, CommandError> {
     let input: CategorizationPayloadInput = parse(payload)?;
     if input.items.is_empty() || input.items.len() > categorization::MAX_PROPOSAL_BATCH {
         return Err(CommandError::refused(
@@ -834,34 +859,52 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
     for (idx, item) in input.items.into_iter().enumerate() {
         let txn_id = item.transaction_id;
 
-        // Validate structural account selector (exact one of account_id or account_number).
-        match (&item.account_id, item.account_number.as_deref()) {
-            (Some(_), Some(_)) | (None, None) => {
-                return Err(CommandError::Invalid(format!(
-                    "item {}: provide either account_id or account_number, not both",
-                    idx + 1
-                )));
-            }
+        // Validate structural account selector (exactly one of account_id or account_number).
+        let selector_error = match (&item.account_id, item.account_number.as_deref()) {
+            (Some(_), Some(_)) | (None, None) => Some(format!(
+                "item {}: provide either account_id or account_number, not both",
+                idx + 1
+            )),
             (None, Some(raw_num)) if raw_num.trim().is_empty() => {
-                return Err(CommandError::Invalid(format!(
-                    "item {}: account_number cannot be blank",
-                    idx + 1
-                )));
+                Some(format!("item {}: account_number cannot be blank", idx + 1))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(msg) = selector_error {
+            if !cx.preview {
+                return Err(CommandError::Invalid(msg));
+            }
+            results.push(json!({
+                "transaction_id": txn_id,
+                "ok": false,
+                "code": "invalid_input",
+                "error": msg,
+            }));
+            failures.push((txn_id, "invalid_input", msg));
+            continue;
         }
 
         if !seen_txns.insert(txn_id) {
-            failures.push((
-                txn_id,
-                "duplicate_transaction_id",
-                "duplicate transaction_id in batch".to_owned(),
-            ));
+            let msg = "duplicate transaction_id in batch".to_owned();
+            results.push(json!({
+                "transaction_id": txn_id,
+                "ok": false,
+                "code": "duplicate_transaction_id",
+                "error": msg,
+            }));
+            failures.push((txn_id, "duplicate_transaction_id", msg));
             continue;
         }
 
         let Some(txn) = bank_transactions::get(&mut cx.tx, txn_id).await? else {
-            failures.push((txn_id, "not_found", "bank_transaction not found".to_owned()));
+            let msg = "bank_transaction not found".to_owned();
+            results.push(json!({
+                "transaction_id": txn_id,
+                "ok": false,
+                "code": "not_found",
+                "error": msg,
+            }));
+            failures.push((txn_id, "not_found", msg));
             continue;
         };
 
@@ -871,7 +914,14 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
             _ => unreachable!("checked above"),
         };
         let Some(acct) = resolved_acct else {
-            failures.push((txn_id, "account_not_found", "category account not found".to_owned()));
+            let msg = "category account not found".to_owned();
+            results.push(json!({
+                "transaction_id": txn_id,
+                "ok": false,
+                "code": "account_not_found",
+                "error": msg,
+            }));
+            failures.push((txn_id, "account_not_found", msg));
             continue;
         };
 
@@ -955,13 +1005,45 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
             }
             Err(CommandError::Internal(err)) => return Err(CommandError::Internal(err)),
             Err(err) => {
-                failures.push((txn_id, err.code(), err.to_string()));
+                let code = err.code();
+                let msg = err.to_string();
+                results.push(json!({
+                    "transaction_id": txn_id,
+                    "ok": false,
+                    "code": code,
+                    "error": msg,
+                }));
+                failures.push((txn_id, code, msg));
             }
         }
     }
 
     if !failures.is_empty() {
-        let total = results.len() + failures.len();
+        let total = results.len();
+        let failed_count = failures.len();
+        let ok_count = total - failed_count;
+
+        if cx.preview {
+            return Ok(PreparedOutcome::PreviewOnly {
+                response: json!({
+                    "ok": false,
+                    "transaction_count": total,
+                    "ok_count": ok_count,
+                    "failed_count": failed_count,
+                    "results": results,
+                    "message": format!(
+                        "Dry run complete: {failed_count} of {total} item(s) failed validation; fix failing items before committing."
+                    ),
+                }),
+                event_payload: json!({
+                    "kind": "categorization",
+                    "transaction_count": total,
+                    "ok_count": ok_count,
+                    "failed_count": failed_count,
+                }),
+            });
+        }
+
         let detail = failures
             .iter()
             .map(|(id, code, msg)| format!("{id}: {code} ({msg})"))
@@ -969,7 +1051,7 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
             .join("; ");
         return Err(CommandError::refused(
             "invalid_categorization_proposal",
-            format!("{} of {total} item(s) failed validation: {detail}", failures.len()),
+            format!("{failed_count} of {total} item(s) failed validation: {detail}"),
         ));
     }
 
@@ -988,20 +1070,23 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
     let stored_payload = json!({ "items": stored_items });
 
     let mut extra_response_fields = Map::new();
+    extra_response_fields.insert("ok".into(), json!(true));
     extra_response_fields.insert("transaction_count".into(), json!(count));
+    extra_response_fields.insert("ok_count".into(), json!(count));
+    extra_response_fields.insert("failed_count".into(), json!(0));
     extra_response_fields.insert("results".into(), json!(results));
 
     let mut extra_event_fields = Map::new();
     extra_event_fields.insert("transaction_count".into(), json!(count));
     extra_event_fields.insert("transaction_ids".into(), Value::Array(txn_ids));
 
-    Ok(PreparedProposal {
+    Ok(PreparedOutcome::Ready(PreparedProposal {
         stored_kind: ProposalKind::Categorization,
         stored_payload,
         preview,
         extra_response_fields,
         extra_event_fields,
-    })
+    }))
 }
 
 async fn execute_categorization(
@@ -1261,6 +1346,7 @@ async fn execute_automation(
     cx: &mut Cx<'_>,
     proposal_id: Uuid,
     payload: Value,
+    preview: &Value,
 ) -> Result<ExecutionOutput, CommandError> {
     let reviewer_id = require_person_id(cx.actor, "proposal.approve")?;
     let parsed: StoredAutomationPayload = parse(payload)?;
@@ -1300,9 +1386,13 @@ async fn execute_automation(
     let mut result_fields = Map::new();
     result_fields.insert("rule_id".into(), json!(rule.id));
     result_fields.insert("automation_id".into(), json!(rule.id));
+    result_fields.insert("automation_name".into(), json!(rule.name));
     result_fields.insert("rule_version_id".into(), json!(version.id));
     result_fields.insert("rule_version".into(), json!(version.version_number));
     result_fields.insert("definition_sha256".into(), json!(version.definition_sha256));
+    if let Some(matching_count) = preview.get("matching_count").and_then(Value::as_i64) {
+        result_fields.insert("matching_count_at_proposal".into(), json!(matching_count));
+    }
 
     Ok(ExecutionOutput { result_fields })
 }

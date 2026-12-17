@@ -946,3 +946,303 @@ async fn categorizing_a_row_learns_merchant_memory() {
     assert_eq!(listed["merchant_mappings"].as_array().unwrap().len(), 1);
     assert_eq!(listed["merchant_mappings"][0]["use_count"], 2);
 }
+
+// Ported from spec/services/books/merchant_suggester_spec.rb (rule layer,
+// priority ordering, auto_prefill interactions, and company isolation).
+#[tokio::test]
+async fn bank_transaction_suggest_rule_layer_priority_prefill_and_isolation() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Alice").await;
+    let other_owner = app.person("Bob").await;
+    let c = app.company(&owner).await;
+    let other_c = app.company(&other_owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let checking = create_account(&app, &owner, c, "1010", "Checking", "asset").await;
+    let cloud = create_account(&app, &owner, c, "5100", "Cloud Hosting", "expense").await;
+    let software = create_account(&app, &owner, c, "5200", "Software", "expense").await;
+    let other_expense = create_account(&app, &other_owner, other_c, "5100", "Other Expense", "expense").await;
+
+    let aws_mapping_contact = create_contact(&app, &owner, c, "AWS").await;
+    let rule_contact = create_contact(&app, &owner, c, "AWS Rule").await;
+    let rule_contact_2 = create_contact(&app, &owner, c, "Cloud Alt Rule").await;
+    let fuzzy_contact = create_contact(&app, &owner, c, "Cloud Fuzzy").await;
+    let other_contact = create_contact(&app, &other_owner, other_c, "Other Vendor").await;
+
+    let (conn_id, feed_id) = setup_csv_feed(&app, &owner, c, checking).await;
+    let alice_ref = ActorRef::person(person_id(&owner));
+    let now = Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap();
+
+    // Seed exact mapping for AMAZON WEB SERVICES and fuzzy mapping for CLOUD HOSTING SERVICES.
+    {
+        let mut tx = app.store.begin(c).await.unwrap();
+        for _ in 0..10 {
+            merchant_mappings::learn(
+                &mut tx,
+                c,
+                "AMAZON WEB SERVICES",
+                Some(aws_mapping_contact),
+                Some(cloud),
+                alice_ref,
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        for _ in 0..3 {
+            merchant_mappings::learn(
+                &mut tx,
+                c,
+                "CLOUD HOSTING SERVICES",
+                Some(fuzzy_contact),
+                Some(cloud),
+                alice_ref,
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    // Active rule with contact (auto_apply: false still participates in suggest!).
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "Amazon rule",
+                "description_pattern": "amazon",
+                "rule_action": "categorize",
+                "category_account_id": cloud,
+                "contact_id": rule_contact,
+                "active": true,
+                "auto_apply": false
+            }),
+        )
+        .await,
+    );
+    // Active rule with contact for cloud hosting (beats fuzzy by 0.9 - 0.5 = 0.4 >= 0.3).
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "Cloud hosting rule",
+                "description_pattern": "cloud hosting",
+                "rule_action": "categorize",
+                "category_account_id": cloud,
+                "contact_id": rule_contact,
+                "active": true
+            }),
+        )
+        .await,
+    );
+    // Two overlapping active rules with contacts -> tie at 0.9 -> auto_prefill: false.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "Tie rule A",
+                "description_pattern": "duel",
+                "rule_action": "categorize",
+                "category_account_id": cloud,
+                "contact_id": rule_contact,
+                "active": true
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "Tie rule B",
+                "description_pattern": "duel vendor",
+                "rule_action": "categorize",
+                "category_account_id": software,
+                "contact_id": rule_contact_2,
+                "active": true
+            }),
+        )
+        .await,
+    );
+    // Inactive rule with contact -> must NOT be suggested.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "Inactive rule",
+                "description_pattern": "dormant",
+                "rule_action": "categorize",
+                "category_account_id": cloud,
+                "contact_id": rule_contact,
+                "active": false
+            }),
+        )
+        .await,
+    );
+    // Active rule WITHOUT a contact -> must NOT be suggested.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "No-contact rule",
+                "description_pattern": "contactless",
+                "rule_action": "categorize",
+                "category_account_id": cloud,
+                "active": true
+            }),
+        )
+        .await,
+    );
+    // Active rule in OTHER company -> must NOT leak via RLS.
+    TestApp::ok(
+        app.run(
+            &other_owner,
+            other_c,
+            "rule.create",
+            json!({
+                "name": "Other company rule",
+                "description_pattern": "crosscompany",
+                "rule_action": "categorize",
+                "category_account_id": other_expense,
+                "contact_id": other_contact,
+                "active": true
+            }),
+        )
+        .await,
+    );
+
+    // 1. Exact mapping beats rule: mapping first, rule second, auto_prefill true.
+    let txn_exact_and_rule = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "r-1",
+        "2026-03-14",
+        -5_000,
+        Some("Amazon Web Services"),
+    )
+    .await;
+    let res = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bank_transaction.suggest",
+            json!({ "id": txn_exact_and_rule }),
+        )
+        .await,
+    );
+    let suggs = res["suggestions"].as_array().unwrap();
+    assert_eq!(suggs.len(), 2);
+    assert_eq!(suggs[0]["source"], "mapping");
+    assert_eq!(suggs[0]["contact_id"], aws_mapping_contact.to_string());
+    assert_eq!(suggs[1]["source"], "rule");
+    assert_eq!(suggs[1]["contact_id"], rule_contact.to_string());
+    assert_eq!(suggs[1]["contact_name"], "AWS Rule");
+    assert_eq!(suggs[1]["account_id"], cloud.to_string());
+    assert_eq!(suggs[1]["account_name"], "Cloud Hosting");
+    assert_eq!(suggs[1]["confidence"], 0.9);
+    assert_eq!(res["top_suggestion"]["source"], "mapping");
+    assert_eq!(res["top_suggestion"]["auto_prefill"], true);
+
+    // 2. Rule (0.9) beats fuzzy (0.5) by margin 0.4 >= 0.3 -> auto_prefill true.
+    let txn_rule_vs_fuzzy = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "r-2",
+        "2026-03-14",
+        -3_200,
+        Some("Cloud Hosting Payment"),
+    )
+    .await;
+    let res = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bank_transaction.suggest",
+            json!({ "id": txn_rule_vs_fuzzy }),
+        )
+        .await,
+    );
+    let suggs = res["suggestions"].as_array().unwrap();
+    assert_eq!(suggs.len(), 2);
+    assert_eq!(suggs[0]["source"], "rule");
+    assert_eq!(suggs[0]["confidence"], 0.9);
+    assert_eq!(suggs[1]["source"], "fuzzy");
+    assert_eq!(suggs[1]["confidence"], 0.5);
+    assert_eq!(res["top_suggestion"]["source"], "rule");
+    assert_eq!(res["top_suggestion"]["auto_prefill"], true);
+
+    // 3. Aggregator merchant with ONLY a rule match -> auto_prefill false.
+    let txn_agg_rule = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "r-3",
+        "2026-03-14",
+        -2_000,
+        Some("AMAZON MARKETPLACE"),
+    )
+    .await;
+    let res = TestApp::ok(
+        app.run(&owner, c, "bank_transaction.suggest", json!({ "id": txn_agg_rule }))
+            .await,
+    );
+    let suggs = res["suggestions"].as_array().unwrap();
+    assert_eq!(suggs.len(), 1);
+    assert_eq!(suggs[0]["source"], "rule");
+    assert_eq!(res["top_suggestion"]["auto_prefill"], false);
+
+    // 4. Two competing rules (both 0.9) -> margin 0 -> auto_prefill false.
+    let txn_tie_rules = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "r-4",
+        "2026-03-14",
+        -1_000,
+        Some("DUEL VENDOR CHARGE"),
+    )
+    .await;
+    let res = TestApp::ok(
+        app.run(&owner, c, "bank_transaction.suggest", json!({ "id": txn_tie_rules }))
+            .await,
+    );
+    assert_eq!(res["suggestions"].as_array().unwrap().len(), 2);
+    assert_eq!(res["top_suggestion"]["auto_prefill"], false);
+
+    // 5. Inactive rule, rule without contact, and other-company rule produce zero suggestions.
+    for (ext, desc) in [
+        ("r-5", "DORMANT SUBSCRIPTION"),
+        ("r-6", "CONTACTLESS CHARGE"),
+        ("r-7", "CROSSCOMPANY VENDOR"),
+    ] {
+        let tid = insert_txn(&app, c, conn_id, feed_id, ext, "2026-03-14", -500, Some(desc)).await;
+        let res = TestApp::ok(
+            app.run(&owner, c, "bank_transaction.suggest", json!({ "id": tid }))
+                .await,
+        );
+        assert!(
+            res["suggestions"].as_array().unwrap().is_empty(),
+            "expected no suggestions for {desc}, got {res}"
+        );
+        assert!(res["top_suggestion"].is_null());
+    }
+}

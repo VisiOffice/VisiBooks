@@ -34,6 +34,7 @@ pub enum SearchError {
 pub enum SearchResultType {
     Contact,
     Account,
+    Invoice,
     JournalEntry,
     BankTransaction,
     Segment,
@@ -46,6 +47,7 @@ impl SearchResultType {
         match self {
             SearchResultType::Contact => "contact",
             SearchResultType::Account => "account",
+            SearchResultType::Invoice => "invoice",
             SearchResultType::JournalEntry => "journal_entry",
             SearchResultType::BankTransaction => "bank_transaction",
             SearchResultType::Segment => "segment",
@@ -71,6 +73,7 @@ pub struct SearchResult {
 pub struct SearchResults {
     pub contacts: Vec<SearchResult>,
     pub accounts: Vec<SearchResult>,
+    pub invoices: Vec<SearchResult>,
     pub journal_entries: Vec<SearchResult>,
     pub bank_transactions: Vec<SearchResult>,
     pub segments: Vec<SearchResult>,
@@ -82,6 +85,7 @@ impl SearchResults {
     pub fn is_empty(&self) -> bool {
         self.contacts.is_empty()
             && self.accounts.is_empty()
+            && self.invoices.is_empty()
             && self.journal_entries.is_empty()
             && self.bank_transactions.is_empty()
             && self.segments.is_empty()
@@ -92,6 +96,7 @@ impl SearchResults {
     pub fn total_count(&self) -> usize {
         self.contacts.len()
             + self.accounts.len()
+            + self.invoices.len()
             + self.journal_entries.len()
             + self.bank_transactions.len()
             + self.segments.len()
@@ -265,6 +270,16 @@ pub fn format_bank_transaction_label(description: Option<&str>, memo: Option<&st
 /// Formats a bank transaction search result sublabel as `"YYYY-MM-DD · $12.34"`.
 pub fn format_bank_transaction_sublabel(posted_on: NaiveDate, amount: Cents) -> String {
     format!("{posted_on} · {}", format_cents_usd(amount))
+}
+
+/// Formats an invoice search result label: its `invoice_number` when present
+/// and non-blank, otherwise `"Draft"` (matching Rails `invoice_number || "Draft"`).
+pub fn format_invoice_label(invoice_number: Option<&str>) -> String {
+    invoice_number
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Draft")
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -452,5 +467,14 @@ mod tests {
             "2026-03-15 · -$12.50"
         );
         assert_eq!(format_bank_transaction_sublabel(d, Cents(5000)), "2026-03-15 · $50.00");
+    }
+
+    #[test]
+    fn invoice_label_defaults_to_draft_when_missing_or_blank() {
+        assert_eq!(format_invoice_label(Some("INV-1001")), "INV-1001");
+        assert_eq!(format_invoice_label(Some("  INV-1002  ")), "INV-1002");
+        assert_eq!(format_invoice_label(None), "Draft");
+        assert_eq!(format_invoice_label(Some("   ")), "Draft");
+        assert_eq!(SearchResultType::Invoice.as_str(), "invoice");
     }
 }

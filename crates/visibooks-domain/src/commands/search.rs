@@ -3,7 +3,7 @@ use crate::permissions::Permission;
 
 pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
     name: "search.query",
-    summary: "Search across the company's ledger records (contacts, accounts, journal entries, bank transactions, segments, segment types, and periods) by case-insensitive substring (and dollar amount for bank transactions).",
+    summary: "Search across the company's ledger records (contacts, accounts, invoices, journal entries, bank transactions, segments, segment types, and periods) by case-insensitive substring (and dollar amount for bank transactions).",
     tier: RiskTier::Read,
     person_only: false,
     permission: Permission::Read,

@@ -3,13 +3,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::merchant_mapping::{
-    self as domain, MAX_SUGGESTIONS, MappingCandidate, MerchantMappingError, MerchantSuggestion,
+    self as domain, MAX_SUGGESTIONS, MappingCandidate, MerchantMappingError, MerchantSuggestion, RuleCandidate,
 };
 use visibooks_store::events::ActorKind;
 use visibooks_store::merchant_mappings::{
     self, ActorRef, MerchantMapping, NewMerchantMapping, UpdateMerchantMapping, WriteError,
 };
-use visibooks_store::{accounts, bank_transactions, contacts};
+use visibooks_store::{accounts, bank_transactions, contacts, rules};
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -306,8 +306,8 @@ async fn suggest(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError>
         .await?
         .ok_or(CommandError::NotFound("bank_transaction"))?;
 
-    let normalized = domain::normalize_opt(txn.description.as_deref());
-    if normalized.is_empty() {
+    let description = txn.description.as_deref();
+    if description.is_none_or(|d| d.trim().is_empty()) {
         return Ok(json!({
             "transaction_id": txn.id,
             "normalized_merchant_name": "",
@@ -316,21 +316,43 @@ async fn suggest(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError>
         }));
     }
 
-    // Layer 1: exact normalized merchant mapping.
-    let exact_candidate: Option<MappingCandidate> = merchant_mappings::get_by_normalized_name(&mut cx.tx, &normalized)
-        .await?
-        .map(|m| m.to_candidate());
+    let normalized = domain::normalize_opt(description);
 
-    // Layer 2: SEAM(#52) — categorization rules with a contact whose
-    // description_pattern matches `txn.description` (case-insensitive substring)
-    // yield suggestions with source `SuggestionSource::Rule` and confidence `0.9`.
+    // Layer 1: exact normalized merchant mapping.
+    let exact_candidate: Option<MappingCandidate> = if normalized.is_empty() {
+        None
+    } else {
+        merchant_mappings::get_by_normalized_name(&mut cx.tx, &normalized)
+            .await?
+            .map(|m| m.to_candidate())
+    };
+
+    // Layer 2: active categorization rules with a contact whose
+    // description_pattern matches `txn.description` (case-insensitive substring),
+    // yielding `SuggestionSource::Rule` with confidence 0.9.
     // Receipts are not yet built, so receipt merchant text and alignment bonuses
-    // are skipped for now.
-    let rule_suggestions: Vec<MerchantSuggestion> = Vec::new();
+    // remain deferred.
+    let rule_candidates: Vec<RuleCandidate> = rules::list_active_with_contact(&mut cx.tx)
+        .await?
+        .into_iter()
+        .filter_map(|r| {
+            let contact_id = r.contact_id?;
+            let contact_name = r.contact_name?;
+            Some(RuleCandidate {
+                description_pattern: r.description_pattern,
+                contact_id,
+                contact_name,
+                category_account_id: r.category_account_id,
+                category_account_name: r.category_account_name,
+                applied_count: r.applied_count,
+            })
+        })
+        .collect();
+    let rule_suggestions: Vec<MerchantSuggestion> = domain::match_rule_suggestions(description, &rule_candidates);
 
     // Layer 3: fuzzy token fallback when fewer than MAX_SUGGESTIONS so far.
     let so_far = usize::from(exact_candidate.is_some()) + rule_suggestions.len();
-    let fuzzy_candidates: Vec<MappingCandidate> = if so_far < MAX_SUGGESTIONS {
+    let fuzzy_candidates: Vec<MappingCandidate> = if so_far < MAX_SUGGESTIONS && !normalized.is_empty() {
         let tokens = domain::fuzzy_tokens(&normalized);
         if tokens.is_empty() {
             Vec::new()

@@ -44,7 +44,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "bank_transaction.suggest",
-        summary: "Suggest up to 5 contact/account pairings for an imported bank transaction from exact and fuzzy merchant memory mappings, with the top auto_prefill decision.",
+        summary: "Suggest up to 5 contact/account pairings for an imported bank transaction from exact merchant memory mappings, active categorization rules with a contact, and fuzzy mappings, with the top auto_prefill decision.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,

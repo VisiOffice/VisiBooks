@@ -317,6 +317,7 @@ async fn queries_under_two_chars_after_trim_return_empty_not_error() {
         for key in [
             "contacts",
             "accounts",
+            "invoices",
             "journal_entries",
             "bank_transactions",
             "segments",
@@ -543,6 +544,23 @@ async fn results_are_company_isolated_by_rls() {
     let st1 = create_segment_type(&app, &alice, c1, "Atlas Dimension C1", "atlas_dim", 0).await;
     let seg1 = create_segment(&app, &alice, c1, st1["id"].as_str().unwrap(), "Atlas Unit C1", "u1").await;
     let p1 = create_period(&app, &alice, c1, "Atlas Period C1", "2026-03-01", "2026-03-31").await;
+    let inv1 = TestApp::ok(
+        app.run(
+            &alice,
+            c1,
+            "invoice.create",
+            json!({
+                "contact_id": ct1["id"],
+                "invoice_number": "ATLAS-C1-001",
+                "issue_date": "2026-03-10",
+                "due_date": "2026-04-09",
+                "notes": "Atlas retainer C1",
+                "lines": [{ "description": "Retainer", "unit_price_cents": 50_000 }]
+            }),
+        )
+        .await,
+    )["invoice"]
+        .clone();
 
     let ct2 = TestApp::ok(
         app.run(
@@ -604,12 +622,31 @@ async fn results_are_company_isolated_by_rls() {
     let st2 = create_segment_type(&app, &alice, c2, "Atlas Dimension C2", "atlas_dim", 0).await;
     let seg2 = create_segment(&app, &alice, c2, st2["id"].as_str().unwrap(), "Atlas Unit C2", "u2").await;
     let p2 = create_period(&app, &alice, c2, "Atlas Period C2", "2026-03-01", "2026-03-31").await;
+    let inv2 = TestApp::ok(
+        app.run(
+            &alice,
+            c2,
+            "invoice.create",
+            json!({
+                "contact_id": ct2["id"],
+                "invoice_number": "ATLAS-C2-001",
+                "issue_date": "2026-03-10",
+                "due_date": "2026-04-09",
+                "notes": "Atlas retainer C2",
+                "lines": [{ "description": "Retainer", "unit_price_cents": 50_000 }]
+            }),
+        )
+        .await,
+    )["invoice"]
+        .clone();
 
     let r1 = TestApp::ok(app.run(&alice, c1, "search.query", json!({ "q": "atlas" })).await);
     assert_eq!(r1["results"]["contacts"].as_array().unwrap().len(), 1);
     assert_eq!(r1["results"]["contacts"][0]["id"], ct1["id"]);
     assert_eq!(r1["results"]["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(r1["results"]["accounts"][0]["id"], a1_cash["id"]);
+    assert_eq!(r1["results"]["invoices"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["results"]["invoices"][0]["id"], inv1["id"]);
     assert_eq!(r1["results"]["journal_entries"].as_array().unwrap().len(), 1);
     assert_eq!(r1["results"]["journal_entries"][0]["id"], je1["id"]);
     assert_eq!(r1["results"]["bank_transactions"].as_array().unwrap().len(), 1);
@@ -626,6 +663,8 @@ async fn results_are_company_isolated_by_rls() {
     assert_eq!(r2["results"]["contacts"][0]["id"], ct2["id"]);
     assert_eq!(r2["results"]["accounts"].as_array().unwrap().len(), 1);
     assert_eq!(r2["results"]["accounts"][0]["id"], a2_cash["id"]);
+    assert_eq!(r2["results"]["invoices"].as_array().unwrap().len(), 1);
+    assert_eq!(r2["results"]["invoices"][0]["id"], inv2["id"]);
     assert_eq!(r2["results"]["journal_entries"].as_array().unwrap().len(), 1);
     assert_eq!(r2["results"]["journal_entries"][0]["id"], je2["id"]);
     assert_eq!(r2["results"]["bank_transactions"].as_array().unwrap().len(), 1);
@@ -1030,4 +1069,172 @@ async fn search_bank_transactions_by_description_memo_and_amount_with_escaping_a
             .await,
     );
     assert_eq!(cap_two["results"]["bank_transactions"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn search_invoices_by_number_notes_or_contact_name_with_draft_label_escaping_and_cap() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let northstar = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Northstar Builders", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]
+        .clone();
+    let plain = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Plain Client", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]
+        .clone();
+
+    // 1. Matches by invoice_number.
+    let inv_by_num = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": plain["id"],
+                "invoice_number": "INV-SOLAR-101",
+                "issue_date": "2026-01-15",
+                "due_date": "2026-02-14",
+                "lines": [{ "description": "Consulting", "unit_price_cents": 25_000 }]
+            }),
+        )
+        .await,
+    )["invoice"]
+        .clone();
+
+    // 2. Unnumbered draft matches by notes -> label falls back to "Draft", sublabel is contact name.
+    let inv_draft_notes = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": plain["id"],
+                "issue_date": "2026-02-10",
+                "due_date": "2026-03-12",
+                "notes": "Phase 2 solar installation deposit",
+                "lines": [{ "description": "Deposit", "unit_price_cents": 10_000 }]
+            }),
+        )
+        .await,
+    )["invoice"]
+        .clone();
+
+    // 3. Matches by contact name + LIKE wildcard literal test.
+    let inv_by_contact = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": northstar["id"],
+                "invoice_number": "INV-50%_DISC",
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Framing", "unit_price_cents": 80_000 }]
+            }),
+        )
+        .await,
+    )["invoice"]
+        .clone();
+    let _inv_non_wild = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": plain["id"],
+                "invoice_number": "INV-500XDISC",
+                "issue_date": "2026-03-06",
+                "due_date": "2026-04-05",
+                "lines": [{ "description": "Other", "unit_price_cents": 1_000 }]
+            }),
+        )
+        .await,
+    );
+
+    // Search "SOLAR" hits both inv_draft_notes (newer issue_date) and inv_by_num (older).
+    let solar = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "SOLAR" })).await);
+    let hits = solar["results"]["invoices"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        hits[0],
+        json!({
+            "type": "invoice",
+            "id": inv_draft_notes["id"],
+            "label": "Draft",
+            "sublabel": "Plain Client",
+        })
+    );
+    assert_eq!(
+        hits[1],
+        json!({
+            "type": "invoice",
+            "id": inv_by_num["id"],
+            "label": "INV-SOLAR-101",
+            "sublabel": "Plain Client",
+        })
+    );
+
+    // Search by contact name hits inv_by_contact.
+    let by_contact = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "northstar" })).await);
+    let c_hits = by_contact["results"]["invoices"].as_array().unwrap();
+    assert_eq!(c_hits.len(), 1);
+    assert_eq!(
+        c_hits[0],
+        json!({
+            "type": "invoice",
+            "id": inv_by_contact["id"],
+            "label": "INV-50%_DISC",
+            "sublabel": "Northstar Builders",
+        })
+    );
+
+    // Escaped LIKE wildcards (`%`, `_`) match literally.
+    let wild = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "50%_" })).await);
+    let w_hits = wild["results"]["invoices"].as_array().unwrap();
+    assert_eq!(w_hits.len(), 1);
+    assert_eq!(w_hits[0]["id"], inv_by_contact["id"]);
+
+    // Per-type cap defaults to 5 and honors limit_per_type.
+    for i in 1..=7 {
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "invoice.create",
+                json!({
+                    "contact_id": plain["id"],
+                    "invoice_number": format!("CAPINV-{i:02}"),
+                    "issue_date": format!("2026-04-{i:02}"),
+                    "due_date": "2026-05-01",
+                    "lines": [{ "description": "Line", "unit_price_cents": 5_000 }]
+                }),
+            )
+            .await,
+        );
+    }
+    let cap_default = TestApp::ok(app.run(&owner, c, "search.query", json!({ "q": "capinv" })).await);
+    assert_eq!(cap_default["results"]["invoices"].as_array().unwrap().len(), 5);
+    let cap_two = TestApp::ok(
+        app.run(&owner, c, "search.query", json!({ "q": "capinv", "limit_per_type": 2 }))
+            .await,
+    );
+    assert_eq!(cap_two["results"]["invoices"].as_array().unwrap().len(), 2);
 }
