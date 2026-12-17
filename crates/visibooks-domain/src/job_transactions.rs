@@ -61,8 +61,6 @@ pub struct JobTransactionSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobTransactionSourceInputs<'a> {
     pub journal_entry_id: Uuid,
-    // SEAM(#86): when bills land, supply `bill_id` and `bill_number` from `bills`
-    // joined on `bills.journal_entry_id = je.id`.
     pub bill_id: Option<Uuid>,
     pub bill_number: Option<&'a str>,
     pub invoice_id: Option<Uuid>,

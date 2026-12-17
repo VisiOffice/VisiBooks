@@ -553,7 +553,8 @@ pub struct JobTransactionLineRow {
     pub entry_memo: Option<String>,
     pub contact_id: Option<Uuid>,
     pub contact_name: Option<String>,
-    // SEAM(#86): add `bill_id` and `bill_number` once `bills` lands.
+    pub bill_id: Option<Uuid>,
+    pub bill_number: Option<String>,
     pub invoice_id: Option<Uuid>,
     pub invoice_number: Option<String>,
     pub imported_transaction_id: Option<Uuid>,
@@ -615,8 +616,6 @@ pub async fn job_transactions_page(
     limit: i64,
 ) -> anyhow::Result<Vec<JobTransactionLineRow>> {
     let where_sql = job_transactions_where_sql();
-    // SEAM(#86): add a LEFT JOIN LATERAL on `bills` (WHERE b.journal_entry_id = je.id)
-    // and select `b.id AS bill_id, b.bill_number` once AP bills land.
     let sql = format!(
         "SELECT
              jl.id,
@@ -632,6 +631,8 @@ pub async fn job_transactions_page(
              je.memo AS entry_memo,
              c.id AS contact_id,
              c.name AS contact_name,
+             bl.id AS bill_id,
+             bl.bill_number,
              inv.id AS invoice_id,
              inv.invoice_number,
              bt.id AS imported_transaction_id,
@@ -639,6 +640,13 @@ pub async fn job_transactions_page(
          {POSTED_LINES_FROM}
          JOIN accounts a ON a.id = jl.account_id
          LEFT JOIN contacts c ON c.id = COALESCE(jl.contact_id, je.contact_id)
+         LEFT JOIN LATERAL (
+             SELECT b.id, b.bill_number
+             FROM bills b
+             WHERE b.journal_entry_id = je.id
+             ORDER BY b.id ASC
+             LIMIT 1
+         ) bl ON TRUE
          LEFT JOIN LATERAL (
              SELECT i.id, i.invoice_number
              FROM invoices i
@@ -696,6 +704,8 @@ pub async fn job_transactions_page(
                 entry_memo: r.get("entry_memo"),
                 contact_id: r.get("contact_id"),
                 contact_name: r.get("contact_name"),
+                bill_id: r.get("bill_id"),
+                bill_number: r.get("bill_number"),
                 invoice_id: r.get("invoice_id"),
                 invoice_number: r.get("invoice_number"),
                 imported_transaction_id: r.get("imported_transaction_id"),

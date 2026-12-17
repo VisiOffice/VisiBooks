@@ -1247,9 +1247,8 @@ async fn job_transactions(cx: &mut Cx<'_>, input: JobTransactionsInput) -> Resul
             let memo = general_ledger::effective_line_memo(row.line_memo.as_deref(), row.entry_memo.as_deref());
             let source = resolve_source_document(JobTransactionSourceInputs {
                 journal_entry_id: row.journal_entry_id,
-                // SEAM(#86): pass bill_id and bill_number once AP bills land.
-                bill_id: None,
-                bill_number: None,
+                bill_id: row.bill_id,
+                bill_number: row.bill_number.as_deref(),
                 invoice_id: row.invoice_id,
                 invoice_number: row.invoice_number.as_deref(),
                 imported_transaction_id: row.imported_transaction_id,
