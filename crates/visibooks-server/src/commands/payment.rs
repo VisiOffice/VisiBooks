@@ -331,7 +331,10 @@ async fn recompute_and_save_invoice_balances(cx: &mut Cx<'_>, inv: &Invoice) -> 
 /// 1. `company_settings.payment_clearing_account_id` (must be active asset)
 /// 2. First active asset account named `"Undeposited%"` (case-insensitive)
 /// 3. Otherwise refused with `clearing_account_missing` (never auto-created)
-async fn resolve_clearing_account(cx: &mut Cx<'_>, configured_id: Option<Uuid>) -> Result<Account, CommandError> {
+pub(crate) async fn resolve_clearing_account(
+    cx: &mut Cx<'_>,
+    configured_id: Option<Uuid>,
+) -> Result<Account, CommandError> {
     if let Some(id) = configured_id {
         let Some(acct) = accounts::get_by_id(&mut cx.tx, id).await? else {
             return Err(CommandError::refused(

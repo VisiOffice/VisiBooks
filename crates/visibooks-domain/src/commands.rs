@@ -51,6 +51,7 @@ mod setup;
 mod tax_document;
 mod tax_rate;
 mod transfer;
+mod vendor_payment;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -124,6 +125,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     tax_document::COMMANDS,
     tax_rate::COMMANDS,
     transfer::COMMANDS,
+    vendor_payment::COMMANDS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {

@@ -1,0 +1,77 @@
+use super::{CommandSpec, RiskTier};
+use crate::permissions::Permission;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "vendor_payment.list",
+        summary: "List the company's vendor payments newest first, optionally filtered by vendor contact, paid_at date range, or status.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"contact_id":{"type":"string","format":"uuid"},"from":{"type":"string","format":"date","description":"Inclusive start date on paid_at (YYYY-MM-DD)."},"to":{"type":"string","format":"date","description":"Inclusive end date on paid_at (YYYY-MM-DD)."},"status":{"type":"string","enum":["pending","confirmed","void"]},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum rows to return (default 100, max 500)."}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.get",
+        summary: "Fetch one vendor payment with its active bill applications and voided application history.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.record",
+        summary: "Record a vendor payment without posting a journal entry. Legacy webhook and credit methods are accepted only during Rails import.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["contact_id","paid_at","amount_cents"],"properties":{"contact_id":{"type":"string","format":"uuid"},"paid_at":{"type":"string","description":"ISO-8601 timestamp or YYYY-MM-DD date when the vendor was paid."},"amount_cents":{"type":"integer","minimum":1},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$","description":"3-letter ISO currency code. Defaults to USD."},"method":{"type":"string","enum":["cash","check","ach","wire","card","other"],"description":"Payment method. Defaults to other."},"status":{"type":"string","enum":["pending","confirmed"],"description":"Initial payment status. Defaults to confirmed."},"payment_reference":{"type":["string","null"],"maxLength":200},"notes":{"type":["string","null"],"maxLength":10000},"duplicate_of_vendor_payment_id":{"type":["string","null"],"format":"uuid","description":"Optional link to the original vendor payment when this payment duplicates it."},"originated_from":{"type":["string","null"],"maxLength":100,"description":"Generic source identifier used to avoid echoing webhooks back to the originating system."},"external_source":{"type":["string","null"],"maxLength":200},"external_id":{"type":["string","null"],"maxLength":200}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.update",
+        summary: "Update a non-void vendor payment. Financial fields cannot be modified after a clearing journal entry has posted, and contact_id cannot change while active applications exist. Confirming a pending payment recomputes all bills it pays.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"contact_id":{"type":"string","format":"uuid"},"paid_at":{"type":"string","description":"ISO-8601 timestamp or YYYY-MM-DD date."},"amount_cents":{"type":"integer","minimum":1},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$"},"method":{"type":"string","enum":["cash","check","ach","wire","card","other"]},"status":{"type":"string","enum":["pending","confirmed"]},"payment_reference":{"type":["string","null"],"maxLength":200},"notes":{"type":["string","null"],"maxLength":10000},"duplicate_of_vendor_payment_id":{"type":["string","null"],"format":"uuid"},"originated_from":{"type":["string","null"],"maxLength":100},"external_source":{"type":["string","null"],"maxLength":200},"external_id":{"type":["string","null"],"maxLength":200}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.confirm",
+        summary: "Confirm a pending vendor payment and recompute every bill it has active applications against (closing bills that were held approved pending confirmation).",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.apply",
+        summary: "Apply a pending or confirmed vendor payment to one or more posted bills of the same vendor. Locks the payment then bills in ID order, recomputes bill paid/balance/payment status without touching document totals, and optionally posts Dr A/P / Cr payment clearing when post_gl is true.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["vendor_payment_id","applications"],"properties":{"vendor_payment_id":{"type":"string","format":"uuid"},"applications":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["bill_id","amount_cents"],"properties":{"bill_id":{"type":"string","format":"uuid"},"amount_cents":{"type":"integer","minimum":1}}}},"applied_on":{"type":["string","null"],"format":"date","description":"Accounting date for the application (YYYY-MM-DD). Defaults to the payment's paid_at date."},"post_gl":{"type":"boolean","description":"When true, posts Dr Accounts Payable / Cr payment clearing in a savepoint for the total applied amount. Defaults to false so bank-feed categorization does not double up."},"imported_transaction_id":{"type":["string","null"],"format":"uuid","description":"Optional bank transaction id recorded in application evidence and event lineage."},"evidence":{"type":["object","null"],"description":"Optional structured evidence merged onto the created bill_applications."}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.unapply",
+        summary: "Void a single active bill application (preserving it as history) and recompute the bill's paid and balance due amounts.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["application_id"],"properties":{"application_id":{"type":"string","format":"uuid"},"reason":{"type":["string","null"],"maxLength":200,"description":"Reason for voiding the application (defaults to \"unapplied\")."}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.void",
+        summary: "Void a pending or confirmed vendor payment: voids every active bill application with reason vendor_payment_voided, recomputes affected bills, and reverses any posted clearing journal entry using the single period rule. Control permission, person sign-off, and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Control,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"reason":{"type":["string","null"],"maxLength":200,"description":"Optional audit reason (defaults to \"voided\")."},"reversal_date":{"type":["string","null"],"format":"date","description":"Optional reversal date when the original entry's period is closed (defaults to today)."}}}"#,
+    },
+    CommandSpec {
+        name: "vendor_payment.post_gl",
+        summary: "Post (or retry posting) the clearing GL entry (Dr Accounts Payable / Cr payment clearing, never a bank account) for a confirmed, applied vendor payment in its own savepoint. Failure sets gl_status=failed with the error.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+];

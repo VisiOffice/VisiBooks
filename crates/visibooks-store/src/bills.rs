@@ -705,15 +705,23 @@ pub struct ActiveBillApplications {
 /// Checks whether any active payment or debit-note application references
 /// `bill_id`.
 ///
-/// SEAM(#88, #90): `bill_applications` / `vendor_payment_applications` (#88)
-/// and `debit_applications` / `debit_note_applications` (#90) do not exist on
-/// `main` yet. Until those issues land, this probes `to_regclass(...)`
-/// dynamically and returns `false` when a table is absent; once they land,
-/// #88/#90 should replace the dynamic table probe with direct typed queries
-/// (and honor any active/voided lifecycle filter).
+/// Active vendor payment applications are queried directly from
+/// `bill_applications` (`status = 'active'`, #88).
+///
+/// SEAM(#90): `debit_applications` / `debit_note_applications` (#90) do not
+/// exist on `main` yet. Until #90 lands, the debit-note half probes
+/// `to_regclass(...)` dynamically and returns `false` when absent.
 pub async fn active_applications(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<ActiveBillApplications> {
-    let has_payment_applications = table_has_bill_reference(tx, "public.bill_applications", bill_id).await?
-        || table_has_bill_reference(tx, "public.vendor_payment_applications", bill_id).await?;
+    let has_payment_applications: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM bill_applications
+             WHERE bill_id = $1 AND status = 'active'
+         )",
+    )
+    .bind(bill_id)
+    .fetch_one(&mut **tx)
+    .await?;
     let has_debit_note_applications = table_has_bill_reference(tx, "public.debit_applications", bill_id).await?
         || table_has_bill_reference(tx, "public.debit_note_applications", bill_id).await?;
     Ok(ActiveBillApplications {
@@ -1243,4 +1251,49 @@ pub async fn upsert_imported_sequence(
     .await?;
 
     Ok(UpsertOutcome::Inserted)
+}
+
+// ── Vendor payment balance updates (#88) ──────────────────────────────────────
+
+/// Locks the requested bills in deterministic UUID order (`ORDER BY id ASC`)
+/// to prevent deadlocks during concurrent vendor payment applications,
+/// confirmations, or voids.
+pub async fn get_many_for_update(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<Vec<Bill>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {BILL_COLS} FROM bills WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE");
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(bill_from_row).collect()
+}
+
+/// Updates only `amount_paid_cents`, `balance_due_cents`, and `updated_at` on a
+/// posted bill (never touches document totals).
+pub async fn update_payment_balances(
+    tx: &mut Tx,
+    id: Uuid,
+    amount_paid_cents: Cents,
+    balance_due_cents: Cents,
+    now: DateTime<Utc>,
+) -> Result<Option<Bill>, WriteError> {
+    let sql = format!(
+        "UPDATE bills \
+         SET amount_paid_cents = $2, \
+             balance_due_cents = $3, \
+             updated_at = $4 \
+         WHERE id = $1 AND status = 'posted' \
+         RETURNING {BILL_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(amount_paid_cents.0)
+        .bind(balance_due_cents.0)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(bill_from_row).transpose().map_err(WriteError::Db)
 }

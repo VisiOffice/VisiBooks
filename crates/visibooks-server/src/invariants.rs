@@ -28,7 +28,7 @@ use visibooks_domain::invariants::{
 };
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
-use visibooks_store::{Tx, accounts, feed_health, inventory, journal, payments, reports, settings};
+use visibooks_store::{Tx, accounts, feed_health, inventory, journal, payments, reports, settings, vendor_payments};
 
 /// Read-only context supplied to each invariant check inside its savepoint.
 pub struct CheckContext<'a> {
@@ -441,21 +441,29 @@ pub fn disconnected_feed<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     })
 }
 
-/// `applied_payments_reached_the_ledger`: flags any non-void clearing payment
-/// whose GL posting failed so the subledger never silently diverges from A/R.
-///
-/// SEAM(#89): Add the vendor payments bucket here once `vendor_payments` (#89)
-/// lands.
+/// `applied_payments_reached_the_ledger`: flags any non-void customer or vendor
+/// payment whose clearing GL posting failed so the subledger never silently
+/// diverges from A/R or A/P.
 pub fn applied_payments_reached_the_ledger<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
         let customer = payments::failed_gl_summary(cx.tx).await?;
-        let buckets = [visibooks_domain::payment::FailedPaymentGlBucket {
-            label: "customer payments",
-            count: customer.count,
-            total_cents: customer.total_cents,
-            oldest_at: customer.oldest_at,
-            reasons: customer.reasons,
-        }];
+        let vendor = vendor_payments::failed_gl_summary(cx.tx).await?;
+        let buckets = [
+            visibooks_domain::payment::FailedPaymentGlBucket {
+                label: "customer payments",
+                count: customer.count,
+                total_cents: customer.total_cents,
+                oldest_at: customer.oldest_at,
+                reasons: customer.reasons,
+            },
+            visibooks_domain::payment::FailedPaymentGlBucket {
+                label: "vendor payments",
+                count: vendor.count,
+                total_cents: vendor.total_cents,
+                oldest_at: vendor.oldest_at,
+                reasons: vendor.reasons,
+            },
+        ];
         Ok(visibooks_domain::payment::check_applied_payments_reached_the_ledger(
             &buckets,
         ))
