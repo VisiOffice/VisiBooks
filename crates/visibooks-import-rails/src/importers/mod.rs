@@ -18,6 +18,7 @@ pub mod invoices;
 pub mod journal_entries;
 pub mod loan_payments;
 pub mod loans;
+pub mod merchant_mappings;
 pub mod opening_balance_versions;
 pub mod people;
 pub mod periods;
@@ -119,5 +120,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(fixed_assets::FixedAssetsImporter),
         Box::new(fixed_assets::FixedAssetDepreciationsImporter),
         Box::new(feed_csv_importer),
+        Box::new(merchant_mappings::MerchantMappingsImporter),
     ]
 }

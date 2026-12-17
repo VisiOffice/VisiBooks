@@ -23,6 +23,7 @@ pub mod ledger_export;
 pub mod lineage;
 pub mod loan;
 pub mod loan_payment;
+pub mod merchant_mapping;
 pub mod money;
 pub mod mutation_policy;
 pub mod opening_balance;

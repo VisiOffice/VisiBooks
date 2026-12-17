@@ -24,6 +24,7 @@ mod journal;
 mod ledger;
 mod ledger_export;
 mod loan;
+mod merchant_mapping;
 mod opening_balance;
 pub mod period;
 mod proposal;
@@ -673,6 +674,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "account" => account::run(cx, name, input).await,
         "agent" => agent::run(cx, name, input).await,
         "attachment" => attachment::run(cx, name, input).await,
+        "bank_transaction" if name == "bank_transaction.suggest" => merchant_mapping::run(cx, name, input).await,
         "bank_transaction" => bank_transaction::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
@@ -688,6 +690,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "ledger" => ledger::run(cx, name, input).await,
         "ledger_export" => ledger_export::run(cx, name, input).await,
         "loan" => loan::run(cx, name, input).await,
+        "merchant_mapping" => merchant_mapping::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "proposal" => proposal::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,
