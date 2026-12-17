@@ -10,6 +10,7 @@ pub mod connections;
 pub mod contacts;
 pub mod csv_uploads;
 pub mod events;
+pub mod feed_csv_uploads;
 pub mod fixed_assets;
 pub mod grants;
 pub mod imported_transactions;
@@ -65,6 +66,10 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Some(c) => csv_uploads::CsvUploadsImporter::with_copier(c),
         None => csv_uploads::CsvUploadsImporter::new(),
     };
+    let feed_csv_importer = match copier.clone() {
+        Some(c) => feed_csv_uploads::FeedCsvUploadsImporter::with_copier(c),
+        None => feed_csv_uploads::FeedCsvUploadsImporter::new(),
+    };
     let attachments_importer = match copier.clone() {
         Some(c) => attachments::AttachmentsImporter::with_copier(c),
         None => attachments::AttachmentsImporter::new(),
@@ -110,5 +115,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(loan_payments::LoanPaymentsImporter),
         Box::new(fixed_assets::FixedAssetsImporter),
         Box::new(fixed_assets::FixedAssetDepreciationsImporter),
+        Box::new(feed_csv_importer),
     ]
 }
