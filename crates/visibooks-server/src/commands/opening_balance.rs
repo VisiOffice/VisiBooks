@@ -284,13 +284,11 @@ fn build_version_snapshot(lines: &[JournalLineRow]) -> Value {
     json!({ "lines": items })
 }
 
-/// Seam for reconciliations (not yet implemented): when replacing or removing an
-/// existing opening entry, tombstone active reconciliation items clearing its
-/// lines (`status = 'reversed'`, `end_reason = 'opening_balance_replaced'`),
-/// detach inactive items, reopen affected completed reconciliations with reason
-/// `"opening_balance_edited"`, and return the reopened reconciliation IDs.
-async fn detach_and_reopen_reconciliations(_tx: &mut Tx, _opening_entry_id: Uuid) -> Result<Vec<Uuid>, CommandError> {
-    Ok(Vec::new())
+/// Tombstones active reconciliation items clearing lines of the opening entry
+/// being replaced or removed, detaches inactive items, reopens affected
+/// completed/invalidated reconciliations back to draft, and returns their IDs.
+async fn detach_and_reopen_reconciliations(cx: &mut Cx<'_>, opening_entry_id: Uuid) -> Result<Vec<Uuid>, CommandError> {
+    super::reconciliation::detach_and_reopen_for_opening_entry(cx, opening_entry_id).await
 }
 
 async fn validate_line_accounts(cx: &mut Cx<'_>, lines: &[JournalLine]) -> Result<(), CommandError> {
@@ -532,7 +530,7 @@ async fn save_under_lock(
             )
             .await?;
         }
-        reopened_reconciliation_ids = detach_and_reopen_reconciliations(&mut cx.tx, existing.id).await?;
+        reopened_reconciliation_ids = detach_and_reopen_reconciliations(cx, existing.id).await?;
     }
 
     let actor_id = actor_person_id(cx.actor);

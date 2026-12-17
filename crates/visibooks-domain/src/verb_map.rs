@@ -400,7 +400,7 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "get_reconciliation_status",
         phase: Some(2),
         status: VerbStatus::Carried,
-        command: None,
+        command: Some("reconciliation.status"),
         variant: None,
         rails_route: "GET /api/v1/books/agent/reconciliation_status",
         rails_scope: "agent:read",
@@ -816,6 +816,18 @@ pub const VERB_MAP: &[VerbMapping] = &[
         dry_run_default: false,
         personal: false,
     },
+    VerbMapping {
+        verb: "draft_reconciliation",
+        phase: Some(2),
+        status: VerbStatus::Carried,
+        command: Some("reconciliation.draft"),
+        variant: None,
+        rails_route: "POST /api/v1/books/agent/draft_reconciliation",
+        rails_scope: "agent:categorize",
+        mode: VerbMode::Direct,
+        dry_run_default: true,
+        personal: false,
+    },
 ];
 
 pub fn all() -> &'static [VerbMapping] {
@@ -960,7 +972,11 @@ mod tests {
 
     #[test]
     fn verb_map_matches_issue_38_inventory_counts() {
-        assert_eq!(VERB_MAP.len(), 60, "issue #38 inventories exactly 60 tools.ts verbs");
+        assert_eq!(
+            VERB_MAP.len(),
+            61,
+            "issue #38 inventories 60 tools.ts verbs + draft_reconciliation from #60"
+        );
 
         let count_phase = |p: u8| {
             VERB_MAP
@@ -970,7 +986,7 @@ mod tests {
         };
         assert_eq!(count_phase(0), 1);
         assert_eq!(count_phase(1), 8);
-        assert_eq!(count_phase(2), 20);
+        assert_eq!(count_phase(2), 21);
         assert_eq!(count_phase(3), 8);
         assert_eq!(count_phase(4), 2);
         assert_eq!(count_phase(5), 15);

@@ -704,8 +704,9 @@ async fn pluggable_close_checks_run_in_order_and_block_on_blockers_only() {
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
 
-    // Default close checks register ledger invariants first, then pending transactions,
-    // then draft entries, then overdue scheduled entries.
+    // Default close checks register ledger invariants first, then reconciliation
+    // gates, then pending transactions, then draft entries, then overdue
+    // scheduled entries.
     let registered: Vec<(&str, FindingSeverity)> = close_checks()
         .iter()
         .map(|check| (check.name(), check.severity()))
@@ -714,6 +715,8 @@ async fn pluggable_close_checks_run_in_order_and_block_on_blockers_only() {
         registered,
         vec![
             ("ledger_invariants", FindingSeverity::Blocking),
+            ("invalidated_reconciliations", FindingSeverity::Blocking),
+            ("unreconciled_accounts", FindingSeverity::Blocking),
             ("pending_transactions", FindingSeverity::Blocking),
             ("draft_entries", FindingSeverity::Blocking),
             ("overdue_scheduled_entries", FindingSeverity::Warning),
@@ -1210,17 +1213,64 @@ async fn close_refuses_pending_bank_transactions_and_draft_entries_in_order() {
     )
     .unwrap();
 
+    let bank1_feb = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c1,
+                "account.create",
+                json!({ "number": "1015", "name": "Savings", "account_type": "asset", "sub_type": "bank" }),
+            )
+            .await,
+        )["account"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let accrued1 = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                c1,
+                "account.create",
+                json!({ "number": "2150", "name": "Accrued Expenses", "account_type": "liability", "sub_type": "other_liability" }),
+            )
+            .await,
+        )["account"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
     let conn1 = TestApp::ok(
         app.run(
             &owner,
             c1,
             "connection.create",
-            json!({ "provider": "csv", "account_ids": [bank1] }),
+            json!({ "provider": "csv", "account_ids": [bank1, bank1_feb] }),
         )
         .await,
     );
     let conn1_id = Uuid::parse_str(conn1["connection"]["id"].as_str().unwrap()).unwrap();
-    let feed1_id = Uuid::parse_str(conn1["connection"]["feed_accounts"][0]["id"].as_str().unwrap()).unwrap();
+    let feed_accounts = conn1["connection"]["feed_accounts"].as_array().unwrap();
+    let feed1_id = Uuid::parse_str(
+        feed_accounts
+            .iter()
+            .find(|f| f["account_id"] == bank1.to_string())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let feed1_feb_id = Uuid::parse_str(
+        feed_accounts
+            .iter()
+            .find(|f| f["account_id"] == bank1_feb.to_string())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
 
     let bank2 = Uuid::parse_str(
         TestApp::ok(
@@ -1287,8 +1337,9 @@ async fn close_refuses_pending_bank_transactions_and_draft_entries_in_order() {
         }
     };
 
-    // Pending txns in c1: one before March, two on March boundary dates, one after March.
-    let _tx_before = insert_pending(c1, conn1_id, feed1_id, "ext-feb", d(2026, 2, 28), "Feb Coffee").await;
+    // Pending txns in c1: one before March (on a separate feed so March bank1 can reconcile),
+    // two on March boundary dates, one after March.
+    let _tx_before = insert_pending(c1, conn1_id, feed1_feb_id, "ext-feb", d(2026, 2, 28), "Feb Coffee").await;
     let tx_start = insert_pending(c1, conn1_id, feed1_id, "ext-mar-1", d(2026, 3, 1), "Mar Start").await;
     let tx_end = insert_pending(c1, conn1_id, feed1_id, "ext-mar-31", d(2026, 3, 31), "Mar End").await;
     let _tx_after = insert_pending(c1, conn1_id, feed1_id, "ext-apr", d(2026, 4, 1), "Apr Coffee").await;
@@ -1308,7 +1359,7 @@ async fn close_refuses_pending_bank_transactions_and_draft_entries_in_order() {
                 "memo": "March accrual draft",
                 "lines": [
                     { "account_id": exp1, "side": "debit", "amount": 5_000 },
-                    { "account_id": bank1, "side": "credit", "amount": 5_000 },
+                    { "account_id": accrued1, "side": "credit", "amount": 5_000 },
                 ]
             }),
         )
@@ -1424,6 +1475,43 @@ async fn close_refuses_pending_bank_transactions_and_draft_entries_in_order() {
         .unwrap();
         tx.commit().await.unwrap();
     }
+
+    // Reconcile the feed-backed bank account for March so the #60 unreconciled_accounts
+    // gate passes and only the draft journal entry remains blocking.
+    let bank_line_id: Uuid =
+        TestApp::ok(app.run(&owner, c1, "journal.get", json!({ "id": posted_je_id })).await)["journal_entry"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["account_id"] == bank1.to_string())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+    let mar_rec = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "reconciliation.draft",
+            json!({
+                "account_id": bank1,
+                "end_date": "2026-03-31",
+                "ending_balance_cents": -2_500,
+                "journal_line_ids": [bank_line_id]
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "reconciliation.complete",
+            json!({ "id": mar_rec["reconciliation_id"] }),
+        )
+        .await,
+    );
 
     let r_draft_only = TestApp::ok(
         app.run(&owner, c1, "report.close_readiness", json!({ "period_id": mar1_id }))

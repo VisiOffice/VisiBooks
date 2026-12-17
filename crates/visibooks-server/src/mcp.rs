@@ -430,6 +430,35 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 }
             }
         }),
+        "draft_reconciliation" => json!({
+            "type": "object",
+            "required": ["end_date"],
+            "properties": {
+                "account_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Reconcilable account UUID (provide account_id or account_number)."
+                },
+                "account_number": {
+                    "type": "string",
+                    "description": "Reconcilable account number (provide account_number or account_id)."
+                },
+                "end_date": { "type": "string", "format": "date" },
+                "ending_balance_cents": {
+                    "type": "integer",
+                    "description": "Statement ending balance in integer cents (native style)."
+                },
+                "ending_balance_minor": {
+                    "type": "integer",
+                    "description": "Rails alias for ending_balance_cents."
+                },
+                "journal_line_ids": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string", "format": "uuid" },
+                    "description": "Optional full set of journal line ids to clear; omit to preserve existing ticks, pass [] to clear all ticks."
+                }
+            }
+        }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
     }
 }
@@ -1440,6 +1469,53 @@ fn adapt_transaction_id_to_id(mut args: Value) -> Result<Value, CommandError> {
     Ok(args)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DraftReconciliationAdapterInput {
+    #[serde(default)]
+    account_id: Option<Uuid>,
+    #[serde(default)]
+    account_number: Option<String>,
+    end_date: String,
+    #[serde(default)]
+    ending_balance_cents: Option<i64>,
+    #[serde(default)]
+    ending_balance_minor: Option<i64>,
+    #[serde(default)]
+    journal_line_ids: Option<Vec<Uuid>>,
+}
+
+fn adapt_draft_reconciliation(args: Value) -> Result<Value, CommandError> {
+    let input: DraftReconciliationAdapterInput = crate::commands::parse(args)?;
+    let ending_balance_cents = match (input.ending_balance_cents, input.ending_balance_minor) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(CommandError::Invalid(
+                "ending_balance_cents and ending_balance_minor cannot disagree".into(),
+            ));
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => {
+            return Err(CommandError::Invalid(
+                "ending_balance_cents (or ending_balance_minor) is required".into(),
+            ));
+        }
+    };
+    let mut out = Map::new();
+    if let Some(id) = input.account_id {
+        out.insert("account_id".into(), json!(id));
+    }
+    if let Some(num) = input.account_number {
+        out.insert("account_number".into(), json!(num));
+    }
+    out.insert("end_date".into(), json!(input.end_date));
+    out.insert("ending_balance_cents".into(), json!(ending_balance_cents));
+    if let Some(ids) = input.journal_line_ids {
+        out.insert("journal_line_ids".into(), json!(ids));
+    }
+    Ok(Value::Object(out))
+}
+
 async fn adapt_rails_verb_input(
     state: &AppState,
     company_id: Uuid,
@@ -1461,6 +1537,7 @@ async fn adapt_rails_verb_input(
         "record_loan_payment" => adapt_record_loan_payment(args),
         "create_item" => adapt_create_item(args),
         "get_match_candidates" | "match_transaction" => adapt_transaction_id_to_id(args),
+        "draft_reconciliation" => adapt_draft_reconciliation(args),
         _ => Ok(args),
     }
 }

@@ -679,6 +679,50 @@ async fn activation_sweep_lent_mirroring_closed_period_void_and_auto_close_reope
     let p2_id = rec2["loan_payment"]["id"].as_str().unwrap();
 
     // Close March 2026 period so voiding payment 2 must void-reverse into an open period!
+    // Satisfy the #60 reconciliation close gate on the feed-backed cash account first.
+    TestApp::ok(
+        app.run(&owner, c, "bank_transaction.ignore", json!({ "id": wrong_dir }))
+            .await,
+    );
+    let mar_rec_preview = TestApp::ok(
+        app.preview(
+            &owner,
+            c,
+            "reconciliation.draft",
+            json!({ "account_id": cash, "end_date": "2026-03-31", "ending_balance_cents": 0 }),
+        )
+        .await,
+    );
+    let mut mar_line_ids = Vec::new();
+    let mut mar_delta: i64 = 0;
+    for l in mar_rec_preview["uncleared_lines"].as_array().unwrap() {
+        mar_line_ids.push(l["id"].clone());
+        mar_delta += l["debit_cents"].as_i64().unwrap() - l["credit_cents"].as_i64().unwrap();
+    }
+    let mar_rec = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "reconciliation.draft",
+            json!({
+                "account_id": cash,
+                "end_date": "2026-03-31",
+                "ending_balance_cents": mar_delta,
+                "journal_line_ids": mar_line_ids
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "reconciliation.complete",
+            json!({ "id": mar_rec["reconciliation_id"] }),
+        )
+        .await,
+    );
+
     let periods = TestApp::ok(app.run(&owner, c, "period.list", json!({})).await);
     let mar_period_id = periods["periods"]
         .as_array()

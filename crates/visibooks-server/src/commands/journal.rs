@@ -1633,6 +1633,7 @@ async fn apply_reversal_side_effects(
     super::bank_transaction::detach_on_journal_reversal(cx, original.id, reversal.id, lineage_end_reason).await?;
     super::inventory_item::reverse_movements_for_entry(cx, original.id, reversal.id, reversal.entry_date).await?;
     super::transfer::end_on_journal_reversal(cx, original.id, reversal.id, lineage_end_reason).await?;
+    super::reconciliation::invalidate_on_journal_reversal(cx, original.id, original.entry_date, reversal.id).await?;
     Ok(())
 }
 
