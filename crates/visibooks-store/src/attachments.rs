@@ -174,3 +174,26 @@ pub async fn count_for_record(tx: &mut Tx, record_type: RecordType, record_id: U
     .await?;
     Ok(count)
 }
+
+/// Finds an existing attachment on a record with the given SHA-256 digest.
+pub async fn find_by_record_and_sha256(
+    tx: &mut Tx,
+    record_type: RecordType,
+    record_id: Uuid,
+    sha256: &str,
+) -> anyhow::Result<Option<AttachmentRow>> {
+    let sql = format!(
+        "SELECT {ATTACHMENT_COLS}
+         FROM attachments
+         WHERE record_type = $1 AND record_id = $2 AND sha256 = $3
+         ORDER BY created_at ASC, id ASC
+         LIMIT 1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(record_type.as_str())
+        .bind(record_id)
+        .bind(sha256)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
+}

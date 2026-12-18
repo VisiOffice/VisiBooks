@@ -28,25 +28,25 @@ pub const DOWNLOAD_URL_TTL_SECS: u64 = 3600;
 pub const MAX_FILENAME_CHARS: usize = 255;
 
 /// Ledger record types that can carry attachments.
-///
-/// Only `journal_entry` is active today; other record types will be added as
-/// their features land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordType {
     JournalEntry,
+    ImportedTransaction,
 }
 
 impl RecordType {
     pub const fn as_str(self) -> &'static str {
         match self {
             RecordType::JournalEntry => "journal_entry",
+            RecordType::ImportedTransaction => "imported_transaction",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "journal_entry" => Some(RecordType::JournalEntry),
+            "imported_transaction" => Some(RecordType::ImportedTransaction),
             _ => None,
         }
     }

@@ -31,6 +31,7 @@ pub mod opening_balance_versions;
 pub mod payments;
 pub mod people;
 pub mod periods;
+pub mod receipt_documents;
 pub mod reconciliations;
 pub mod recurring;
 pub mod rules;
@@ -97,9 +98,13 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Some(c) => tax_documents::TaxDocumentsImporter::with_copier(c),
         None => tax_documents::TaxDocumentsImporter::new(),
     };
-    let company_policy_documents_importer = match copier {
+    let company_policy_documents_importer = match copier.clone() {
         Some(c) => company_policies::CompanyPolicyDocumentsImporter::with_copier(c),
         None => company_policies::CompanyPolicyDocumentsImporter::new(),
+    };
+    let receipt_documents_importer = match copier {
+        Some(c) => receipt_documents::ReceiptDocumentsImporter::with_copier(c),
+        None => receipt_documents::ReceiptDocumentsImporter::new(),
     };
     vec![
         Box::new(people::PeopleImporter),
@@ -161,5 +166,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(company_policy_documents_importer),
         Box::new(vendor_payments::VendorPaymentsImporter),
         Box::new(vendor_payments::BillApplicationsImporter),
+        Box::new(receipt_documents_importer),
     ]
 }

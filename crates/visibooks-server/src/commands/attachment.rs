@@ -12,7 +12,7 @@ use visibooks_domain::attachment::{
     self, AllowedContentType, DOWNLOAD_URL_TTL_SECS, MAX_ATTACHMENT_BASE64_LEN, RecordType,
 };
 use visibooks_store::attachments::{self, AttachmentRow, NewAttachment};
-use visibooks_store::{journal, new_id};
+use visibooks_store::{bank_transactions, journal, new_id};
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -60,6 +60,12 @@ async fn ensure_record_exists(cx: &mut Cx<'_>, record_type: RecordType, record_i
         RecordType::JournalEntry => {
             if journal::get(&mut cx.tx, record_id).await?.is_none() {
                 return Err(CommandError::NotFound("journal_entry"));
+            }
+            Ok(())
+        }
+        RecordType::ImportedTransaction => {
+            if bank_transactions::get(&mut cx.tx, record_id).await?.is_none() {
+                return Err(CommandError::NotFound("imported_transaction"));
             }
             Ok(())
         }

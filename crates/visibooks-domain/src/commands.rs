@@ -39,6 +39,7 @@ mod opening_balance;
 mod payment;
 mod period;
 mod proposal;
+mod receipt;
 mod reconciliation;
 mod recurring;
 mod report;
@@ -113,6 +114,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     payment::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
+    receipt::COMMANDS,
     reconciliation::COMMANDS,
     recurring::COMMANDS,
     report::COMMANDS,
