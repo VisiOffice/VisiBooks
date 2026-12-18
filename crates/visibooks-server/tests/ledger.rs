@@ -14,7 +14,7 @@ use visibooks_domain::invariants::{
     CHECK_BANK_BALANCE_DRIFT, CHECK_BASIS_MATCHES_THE_BOOKS, CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT,
     CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
     CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST, CHECK_PROVIDER_AGREES_WITH_THE_ROW,
-    CHECK_TRIAL_BALANCE_TIES,
+    CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::{self, CommandError, Mode};
@@ -153,6 +153,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
         r["passed"],
         json!([
             CHECK_TRIAL_BALANCE_TIES,
+            CHECK_SUBLEDGER_MATCHES_CONTROL,
             CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
             CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF,
@@ -171,7 +172,7 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
 
     // All remaining catalog checks are explicitly reported in `skipped` with their issue number.
     let skipped = r["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 7);
+    assert_eq!(skipped.len(), 6);
     for item in skipped {
         assert!(!item["check"].as_str().unwrap().is_empty());
         assert!(!item["reason"].as_str().unwrap().is_empty());
@@ -325,17 +326,56 @@ async fn questions_cash_basis_company_carrying_ar_or_ap() {
     .await;
 
     TestApp::ok(
-        app.run(&owner, co, "settings.update", json!({ "default_basis": "cash" }))
-            .await,
+        app.run(
+            &owner,
+            co,
+            "settings.update",
+            json!({ "default_basis": "cash", "ap_account_id": ap }),
+        )
+        .await,
     );
+    let vendor = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                co,
+                "contact.create",
+                json!({ "name": "Cash Basis Vendor", "contact_type": "vendor" }),
+            )
+            .await,
+        )["contact"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
 
     // Cash basis with zero AR/AP passes.
     let clean = TestApp::ok(app.run(&owner, co, "ledger.check_invariants", empty()).await);
     assert_eq!(clean["ok"], true);
     assert_eq!(clean["clean"], true);
 
-    // Carrying payables triggers a warning (ok stays true, clean becomes false).
-    post_entry(&app, &owner, co, "2026-03-10", cogs, ap, 4_000).await;
+    // Carrying payables via a posted bill (so AP control ties out) triggers a warning
+    // (`ok` stays true, `clean` becomes false).
+    let bill_id = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                co,
+                "bill.create",
+                json!({
+                    "contact_id": vendor,
+                    "issue_date": "2026-03-10",
+                    "due_date": "2026-04-09",
+                    "lines": [{ "account_id": cogs, "quantity": "1", "unit_price_cents": 4_000 }]
+                }),
+            )
+            .await,
+        )["bill"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    TestApp::ok(app.confirm(&owner, co, "bill.post", json!({ "id": bill_id })).await);
     let r = TestApp::ok(app.run(&owner, co, "ledger.check_invariants", empty()).await);
     assert_eq!(r["ok"], true);
     assert_eq!(r["clean"], false);
@@ -388,7 +428,7 @@ async fn questions_cash_basis_company_carrying_ar_or_ap() {
         app.run(&owner, co, "settings.update", json!({ "default_basis": "cash" }))
             .await,
     );
-    post_entry(&app, &owner, co, "2026-03-12", ap, bank, 4_000).await;
+    TestApp::ok(app.confirm(&owner, co, "bill.void", json!({ "id": bill_id })).await);
     post_entry(&app, &owner, co, "2026-03-12", bank, ar, 2_500).await;
     let r_settled = TestApp::ok(app.run(&owner, co, "ledger.check_invariants", empty()).await);
     assert_eq!(r_settled["ok"], true);
@@ -560,7 +600,7 @@ async fn random_balanced_ledger_passes_and_double_entry_integrity_holds() {
         ("1020", "Bank", "asset", "bank"),
         ("1110", "AR", "asset", "accounts_receivable"),
         ("1510", "Equipment", "asset", "fixed_asset"),
-        ("2010", "AP", "liability", "accounts_payable"),
+        ("2010", "Accrued Liabilities", "liability", "other_liability"),
         ("2510", "Loan", "liability", "long_term_loan"),
         ("3010", "Equity", "equity", "owners_equity"),
         ("4010", "Revenue", "revenue", "income"),

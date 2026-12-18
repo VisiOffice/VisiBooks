@@ -90,4 +90,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"as_of":{"type":"string","format":"date","description":"Inclusive cutoff date (YYYY-MM-DD). Defaults to today."},"date_basis":{"type":"string","enum":["due_date","issue_date"],"description":"Date column used for aging buckets. Defaults to due_date."},"currency":{"type":"string","minLength":3,"maxLength":3,"description":"Optional 3-letter ISO currency code filter (e.g. USD). Omit to return all currencies grouped."},"contact_id":{"type":"string","format":"uuid","description":"Optional customer contact UUID filter."}}}"#,
     },
+    CommandSpec {
+        name: "report.ap_aging",
+        summary: "Compute the Accounts Payable aging report as of a date (default today) for one currency (default USD), bucketing open bills into current, 1-30, 31-60, 61-90, and 91+ days past due with per-bucket and grand totals.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"as_of":{"type":"string","format":"date","description":"Inclusive cutoff date (YYYY-MM-DD). Defaults to today."},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$","description":"3-letter ISO currency code. Defaults to USD."}}}"#,
+    },
 ];

@@ -4,7 +4,9 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::ap_aging::{self, ApAgingBillInput, ApAgingError};
 use visibooks_domain::ar_aging::{self as domain_ar_aging, AgingDateBasis};
+use visibooks_domain::bill;
 use visibooks_domain::cash_flow::{self, CashFlowAccount};
 use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::general_ledger::{
@@ -19,7 +21,9 @@ use visibooks_domain::profit_loss::{
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
 use visibooks_store::reports::{RangeLineFilter, ReportLineFilter, SegmentFilter};
-use visibooks_store::{accounts, contacts, feed_health as store_feed_health, periods, reports, segments, settings};
+use visibooks_store::{
+    accounts, bills, contacts, feed_health as store_feed_health, periods, reports, segments, settings,
+};
 
 use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
@@ -39,6 +43,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.job_transactions" => job_transactions(cx, parse(input)?).await,
         "report.feed_health" => feed_health(cx, parse(input)?).await,
         "report.ar_aging" => ar_aging(cx, parse(input)?).await,
+        "report.ap_aging" => ap_aging_command(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1413,5 +1418,58 @@ async fn ar_aging(cx: &mut Cx<'_>, input: ArAgingReportInput) -> Result<Value, C
         "control_tie_out": report.control_tie_out,
         "warnings": report.warnings,
         "meta": Value::Object(meta),
+    }))
+}
+
+// ── AP aging report (issue #93) ───────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApAgingInput {
+    as_of: Option<NaiveDate>,
+    currency: Option<String>,
+}
+
+async fn ap_aging_command(cx: &mut Cx<'_>, input: ApAgingInput) -> Result<Value, CommandError> {
+    let as_of = input.as_of.unwrap_or_else(|| cx.now.date_naive());
+    let currency =
+        bill::normalize_currency(input.currency.as_deref()).map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    let rows = bills::open_bills_as_of(&mut cx.tx, as_of, &currency).await?;
+    let domain_inputs: Vec<ApAgingBillInput> = rows
+        .into_iter()
+        .map(|r| ApAgingBillInput {
+            id: r.id,
+            bill_number: r.bill_number,
+            contact_id: r.contact_id,
+            contact_name: r.contact_name,
+            issue_date: r.issue_date,
+            due_date: r.due_date,
+            posted_on: r.posted_on,
+            currency: r.currency,
+            balance_due_cents: r.balance_due_cents,
+        })
+        .collect();
+
+    let report = ap_aging::ap_aging(&domain_inputs, as_of, &currency).map_err(|e| match e {
+        ApAgingError::InvalidCurrency => CommandError::Invalid(e.to_string()),
+        ApAgingError::AmountOverflow => CommandError::Internal(anyhow::anyhow!("AP aging calculation failed: {e}")),
+    })?;
+
+    Ok(json!({
+        "as_of": report.as_of,
+        "currency": report.currency,
+        "buckets": report.buckets,
+        "totals": report.totals,
+        "grand_total": report.grand_total,
+        "bill_count": report.bill_count,
+        "meta": {
+            "generated_at": cx.now,
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "params": {
+                "as_of": report.as_of,
+                "currency": report.currency,
+            },
+        },
     }))
 }

@@ -349,6 +349,149 @@ pub fn check_basis_matches_the_books(
     })
 }
 
+/// Pure inputs for [`check_subledger_matches_control`] comparing one control
+/// account (AP or AR) against its document subledger (bills or invoices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlTieOutInput {
+    /// Human-readable control account label (e.g. `"2000 Accounts Payable"`).
+    pub account_label: String,
+    /// Subledger plural label (`"bills"` for AP, `"invoices"` for AR).
+    pub subledger_label: &'static str,
+    /// Net posted GL balance on the control account in its normal direction
+    /// (`credits - debits` for AP; `debits - credits` for AR).
+    pub ledger_minor: Cents,
+    /// Sum of `balance_due_cents` across open documents (`balance_due_cents > 0`).
+    pub open_documents_minor: Cents,
+    /// Count of open documents (`balance_due_cents > 0`).
+    pub open_documents_count: usize,
+    /// Portion of `ledger_minor` originating from the active opening entry
+    /// (`kind = 'opening'`, normal-direction net balance).
+    pub from_opening_entry_minor: Cents,
+    /// Sum of `balance_due_cents` across open documents with `journal_entry_id IS NULL`.
+    pub documents_not_posted_minor: Cents,
+    /// Count of open documents with `journal_entry_id IS NULL`.
+    pub documents_not_posted_count: usize,
+    /// Sum of unapplied posted debit-note (AP) or credit-note (AR) balances.
+    pub unapplied_notes_minor: Cents,
+    /// Sum of unapplied vendor credit held on account (AP only; zero for AR).
+    pub held_as_credit_minor: Cents,
+}
+
+fn to_sentence(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [init @ .., last] => format!("{}, and {last}", init.join(", ")),
+    }
+}
+
+/// `subledger_matches_control` (issue #92 for AP; AR twin in #70/#73):
+/// verifies that a control account's GL balance equals its subledger:
+/// `subledger = open_documents - unapplied_notes - held_as_credit`.
+///
+/// When they disagree, decomposes the difference into:
+/// - `from_opening_entry_minor`: opening lump with no documents behind it,
+/// - `documents_not_posted_minor` / `documents_not_posted_count`: open
+///   documents that never posted to the ledger,
+/// - `held_as_credit_minor`: credit held by vendors on account,
+/// - `unapplied_minor = (gl - opening) - (sub - unposted)`: genuinely
+///   unapplied payments (negative = relieved in the ledger without being
+///   applied; positive = applied without a ledger entry).
+pub fn check_subledger_matches_control(input: &ControlTieOutInput) -> Result<CheckOutcome, LedgerError> {
+    let gl = input.ledger_minor;
+    let sub = input
+        .open_documents_minor
+        .checked_sub(input.unapplied_notes_minor)
+        .and_then(|v| v.checked_sub(input.held_as_credit_minor))
+        .ok_or(LedgerError::AmountOverflow)?;
+
+    if gl == sub {
+        return Ok(CheckOutcome::Passed);
+    }
+
+    let difference = gl.checked_sub(sub).ok_or(LedgerError::AmountOverflow)?;
+    let opening = input.from_opening_entry_minor;
+    let unposted = input.documents_not_posted_minor;
+    let unapplied_notes = input.unapplied_notes_minor;
+    let held = input.held_as_credit_minor;
+
+    let gl_ex_opening = gl.checked_sub(opening).ok_or(LedgerError::AmountOverflow)?;
+    let sub_ex_unposted = sub.checked_sub(unposted).ok_or(LedgerError::AmountOverflow)?;
+    let unapplied = gl_ex_opening
+        .checked_sub(sub_ex_unposted)
+        .ok_or(LedgerError::AmountOverflow)?;
+
+    let label = input.subledger_label;
+    let mut parts: Vec<String> = Vec::new();
+    if !opening.is_zero() {
+        parts.push(format!(
+            "{} from the opening entry, which has no {label} behind it",
+            format_dollars(opening)
+        ));
+    }
+    if !unposted.is_zero() {
+        parts.push(format!(
+            "{} of open {label} never posted to the ledger",
+            format_dollars(unposted)
+        ));
+    }
+    if !held.is_zero() {
+        parts.push(format!(
+            "{} held by vendors as credit on account (see vendors_hold_credit)",
+            format_dollars(held)
+        ));
+    }
+    if !unapplied.is_zero() {
+        let abs_unapplied = unapplied
+            .0
+            .checked_abs()
+            .map(Cents)
+            .ok_or(LedgerError::AmountOverflow)?;
+        let direction = if unapplied.is_negative() {
+            "relieved in the ledger without being applied"
+        } else {
+            "applied without a ledger entry"
+        };
+        parts.push(format!("{} {direction}", format_dollars(abs_unapplied)));
+    }
+
+    let fix_hint = if parts.is_empty() {
+        format!("Payments are posting to the control account without being applied to {label}.")
+    } else {
+        format!(
+            "Made up of {}. Only the last is a reconciling item — \
+             the opening lump can only be worked off, and unposted documents need posting, not matching.",
+            to_sentence(&parts)
+        )
+    };
+
+    Ok(CheckOutcome::failed(CheckFailure {
+        check: CHECK_SUBLEDGER_MATCHES_CONTROL.to_owned(),
+        severity: Severity::Critical,
+        summary: format!(
+            "{} is {} away from its {label}",
+            input.account_label,
+            format_dollars(difference)
+        ),
+        evidence: json!({
+            "account": input.account_label,
+            "subledger": label,
+            "ledger_minor": gl,
+            "subledger_minor": sub,
+            "difference_minor": difference,
+            "open_documents": input.open_documents_count,
+            "from_opening_entry_minor": opening,
+            "documents_not_posted_minor": unposted,
+            "documents_not_posted_count": input.documents_not_posted_count,
+            "unapplied_credit_notes_minor": unapplied_notes,
+            "held_as_credit_minor": held,
+            "unapplied_minor": unapplied,
+        }),
+        fix_hint,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +920,178 @@ mod tests {
             prop_assert_eq!(report.errored.len(), error_count);
             prop_assert_eq!(report.skipped.len(), skip_count);
         }
+
+        #[test]
+        fn control_tie_out_decomposition_always_sums_to_difference(
+            gl in -10_000_000i64..10_000_000,
+            open_docs in 0i64..10_000_000,
+            opening in -5_000_000i64..5_000_000,
+            unposted in 0i64..5_000_000,
+            unapplied_notes in 0i64..2_000_000,
+            held in 0i64..2_000_000,
+        ) {
+            let input = ControlTieOutInput {
+                account_label: "2000 Accounts Payable".to_owned(),
+                subledger_label: "bills",
+                ledger_minor: Cents(gl),
+                open_documents_minor: Cents(open_docs),
+                open_documents_count: usize::from(open_docs > 0),
+                from_opening_entry_minor: Cents(opening),
+                documents_not_posted_minor: Cents(unposted),
+                documents_not_posted_count: usize::from(unposted > 0),
+                unapplied_notes_minor: Cents(unapplied_notes),
+                held_as_credit_minor: Cents(held),
+            };
+            let sub = open_docs - unapplied_notes - held;
+            let outcome = check_subledger_matches_control(&input).unwrap();
+            if gl == sub {
+                prop_assert_eq!(outcome, CheckOutcome::Passed);
+            } else {
+                let CheckOutcome::Failed(failures) = outcome else {
+                    prop_assert!(false, "expected failure when gl != sub");
+                    unreachable!();
+                };
+                prop_assert_eq!(failures.len(), 1);
+                let ev = &failures[0].evidence;
+                let diff = ev["difference_minor"].as_i64().unwrap();
+                let ev_opening = ev["from_opening_entry_minor"].as_i64().unwrap();
+                let ev_unposted = ev["documents_not_posted_minor"].as_i64().unwrap();
+                let ev_unapplied = ev["unapplied_minor"].as_i64().unwrap();
+                prop_assert_eq!(diff, gl - sub);
+                prop_assert_eq!(ev_opening - ev_unposted + ev_unapplied, diff);
+            }
+        }
+    }
+
+    #[test]
+    fn subledger_matches_control_passes_when_gl_equals_net_subledger() {
+        // Exact match with posted bills.
+        let matching = ControlTieOutInput {
+            account_label: "2000 Accounts Payable".to_owned(),
+            subledger_label: "bills",
+            ledger_minor: Cents(100_000),
+            open_documents_minor: Cents(100_000),
+            open_documents_count: 1,
+            from_opening_entry_minor: Cents::ZERO,
+            documents_not_posted_minor: Cents::ZERO,
+            documents_not_posted_count: 0,
+            unapplied_notes_minor: Cents::ZERO,
+            held_as_credit_minor: Cents::ZERO,
+        };
+        assert_eq!(
+            check_subledger_matches_control(&matching).unwrap(),
+            CheckOutcome::Passed
+        );
+
+        // Exact match when vendor credit held and unapplied debit notes explain negative/reduced GL.
+        let with_credit_and_notes = ControlTieOutInput {
+            account_label: "2000 Accounts Payable".to_owned(),
+            subledger_label: "bills",
+            ledger_minor: Cents(-6_000),
+            open_documents_minor: Cents::ZERO,
+            open_documents_count: 0,
+            from_opening_entry_minor: Cents::ZERO,
+            documents_not_posted_minor: Cents::ZERO,
+            documents_not_posted_count: 0,
+            unapplied_notes_minor: Cents(2_000),
+            held_as_credit_minor: Cents(4_000),
+        };
+        assert_eq!(
+            check_subledger_matches_control(&with_credit_and_notes).unwrap(),
+            CheckOutcome::Passed
+        );
+    }
+
+    #[test]
+    fn subledger_matches_control_decomposes_opening_unposted_held_and_unapplied() {
+        // Mirrors Rails invariant_check_spec.rb: 90k opening, 30k posted bill, 12k unapplied bank debit, 4k unposted bill.
+        let input = ControlTieOutInput {
+            account_label: "2000 Accounts Payable".to_owned(),
+            subledger_label: "bills",
+            ledger_minor: Cents(108_000),
+            open_documents_minor: Cents(34_000),
+            open_documents_count: 2,
+            from_opening_entry_minor: Cents(90_000),
+            documents_not_posted_minor: Cents(4_000),
+            documents_not_posted_count: 1,
+            unapplied_notes_minor: Cents::ZERO,
+            held_as_credit_minor: Cents::ZERO,
+        };
+        let CheckOutcome::Failed(failures) = check_subledger_matches_control(&input).unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(failures.len(), 1);
+        let f = &failures[0];
+        assert_eq!(f.check, CHECK_SUBLEDGER_MATCHES_CONTROL);
+        assert_eq!(f.severity, Severity::Critical);
+        assert_eq!(f.summary, "2000 Accounts Payable is $740.00 away from its bills");
+        assert_eq!(
+            f.evidence,
+            json!({
+                "account": "2000 Accounts Payable",
+                "subledger": "bills",
+                "ledger_minor": 108_000,
+                "subledger_minor": 34_000,
+                "difference_minor": 74_000,
+                "open_documents": 2,
+                "from_opening_entry_minor": 90_000,
+                "documents_not_posted_minor": 4_000,
+                "documents_not_posted_count": 1,
+                "unapplied_credit_notes_minor": 0,
+                "held_as_credit_minor": 0,
+                "unapplied_minor": -12_000,
+            })
+        );
+        assert!(f.fix_hint.contains("$900.00 from the opening entry"));
+        assert!(f.fix_hint.contains("$40.00 of open bills never posted to the ledger"));
+        assert!(
+            f.fix_hint
+                .contains("$120.00 relieved in the ledger without being applied")
+        );
+        assert!(f.fix_hint.contains("Only the last is a reconciling item"));
+
+        // Held vendor credit + unapplied payment.
+        let with_held = ControlTieOutInput {
+            account_label: "2000 Accounts Payable".to_owned(),
+            subledger_label: "bills",
+            ledger_minor: Cents(-4_000),
+            open_documents_minor: Cents(12_000),
+            open_documents_count: 1,
+            from_opening_entry_minor: Cents::ZERO,
+            documents_not_posted_minor: Cents::ZERO,
+            documents_not_posted_count: 0,
+            unapplied_notes_minor: Cents::ZERO,
+            held_as_credit_minor: Cents(4_000),
+        };
+        let CheckOutcome::Failed(held_failures) = check_subledger_matches_control(&with_held).unwrap() else {
+            panic!("expected failure");
+        };
+        let hf = &held_failures[0];
+        assert_eq!(hf.evidence["held_as_credit_minor"], json!(4_000));
+        assert_eq!(hf.evidence["unapplied_minor"], json!(-12_000));
+        assert!(hf.fix_hint.contains("held by vendors as credit on account"));
+
+        // Positive unapplied: applied in subledger without a ledger entry.
+        let applied_without_gl = ControlTieOutInput {
+            account_label: "2000 Accounts Payable".to_owned(),
+            subledger_label: "bills",
+            ledger_minor: Cents(100_000),
+            open_documents_minor: Cents(40_000),
+            open_documents_count: 1,
+            from_opening_entry_minor: Cents::ZERO,
+            documents_not_posted_minor: Cents::ZERO,
+            documents_not_posted_count: 0,
+            unapplied_notes_minor: Cents::ZERO,
+            held_as_credit_minor: Cents::ZERO,
+        };
+        let CheckOutcome::Failed(aw_failures) = check_subledger_matches_control(&applied_without_gl).unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(aw_failures[0].evidence["unapplied_minor"], json!(60_000));
+        assert!(
+            aw_failures[0]
+                .fix_hint
+                .contains("$600.00 applied without a ledger entry")
+        );
     }
 }

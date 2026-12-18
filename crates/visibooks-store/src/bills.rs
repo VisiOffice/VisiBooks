@@ -1297,3 +1297,137 @@ pub async fn update_payment_balances(
         .map_err(map_write_err)?;
     row.as_ref().map(bill_from_row).transpose().map_err(WriteError::Db)
 }
+
+// ── AP aging and control account tie-out queries (#92, #93) ───────────────────
+
+/// Open vendor bill projected with its balance as of a cutoff date for AP aging (#93).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenBillAsOfRow {
+    pub id: Uuid,
+    pub bill_number: Option<String>,
+    pub contact_id: Uuid,
+    pub contact_name: String,
+    pub issue_date: NaiveDate,
+    pub due_date: NaiveDate,
+    pub posted_on: NaiveDate,
+    pub currency: String,
+    pub balance_due_cents: Cents,
+}
+
+/// Loads payable bills open as of `as_of` (inclusive) for one normalized
+/// 3-letter `currency`, ordered deterministically by due date.
+///
+/// Includes:
+/// - Every `posted` bill (which covers all Rails payable statuses: `posted`,
+///   `matched`, `approved`, `partially_paid`) whose accounting date
+///   (`COALESCE(je.entry_date, b.issue_date)`) is on or before `as_of`, and
+/// - Any `void` bill whose original journal entry was posted on or before
+///   `as_of` and whose void-reversal entry is dated strictly after `as_of`,
+///   preserving historical balance-sheet AP tie-out across closed-period voids.
+///
+/// SEAM(#88, #90): Once `bill_applications` (#88) and `debit_applications`
+/// (#90) land, compute each bill's balance as of `as_of` by subtracting active
+/// applications dated `applied_on <= as_of` from `b.total_cents` (retaining
+/// `b.balance_due_cents` fallback only for imported bills lacking application
+/// rows) so historical `as_of` dates reflect what was owed on that date.
+pub async fn open_bills_as_of(tx: &mut Tx, as_of: NaiveDate, currency: &str) -> anyhow::Result<Vec<OpenBillAsOfRow>> {
+    let rows = sqlx::query(
+        "SELECT
+             b.id,
+             b.bill_number,
+             b.contact_id,
+             c.name AS contact_name,
+             b.issue_date,
+             b.due_date,
+             COALESCE(je.entry_date, b.issue_date) AS posted_on,
+             b.currency,
+             CASE
+                 WHEN b.status = 'void' THEN b.total_cents - b.amount_paid_cents
+                 ELSE b.balance_due_cents
+             END AS balance_due_as_of
+         FROM bills b
+         JOIN contacts c ON c.id = b.contact_id
+         LEFT JOIN journal_entries je ON je.id = b.journal_entry_id
+         LEFT JOIN journal_entries rev ON rev.id = je.reversed_by_id
+         WHERE b.currency = $2
+           AND (
+               (b.status = 'posted' AND COALESCE(je.entry_date, b.issue_date) <= $1)
+               OR (
+                   b.status = 'void'
+                   AND je.id IS NOT NULL
+                   AND je.entry_date <= $1
+                   AND rev.id IS NOT NULL
+                   AND rev.status IN ('posted', 'reversed')
+                   AND rev.entry_date > $1
+               )
+           )
+           AND (
+               CASE
+                   WHEN b.status = 'void' THEN b.total_cents - b.amount_paid_cents
+                   ELSE b.balance_due_cents
+               END
+           ) > 0
+         ORDER BY b.due_date ASC, b.issue_date ASC, b.bill_number ASC NULLS LAST, b.id ASC",
+    )
+    .bind(as_of)
+    .bind(currency)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .iter()
+        .map(|r| OpenBillAsOfRow {
+            id: r.get("id"),
+            bill_number: r.get("bill_number"),
+            contact_id: r.get("contact_id"),
+            contact_name: r.get("contact_name"),
+            issue_date: r.get("issue_date"),
+            due_date: r.get("due_date"),
+            posted_on: r.get("posted_on"),
+            currency: r.get("currency"),
+            balance_due_cents: Cents(r.get("balance_due_as_of")),
+        })
+        .collect())
+}
+
+/// Current AP subledger totals used by `subledger_matches_control` (#92).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApSubledgerSummary {
+    pub open_bills_balance: Cents,
+    pub open_bills_count: usize,
+    pub unposted_bills_balance: Cents,
+    pub unposted_bills_count: usize,
+}
+
+/// Aggregates open bill balances (`balance_due_cents > 0`, excluding `void`)
+/// and the subset that has never posted to the ledger (`journal_entry_id IS NULL`)
+/// for AP control account tie-out (#92).
+///
+/// SEAM(#88, #90): Reads open bill balances from `bills.balance_due_cents`
+/// through this single store entry point so #88/#90's updates to bill balance
+/// maintenance flow directly into the invariant check.
+pub async fn ap_subledger_summary(tx: &mut Tx) -> anyhow::Result<ApSubledgerSummary> {
+    let row = sqlx::query(
+        "SELECT
+             COALESCE(SUM(balance_due_cents), 0)::bigint AS open_bills_balance,
+             COUNT(*)::bigint AS open_bills_count,
+             COALESCE(SUM(CASE WHEN journal_entry_id IS NULL THEN balance_due_cents ELSE 0 END), 0)::bigint
+                 AS unposted_bills_balance,
+             COUNT(*) FILTER (WHERE journal_entry_id IS NULL)::bigint AS unposted_bills_count
+         FROM bills
+         WHERE status <> 'void'
+           AND balance_due_cents > 0",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let open_count: i64 = row.get("open_bills_count");
+    let unposted_count: i64 = row.get("unposted_bills_count");
+
+    Ok(ApSubledgerSummary {
+        open_bills_balance: Cents(row.get("open_bills_balance")),
+        open_bills_count: usize::try_from(open_count).unwrap_or(0),
+        unposted_bills_balance: Cents(row.get("unposted_bills_balance")),
+        unposted_bills_count: usize::try_from(unposted_count).unwrap_or(0),
+    })
+}
