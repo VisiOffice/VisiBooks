@@ -3,7 +3,10 @@
 # It may create databases: each test process makes its own.
 services:
   postgres:
-    image: public.ecr.aws/docker/library/postgres:17  # official image via the ECR mirror; Docker Hub rate-limits CI runners
+    image: postgres:17
+    # Parallel queries and index builds need more than Docker's 64 MB default,
+    # or Postgres crashes ("could not resize shared memory segment").
+    shm_size: 1gb
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
