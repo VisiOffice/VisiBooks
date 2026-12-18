@@ -1021,6 +1021,39 @@ async fn attach_links_receipt_to_transaction_and_dedupes_attachment_by_sha256() 
     );
     assert_eq!(txn_atts_after["attachments"].as_array().unwrap().len(), 1);
 
+    // An attached receipt cannot be moved to a different transaction.
+    let second_txn_id = setup_imported_transaction(
+        &app,
+        &alice,
+        company,
+        "BLUE BOTTLE COFFEE 2",
+        -1875,
+        NaiveDate::from_ymd_opt(2026, 3, 14).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        code(
+            app.run(
+                &alice,
+                company,
+                "receipt.attach",
+                json!({ "id": receipt_id, "imported_transaction_id": second_txn_id }),
+            )
+            .await
+        ),
+        "receipt_already_attached"
+    );
+    let second_txn_atts = TestApp::ok(
+        app.run(
+            &alice,
+            company,
+            "attachment.list",
+            json!({ "record_type": "imported_transaction", "record_id": second_txn_id }),
+        )
+        .await,
+    );
+    assert_eq!(second_txn_atts["attachments"].as_array().unwrap().len(), 0);
+
     // Pre-existing attachment uploaded directly to the transaction is also reused by receipt.attach.
     let bytes2 = pdf_bytes(b"preexisting-txn-attachment");
     let direct_att = TestApp::ok(

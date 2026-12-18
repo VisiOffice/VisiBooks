@@ -594,6 +594,17 @@ async fn attach(cx: &mut Cx<'_>, input: AttachInput) -> Result<Value, CommandErr
         .await?
         .ok_or(CommandError::NotFound("imported_transaction"))?;
 
+    // A receipt backs one transaction. Re-attaching to the same row is idempotent; moving it to a
+    // different row would leave the file on the first transaction with no receipt pointing at it.
+    if let Some(current) = doc.imported_transaction_id
+        && current != txn.id
+    {
+        return Err(CommandError::refused(
+            "receipt_already_attached",
+            format!("receipt is already attached to transaction {current}"),
+        ));
+    }
+
     let existing_attachment =
         store_attachments::find_by_record_and_sha256(&mut cx.tx, RecordType::ImportedTransaction, txn.id, &doc.sha256)
             .await?;
