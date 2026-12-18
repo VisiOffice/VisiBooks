@@ -10,6 +10,7 @@ pub mod attachments;
 pub mod bill_sequences;
 pub mod bills;
 pub mod business_contexts;
+pub mod clearing_settlements;
 pub mod company_policies;
 pub mod connections;
 pub mod contacts;
@@ -170,5 +171,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(receipt_documents_importer),
         Box::new(credit_notes::CreditNotesImporter),
         Box::new(credit_notes::CreditNoteApplicationsImporter),
+        Box::new(clearing_settlements::ClearingSettlementsImporter),
     ]
 }

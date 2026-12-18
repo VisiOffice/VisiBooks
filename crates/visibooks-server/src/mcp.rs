@@ -89,6 +89,12 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "get_ar_aging" => {
             "As-of aging of open posted invoices (from posted invoices on or before as_of and active payment applications dated on or before as_of), bucketed current / 1-30 / 31-60 / 61-90 / 91+, grouped by currency, with per-invoice rows, per-customer rollups (including counts of invoices with no journal entry), separate unapplied payments (never netted into buckets), and A/R control account tie-out. Buckets run off due_date by default rather than issue_date; check issue_date_collapsed and issue_date_top_share before trusting date_basis=issue_date. Read-only."
         }
+        "get_clearing_candidates" => {
+            "Payments already posted through payment clearing whose money has not yet been seen arriving in (or leaving) the bank. Use before settle_clearing. Returns up to 10 single candidates within ±14 days scored by amount gap, days apart, and contact match, plus groups: same-contact same-day payments summing to this row exactly up to 180 days back (e.g. one check paying several invoices); pass a group's payment_ids to settle_clearing together."
+        }
+        "settle_clearing" => {
+            "Record that this pending bank transaction is the money for payments already sitting in payment clearing: Dr bank / Cr clearing for inflows, or the reverse for outflows. The selected payments must total |transaction amount| exactly — clearing exists to come back to zero. Do NOT use when the bank row is the first anyone has heard of the money: that is apply_customer_payment."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -757,6 +763,55 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "basis": { "type": "string", "enum": ["due_date", "issue_date"], "description": "Legacy Rails alias for date_basis." },
                 "currency": { "type": "string", "minLength": 3, "maxLength": 3, "description": "Optional 3-letter ISO currency code filter. Omit to return all currencies grouped." },
                 "contact_id": { "type": "string", "format": "uuid", "description": "Optional customer contact UUID filter." }
+            }
+        }),
+        "get_clearing_candidates" => json!({
+            "type": "object",
+            "properties": {
+                "transaction_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Imported bank/card transaction ID (Rails alias for imported_transaction_id)."
+                },
+                "imported_transaction_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Imported bank/card transaction ID (native style)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 10,
+                    "description": "Maximum single-payment candidates to return (default 10, max 100)."
+                }
+            }
+        }),
+        "settle_clearing" => json!({
+            "type": "object",
+            "required": ["payment_ids"],
+            "properties": {
+                "transaction_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Pending imported bank/card transaction ID (Rails alias for imported_transaction_id)."
+                },
+                "imported_transaction_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Pending imported bank/card transaction ID (native style)."
+                },
+                "payment_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "format": "uuid" },
+                    "description": "One or more awaiting payment IDs whose clearing amounts sum exactly to |transaction amount|."
+                },
+                "payment_kind": {
+                    "type": ["string", "null"],
+                    "enum": ["customer", "vendor", null],
+                    "description": "Optional explicit payment kind; defaults to customer for inflows and vendor for outflows."
+                }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -2358,6 +2413,7 @@ async fn adapt_rails_verb_input(
         "adjust_inventory" => adapt_adjust_inventory(args),
         "count_inventory" => adapt_count_inventory(args),
         "acknowledge_transactions" => adapt_acknowledge_transactions(args),
+        "get_clearing_candidates" | "settle_clearing" => adapt_record_loan_payment(args),
         "get_ar_aging" => adapt_get_ar_aging(args),
         _ => Ok(args),
     }

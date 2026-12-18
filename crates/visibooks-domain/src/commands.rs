@@ -18,6 +18,7 @@ mod bank_transaction;
 mod bill;
 mod business_context;
 mod chart;
+mod clearing;
 mod company;
 mod connection;
 mod contact;
@@ -94,6 +95,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     bill::COMMANDS,
     business_context::COMMANDS,
     chart::COMMANDS,
+    clearing::COMMANDS,
     company::COMMANDS,
     connection::COMMANDS,
     contact::COMMANDS,

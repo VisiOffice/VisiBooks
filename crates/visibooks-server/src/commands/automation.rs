@@ -26,7 +26,7 @@ use visibooks_store::{
     automation as store_auto, bank_transactions, merchant_mappings, new_id, rules, settings, transfers,
 };
 
-use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, loan, parse, rule, transfer};
+use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, clearing, loan, parse, rule, transfer};
 use crate::Actor;
 
 static SYSTEM_ACTOR: Actor = Actor::System;
@@ -650,7 +650,7 @@ async fn autopilot_as_system(
     }
 
     let mut transfers_confirmed: usize = 0;
-    let clearing_settled: usize = 0;
+    let mut clearing_settled: usize = 0;
     let mut processed: Option<PostImportReport> = None;
 
     for &phase in AUTOPILOT_PHASES {
@@ -659,9 +659,8 @@ async fn autopilot_as_system(
                 transfers_confirmed = confirm_unambiguous_transfers(cx).await?;
             }
             AutopilotPhase::ClearingSettle => {
-                // SEAM(clearing): settle clearing when one pending bank row and
-                // one waiting payment are each other's sole candidate at the
-                // exact cent amount.
+                let held = overlap_review_deferred_ids(cx).await?;
+                clearing_settled = clearing::settle_unambiguous_in_autopilot(cx, &held).await?;
             }
             AutopilotPhase::PostImportBacklog => {
                 let report = run_post_import_as_system(

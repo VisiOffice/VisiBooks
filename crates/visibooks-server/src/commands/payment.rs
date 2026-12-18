@@ -1611,6 +1611,20 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
         ));
     }
 
+    // A payment already settled against a bank deposit cannot be voided on its
+    // own: reversing its entry would leave the deposit's clearing credit with
+    // nothing to offset. Unlink the bank row first (that releases the
+    // settlement), then void.
+    if visibooks_store::clearing::find_by_customer_payment(&mut cx.tx, before.id)
+        .await?
+        .is_some()
+    {
+        return Err(CommandError::refused(
+            "payment_settled",
+            "payment is settled against a bank deposit; unlink that bank transaction first",
+        ));
+    }
+
     let active_apps = payments::list_active_applications_for_payment(&mut cx.tx, before.id).await?;
     let mut invoice_ids: Vec<Uuid> = active_apps.iter().map(|a| a.invoice_id).collect();
     invoice_ids.sort();
