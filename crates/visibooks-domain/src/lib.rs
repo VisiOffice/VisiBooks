@@ -23,6 +23,7 @@ pub mod feed_health;
 pub mod feed_overlap;
 pub mod fixed_asset;
 pub mod general_ledger;
+pub mod insurance_policy;
 pub mod invariants;
 pub mod inventory;
 pub mod invoice;

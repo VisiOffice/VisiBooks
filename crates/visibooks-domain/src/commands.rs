@@ -27,6 +27,7 @@ mod existing_entry_match;
 mod feed_csv_upload;
 mod feed_overlap;
 mod fixed_asset;
+mod insurance_policy;
 mod inventory_item;
 mod invoice;
 mod journal;
@@ -99,6 +100,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     feed_csv_upload::COMMANDS,
     feed_overlap::COMMANDS,
     fixed_asset::COMMANDS,
+    insurance_policy::COMMANDS,
     inventory_item::COMMANDS,
     invoice::COMMANDS,
     journal::COMMANDS,
