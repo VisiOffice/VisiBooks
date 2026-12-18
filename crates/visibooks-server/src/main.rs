@@ -5,7 +5,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::entitlement::SuiteEntitlement;
-use visibooks_server::mailer::{MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
+use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::Store;
@@ -266,6 +266,7 @@ fn parse_blob_store(
 
 fn parse_mailer(
     args: &Args,
+    production: bool,
     read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> anyhow::Result<(Arc<dyn Mailer>, String)> {
     let from_email = args.mail_from.trim();
@@ -285,6 +286,15 @@ fn parse_mailer(
     };
 
     match args.mail_backend.trim().to_ascii_lowercase().as_str() {
+        "recording" if production => {
+            // The recording mailer would report every send as delivered while
+            // nothing leaves the process; in production refuse sends instead.
+            let summary = format!(
+                "disabled (production without a mail transport; sends are refused, from={})",
+                mail_config.from_email
+            );
+            Ok((Arc::new(DisabledMailer::new(mail_config)), summary))
+        }
         "recording" => {
             let summary = format!("recording (from={})", mail_config.from_email);
             Ok((Arc::new(RecordingMailer::new(mail_config)), summary))
@@ -335,7 +345,8 @@ async fn main() -> anyhow::Result<()> {
         None => ConfirmKey::random(),
     };
     let (blob_store, blob_summary) = parse_blob_store(&args, &confirm, |name| std::env::var(name))?;
-    let (mailer, mail_summary) = parse_mailer(&args, |name| std::env::var(name))?;
+    let production = args.auth_production || suite_cfg.as_ref().is_some_and(|c| c.production);
+    let (mailer, mail_summary) = parse_mailer(&args, production, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
@@ -533,7 +544,7 @@ mod tests {
 
     #[test]
     fn mailer_config_defaults_to_recording_and_validates_ses_secret_env() {
-        let (_, summary) = parse_mailer(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
+        let (_, summary) = parse_mailer(&base_args(), false, |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert_eq!(summary, "recording (from=hello@visibooks.app)");
 
         let mut ses_missing_secret = base_args();
@@ -541,18 +552,24 @@ mod tests {
         ses_missing_secret.ses_region = Some("us-east-1".into());
         ses_missing_secret.ses_access_key_id = Some("AKIA123".into());
         ses_missing_secret.ses_secret_access_key_env = Some("MY_SES_SECRET".into());
-        let err = parse_mailer(&ses_missing_secret, |_| Err(std::env::VarError::NotPresent))
+        let err = parse_mailer(&ses_missing_secret, false, |_| Err(std::env::VarError::NotPresent))
             .err()
             .expect("missing SES secret must fail");
         assert!(err.to_string().contains("MY_SES_SECRET"));
 
         let secret = "never-expose-ses-secret";
-        let (_, ses_summary) = parse_mailer(&ses_missing_secret, |name| match name {
+        let (_, ses_summary) = parse_mailer(&ses_missing_secret, false, |name| match name {
             "MY_SES_SECRET" => Ok(secret.into()),
             _ => Err(std::env::VarError::NotPresent),
         })
         .unwrap();
         assert!(ses_summary.contains("us-east-1"));
         assert!(!ses_summary.contains(secret));
+    }
+
+    #[test]
+    fn recording_mailer_is_replaced_by_a_refusing_mailer_in_production() {
+        let (_, summary) = parse_mailer(&base_args(), true, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert!(summary.starts_with("disabled"), "{summary}");
     }
 }

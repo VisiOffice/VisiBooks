@@ -345,3 +345,32 @@ mod tests {
         );
     }
 }
+
+/// Mailer used when the server runs in production mode without a real
+/// transport. It refuses every send so `invoice.send` reports
+/// `email_delivery_failed` and auto-send records `failed` on the invoice,
+/// instead of the recording mailer claiming delivery while nothing leaves the
+/// process (and keeping every message in memory).
+pub struct DisabledMailer {
+    config: MailConfig,
+}
+
+impl DisabledMailer {
+    pub fn new(config: MailConfig) -> Self {
+        Self { config }
+    }
+}
+
+impl Mailer for DisabledMailer {
+    fn send<'a>(&'a self, _email: &'a OutboundEmail) -> BoxFuture<'a, Result<MailReceipt, MailError>> {
+        Box::pin(async move {
+            Err(MailError::NotImplemented(
+                "no mail transport is configured on this server; nothing was sent".into(),
+            ))
+        })
+    }
+
+    fn config(&self) -> &MailConfig {
+        &self.config
+    }
+}
