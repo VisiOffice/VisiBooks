@@ -398,6 +398,12 @@ fn to_sentence(parts: &[String]) -> String {
 /// - `unapplied_minor = (gl - opening) - (sub - unposted)`: genuinely
 ///   unapplied payments (negative = relieved in the ledger without being
 ///   applied; positive = applied without a ledger entry).
+///
+/// Severity: `critical` (blocks close) only when open documents never posted to
+/// the ledger; otherwise `warning`. A control balance with no documents behind
+/// it (an opening lump brought over at cutover, or a bank payment categorized to
+/// the control account but not applied) is reported every close but does not
+/// block it: an imported company's opening A/P can only be worked off.
 pub fn check_subledger_matches_control(input: &ControlTieOutInput) -> Result<CheckOutcome, LedgerError> {
     let gl = input.ledger_minor;
     let sub = input
@@ -468,7 +474,11 @@ pub fn check_subledger_matches_control(input: &ControlTieOutInput) -> Result<Che
 
     Ok(CheckOutcome::failed(CheckFailure {
         check: CHECK_SUBLEDGER_MATCHES_CONTROL.to_owned(),
-        severity: Severity::Critical,
+        severity: if unposted.is_zero() {
+            Severity::Warning
+        } else {
+            Severity::Critical
+        },
         summary: format!(
             "{} is {} away from its {label}",
             input.account_label,
@@ -1000,6 +1010,29 @@ mod tests {
             check_subledger_matches_control(&with_credit_and_notes).unwrap(),
             CheckOutcome::Passed
         );
+    }
+
+    #[test]
+    fn subledger_matches_control_warns_without_blocking_when_no_unposted_documents() {
+        // Opening A/P lump brought over at cutover plus a bank payment categorized to A/P
+        // but never applied: reported, but not a close blocker.
+        let input = ControlTieOutInput {
+            account_label: "2000 Accounts Payable".to_owned(),
+            subledger_label: "bills",
+            ledger_minor: Cents(78_000),
+            open_documents_minor: Cents(30_000),
+            open_documents_count: 1,
+            from_opening_entry_minor: Cents(90_000),
+            documents_not_posted_minor: Cents::ZERO,
+            documents_not_posted_count: 0,
+            unapplied_notes_minor: Cents::ZERO,
+            held_as_credit_minor: Cents::ZERO,
+        };
+        let CheckOutcome::Failed(failures) = check_subledger_matches_control(&input).unwrap() else {
+            panic!("expected failure");
+        };
+        assert_eq!(failures[0].severity, Severity::Warning);
+        assert_eq!(failures[0].evidence["unapplied_minor"], -42_000);
     }
 
     #[test]

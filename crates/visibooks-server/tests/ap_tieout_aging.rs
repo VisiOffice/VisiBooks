@@ -369,9 +369,10 @@ async fn ap_tieout_single_posted_bill_open_void_and_closed_period_void() {
 /// - Separates opening lump, unposted bills, and genuinely unapplied payments
 /// - Opening entry AP balance only (and replaced opening entry does NOT double-count)
 /// - Applied in subledger without a ledger entry (`unapplied_minor > 0`)
-/// - Critical AP tie-out failure blocks `report.close_readiness` and `period.close`
+/// - With no unposted bills the AP tie-out is a warning: reported by
+///   `report.close_readiness`, never a blocker (unposted bills stay critical)
 #[tokio::test]
-async fn subledger_matches_control_decomposes_all_causes_and_blocks_close() {
+async fn subledger_matches_control_decomposes_all_causes_and_warns_on_unbacked_ap() {
     let Some(app) = TestApp::new().await else { return };
     app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
 
@@ -396,10 +397,11 @@ async fn subledger_matches_control_decomposes_all_causes_and_blocks_close() {
         post_je(&app, &owner, fx.company, "2026-03-05", fx.ap, fx.bank, 30_000).await;
 
         let inv = TestApp::ok(app.run(&owner, fx.company, "ledger.check_invariants", empty()).await);
-        assert_eq!(inv["ok"], false);
+        // A warning: not ok-blocking, but the books are not clean.
+        assert_eq!(inv["ok"], true);
         assert_eq!(inv["clean"], false);
         let f = find_failure(&inv, CHECK_SUBLEDGER_MATCHES_CONTROL).expect("expected AP tie-out failure");
-        assert_eq!(f["severity"], "critical");
+        assert_eq!(f["severity"], "warning");
         assert_eq!(f["evidence"]["account"], "2000 Accounts Payable");
         assert_eq!(f["evidence"]["subledger"], "bills");
         assert_eq!(f["evidence"]["ledger_minor"], 0);
@@ -419,7 +421,7 @@ async fn subledger_matches_control_decomposes_all_causes_and_blocks_close() {
                 .contains("relieved in the ledger without being applied")
         );
 
-        // Close readiness & period.close must block on this critical invariant.
+        // A warning: close readiness reports it but it is not a blocker.
         let periods = TestApp::ok(app.run(&owner, fx.company, "period.list", empty()).await);
         let mar_id = periods["periods"]
             .as_array()
@@ -440,17 +442,14 @@ async fn subledger_matches_control_decomposes_all_causes_and_blocks_close() {
             )
             .await,
         );
-        assert_eq!(cr["books_ok"], false);
-        assert_eq!(cr["ready"], false);
-        assert_eq!(cr["readiness_score"], 0);
-        assert_eq!(cr["blockers"][0]["category"], "invariant_subledger_matches_control");
-        assert_eq!(
-            code(
-                app.run(&owner, fx.company, "period.close", json!({ "id": mar_id }))
-                    .await
-            ),
-            "ledger_invariant_failed"
-        );
+        let mentions = |key: &str| {
+            cr[key]
+                .as_array()
+                .map(|a| a.iter().any(|x| x.to_string().contains("subledger_matches_control")))
+                .unwrap_or(false)
+        };
+        assert!(!mentions("blockers"), "{cr}");
+        assert!(mentions("warnings"), "{cr}");
     }
 
     // ── Case 2: Separates opening lump + unposted bills + unapplied payments ──
