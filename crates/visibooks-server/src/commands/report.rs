@@ -4,6 +4,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::ar_aging::{self as domain_ar_aging, AgingDateBasis};
 use visibooks_domain::cash_flow::{self, CashFlowAccount};
 use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::general_ledger::{
@@ -16,6 +17,7 @@ use visibooks_domain::profit_loss::{
     ProfitLossCompare, ProfitLossGroupBy, ProfitLossVariance,
 };
 use visibooks_domain::settings::AccountingBasis;
+use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
 use visibooks_store::reports::{RangeLineFilter, ReportLineFilter, SegmentFilter};
 use visibooks_store::{accounts, contacts, feed_health as store_feed_health, periods, reports, segments, settings};
 
@@ -36,6 +38,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.close_readiness" => close_readiness(cx, parse(input)?).await,
         "report.job_transactions" => job_transactions(cx, parse(input)?).await,
         "report.feed_health" => feed_health(cx, parse(input)?).await,
+        "report.ar_aging" => ar_aging(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1343,4 +1346,72 @@ async fn feed_health(cx: &mut Cx<'_>, _input: EmptyReportInput) -> Result<Value,
     );
 
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArAgingReportInput {
+    as_of: Option<NaiveDate>,
+    date_basis: Option<AgingDateBasis>,
+    currency: Option<String>,
+    contact_id: Option<Uuid>,
+}
+
+/// Computes accounts receivable aging as of `as_of` using the single pure
+/// domain function [`domain_ar_aging::compute_ar_aging`].
+///
+/// SEAM(#73): Credit notes and credit note applications are loaded as empty
+/// slices inside [`store_ar_aging::load_ar_aging_inputs`] until #73 lands.
+/// SEAM(#80): Customer statements will reuse `load_ar_aging_inputs` +
+/// `compute_ar_aging` with `contact_id` and `currency` filters set.
+async fn ar_aging(cx: &mut Cx<'_>, input: ArAgingReportInput) -> Result<Value, CommandError> {
+    let as_of = input.as_of.unwrap_or_else(|| cx.now.date_naive());
+    let date_basis = input.date_basis.unwrap_or_default();
+    let contact_id = resolve_contact_filter(cx, input.contact_id).await?;
+    let currency = match input.currency.as_deref() {
+        Some(raw) => Some(
+            visibooks_domain::invoice::normalize_currency(Some(raw))
+                .map_err(|e| CommandError::Invalid(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let filter = ArAgingQueryFilter {
+        contact_id,
+        currency: currency.clone(),
+    };
+    let loaded = store_ar_aging::load_ar_aging_inputs(&mut cx.tx, cx.company_id, as_of, &filter).await?;
+    let report = domain_ar_aging::compute_ar_aging(loaded.as_domain_input(as_of, date_basis))
+        .map_err(|e| CommandError::Internal(e.into()))?;
+
+    let mut params = Map::new();
+    params.insert("as_of".into(), json!(as_of));
+    params.insert("date_basis".into(), json!(date_basis));
+    if let Some(cur) = currency {
+        params.insert("currency".into(), json!(cur));
+    }
+    if let Some(cid) = contact_id {
+        params.insert("contact_id".into(), json!(cid));
+    }
+
+    let mut meta = Map::new();
+    meta.insert("generated_at".into(), json!(cx.now));
+    meta.insert("schema_version".into(), json!(REPORT_SCHEMA_VERSION));
+    meta.insert("params".into(), Value::Object(params));
+    if !report.warnings.is_empty() {
+        meta.insert("warnings".into(), json!(report.warnings));
+    }
+
+    Ok(json!({
+        "as_of": report.as_of,
+        "date_basis": report.date_basis,
+        "invoice_count": report.invoice_count,
+        "without_ledger_entry": report.without_ledger_entry,
+        "issue_date_collapsed": report.issue_date_collapsed,
+        "issue_date_top_share": report.issue_date_top_share,
+        "currencies": report.currencies,
+        "control_tie_out": report.control_tie_out,
+        "warnings": report.warnings,
+        "meta": Value::Object(meta),
+    }))
 }

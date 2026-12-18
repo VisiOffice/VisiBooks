@@ -20,7 +20,7 @@
 //!
 //! Verification passes iff there are zero unexplained differences.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -33,14 +33,24 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountType, NormalBalance};
+use visibooks_domain::ar_aging::{
+    self, AgingBucket, AgingDateBasis, ArAgingCurrencyTotals, ArAgingInput, ArAgingInvoice, ArAgingPayment,
+    ArAgingPaymentApplication, ArControlTieOut,
+};
 use visibooks_domain::general_ledger;
+use visibooks_domain::invoice::{self, InvoiceStatus};
 use visibooks_domain::ledger::{self, TrialBalanceAccount};
+use visibooks_domain::payment::{ApplicationStatus, PaymentStatus};
+use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
 use visibooks_store::reports::{self, RangeLineFilter};
 use visibooks_store::{Store, Tx, accounts, import, periods};
 
 use crate::company::RAILS_TABLE_TEAMS;
 use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
+use crate::importers::contacts::RAILS_TABLE_CONTACTS;
+use crate::importers::invoices::RAILS_TABLE_INVOICES;
 use crate::importers::journal_entries::{RAILS_TABLE_JOURNAL_ENTRIES, RAILS_TABLE_JOURNAL_LINES};
+use crate::importers::payments::{RAILS_TABLE_PAYMENT_APPLICATIONS, RAILS_TABLE_PAYMENTS};
 use crate::importers::periods::RAILS_TABLE_PERIODS;
 use crate::{RAILS_OWNER_TYPE_TEAM, open_rails_read_only_tx};
 
@@ -85,6 +95,11 @@ pub enum ExplanationRule {
     /// Trial Balance so totals always tie to the ledger, whereas Rails dropped
     /// inactive accounts.
     InactiveAccountsRetained,
+    /// VisiBooks computes AR aging as of the verification date from posted
+    /// invoices and active payment applications dated `<= as_of` and shows
+    /// unapplied confirmed payments separately, whereas legacy Rails read
+    /// current `balance_due_cents` and omitted unapplied payments.
+    ArAgingAsOfAndUnapplied,
 }
 
 impl ExplanationRule {
@@ -92,6 +107,7 @@ impl ExplanationRule {
         match self {
             ExplanationRule::ReversalsOnOwnDate => "reversals_on_own_date",
             ExplanationRule::InactiveAccountsRetained => "inactive_accounts_retained",
+            ExplanationRule::ArAgingAsOfAndUnapplied => "ar_aging_as_of_and_unapplied",
         }
     }
 
@@ -102,6 +118,9 @@ impl ExplanationRule {
             }
             ExplanationRule::InactiveAccountsRetained => {
                 "VisiBooks retains inactive accounts with historical activity on the Trial Balance (Rails dropped them)"
+            }
+            ExplanationRule::ArAgingAsOfAndUnapplied => {
+                "VisiBooks computes as-of AR aging from invoices and active applications dated <= as_of and separates unapplied payments (Rails used current balance_due_cents and omitted unapplied payments)"
             }
         }
     }
@@ -123,6 +142,8 @@ pub struct VerifyReport {
     pub mapping_differences: Vec<MappingDifference>,
     /// Per-period Trial Balance and General Ledger verification results.
     pub periods: Vec<PeriodVerification>,
+    /// AR aging verification as of `verified_at` via the single domain function.
+    pub ar_aging: ArAgingVerification,
     /// Cutover areas required before final launch that are not built yet.
     pub not_checked: Vec<NotCheckedItem>,
 }
@@ -134,6 +155,7 @@ pub struct VerifySummary {
     pub accounts_checked: usize,
     pub trial_balance_rows_checked: usize,
     pub general_ledger_checks: usize,
+    pub ar_aging_currencies_checked: usize,
     pub exact_matches: usize,
     pub explained_differences: usize,
     pub unexplained_differences: usize,
@@ -269,6 +291,36 @@ pub struct GeneralLedgerVerification {
     pub account_differences: Vec<GeneralLedgerAccountDifference>,
 }
 
+/// Difference in one currency's AR aging totals as of the verification date.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArAgingCurrencyDifference {
+    pub currency: String,
+    pub classification: DifferenceClassification,
+    pub rules: Vec<ExplanationRule>,
+    pub reason: String,
+    pub rails_legacy: ArAgingCurrencyTotals,
+    pub rails_under_rebuild_rules: ArAgingCurrencyTotals,
+    pub rust: ArAgingCurrencyTotals,
+    pub unexplained_gross_delta: Cents,
+    pub unexplained_unapplied_payments_delta: Cents,
+    pub unexplained_net_delta: Cents,
+    pub unexplained_invoice_count_delta: i64,
+}
+
+/// AR aging comparison as of the verification date (`opts.now.date_naive()`),
+/// computed using the single domain function [`visibooks_domain::ar_aging::compute_ar_aging`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArAgingVerification {
+    pub as_of: NaiveDate,
+    pub currencies_compared: usize,
+    pub exact_matches: usize,
+    pub explained_differences: usize,
+    pub unexplained_differences: usize,
+    pub issue_date_collapsed: bool,
+    pub rust_control_tie_out: Option<ArControlTieOut>,
+    pub currency_differences: Vec<ArAgingCurrencyDifference>,
+}
+
 /// A verification area that cannot be checked yet because the Rust rebuild
 /// does not implement it yet.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,11 +332,6 @@ pub struct NotCheckedItem {
 
 fn default_not_checked() -> Vec<NotCheckedItem> {
     vec![
-        NotCheckedItem {
-            area: "ar_aging".into(),
-            status: "not_checked".into(),
-            reason: "Accounts receivable aging is not implemented in the Rust rebuild yet (Phase 2)".into(),
-        },
         NotCheckedItem {
             area: "ap_aging".into(),
             status: "not_checked".into(),
@@ -715,6 +762,258 @@ async fn load_rails_journal_lines(tx: &mut Tx, rails_company_id: i64) -> anyhow:
             has_period: r.get("has_period"),
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// AR aging verification helpers (issue #83)
+// ---------------------------------------------------------------------------
+
+struct RailsInvoiceSnapshot {
+    id: i64,
+    contact_id: i64,
+    contact_name: String,
+    invoice_number: Option<String>,
+    status: InvoiceStatus,
+    issue_date: NaiveDate,
+    due_date: NaiveDate,
+    currency: String,
+    total_cents: Cents,
+    balance_due_cents: Cents,
+    journal_entry_id: Option<i64>,
+}
+
+fn synthetic_rails_uuid(namespace: u128, rails_id: i64) -> Uuid {
+    Uuid::from_u128((namespace << 64) | (rails_id as u64 as u128))
+}
+
+async fn load_rails_contact_names(tx: &mut Tx, rails_company_id: i64) -> anyhow::Result<HashMap<i64, String>> {
+    if !rails_table_exists(tx, RAILS_TABLE_CONTACTS).await? {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, name
+         FROM books_contacts
+         WHERE owner_type = $1 AND owner_id = $2",
+    )
+    .bind(RAILS_OWNER_TYPE_TEAM)
+    .bind(rails_company_id)
+    .fetch_all(&mut **tx)
+    .await
+    .context("query Rails books_contacts")?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get::<i64, _>("id"), r.get::<String, _>("name")))
+        .collect())
+}
+
+async fn load_rails_invoices(
+    tx: &mut Tx,
+    rails_company_id: i64,
+    contact_names: &HashMap<i64, String>,
+) -> anyhow::Result<Vec<RailsInvoiceSnapshot>> {
+    if !rails_table_exists(tx, RAILS_TABLE_INVOICES).await? {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, contact_id, invoice_number, status, issue_date, due_date,
+                currency, total_cents, balance_due_cents, journal_entry_id
+         FROM books_invoices
+         WHERE owner_type = $1 AND owner_id = $2
+         ORDER BY id ASC",
+    )
+    .bind(RAILS_OWNER_TYPE_TEAM)
+    .bind(rails_company_id)
+    .fetch_all(&mut **tx)
+    .await
+    .context("query Rails books_invoices")?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let raw_status: i32 = r.get("status");
+        let Some(status) = InvoiceStatus::from_rails_enum(raw_status) else {
+            continue;
+        };
+        let contact_id: i64 = r.get("contact_id");
+        let raw_currency: String = r.get("currency");
+        let currency =
+            invoice::normalize_currency(Some(&raw_currency)).unwrap_or_else(|_| invoice::DEFAULT_CURRENCY.to_owned());
+        out.push(RailsInvoiceSnapshot {
+            id: r.get("id"),
+            contact_id,
+            contact_name: contact_names.get(&contact_id).cloned().unwrap_or_default(),
+            invoice_number: r.get("invoice_number"),
+            status,
+            issue_date: r.get("issue_date"),
+            due_date: r.get("due_date"),
+            currency,
+            total_cents: Cents(r.get("total_cents")),
+            balance_due_cents: Cents(r.get("balance_due_cents")),
+            journal_entry_id: r.get("journal_entry_id"),
+        });
+    }
+    Ok(out)
+}
+
+async fn load_rails_payments(
+    tx: &mut Tx,
+    rails_company_id: i64,
+    contact_names: &HashMap<i64, String>,
+) -> anyhow::Result<Vec<ArAgingPayment>> {
+    if !rails_table_exists(tx, RAILS_TABLE_PAYMENTS).await? {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT id, contact_id, received_at::timestamptz AS received_at,
+                amount_cents, currency, status, payment_reference, journal_entry_id
+         FROM books_payments
+         WHERE owner_type = $1 AND owner_id = $2
+         ORDER BY id ASC",
+    )
+    .bind(RAILS_OWNER_TYPE_TEAM)
+    .bind(rails_company_id)
+    .fetch_all(&mut **tx)
+    .await
+    .context("query Rails books_payments")?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let raw_status: i32 = r.get("status");
+        let Some(status) = PaymentStatus::from_rails_enum(raw_status) else {
+            continue;
+        };
+        let id: i64 = r.get("id");
+        let contact_id: i64 = r.get("contact_id");
+        let received_at: DateTime<Utc> = r.get("received_at");
+        let raw_currency: String = r.get("currency");
+        let currency =
+            invoice::normalize_currency(Some(&raw_currency)).unwrap_or_else(|_| invoice::DEFAULT_CURRENCY.to_owned());
+        let je_id: Option<i64> = r.get("journal_entry_id");
+        out.push(ArAgingPayment {
+            id: synthetic_rails_uuid(2, id),
+            contact_id: synthetic_rails_uuid(1, contact_id),
+            contact_name: contact_names.get(&contact_id).cloned().unwrap_or_default(),
+            currency,
+            received_on: received_at.date_naive(),
+            amount_cents: Cents(r.get("amount_cents")),
+            status,
+            payment_reference: r.get("payment_reference"),
+            journal_entry_id: je_id.map(|j| synthetic_rails_uuid(4, j)),
+        });
+    }
+    Ok(out)
+}
+
+async fn load_rails_payment_applications(
+    tx: &mut Tx,
+    rails_company_id: i64,
+) -> anyhow::Result<Vec<ArAgingPaymentApplication>> {
+    if !rails_table_exists(tx, RAILS_TABLE_PAYMENT_APPLICATIONS).await? {
+        return Ok(Vec::new());
+    }
+    let has_payments = rails_table_exists(tx, RAILS_TABLE_PAYMENTS).await?;
+    let sql = if has_payments {
+        "SELECT pa.id, pa.payment_id, pa.invoice_id, pa.amount_cents,
+                pa.lifecycle_status,
+                pa.created_at::timestamptz AS created_at,
+                p.received_at::timestamptz AS payment_received_at
+         FROM books_payment_applications pa
+         LEFT JOIN books_payments p ON p.id = pa.payment_id
+         WHERE pa.owner_type = $1 AND pa.owner_id = $2
+         ORDER BY pa.id ASC"
+    } else {
+        "SELECT pa.id, pa.payment_id, pa.invoice_id, pa.amount_cents,
+                pa.lifecycle_status,
+                pa.created_at::timestamptz AS created_at,
+                NULL::timestamptz AS payment_received_at
+         FROM books_payment_applications pa
+         WHERE pa.owner_type = $1 AND pa.owner_id = $2
+         ORDER BY pa.id ASC"
+    };
+    let rows = sqlx::query(sql)
+        .bind(RAILS_OWNER_TYPE_TEAM)
+        .bind(rails_company_id)
+        .fetch_all(&mut **tx)
+        .await
+        .context("query Rails books_payment_applications")?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let raw_lifecycle: i32 = r.get("lifecycle_status");
+        let status = match raw_lifecycle {
+            0 => ApplicationStatus::Active,
+            1 | 2 => ApplicationStatus::Voided,
+            _ => continue,
+        };
+        let id: i64 = r.get("id");
+        let payment_id: i64 = r.get("payment_id");
+        let invoice_id: i64 = r.get("invoice_id");
+        let created_at: DateTime<Utc> = r.get("created_at");
+        let payment_received_at: Option<DateTime<Utc>> = r.get("payment_received_at");
+        let applied_on = payment_received_at.unwrap_or(created_at).date_naive();
+        out.push(ArAgingPaymentApplication {
+            id: synthetic_rails_uuid(3, id),
+            payment_id: synthetic_rails_uuid(2, payment_id),
+            invoice_id: synthetic_rails_uuid(5, invoice_id),
+            amount_cents: Cents(r.get("amount_cents")),
+            applied_on,
+            status,
+        });
+    }
+    Ok(out)
+}
+
+/// Computes legacy Rails AR aging totals per currency (posted invoices with
+/// `balance_due_cents > 0`, aged by `due_date`, no as-of application filter,
+/// no unapplied payments).
+fn compute_rails_legacy_ar_aging(
+    invoices: &[RailsInvoiceSnapshot],
+    as_of: NaiveDate,
+) -> anyhow::Result<HashMap<String, ArAgingCurrencyTotals>> {
+    let mut by_currency: HashMap<String, ArAgingCurrencyTotals> = HashMap::new();
+    for inv in invoices {
+        if inv.status != InvoiceStatus::Posted || !inv.balance_due_cents.is_positive() {
+            continue;
+        }
+        let days = (as_of - inv.due_date).num_days().max(0);
+        let bucket = AgingBucket::from_days(days);
+        let entry = by_currency.entry(inv.currency.clone()).or_default();
+        entry.invoice_count += 1;
+        if inv.journal_entry_id.is_none() {
+            entry.without_ledger_entry += 1;
+        }
+        entry
+            .buckets
+            .add(bucket, inv.balance_due_cents)
+            .context("Rails legacy AR aging bucket overflow")?;
+        entry.gross_balance_due_cents = entry
+            .gross_balance_due_cents
+            .checked_add(inv.balance_due_cents)
+            .context("Rails legacy AR aging gross overflow")?;
+        entry.net_balance_cents = entry.gross_balance_due_cents;
+    }
+    Ok(by_currency)
+}
+
+fn classify_ar_aging_difference(
+    rails_legacy: &ArAgingCurrencyTotals,
+    rails_rebuild: &ArAgingCurrencyTotals,
+    rust: &ArAgingCurrencyTotals,
+) -> Option<(DifferenceClassification, Vec<ExplanationRule>, String)> {
+    if rust == rails_legacy {
+        return None;
+    }
+    if rust == rails_rebuild {
+        let rules = vec![ExplanationRule::ArAgingAsOfAndUnapplied];
+        let reason = format_rules_reason(&rules);
+        return Some((DifferenceClassification::Explained, rules, reason));
+    }
+    Some((
+        DifferenceClassification::Unexplained,
+        Vec::new(),
+        "VisiBooks AR aging does not match Rails even after applying rebuild as-of and unapplied-payment rules"
+            .to_owned(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,6 +1576,114 @@ pub async fn run_verify_on_pools(
         });
     }
 
+    // 4. Verify AR aging as of the verification date using the single domain function.
+    let ar_as_of = opts.now.date_naive();
+    let rails_contact_names = load_rails_contact_names(&mut rails_tx, opts.rails_company_id).await?;
+    let rails_invoices = load_rails_invoices(&mut rails_tx, opts.rails_company_id, &rails_contact_names).await?;
+    let rails_payments = load_rails_payments(&mut rails_tx, opts.rails_company_id, &rails_contact_names).await?;
+    let rails_payment_apps = load_rails_payment_applications(&mut rails_tx, opts.rails_company_id).await?;
+
+    let rails_legacy_ar = compute_rails_legacy_ar_aging(&rails_invoices, ar_as_of)?;
+    let rails_domain_invoices: Vec<ArAgingInvoice> = rails_invoices
+        .iter()
+        .map(|i| ArAgingInvoice {
+            id: synthetic_rails_uuid(5, i.id),
+            contact_id: synthetic_rails_uuid(1, i.contact_id),
+            contact_name: i.contact_name.clone(),
+            invoice_number: i.invoice_number.clone(),
+            status: i.status,
+            issue_date: i.issue_date,
+            due_date: i.due_date,
+            currency: i.currency.clone(),
+            total_cents: i.total_cents,
+            journal_entry_id: i.journal_entry_id.map(|j| synthetic_rails_uuid(4, j)),
+        })
+        .collect();
+    // SEAM(#73): Credit notes and credit note applications will be passed here once #73 lands.
+    let rails_rebuild_ar_report = ar_aging::compute_ar_aging(ArAgingInput {
+        as_of: ar_as_of,
+        date_basis: AgingDateBasis::DueDate,
+        invoices: &rails_domain_invoices,
+        payment_applications: &rails_payment_apps,
+        payments: &rails_payments,
+        credit_notes: &[],
+        credit_note_applications: &[],
+        control_account: None,
+    })
+    .context("compute Rails AR aging under rebuild rules")?;
+    let rails_rebuild_ar: HashMap<String, ArAgingCurrencyTotals> = rails_rebuild_ar_report
+        .currencies
+        .into_iter()
+        .map(|g| (g.currency, g.totals))
+        .collect();
+
+    let rust_ar_inputs =
+        store_ar_aging::load_ar_aging_inputs(&mut target_tx, company_id, ar_as_of, &ArAgingQueryFilter::default())
+            .await
+            .context("load VisiBooks AR aging inputs")?;
+    let rust_ar_report = ar_aging::compute_ar_aging(rust_ar_inputs.as_domain_input(ar_as_of, AgingDateBasis::DueDate))
+        .context("compute VisiBooks AR aging")?;
+    let rust_ar: HashMap<String, ArAgingCurrencyTotals> = rust_ar_report
+        .currencies
+        .into_iter()
+        .map(|g| (g.currency, g.totals))
+        .collect();
+
+    let all_ar_currencies: BTreeSet<String> = rails_legacy_ar
+        .keys()
+        .chain(rails_rebuild_ar.keys())
+        .chain(rust_ar.keys())
+        .cloned()
+        .collect();
+
+    let mut ar_exact_matches = 0usize;
+    let mut ar_explained = 0usize;
+    let mut ar_unexplained = 0usize;
+    let mut ar_currency_differences = Vec::new();
+
+    for currency in &all_ar_currencies {
+        let legacy_totals = rails_legacy_ar.get(currency).copied().unwrap_or_default();
+        let rebuild_totals = rails_rebuild_ar.get(currency).copied().unwrap_or_default();
+        let rust_totals = rust_ar.get(currency).copied().unwrap_or_default();
+
+        match classify_ar_aging_difference(&legacy_totals, &rebuild_totals, &rust_totals) {
+            None => ar_exact_matches += 1,
+            Some((classification, rules, reason)) => {
+                match classification {
+                    DifferenceClassification::Explained => ar_explained += 1,
+                    DifferenceClassification::Unexplained => ar_unexplained += 1,
+                }
+                ar_currency_differences.push(ArAgingCurrencyDifference {
+                    currency: currency.clone(),
+                    classification,
+                    rules,
+                    reason,
+                    rails_legacy: legacy_totals,
+                    rails_under_rebuild_rules: rebuild_totals,
+                    rust: rust_totals,
+                    unexplained_gross_delta: rust_totals.gross_balance_due_cents
+                        - rebuild_totals.gross_balance_due_cents,
+                    unexplained_unapplied_payments_delta: rust_totals.unapplied_payments_cents
+                        - rebuild_totals.unapplied_payments_cents,
+                    unexplained_net_delta: rust_totals.net_balance_cents - rebuild_totals.net_balance_cents,
+                    unexplained_invoice_count_delta: (rust_totals.invoice_count as i64)
+                        - (rebuild_totals.invoice_count as i64),
+                });
+            }
+        }
+    }
+
+    let ar_aging = ArAgingVerification {
+        as_of: ar_as_of,
+        currencies_compared: all_ar_currencies.len(),
+        exact_matches: ar_exact_matches,
+        explained_differences: ar_explained,
+        unexplained_differences: ar_unexplained,
+        issue_date_collapsed: rust_ar_report.issue_date_collapsed,
+        rust_control_tie_out: rust_ar_report.control_tie_out,
+        currency_differences: ar_currency_differences,
+    };
+
     target_tx.rollback().await.ok();
     rails_tx.rollback().await.ok();
 
@@ -1292,22 +1699,26 @@ pub async fn run_verify_on_pools(
     let exact_matches: usize = period_verifications
         .iter()
         .map(|p| p.trial_balance.exact_matches + p.general_ledger.exact_matches)
-        .sum();
+        .sum::<usize>()
+        + ar_aging.exact_matches;
     let explained_differences: usize = period_verifications
         .iter()
         .map(|p| p.trial_balance.explained_differences + p.general_ledger.explained_differences)
-        .sum();
+        .sum::<usize>()
+        + ar_aging.explained_differences;
     let unexplained_differences: usize = mapping_differences.len()
         + period_verifications
             .iter()
             .map(|p| p.trial_balance.unexplained_differences + p.general_ledger.unexplained_differences)
-            .sum::<usize>();
+            .sum::<usize>()
+        + ar_aging.unexplained_differences;
 
     let summary = VerifySummary {
         periods_checked: period_verifications.len(),
         accounts_checked: unified_accounts.len(),
         trial_balance_rows_checked,
         general_ledger_checks,
+        ar_aging_currencies_checked: ar_aging.currencies_compared,
         exact_matches,
         explained_differences,
         unexplained_differences,
@@ -1325,6 +1736,7 @@ pub async fn run_verify_on_pools(
         summary,
         mapping_differences,
         periods: period_verifications,
+        ar_aging,
         not_checked,
     })
 }
@@ -1380,6 +1792,11 @@ impl VerifyReport {
             self.summary.trial_balance_rows_checked
         );
         let _ = writeln!(out, "General ledger checks:     {}", self.summary.general_ledger_checks);
+        let _ = writeln!(
+            out,
+            "AR aging currencies:       {}",
+            self.summary.ar_aging_currencies_checked
+        );
         let _ = writeln!(out, "Exact matches:             {}", self.summary.exact_matches);
         let _ = writeln!(out, "Explained differences:     {}", self.summary.explained_differences);
         let _ = writeln!(
@@ -1561,6 +1978,78 @@ impl VerifyReport {
             }
             let _ = writeln!(out);
         }
+
+        let _ = writeln!(
+            out,
+            "AR Aging (as of {}): {} currency group(s) compared ({} exact, {} explained, {} unexplained)",
+            self.ar_aging.as_of,
+            self.ar_aging.currencies_compared,
+            self.ar_aging.exact_matches,
+            self.ar_aging.explained_differences,
+            self.ar_aging.unexplained_differences
+        );
+        if self.ar_aging.issue_date_collapsed {
+            let _ = writeln!(
+                out,
+                "  [WARNING] issue_date_collapsed: at least half of open invoices share one issue date"
+            );
+        }
+        if let Some(tie) = &self.ar_aging.rust_control_tie_out {
+            let tie_label = if tie.ties { "TIES" } else { "DIFFERS" };
+            let _ = writeln!(
+                out,
+                "  Control account tie-out ({}, {}): Subledger net {} vs Control {} (diff {})",
+                tie.currency,
+                tie_label,
+                tie.subledger_net_cents,
+                tie.control_balance_cents,
+                format_signed_cents(tie.difference_cents)
+            );
+        }
+        for diff in &self.ar_aging.currency_differences {
+            let tag = match diff.classification {
+                DifferenceClassification::Explained => "EXPLAINED",
+                DifferenceClassification::Unexplained => "UNEXPLAINED",
+            };
+            let _ = writeln!(out, "  [{tag}] Currency {}:", diff.currency);
+            let _ = writeln!(
+                out,
+                "    Rails legacy:  Gross {:>12}  Unapplied {:>12}  Net {:>12}  Invoices {}",
+                diff.rails_legacy.gross_balance_due_cents,
+                diff.rails_legacy.unapplied_payments_cents,
+                diff.rails_legacy.net_balance_cents,
+                diff.rails_legacy.invoice_count
+            );
+            let _ = writeln!(
+                out,
+                "    Rails rebuild: Gross {:>12}  Unapplied {:>12}  Net {:>12}  Invoices {}",
+                diff.rails_under_rebuild_rules.gross_balance_due_cents,
+                diff.rails_under_rebuild_rules.unapplied_payments_cents,
+                diff.rails_under_rebuild_rules.net_balance_cents,
+                diff.rails_under_rebuild_rules.invoice_count
+            );
+            let _ = writeln!(
+                out,
+                "    Rust:          Gross {:>12}  Unapplied {:>12}  Net {:>12}  Invoices {}",
+                diff.rust.gross_balance_due_cents,
+                diff.rust.unapplied_payments_cents,
+                diff.rust.net_balance_cents,
+                diff.rust.invoice_count
+            );
+            if diff.rules.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    Unexplained delta (Rust - Rails rebuild): Gross {}  Unapplied {}  Net {}  Invoices {}",
+                    format_signed_cents(diff.unexplained_gross_delta),
+                    format_signed_cents(diff.unexplained_unapplied_payments_delta),
+                    format_signed_cents(diff.unexplained_net_delta),
+                    format_signed_i64(diff.unexplained_invoice_count_delta)
+                );
+            } else {
+                let _ = writeln!(out, "    Rule(s): {} ({})", format_rules_list(&diff.rules), diff.reason);
+            }
+        }
+        let _ = writeln!(out);
 
         let _ = writeln!(out, "Not Checked (Pending Future Phases)");
         let _ = writeln!(out, "-----------------------------------");

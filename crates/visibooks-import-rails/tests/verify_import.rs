@@ -562,12 +562,9 @@ async fn imported_company_verifies_pass_to_the_cent() {
         Cents(605_075)
     );
 
-    // Phase 2 areas must be explicitly reported as not_checked
+    // Remaining Phase 2 areas must be explicitly reported as not_checked
     let not_checked_areas: Vec<&str> = report.not_checked.iter().map(|n| n.area.as_str()).collect();
-    assert_eq!(
-        not_checked_areas,
-        vec!["ar_aging", "ap_aging", "open_items", "bank_balances"]
-    );
+    assert_eq!(not_checked_areas, vec!["ap_aging", "open_items", "bank_balances"]);
     for item in &report.not_checked {
         assert_eq!(item.status, "not_checked");
         assert!(!item.reason.is_empty());
@@ -583,7 +580,8 @@ async fn imported_company_verifies_pass_to_the_cent() {
     let text_raw = std::fs::read_to_string(&text_path).unwrap();
     assert!(text_raw.contains("Result:        PASS"));
     assert!(text_raw.contains("Northwind Test Co"));
-    assert!(text_raw.contains("ar_aging [not_checked]"));
+    assert!(text_raw.contains("AR Aging (as of 2026-06-15)"));
+    assert!(text_raw.contains("ap_aging [not_checked]"));
 
     let _ = std::fs::remove_file(&json_path);
     let _ = std::fs::remove_file(&text_path);
@@ -1081,4 +1079,458 @@ async fn cli_verify_import_exits_0_on_pass_1_on_fail_and_writes_both_outputs() {
     let _ = std::fs::remove_file(&out_pass_txt);
     let _ = std::fs::remove_file(&out_fail);
     let _ = std::fs::remove_file(&out_fail_txt);
+}
+
+#[tokio::test]
+async fn ar_aging_verification_checks_exact_explained_and_tampered() {
+    let Some(db) = setup_db().await else { return };
+
+    // Create a dedicated Rails schema including AR tables so other tests stay isolated.
+    let ddl = [
+        "CREATE SCHEMA IF NOT EXISTS rails_ar",
+        "CREATE TABLE IF NOT EXISTS rails_ar.teams (LIKE rails.teams INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.users (LIKE rails.users INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.memberships (LIKE rails.memberships INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_accounts (LIKE rails.books_accounts INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_periods (LIKE rails.books_periods INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_journal_entries (LIKE rails.books_journal_entries INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_journal_lines (LIKE rails.books_journal_lines INCLUDING ALL)",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_contacts (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            name varchar NOT NULL,
+            contact_type integer NOT NULL DEFAULT 0,
+            email varchar,
+            email_recipients text[] NOT NULL DEFAULT '{}',
+            phone varchar,
+            billing_address jsonb NOT NULL DEFAULT '{}'::jsonb,
+            tax_id varchar,
+            is_1099_eligible boolean NOT NULL DEFAULT false,
+            default_expense_account_id bigint,
+            external_source varchar,
+            external_id varchar,
+            archived_at timestamp,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_invoices (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            contact_id bigint NOT NULL,
+            invoice_number varchar,
+            status integer NOT NULL DEFAULT 0,
+            issue_date date NOT NULL,
+            due_date date NOT NULL,
+            currency varchar NOT NULL DEFAULT 'USD',
+            subtotal_cents bigint NOT NULL DEFAULT 0,
+            discount_cents bigint NOT NULL DEFAULT 0,
+            tax_cents bigint NOT NULL DEFAULT 0,
+            tax_rate_bps integer,
+            total_cents bigint NOT NULL DEFAULT 0,
+            amount_paid_cents bigint NOT NULL DEFAULT 0,
+            balance_due_cents bigint NOT NULL DEFAULT 0,
+            notes text,
+            journal_entry_id bigint,
+            posted_at timestamp,
+            voided_at timestamp,
+            last_sent_at timestamp,
+            payment_token varchar,
+            reminders_paused boolean NOT NULL DEFAULT false,
+            external_source varchar,
+            external_id varchar,
+            external_created_at timestamp,
+            external_updated_at timestamp,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_invoice_lines (
+            id bigint PRIMARY KEY,
+            invoice_id bigint NOT NULL,
+            position integer NOT NULL DEFAULT 0,
+            description text,
+            quantity numeric(12, 4) NOT NULL DEFAULT 1.0000,
+            unit_price_cents bigint NOT NULL DEFAULT 0,
+            amount_cents bigint NOT NULL DEFAULT 0,
+            tax_rate_id bigint,
+            tax_rate_bps_snapshot integer,
+            tax_amount_cents bigint NOT NULL DEFAULT 0,
+            service_id bigint,
+            revenue_account_id bigint,
+            segment_id bigint,
+            external_source varchar,
+            external_id varchar,
+            external_created_at timestamp,
+            external_updated_at timestamp,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_payments (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            contact_id bigint NOT NULL,
+            received_at timestamp NOT NULL,
+            amount_cents bigint NOT NULL,
+            currency varchar NOT NULL DEFAULT 'USD',
+            method integer NOT NULL DEFAULT 0,
+            status integer NOT NULL DEFAULT 0,
+            payment_reference varchar,
+            notes text,
+            gross_amount_cents bigint,
+            fee_cents bigint DEFAULT 0,
+            fee_account_id bigint,
+            fee_description varchar,
+            processor varchar,
+            processor_id varchar,
+            journal_entry_id bigint,
+            gl_status varchar,
+            gl_error varchar,
+            external_source varchar,
+            external_id varchar,
+            external_created_at timestamp,
+            external_updated_at timestamp,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+        "CREATE TABLE IF NOT EXISTS rails_ar.books_payment_applications (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            payment_id bigint NOT NULL,
+            invoice_id bigint NOT NULL,
+            amount_cents bigint NOT NULL,
+            lifecycle_status integer NOT NULL DEFAULT 0,
+            created_by_user_id bigint,
+            ended_at timestamp,
+            ended_by_user_id bigint,
+            end_reason varchar,
+            mutation_decision_id bigint,
+            evidence jsonb NOT NULL DEFAULT '{}'::jsonb,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
+    ];
+    for stmt in ddl {
+        sqlx::query(stmt).execute(&db.pool).await.unwrap();
+    }
+
+    let ts = fixed_now().naive_utc();
+    let team_id = next_id();
+    let user_id = next_id();
+    let mem_id = next_id();
+    let ar_acct = next_id();
+    let cash_acct = next_id();
+    let rev_acct = next_id();
+    let p_feb = next_id();
+    let contact_id = next_id();
+    let inv_je = next_id();
+    let pmt_je = next_id();
+    let inv_id = next_id();
+    let inv_line_id = next_id();
+    let pmt_id = next_id();
+    let app_id = next_id();
+
+    sqlx::query(
+        "INSERT INTO rails_ar.teams (id, name, slug, currency, fiscal_year_start_month, created_at, updated_at)
+         VALUES ($1, 'AR Verify Co', $2, 'USD', 1, $3, $3)",
+    )
+    .bind(team_id)
+    .bind(format!("ar-{team_id}"))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails_ar.users (id, email, name, slug, created_at, updated_at)
+         VALUES ($1, $2, 'Owner', $3, $4, $4)",
+    )
+    .bind(user_id)
+    .bind(format!("ar-owner-{user_id}@example.test"))
+    .bind(format!("aru-{user_id}"))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails_ar.memberships (id, team_id, user_id, role, books_role, created_at, updated_at)
+         VALUES ($1, $2, $3, 2, 4, $4, $4)",
+    )
+    .bind(mem_id)
+    .bind(team_id)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for (id, num, name, atype, stype, nb) in [
+        (cash_acct, "1000", "Cash", 0, Some("cash"), 0),
+        (
+            ar_acct,
+            "1100",
+            "Accounts Receivable",
+            0,
+            Some("accounts_receivable"),
+            0,
+        ),
+        (rev_acct, "4000", "Revenue", 3, Some("income"), 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO rails_ar.books_accounts (
+                 id, owner_type, owner_id, number, name, account_type, sub_type, normal_balance, active,
+                 created_at, updated_at
+             ) VALUES ($1, 'Team', $2, $3, $4, $5, $6, $7, true, $8, $8)",
+        )
+        .bind(id)
+        .bind(team_id)
+        .bind(num)
+        .bind(name)
+        .bind(atype)
+        .bind(stype)
+        .bind(nb)
+        .bind(ts)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        "INSERT INTO rails_ar.books_periods (
+             id, owner_type, owner_id, name, start_date, end_date, status, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, '2026-02', $3, $4, 0, $5, $5)",
+    )
+    .bind(p_feb)
+    .bind(team_id)
+    .bind(d(2026, 2, 1))
+    .bind(d(2026, 2, 28))
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO rails_ar.books_contacts (
+             id, owner_type, owner_id, name, contact_type, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, 'Customer One', 0, $3, $3)",
+    )
+    .bind(contact_id)
+    .bind(team_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Invoice JE: Dr AR 1000.00, Cr Revenue 1000.00 on 2026-02-01.
+    sqlx::query(
+        "INSERT INTO rails_ar.books_journal_entries (
+             id, owner_type, owner_id, period_id, entry_date, memo, status, entry_type, source, kind,
+             contact_id, created_by_user_id, posted_at, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, $4, 'INV-00001', 1, 0, 0, 'normal', $5, $6, $7, $7, $7)",
+    )
+    .bind(inv_je)
+    .bind(team_id)
+    .bind(p_feb)
+    .bind(d(2026, 2, 1))
+    .bind(contact_id)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (pos, (acct, dr, cr)) in [(1, (ar_acct, 100_000, 0)), (2, (rev_acct, 0, 100_000))] {
+        sqlx::query(
+            "INSERT INTO rails_ar.books_journal_lines (
+                 id, journal_entry_id, account_id, debit_amount_minor, credit_amount_minor,
+                 position, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+        )
+        .bind(next_id())
+        .bind(inv_je)
+        .bind(acct)
+        .bind(dr)
+        .bind(cr)
+        .bind(pos)
+        .bind(ts)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    // Payment JE: Dr Cash 600.00, Cr AR 600.00 on 2026-02-15 ($400 applied + $200 unapplied).
+    sqlx::query(
+        "INSERT INTO rails_ar.books_journal_entries (
+             id, owner_type, owner_id, period_id, entry_date, memo, status, entry_type, source, kind,
+             contact_id, created_by_user_id, posted_at, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, $4, 'Payment receipt', 1, 0, 0, 'normal', $5, $6, $7, $7, $7)",
+    )
+    .bind(pmt_je)
+    .bind(team_id)
+    .bind(p_feb)
+    .bind(d(2026, 2, 15))
+    .bind(contact_id)
+    .bind(user_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (pos, (acct, dr, cr)) in [(1, (cash_acct, 60_000, 0)), (2, (ar_acct, 0, 60_000))] {
+        sqlx::query(
+            "INSERT INTO rails_ar.books_journal_lines (
+                 id, journal_entry_id, account_id, debit_amount_minor, credit_amount_minor,
+                 position, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+        )
+        .bind(next_id())
+        .bind(pmt_je)
+        .bind(acct)
+        .bind(dr)
+        .bind(cr)
+        .bind(pos)
+        .bind(ts)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    // Invoice $1000, $400 applied -> $600 open.
+    sqlx::query(
+        "INSERT INTO rails_ar.books_invoices (
+             id, owner_type, owner_id, contact_id, invoice_number, status, issue_date, due_date,
+             currency, subtotal_cents, discount_cents, tax_cents, total_cents, amount_paid_cents,
+             balance_due_cents, journal_entry_id, posted_at, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, 'INV-00001', 1, $4, $5, 'USD', 100000, 0, 0, 100000, 40000, 60000, $6, $7, $7, $7)",
+    )
+    .bind(inv_id)
+    .bind(team_id)
+    .bind(contact_id)
+    .bind(d(2026, 2, 1))
+    .bind(d(2026, 3, 1))
+    .bind(inv_je)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails_ar.books_invoice_lines (
+             id, invoice_id, position, description, quantity, unit_price_cents, amount_cents,
+             tax_amount_cents, created_at, updated_at
+         ) VALUES ($1, $2, 1, 'Consulting', 1.0000, 100000, 100000, 0, $3, $3)",
+    )
+    .bind(inv_line_id)
+    .bind(inv_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Confirmed payment $600 received 2026-02-15; $400 applied -> $200 unapplied.
+    let pmt_ts = d(2026, 2, 15).and_hms_opt(12, 0, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO rails_ar.books_payments (
+             id, owner_type, owner_id, contact_id, received_at, amount_cents, currency,
+             method, status, payment_reference, journal_entry_id, gl_status, created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, $4, 60000, 'USD', 2, 1, 'ACH-100', $5, 'posted', $6, $6)",
+    )
+    .bind(pmt_id)
+    .bind(team_id)
+    .bind(contact_id)
+    .bind(pmt_ts)
+    .bind(pmt_je)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rails_ar.books_payment_applications (
+             id, owner_type, owner_id, payment_id, invoice_id, amount_cents, lifecycle_status,
+             created_at, updated_at
+         ) VALUES ($1, 'Team', $2, $3, $4, 40000, 0, $5, $5)",
+    )
+    .bind(app_id)
+    .bind(team_id)
+    .bind(pmt_id)
+    .bind(inv_id)
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let import_opts = ImportOptions {
+        rails_url: db.url.clone(),
+        target_url: db.url.clone(),
+        rails_company_id: team_id,
+        dry_run: false,
+        rails_schema: Some("rails_ar".into()),
+        issuer: DEFAULT_ISSUER.into(),
+        now: fixed_now(),
+    };
+    let import_report = run_import_on_pools(&db.pool, &db.store, &import_opts, default_importers())
+        .await
+        .expect("import rails_ar company");
+    assert!(import_report.flagged.is_empty(), "flagged: {:?}", import_report.flagged);
+    let company_id = import_report.company_id;
+
+    let verify_opts = VerifyOptions {
+        rails_url: db.url.clone(),
+        target_url: db.url.clone(),
+        rails_company_id: team_id,
+        rails_schema: Some("rails_ar".into()),
+        now: fixed_now(),
+    };
+    let report = run_verify_on_pools(&db.pool, &db.store, &verify_opts)
+        .await
+        .expect("verify rails_ar company");
+    assert!(report.passed, "expected PASS, got:\n{}", report.to_text_summary());
+    assert_eq!(report.ar_aging.currencies_compared, 1);
+    // Legacy Rails omitted the $200 unapplied payment; rebuild rules explain it.
+    assert_eq!(report.ar_aging.explained_differences, 1);
+    assert_eq!(report.ar_aging.unexplained_differences, 0);
+    let diff = &report.ar_aging.currency_differences[0];
+    assert_eq!(diff.currency, "USD");
+    assert_eq!(diff.classification, DifferenceClassification::Explained);
+    assert_eq!(diff.rules, vec![ExplanationRule::ArAgingAsOfAndUnapplied]);
+    assert_eq!(diff.rust.gross_balance_due_cents, Cents(60_000));
+    assert_eq!(diff.rust.unapplied_payments_cents, Cents(20_000));
+    assert_eq!(diff.rust.net_balance_cents, Cents(40_000));
+
+    // A/R control account balance (100k Dr - 60k Cr = 40k) ties to subledger net (60k - 20k = 40k)!
+    let tie = report.ar_aging.rust_control_tie_out.as_ref().expect("control tie-out");
+    assert!(tie.ties);
+    assert_eq!(tie.control_balance_cents, Cents(40_000));
+    assert_eq!(tie.subledger_net_cents, Cents(40_000));
+    assert_eq!(tie.difference_cents, Cents::ZERO);
+
+    // Tampering with Rust payments (adding an extra unapplied payment) causes an unexplained failure.
+    let mut tx = db.store.begin(company_id).await.unwrap();
+    let rust_contact: Uuid = sqlx::query_scalar("SELECT id FROM contacts LIMIT 1")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO payments (
+             id, company_id, contact_id, received_at, amount_cents, currency,
+             method, status, receipt_mode, fee_cents, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 5000, 'USD', 'ach', 'confirmed', 'bank_deposit', 0, $5, $5)",
+    )
+    .bind(new_id())
+    .bind(company_id)
+    .bind(rust_contact)
+    .bind(fixed_now())
+    .bind(fixed_now())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let tampered = run_verify_on_pools(&db.pool, &db.store, &verify_opts)
+        .await
+        .expect("verify tampered AR");
+    assert!(!tampered.passed);
+    assert_eq!(tampered.ar_aging.unexplained_differences, 1);
+    let udiff = &tampered.ar_aging.currency_differences[0];
+    assert_eq!(udiff.classification, DifferenceClassification::Unexplained);
+    assert_eq!(udiff.unexplained_unapplied_payments_delta, Cents(5_000));
+    assert_eq!(udiff.unexplained_net_delta, Cents(-5_000));
 }

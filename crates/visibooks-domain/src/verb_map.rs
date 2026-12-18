@@ -544,7 +544,7 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "get_ar_aging",
         phase: Some(3),
         status: VerbStatus::Carried,
-        command: None,
+        command: Some("report.ar_aging"),
         variant: None,
         rails_route: "GET /api/v1/books/agent/ar_aging",
         rails_scope: "agent:read",

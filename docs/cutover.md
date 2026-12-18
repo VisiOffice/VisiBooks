@@ -102,6 +102,11 @@ Exit codes:
   count, computed on the Rust side with `reports::posted_account_totals_before`,
   `reports::posted_detail_lines_in_range`, and
   `general_ledger::account_general_ledger`.
+- **AR aging as of the verification date** (to the cent, per currency):
+  computed on the Rust side with `visibooks_store::ar_aging::load_ar_aging_inputs`
+  and `visibooks_domain::ar_aging::compute_ar_aging`, compared against legacy
+  Rails and Rails recomputed under the rebuild's as-of + unapplied-payment
+  rules, along with the functional-currency A/R control account tie-out.
 - **Period and account mappings**: verifies every Rails period and account is
   mapped in `import_id_map` with matching dates and account metadata, and that
   no extra unmapped periods or accounts exist in VisiBooks.
@@ -118,6 +123,11 @@ recomputing the Rails snapshot under the rebuild's rules rather than guessing:
 - `inactive_accounts_retained`: VisiBooks keeps inactive accounts with
   historical activity on the Trial Balance so totals always tie to the ledger,
   whereas legacy Rails dropped inactive accounts.
+- `ar_aging_as_of_and_unapplied`: VisiBooks computes AR aging as of the
+  verification date from posted invoices and active payment applications dated
+  on or before `as_of` and shows unapplied confirmed payments separately,
+  whereas legacy Rails read current `balance_due_cents` and omitted unapplied
+  payments.
 
 If recomputing Rails with those rules matches VisiBooks to the cent, the
 difference is marked `explained`. Any other mismatch is marked `unexplained`
@@ -128,7 +138,6 @@ and fails verification (`exit 1`).
 Until Phase 2 subledgers and bank feeds land, `verify-report.json` explicitly
 lists these areas as `not_checked` rather than silently omitting them:
 
-- `ar_aging`
 - `ap_aging`
 - `open_items`
 - `bank_balances`
