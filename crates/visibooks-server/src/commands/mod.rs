@@ -69,6 +69,7 @@ use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::{Store, Tx, access};
 
 use crate::credentials::CredentialCipher;
+use crate::mailer::Mailer;
 use crate::provider::ProviderRegistry;
 use crate::storage::BlobStore;
 use crate::{Actor, AppState};
@@ -218,6 +219,9 @@ pub struct Cx<'a> {
     pub blobs: &'a Arc<dyn BlobStore>,
     pub credential_cipher: &'a CredentialCipher,
     pub providers: &'a Arc<ProviderRegistry>,
+    pub mailer: &'a Arc<dyn Mailer>,
+    /// Entitlement plan resolved for this company (e.g. `None`, `"free"`, `"pro"`).
+    pub entitlement_plan: Option<String>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -463,7 +467,8 @@ where
             "this agent key belongs to another company".into(),
         ));
     }
-    crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
+    let entitlement_decision =
+        crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);
     let mut tx = state.store.begin(company_id).await?;
@@ -597,6 +602,8 @@ where
         blobs: &state.blobs,
         credential_cipher: &state.credential_cipher,
         providers: &state.providers,
+        mailer: &state.mailer,
+        entitlement_plan: entitlement_decision.plan,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),

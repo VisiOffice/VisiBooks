@@ -8,6 +8,7 @@ use sqlx::{Acquire, PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::invoice::{InvoiceStatus, Quantity};
+use visibooks_domain::mail::InvoiceSendStatus;
 use visibooks_domain::search::like_substring_pattern;
 
 use crate::import::UpsertOutcome;
@@ -44,6 +45,8 @@ pub struct Invoice {
     pub external_updated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub last_send_status: Option<InvoiceSendStatus>,
+    pub last_send_error: Option<String>,
 }
 
 /// Stored invoice header paired with its contact's display name.
@@ -81,13 +84,15 @@ const INVOICE_COLS: &str = "id, contact_id, invoice_number, status, issue_date, 
     default_tax_rate_id, subtotal_cents, discount_cents, tax_cents, total_cents, \
     amount_paid_cents, balance_due_cents, notes, journal_entry_id, posted_at, \
     voided_at, last_sent_at, payment_token, reminder_policy_id, reminders_paused, \
-    source, external_id, external_created_at, external_updated_at, created_at, updated_at";
+    source, external_id, external_created_at, external_updated_at, created_at, updated_at, \
+    last_send_status, last_send_error";
 
 const INVOICE_COLS_ALIASED: &str = "i.id, i.contact_id, i.invoice_number, i.status, i.issue_date, i.due_date, \
     i.currency, i.default_tax_rate_id, i.subtotal_cents, i.discount_cents, i.tax_cents, i.total_cents, \
     i.amount_paid_cents, i.balance_due_cents, i.notes, i.journal_entry_id, i.posted_at, \
     i.voided_at, i.last_sent_at, i.payment_token, i.reminder_policy_id, i.reminders_paused, \
-    i.source, i.external_id, i.external_created_at, i.external_updated_at, i.created_at, i.updated_at";
+    i.source, i.external_id, i.external_created_at, i.external_updated_at, i.created_at, i.updated_at, \
+    i.last_send_status, i.last_send_error";
 
 const LINE_COLS: &str = "id, invoice_id, position, description, quantity::text AS quantity, \
     unit_price_cents, amount_cents, tax_rate_id, tax_rate_millipercent_snapshot, \
@@ -98,6 +103,12 @@ fn invoice_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Invoice> {
     let raw_status: &str = r.get("status");
     let status = InvoiceStatus::parse(raw_status)
         .ok_or_else(|| anyhow::anyhow!("invalid invoice status in db: {raw_status}"))?;
+    let raw_send_status: Option<&str> = r.get("last_send_status");
+    let last_send_status = raw_send_status
+        .map(|s| {
+            InvoiceSendStatus::parse(s).ok_or_else(|| anyhow::anyhow!("invalid invoice last_send_status in db: {s}"))
+        })
+        .transpose()?;
     Ok(Invoice {
         id: r.get("id"),
         contact_id: r.get("contact_id"),
@@ -127,6 +138,8 @@ fn invoice_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Invoice> {
         external_updated_at: r.get("external_updated_at"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
+        last_send_status,
+        last_send_error: r.get("last_send_error"),
     })
 }
 
@@ -1310,6 +1323,58 @@ pub async fn update_payment_balances(
         .bind(id)
         .bind(amount_paid_cents.0)
         .bind(balance_due_cents.0)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
+}
+
+// ── Invoice email delivery tracking (#72) ─────────────────────────────────────
+
+/// Stamps `last_sent_at`, sets `last_send_status = 'sent'`, and clears
+/// `last_send_error` on a posted invoice.
+pub async fn record_email_sent(tx: &mut Tx, id: Uuid, now: DateTime<Utc>) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET last_sent_at = $2, \
+             last_send_status = 'sent', \
+             last_send_error = NULL, \
+             updated_at = $2 \
+         WHERE id = $1 AND status = 'posted' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
+}
+
+/// Records a non-sent email delivery outcome (such as `daily_cap`,
+/// `no_recipients`, or `failed`) on a posted invoice without touching
+/// `last_sent_at`.
+pub async fn record_send_status(
+    tx: &mut Tx,
+    id: Uuid,
+    status: InvoiceSendStatus,
+    error: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET last_send_status = $2, \
+             last_send_error = $3, \
+             updated_at = $4 \
+         WHERE id = $1 AND status = 'posted' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(status.as_str())
+        .bind(error)
         .bind(now)
         .fetch_optional(&mut **tx)
         .await

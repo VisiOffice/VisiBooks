@@ -61,6 +61,9 @@ impl TableImporter for SettingsImporter {
             let has_payment_clearing = cx
                 .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "payment_clearing_account_id")
                 .await?;
+            let has_auto_send_on_post = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "auto_send_on_post")
+                .await?;
             let gain_loss_expr = if has_default_gain_loss {
                 "default_gain_loss_account_id"
             } else {
@@ -70,6 +73,11 @@ impl TableImporter for SettingsImporter {
                 "payment_clearing_account_id"
             } else {
                 "NULL::bigint AS payment_clearing_account_id"
+            };
+            let auto_send_expr = if has_auto_send_on_post {
+                "COALESCE(auto_send_on_post, false) AS auto_send_on_post"
+            } else {
+                "false AS auto_send_on_post"
             };
             let select_sql = format!(
                 "SELECT id,
@@ -85,6 +93,7 @@ impl TableImporter for SettingsImporter {
                         ledger_start_date,
                         {gain_loss_expr},
                         {clearing_expr},
+                        {auto_send_expr},
                         inbox_token,
                         created_at::timestamptz AS created_at,
                         updated_at::timestamptz AS updated_at
@@ -132,6 +141,7 @@ impl TableImporter for SettingsImporter {
             let ledger_start_date: Option<NaiveDate> = row.get("ledger_start_date");
             let rails_default_gain_loss_account_id: Option<i64> = row.get("default_gain_loss_account_id");
             let rails_payment_clearing_account_id: Option<i64> = row.get("payment_clearing_account_id");
+            let auto_send_on_post: bool = row.get("auto_send_on_post");
             let raw_inbox_token: Option<String> = row.get("inbox_token");
             let created_at: DateTime<Utc> = row.get("created_at");
             let updated_at: DateTime<Utc> = row.get("updated_at");
@@ -228,6 +238,7 @@ impl TableImporter for SettingsImporter {
                 ledger_start_date,
                 default_gain_loss_account_id,
                 payment_clearing_account_id,
+                auto_send_on_post,
                 created_at,
                 updated_at,
             };

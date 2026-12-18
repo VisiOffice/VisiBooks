@@ -7,6 +7,7 @@ pub mod confirm;
 pub mod credentials;
 pub mod entitlement;
 pub mod invariants;
+pub mod mailer;
 pub mod mcp;
 pub mod provider;
 pub mod storage;
@@ -54,6 +55,8 @@ pub struct AppState {
     pub credential_cipher: credentials::CredentialCipher,
     /// Registry of bank/card provider adapters.
     pub providers: Arc<provider::ProviderRegistry>,
+    /// Outbound email transport (defaults to [`mailer::RecordingMailer`]).
+    pub mailer: Arc<dyn mailer::Mailer>,
 }
 
 impl AppState {
@@ -74,6 +77,7 @@ impl AppState {
             blobs: Arc::new(storage::LocalBlobStore::new(default_blob_dir, download_key)),
             credential_cipher,
             providers: Arc::new(provider::ProviderRegistry::default()),
+            mailer: Arc::new(mailer::RecordingMailer::default()),
         }
     }
 }
@@ -100,6 +104,10 @@ const MAX_COMMAND_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
     let webauth_router = state.webauth.as_ref().map(webauth::Auth::router);
+    // SEAM(#78): Unauthenticated public invoice routes
+    // (`/public/invoices/{token}/view`, `/public/invoices/{token}/pdf`,
+    // `/public/pay/{token}`) and the AWS SES delivery webhook
+    // (`/webhooks/ses`) land in #78.
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
@@ -333,9 +341,9 @@ async fn run_command(
 pub(crate) async fn check_entitlement(
     state: &AppState,
     query: &entitlement::EntitlementQuery,
-) -> Result<(), CommandError> {
+) -> Result<entitlement::EntitlementDecision, CommandError> {
     match state.entitlement.check(query).await {
-        Ok(decision) if decision.allowed => Ok(()),
+        Ok(decision) if decision.allowed => Ok(decision),
         Ok(decision) => {
             let message = decision
                 .reason

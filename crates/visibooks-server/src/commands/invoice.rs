@@ -1,28 +1,38 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::attachment::DOWNLOAD_URL_TTL_SECS;
 use visibooks_domain::invoice::{
     self, InvoiceCalculationError, InvoiceLineCalcInput, InvoicePostingAccounts, InvoicePostingError,
     InvoicePostingInput, InvoicePostingLine, InvoiceStatus, InvoiceValidationError, MAX_EXTERNAL_CHARS,
     MAX_INVOICE_NUMBER_CHARS, MAX_NOTES_CHARS, Quantity,
 };
+use visibooks_domain::invoice_pdf::{self, InvoicePdfInput, InvoicePdfLine};
 use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
+use visibooks_domain::mail::{
+    self, EmailKind, InvoiceEmailConfig, InvoiceEmailInput, InvoiceEmailLine, InvoiceSendStatus, OutboxStatus,
+};
 use visibooks_domain::service::InvoiceLineOverrides;
 use visibooks_domain::tax_rate::{self, TaxAccountDestination, TaxRateAccounts, TaxSide};
 use visibooks_store::invoices::{
     self, Invoice, InvoiceFilter, InvoiceLine, InvoiceLinePostUpdate, NewDraftInvoice, NewInvoiceLine,
     PostInvoiceUpdate, UpdateDraftInvoice, WriteError,
 };
-use visibooks_store::{accounts, contacts, journal, periods, segments, services, settings, tax_rates};
+use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry};
+use visibooks_store::{access, accounts, contacts, journal, periods, segments, services, settings, tax_rates};
 
 use super::journal as journal_cmd;
 use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
+use crate::mailer::{MailAttachment, OutboundEmail};
+use crate::storage::SignedDownloadRequest;
 
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const MAX_LIST_LIMIT: i64 = 500;
@@ -36,6 +46,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "invoice.delete" => delete(cx, parse(input)?).await,
         "invoice.post" => post(cx, parse(input)?).await,
         "invoice.void" => void(cx, parse(input)?).await,
+        "invoice.pdf" => pdf(cx, parse(input)?).await,
+        "invoice.send" => send(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -116,6 +128,8 @@ struct SerializedInvoice {
     external_id: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    last_send_status: Option<InvoiceSendStatus>,
+    last_send_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -175,6 +189,8 @@ fn serialize_invoice(inv: Invoice, contact_name: String) -> SerializedInvoice {
         external_id: inv.external_id,
         created_at: inv.created_at,
         updated_at: inv.updated_at,
+        last_send_status: inv.last_send_status,
+        last_send_error: inv.last_send_error,
     }
 }
 
@@ -1075,6 +1091,7 @@ pub(crate) struct PostedInvoiceOutcome {
     pub(crate) detail: Value,
     pub(crate) journal_entry: Value,
     pub(crate) journal_entry_id: Uuid,
+    pub(crate) auto_send: Option<Value>,
 }
 
 /// Posts a draft customer invoice in the caller's transaction:
@@ -1344,7 +1361,7 @@ pub(crate) async fn post_invoice_in_tx(
     // Always issue a public payment token (never gated on payment processor setup).
     let payment_token = before.payment_token.unwrap_or_else(new_payment_token);
 
-    let posted = invoices::mark_posted(
+    let mut posted = invoices::mark_posted(
         &mut cx.tx,
         before.id,
         PostInvoiceUpdate {
@@ -1363,14 +1380,6 @@ pub(crate) async fn post_invoice_in_tx(
     .ok_or_else(|| CommandError::conflict_with("invoice_not_draft", "invoice is no longer a draft", Map::new()))?;
 
     let stored_lines = invoices::list_lines(&mut cx.tx, posted.id).await?;
-    let detail = serde_json::to_value(SerializedInvoiceDetail {
-        invoice: serialize_invoice(posted.clone(), contact.name),
-        lines: stored_lines
-            .into_iter()
-            .map(|l| serialize_line(l, &rate_lookup))
-            .collect(),
-    })
-    .map_err(|e| CommandError::Internal(e.into()))?;
 
     let je_summary = json!({
         "id": posted_je.id,
@@ -1411,21 +1420,46 @@ pub(crate) async fn post_invoice_in_tx(
     )
     .await?;
 
+    let auto_send = if company_settings.auto_send_on_post {
+        let (updated_inv, summary) =
+            auto_send_posted_invoice(cx, &posted, &stored_lines, &contact, &rate_lookup).await?;
+        posted = updated_inv;
+        Some(summary)
+    } else {
+        None
+    };
+
+    let detail = serde_json::to_value(SerializedInvoiceDetail {
+        invoice: serialize_invoice(posted.clone(), contact.name),
+        lines: stored_lines
+            .into_iter()
+            .map(|l| serialize_line(l, &rate_lookup))
+            .collect(),
+    })
+    .map_err(|e| CommandError::Internal(e.into()))?;
+
     Ok(PostedInvoiceOutcome {
         invoice: posted,
         detail,
         journal_entry: je_summary,
         journal_entry_id: posted_je.id,
+        auto_send,
     })
 }
 
 async fn post(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     let outcome = post_invoice_in_tx(cx, input.id).await?;
-    Ok(json!({
+    let mut body = json!({
         "invoice": outcome.detail,
         "journal_entry": outcome.journal_entry,
         "would_debit_ar_minor": outcome.invoice.total_cents,
-    }))
+    });
+    if let Some(auto_send) = outcome.auto_send
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("auto_send".into(), auto_send);
+    }
+    Ok(body)
 }
 
 async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
@@ -1502,4 +1536,695 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         "invoice": detail,
         "reversal_entry_id": reversal_entry_id,
     }))
+}
+
+// ── PDF rendering & email delivery (#72) ──────────────────────────────────────
+
+const PDF_CONTENT_TYPE: &str = "application/pdf";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendInput {
+    id: Uuid,
+    to: Option<Vec<String>>,
+    #[serde(default = "default_true")]
+    attach_pdf: bool,
+}
+
+async fn resolve_tax_rate_label_for_invoice(
+    cx: &mut Cx<'_>,
+    inv: &Invoice,
+    lines: &[InvoiceLine],
+    rate_lookup: &HashMap<Uuid, i32>,
+) -> Result<Option<String>, CommandError> {
+    let line_rates: Vec<Option<i32>> = lines
+        .iter()
+        .map(|l| {
+            l.tax_rate_millipercent_snapshot
+                .or_else(|| l.tax_rate_id.and_then(|id| rate_lookup.get(&id).copied()))
+        })
+        .collect();
+    let default_rate = match inv.default_tax_rate_id {
+        Some(tid) => match rate_lookup.get(&tid).copied() {
+            Some(r) => Some(r),
+            None => tax_rates::get_by_id(&mut cx.tx, tid)
+                .await?
+                .map(|t| t.rate_millipercent),
+        },
+        None => None,
+    };
+    Ok(mail::resolve_invoice_tax_rate_label(&line_rates, default_rate))
+}
+
+struct InvoiceRenderContext<'a> {
+    company_name: &'a str,
+    inv: &'a Invoice,
+    lines: &'a [InvoiceLine],
+    contact: &'a contacts::Contact,
+    tax_rate_label: Option<&'a str>,
+}
+
+fn render_invoice_pdf_with_context(ctx: &InvoiceRenderContext<'_>) -> Vec<u8> {
+    let pdf_lines: Vec<InvoicePdfLine> = ctx
+        .lines
+        .iter()
+        .map(|l| InvoicePdfLine {
+            description: l.description.clone(),
+            quantity: l.quantity,
+            unit_price_cents: l.unit_price_cents,
+            amount_cents: l.amount_cents,
+        })
+        .collect();
+    invoice_pdf::render_invoice_pdf(&InvoicePdfInput {
+        company_name: ctx.company_name,
+        invoice_number: ctx.inv.invoice_number.as_deref(),
+        status: ctx.inv.status,
+        issue_date: ctx.inv.issue_date,
+        due_date: ctx.inv.due_date,
+        currency: &ctx.inv.currency,
+        contact_name: &ctx.contact.name,
+        contact_email: ctx.contact.email.as_deref(),
+        billing_address: &ctx.contact.billing_address,
+        subtotal_cents: ctx.inv.subtotal_cents,
+        discount_cents: ctx.inv.discount_cents,
+        tax_cents: ctx.inv.tax_cents,
+        tax_rate_label: ctx.tax_rate_label,
+        total_cents: ctx.inv.total_cents,
+        amount_paid_cents: ctx.inv.amount_paid_cents,
+        balance_due_cents: ctx.inv.balance_due_cents,
+        notes: ctx.inv.notes.as_deref(),
+        lines: &pdf_lines,
+    })
+}
+
+fn build_outbound_invoice_email(
+    cx: &Cx<'_>,
+    ctx: &InvoiceRenderContext<'_>,
+    recipients: Vec<String>,
+    attach_pdf: bool,
+) -> OutboundEmail {
+    let number_label = ctx.inv.invoice_number.as_deref().unwrap_or("Draft");
+    let email_lines: Vec<InvoiceEmailLine> = ctx
+        .lines
+        .iter()
+        .map(|l| InvoiceEmailLine {
+            description: l.description.clone(),
+            quantity: l.quantity,
+            unit_price_cents: l.unit_price_cents,
+            amount_cents: l.amount_cents,
+        })
+        .collect();
+    let cfg = cx.mailer.config();
+    let rendered = mail::build_invoice_posted_email(
+        &InvoiceEmailInput {
+            company_name: ctx.company_name,
+            invoice_id: ctx.inv.id,
+            invoice_number: number_label,
+            status: ctx.inv.status,
+            issue_date: ctx.inv.issue_date,
+            due_date: ctx.inv.due_date,
+            currency: &ctx.inv.currency,
+            contact_name: &ctx.contact.name,
+            subtotal_cents: ctx.inv.subtotal_cents,
+            discount_cents: ctx.inv.discount_cents,
+            tax_cents: ctx.inv.tax_cents,
+            tax_rate_label: ctx.tax_rate_label,
+            total_cents: ctx.inv.total_cents,
+            amount_paid_cents: ctx.inv.amount_paid_cents,
+            balance_due_cents: ctx.inv.balance_due_cents,
+            notes: ctx.inv.notes.as_deref(),
+            payment_token: ctx.inv.payment_token.as_deref(),
+            lines: &email_lines,
+        },
+        &InvoiceEmailConfig {
+            from_email: &cfg.from_email,
+            public_origin: &cfg.public_origin,
+            app_origin: &cfg.app_origin,
+            ses_configuration_set: cfg.ses_configuration_set.as_deref(),
+        },
+        recipients,
+    );
+
+    let mut attachments = Vec::new();
+    if attach_pdf {
+        let pdf_bytes = render_invoice_pdf_with_context(ctx);
+        attachments.push(MailAttachment {
+            filename: rendered.attachment_filename,
+            content_type: PDF_CONTENT_TYPE.to_owned(),
+            content: pdf_bytes,
+        });
+    }
+
+    OutboundEmail {
+        kind: EmailKind::InvoicePosted,
+        from: rendered.from,
+        to: rendered.to,
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: None,
+        subject: rendered.subject,
+        text_body: rendered.text_body,
+        html_body: Some(rendered.html_body),
+        headers: rendered.headers,
+        attachments,
+    }
+}
+
+/// Renders an invoice PDF and returns a signed download URL through the
+/// existing blob download pattern (`GET /api/blobs/download?token=...` or S3
+/// presigned URL).
+///
+/// SEAM(#78): Unauthenticated public PDF downloads at
+/// `/public/invoices/:token/pdf` will reuse [`render_invoice_pdf_with_context`].
+async fn pdf(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let found = invoices::get_by_id(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    let inv = found.invoice;
+    let company = access::get_company(&mut cx.tx, cx.company_id)
+        .await?
+        .ok_or(CommandError::NotFound("company"))?;
+    let contact = contacts::get_by_id(&mut cx.tx, inv.contact_id)
+        .await?
+        .ok_or(CommandError::NotFound("contact"))?;
+    let lines = invoices::list_lines(&mut cx.tx, inv.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let tax_rate_label = resolve_tax_rate_label_for_invoice(cx, &inv, &lines, &rate_lookup).await?;
+
+    let render_ctx = InvoiceRenderContext {
+        company_name: &company.name,
+        inv: &inv,
+        lines: &lines,
+        contact: &contact,
+        tax_rate_label: tax_rate_label.as_deref(),
+    };
+    let pdf_bytes = render_invoice_pdf_with_context(&render_ctx);
+    let sha256 = hex::encode(Sha256::digest(&pdf_bytes));
+    let byte_size = i64::try_from(pdf_bytes.len()).map_err(|_| CommandError::Invalid("pdf size overflow".into()))?;
+    let filename = mail::invoice_pdf_filename(inv.id, inv.invoice_number.as_deref());
+    let blob_key = format!("companies/{}/invoice_pdfs/{}/{sha256}.pdf", cx.company_id, inv.id);
+
+    if cx.preview {
+        return Ok(json!({
+            "invoice_id": inv.id,
+            "invoice_number": inv.invoice_number,
+            "filename": filename,
+            "content_type": PDF_CONTENT_TYPE,
+            "byte_size": byte_size,
+            "sha256": sha256,
+        }));
+    }
+
+    cx.blobs
+        .put(&blob_key, &pdf_bytes, PDF_CONTENT_TYPE)
+        .await
+        .map_err(|e| CommandError::Internal(e.into()))?;
+
+    let download_url = cx
+        .blobs
+        .signed_download_url(SignedDownloadRequest {
+            key: &blob_key,
+            filename: &filename,
+            content_type: PDF_CONTENT_TYPE,
+            now: cx.now,
+            expires_in: Duration::from_secs(DOWNLOAD_URL_TTL_SECS),
+        })
+        .await
+        .map_err(|e| CommandError::Internal(e.into()))?;
+    let expires_at = cx.now + chrono::Duration::seconds(DOWNLOAD_URL_TTL_SECS as i64);
+
+    Ok(json!({
+        "invoice_id": inv.id,
+        "invoice_number": inv.invoice_number,
+        "filename": filename,
+        "content_type": PDF_CONTENT_TYPE,
+        "byte_size": byte_size,
+        "sha256": sha256,
+        "download_url": download_url,
+        "download_url_expires_at": expires_at,
+    }))
+}
+
+async fn persist_failed_outbox_audit(cx: &Cx<'_>, outbound: &OutboundEmail, invoice_id: Uuid, error_message: &str) {
+    let Ok(mut audit_tx) = cx.store.begin(cx.company_id).await else {
+        tracing::warn!(invoice_id = %invoice_id, "failed to open audit tx for failed email outbox row");
+        return;
+    };
+    let res = mail_store::record_outbox(
+        &mut audit_tx,
+        cx.company_id,
+        NewOutboxEntry {
+            kind: outbound.kind,
+            recipients: &outbound.to,
+            from_address: &outbound.from,
+            subject: &outbound.subject,
+            related_record_type: Some("invoice"),
+            related_record_id: Some(invoice_id),
+            status: OutboxStatus::Failed,
+            error: Some(error_message),
+            provider_message_id: None,
+            sent_at: None,
+        },
+        cx.now,
+    )
+    .await;
+    if res.is_ok() {
+        let _ = audit_tx.commit().await;
+    } else {
+        let _ = audit_tx.rollback().await;
+    }
+}
+
+async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> {
+    let inv = invoices::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if inv.status != InvoiceStatus::Posted {
+        return Err(CommandError::conflict_with(
+            "invoice_not_posted",
+            format!("only posted invoices can be sent (current status: {})", inv.status),
+            Map::new(),
+        ));
+    }
+
+    let company = access::get_company(&mut cx.tx, cx.company_id)
+        .await?
+        .ok_or(CommandError::NotFound("company"))?;
+    let contact = contacts::get_by_id(&mut cx.tx, inv.contact_id)
+        .await?
+        .ok_or(CommandError::NotFound("contact"))?;
+
+    let recipients = match input.to {
+        Some(ref raw) => mail::normalize_recipients(raw).map_err(|e| CommandError::Invalid(e.to_string()))?,
+        None => mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients)
+            .map_err(|e| CommandError::Invalid(e.to_string()))?,
+    };
+    if recipients.is_empty() {
+        return Err(CommandError::refused(
+            "no_recipients",
+            "no email recipients available for this invoice",
+        ));
+    }
+
+    let cap = mail::daily_email_cap_for_plan(cx.entitlement_plan.as_deref());
+    let sent_date = cx.now.date_naive();
+    let cap_result = mail_store::try_consume_daily_cap(&mut cx.tx, cx.company_id, sent_date, cap, cx.now).await?;
+    let new_daily_count = match cap_result {
+        CapAttempt::Allowed { new_count, .. } => new_count,
+        CapAttempt::Exceeded { cap, .. } => {
+            return Err(CommandError::refused(
+                "daily_email_cap_reached",
+                format!("daily email limit reached ({cap}); try again tomorrow"),
+            ));
+        }
+    };
+
+    let lines = invoices::list_lines(&mut cx.tx, inv.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let tax_rate_label = resolve_tax_rate_label_for_invoice(cx, &inv, &lines, &rate_lookup).await?;
+
+    let render_ctx = InvoiceRenderContext {
+        company_name: &company.name,
+        inv: &inv,
+        lines: &lines,
+        contact: &contact,
+        tax_rate_label: tax_rate_label.as_deref(),
+    };
+    let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, input.attach_pdf);
+
+    let (outbox_row, provider_message_id) = if cx.preview {
+        // Preview never dispatches an external email; transaction rolls back.
+        let row = mail_store::record_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            NewOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("invoice"),
+                related_record_id: Some(inv.id),
+                status: OutboxStatus::Pending,
+                error: None,
+                provider_message_id: None,
+                sent_at: None,
+            },
+            cx.now,
+        )
+        .await?;
+        (row, None)
+    } else {
+        match cx.mailer.send(&outbound).await {
+            Ok(receipt) => {
+                let row = mail_store::record_outbox(
+                    &mut cx.tx,
+                    cx.company_id,
+                    NewOutboxEntry {
+                        kind: outbound.kind,
+                        recipients: &outbound.to,
+                        from_address: &outbound.from,
+                        subject: &outbound.subject,
+                        related_record_type: Some("invoice"),
+                        related_record_id: Some(inv.id),
+                        status: OutboxStatus::Sent,
+                        error: None,
+                        provider_message_id: Some(&receipt.message_id),
+                        sent_at: Some(cx.now),
+                    },
+                    cx.now,
+                )
+                .await?;
+                (row, Some(receipt.message_id))
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                persist_failed_outbox_audit(cx, &outbound, inv.id, &err_msg).await;
+                return Err(CommandError::refused(
+                    "email_delivery_failed",
+                    format!("failed to send invoice email: {err_msg}"),
+                ));
+            }
+        }
+    };
+
+    let updated = invoices::record_email_sent(&mut cx.tx, inv.id, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or_else(|| CommandError::conflict_with("invoice_not_posted", "invoice is no longer posted", Map::new()))?;
+
+    cx.emit(
+        "invoice_email_sent",
+        Some(updated.id),
+        json!({
+            "invoice_id": updated.id,
+            "invoice_number": updated.invoice_number,
+            "recipients": outbound.to,
+            "outbox_id": outbox_row.id,
+            "attach_pdf": input.attach_pdf,
+            "auto_sent": false,
+            "provider_message_id": provider_message_id,
+        }),
+    )
+    .await?;
+
+    let detail = SerializedInvoiceDetail {
+        invoice: serialize_invoice(updated.clone(), contact.name),
+        lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
+    };
+
+    Ok(json!({
+        "sent": !cx.preview,
+        "recipients": outbound.to,
+        "from": outbound.from,
+        "subject": outbound.subject,
+        "attach_pdf": input.attach_pdf,
+        "outbox_id": outbox_row.id,
+        "provider_message_id": provider_message_id,
+        "last_sent_at": updated.last_sent_at,
+        "daily_emails_sent": new_daily_count,
+        "daily_email_cap": cap,
+        "invoice": detail,
+    }))
+}
+
+/// Auto-sends a newly posted invoice when `company_settings.auto_send_on_post`
+/// is enabled. Never fails the invoice posting: records `no_recipients`,
+/// `daily_cap`, or `failed` directly on the invoice and in `email_outbox` so
+/// skips and failures are surfaced instead of swallowed silently.
+async fn auto_send_posted_invoice(
+    cx: &mut Cx<'_>,
+    posted: &Invoice,
+    lines: &[InvoiceLine],
+    contact: &contacts::Contact,
+    rate_lookup: &HashMap<Uuid, i32>,
+) -> Result<(Invoice, Value), CommandError> {
+    let recipients = match mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients) {
+        Ok(list) => list,
+        Err(err) => {
+            let msg = err.to_string();
+            let updated =
+                invoices::record_send_status(&mut cx.tx, posted.id, InvoiceSendStatus::Failed, Some(&msg), cx.now)
+                    .await
+                    .map_err(write_err)?
+                    .unwrap_or_else(|| posted.clone());
+            return Ok((
+                updated,
+                json!({
+                    "attempted": true,
+                    "sent": false,
+                    "status": InvoiceSendStatus::Failed,
+                    "error": msg,
+                    "recipients": [],
+                }),
+            ));
+        }
+    };
+
+    if recipients.is_empty() {
+        let updated =
+            invoices::record_send_status(&mut cx.tx, posted.id, InvoiceSendStatus::NoRecipients, None, cx.now)
+                .await
+                .map_err(write_err)?
+                .unwrap_or_else(|| posted.clone());
+        return Ok((
+            updated,
+            json!({
+                "attempted": true,
+                "sent": false,
+                "status": InvoiceSendStatus::NoRecipients,
+                "recipients": [],
+            }),
+        ));
+    }
+
+    let company = access::get_company(&mut cx.tx, cx.company_id)
+        .await?
+        .ok_or(CommandError::NotFound("company"))?;
+    let tax_rate_label = resolve_tax_rate_label_for_invoice(cx, posted, lines, rate_lookup).await?;
+
+    let render_ctx = InvoiceRenderContext {
+        company_name: &company.name,
+        inv: posted,
+        lines,
+        contact,
+        tax_rate_label: tax_rate_label.as_deref(),
+    };
+
+    let cap = mail::daily_email_cap_for_plan(cx.entitlement_plan.as_deref());
+    let sent_date = cx.now.date_naive();
+    let cap_result = mail_store::try_consume_daily_cap(&mut cx.tx, cx.company_id, sent_date, cap, cx.now).await?;
+    if let CapAttempt::Exceeded { cap, .. } = cap_result {
+        let err_msg = format!("daily email limit reached ({cap})");
+        let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, false);
+        let outbox = mail_store::record_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            NewOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("invoice"),
+                related_record_id: Some(posted.id),
+                status: OutboxStatus::SkippedDailyCap,
+                error: Some("daily_cap"),
+                provider_message_id: None,
+                sent_at: None,
+            },
+            cx.now,
+        )
+        .await?;
+        let updated = invoices::record_send_status(
+            &mut cx.tx,
+            posted.id,
+            InvoiceSendStatus::DailyCap,
+            Some(&err_msg),
+            cx.now,
+        )
+        .await
+        .map_err(write_err)?
+        .unwrap_or_else(|| posted.clone());
+        cx.emit(
+            "invoice_email_skipped",
+            Some(updated.id),
+            json!({
+                "invoice_id": updated.id,
+                "invoice_number": updated.invoice_number,
+                "reason": "daily_cap",
+                "daily_email_cap": cap,
+                "recipients": outbound.to,
+                "outbox_id": outbox.id,
+            }),
+        )
+        .await?;
+        return Ok((
+            updated,
+            json!({
+                "attempted": true,
+                "sent": false,
+                "status": InvoiceSendStatus::DailyCap,
+                "reason": "daily_cap",
+                "daily_email_cap": cap,
+                "recipients": outbound.to,
+                "outbox_id": outbox.id,
+            }),
+        ));
+    }
+
+    let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, true);
+
+    if cx.preview {
+        let outbox = mail_store::record_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            NewOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("invoice"),
+                related_record_id: Some(posted.id),
+                status: OutboxStatus::Pending,
+                error: None,
+                provider_message_id: None,
+                sent_at: None,
+            },
+            cx.now,
+        )
+        .await?;
+        let updated = invoices::record_email_sent(&mut cx.tx, posted.id, cx.now)
+            .await
+            .map_err(write_err)?
+            .unwrap_or_else(|| posted.clone());
+        cx.emit(
+            "invoice_email_sent",
+            Some(updated.id),
+            json!({
+                "invoice_id": updated.id,
+                "invoice_number": updated.invoice_number,
+                "recipients": outbound.to,
+                "outbox_id": outbox.id,
+                "attach_pdf": true,
+                "auto_sent": true,
+            }),
+        )
+        .await?;
+        return Ok((
+            updated,
+            json!({
+                "attempted": true,
+                "sent": false,
+                "status": InvoiceSendStatus::Sent,
+                "recipients": outbound.to,
+                "outbox_id": outbox.id,
+            }),
+        ));
+    }
+
+    match cx.mailer.send(&outbound).await {
+        Ok(receipt) => {
+            let outbox = mail_store::record_outbox(
+                &mut cx.tx,
+                cx.company_id,
+                NewOutboxEntry {
+                    kind: outbound.kind,
+                    recipients: &outbound.to,
+                    from_address: &outbound.from,
+                    subject: &outbound.subject,
+                    related_record_type: Some("invoice"),
+                    related_record_id: Some(posted.id),
+                    status: OutboxStatus::Sent,
+                    error: None,
+                    provider_message_id: Some(&receipt.message_id),
+                    sent_at: Some(cx.now),
+                },
+                cx.now,
+            )
+            .await?;
+            let updated = invoices::record_email_sent(&mut cx.tx, posted.id, cx.now)
+                .await
+                .map_err(write_err)?
+                .unwrap_or_else(|| posted.clone());
+            cx.emit(
+                "invoice_email_sent",
+                Some(updated.id),
+                json!({
+                    "invoice_id": updated.id,
+                    "invoice_number": updated.invoice_number,
+                    "recipients": outbound.to,
+                    "outbox_id": outbox.id,
+                    "attach_pdf": true,
+                    "auto_sent": true,
+                    "provider_message_id": receipt.message_id,
+                }),
+            )
+            .await?;
+            Ok((
+                updated,
+                json!({
+                    "attempted": true,
+                    "sent": true,
+                    "status": InvoiceSendStatus::Sent,
+                    "recipients": outbound.to,
+                    "outbox_id": outbox.id,
+                    "provider_message_id": receipt.message_id,
+                }),
+            ))
+        }
+        Err(err) => {
+            let err_msg = err.to_string();
+            mail_store::refund_daily_cap(&mut cx.tx, cx.company_id, sent_date, cx.now).await?;
+            let outbox = mail_store::record_outbox(
+                &mut cx.tx,
+                cx.company_id,
+                NewOutboxEntry {
+                    kind: outbound.kind,
+                    recipients: &outbound.to,
+                    from_address: &outbound.from,
+                    subject: &outbound.subject,
+                    related_record_type: Some("invoice"),
+                    related_record_id: Some(posted.id),
+                    status: OutboxStatus::Failed,
+                    error: Some(&err_msg),
+                    provider_message_id: None,
+                    sent_at: None,
+                },
+                cx.now,
+            )
+            .await?;
+            let updated =
+                invoices::record_send_status(&mut cx.tx, posted.id, InvoiceSendStatus::Failed, Some(&err_msg), cx.now)
+                    .await
+                    .map_err(write_err)?
+                    .unwrap_or_else(|| posted.clone());
+            cx.emit(
+                "invoice_email_failed",
+                Some(updated.id),
+                json!({
+                    "invoice_id": updated.id,
+                    "invoice_number": updated.invoice_number,
+                    "recipients": outbound.to,
+                    "outbox_id": outbox.id,
+                    "error": err_msg,
+                }),
+            )
+            .await?;
+            Ok((
+                updated,
+                json!({
+                    "attempted": true,
+                    "sent": false,
+                    "status": InvoiceSendStatus::Failed,
+                    "error": err_msg,
+                    "recipients": outbound.to,
+                    "outbox_id": outbox.id,
+                }),
+            ))
+        }
+    }
 }

@@ -43,3 +43,4 @@ visibooks-import-rails = { path = "../visibooks-import-rails" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+lopdf.workspace = true
