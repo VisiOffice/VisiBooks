@@ -16,6 +16,7 @@ mod bank_transaction;
 mod bill;
 mod business_context;
 mod chart;
+mod clearing;
 mod company;
 mod connection;
 mod contact;
@@ -703,6 +704,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "business_context" => business_context::run(cx, name, input).await,
         "bill" => bill::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
+        "clearing" => clearing::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "contact" => contact::run(cx, name, input).await,
         "credit_note" => credit_note::run(cx, name, input).await,

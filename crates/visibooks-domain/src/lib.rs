@@ -13,6 +13,7 @@ pub mod business_context;
 pub mod cash_flow;
 pub mod categorization;
 pub mod chart;
+pub mod clearing;
 pub mod close_readiness;
 pub mod closing_entry;
 pub mod commands;

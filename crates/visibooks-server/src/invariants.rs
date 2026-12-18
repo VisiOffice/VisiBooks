@@ -29,7 +29,7 @@ use visibooks_domain::invariants::{
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::{
-    Tx, accounts, bills, feed_health, inventory, journal, payments, reports, settings, vendor_payments,
+    Tx, accounts, bills, clearing, feed_health, inventory, journal, payments, reports, settings, vendor_payments,
 };
 
 /// Read-only context supplied to each invariant check inside its savepoint.
@@ -86,10 +86,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
         run: applied_payments_reached_the_ledger,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_CLEARING_COMES_BACK_TO_ZERO,
-        issue: 58,
-        reason: "payment clearing settlement is not yet available",
+        run: clearing_comes_back_to_zero,
     },
     RegisteredCheck::Active {
         name: CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
@@ -558,6 +557,50 @@ pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFutur
         };
 
         Ok(domain::check_subledger_matches_control(&input)?)
+    })
+}
+
+/// `clearing_comes_back_to_zero`: flags a non-zero balance sitting in the
+/// payment clearing account (warning up to 30 days; critical after 30 days).
+pub fn clearing_comes_back_to_zero<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let company_settings = settings::get_or_default(cx.tx, cx.company_id).await?;
+        let account = match company_settings.payment_clearing_account_id {
+            Some(id) => accounts::get_by_id(cx.tx, id).await?,
+            None => payments::find_undeposited_asset_account(cx.tx).await?,
+        };
+        let Some(account) = account else {
+            return Ok(CheckOutcome::Passed);
+        };
+
+        let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
+        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let mut balance_minor: i64 = 0;
+        for line in &lines {
+            if line.account_id == account.id {
+                match line.side {
+                    visibooks_domain::ledger::Side::Debit => balance_minor += line.amount.0,
+                    visibooks_domain::ledger::Side::Credit => balance_minor -= line.amount.0,
+                }
+            }
+        }
+        if balance_minor == 0 {
+            return Ok(CheckOutcome::Passed);
+        }
+
+        let summary = clearing::awaiting_invariant_summary(cx.tx, account.id).await?;
+        let input = visibooks_domain::clearing::ClearingInvariantInput {
+            account_number: account.number,
+            account_name: account.name,
+            balance_cents: Cents(balance_minor),
+            awaiting_customer_count: summary.customer_count,
+            awaiting_vendor_count: summary.vendor_count,
+            oldest_awaiting_at: summary.oldest_at,
+        };
+        Ok(visibooks_domain::clearing::check_clearing_comes_back_to_zero(
+            Some(&input),
+            cx.now.date_naive(),
+        ))
     })
 }
 

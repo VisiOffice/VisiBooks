@@ -403,6 +403,11 @@ pub async fn list_exclusion_blockers(tx: &mut Tx, incoming_id: Uuid) -> anyhow::
             ) AS has_loan_payment,
             EXISTS (
                 SELECT 1
+                FROM clearing_settlements cs
+                WHERE cs.imported_transaction_id = $1
+            ) AS has_clearing_settlement,
+            EXISTS (
+                SELECT 1
                 FROM attachments a
                 WHERE a.record_type = 'imported_transaction'
                   AND a.record_id = $1
@@ -446,6 +451,9 @@ pub async fn list_exclusion_blockers(tx: &mut Tx, incoming_id: Uuid) -> anyhow::
     if row.get::<bool, _>("has_loan_payment") {
         blockers.push("loan payment".to_owned());
     }
+    if row.get::<bool, _>("has_clearing_settlement") {
+        blockers.push("clearing settlement".to_owned());
+    }
     if row.get::<bool, _>("has_attachment") {
         blockers.push("attachment".to_owned());
     }
@@ -458,7 +466,6 @@ pub async fn list_exclusion_blockers(tx: &mut Tx, incoming_id: Uuid) -> anyhow::
     // SEAM(checks): check `checks` ("check") once printed checks land.
     // SEAM(#74/#86): check `payment_matches` ("payment match") once customer/vendor payment matching lands.
     // SEAM(payroll): check `payroll_cash_matches` ("payroll match") once payroll matching lands.
-    // SEAM(clearing): check `clearing_settlements` ("clearing settlement") once clearing settlements land.
     // SEAM(allocations): check `transaction_allocations` ("allocation") once owner allocations land.
     // SEAM(#59): check `payouts` ("payout") once Stripe Connect payouts land.
 

@@ -428,12 +428,11 @@ impl BankTransactionCursor {
 // ── Pure suggestion engines ───────────────────────────────────────────────────
 
 /// Suggestion engine names implemented today in `bank_transaction.suggestions`.
-pub const IMPLEMENTED_SUGGESTION_ENGINES: &[&str] = &["possible_duplicate_import", "check_match"];
+pub const IMPLEMENTED_SUGGESTION_ENGINES: &[&str] = &["possible_duplicate_import", "check_match", "clearing_match"];
 
 /// Suggestion engines deferred to later issues (documented in responses & PR).
 pub const UNIMPLEMENTED_SUGGESTION_ENGINES: &[&str] = &[
     "transfer_candidate",
-    "clearing_match",
     "invoice_match",
     "payment_return_match",
     "loan_match",
@@ -626,6 +625,7 @@ pub fn compute_check_matches(
 pub struct TransactionSuggestions {
     pub possible_duplicate_import: Option<DuplicateImportSuggestion>,
     pub check_match: Option<CheckMatchSuggestion>,
+    pub clearing_match: Option<crate::clearing::ClearingMatchSuggestion>,
 }
 
 #[cfg(test)]

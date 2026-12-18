@@ -26,7 +26,9 @@ use visibooks_store::feed_health::{self as store_feed_health, NewProviderAcknowl
 use visibooks_store::journal::JournalEntryRow;
 use visibooks_store::{connections, feed_overlaps, journal, merchant_mappings, periods, segments};
 
-use super::{CommandError, Cx, contact, journal as journal_cmd, merchant_mapping, parse, period as period_cmd};
+use super::{
+    CommandError, Cx, clearing, contact, journal as journal_cmd, merchant_mapping, parse, period as period_cmd,
+};
 use crate::Actor;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -326,6 +328,27 @@ async fn suggestions(cx: &mut Cx<'_>, input: SuggestionsInput) -> Result<Value, 
     let check_candidates = bank_transactions::list_unlinked_check_candidates(&mut cx.tx, &bank_gl_ids).await?;
     let mut check_map = domain::compute_check_matches(&suggestion_txns, &check_candidates);
 
+    // Engine 3: clearing_match (pending rows against awaiting clearing payments
+    // at exact |amount|, preferring same contact then closest date; outranks
+    // future invoice suggestions).
+    let mut clearing_map = if let Some(clearing_acct) = clearing::resolve_active_clearing_account_optional(cx).await? {
+        let awaiting = clearing::load_awaiting_payments(cx, clearing_acct.id, None, None).await?;
+        let clearing_txns: Vec<visibooks_domain::clearing::ClearingMatchTransaction> = rows
+            .iter()
+            .map(|r| visibooks_domain::clearing::ClearingMatchTransaction {
+                id: r.id,
+                posted_on: r.posted_on,
+                created_at: r.created_at,
+                amount_cents: r.amount_cents,
+                contact_id: r.contact_id,
+                status: r.status,
+            })
+            .collect();
+        visibooks_domain::clearing::compute_clearing_matches(&clearing_txns, &awaiting)
+    } else {
+        HashMap::new()
+    };
+
     let mut per_txn: BTreeMap<Uuid, TransactionSuggestions> = BTreeMap::new();
     for txn in &suggestion_txns {
         per_txn.insert(
@@ -333,6 +356,7 @@ async fn suggestions(cx: &mut Cx<'_>, input: SuggestionsInput) -> Result<Value, 
             TransactionSuggestions {
                 possible_duplicate_import: duplicate_map.remove(&txn.id),
                 check_match: check_map.remove(&txn.id),
+                clearing_match: clearing_map.remove(&txn.id),
             },
         );
     }
@@ -629,6 +653,7 @@ async fn unlink_one(cx: &mut Cx<'_>, id: Uuid) -> Result<UnlinkOutcome, CommandE
         event_payload["posting_id"] = json!(posting.id);
         event_payload["posting_lifecycle_status"] = json!(posting.lifecycle_status);
     }
+    release_clearing_settlements(cx, updated.id, &mut event_payload).await?;
 
     cx.emit("bank_transaction.unlinked", Some(updated.id), event_payload)
         .await?;
@@ -980,7 +1005,23 @@ pub(crate) async fn detach_on_journal_reversal(
             payload["posting_id"] = json!(posting.id);
             payload["posting_lifecycle_status"] = json!(posting.lifecycle_status);
         }
+        release_clearing_settlements(cx, updated.id, &mut payload).await?;
         cx.emit("bank_transaction.unlinked", Some(updated.id), payload).await?;
+    }
+    Ok(())
+}
+
+/// A bank row that no longer carries its clearing entry releases the payments
+/// it settled (issue #58), so they wait in clearing again and show up in
+/// `clearing_comes_back_to_zero` instead of staying settled against nothing.
+async fn release_clearing_settlements(
+    cx: &mut Cx<'_>,
+    imported_transaction_id: Uuid,
+    payload: &mut Value,
+) -> Result<(), CommandError> {
+    let released = visibooks_store::clearing::release_for_transaction(&mut cx.tx, imported_transaction_id).await?;
+    if !released.is_empty() {
+        payload["released_clearing_settlement_ids"] = json!(released.iter().map(|s| s.id).collect::<Vec<_>>());
     }
     Ok(())
 }
