@@ -17,6 +17,7 @@ pub mod business_contexts;
 pub mod company_policies;
 pub mod connections;
 pub mod contacts;
+pub mod credit_notes;
 pub mod csv_uploads;
 pub mod events;
 pub mod existing_entry_match;

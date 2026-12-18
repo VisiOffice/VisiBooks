@@ -1476,7 +1476,7 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     }
 
     let apps = invoices::active_applications(&mut cx.tx, before.id).await?;
-    if apps.has_payment_applications || before.amount_paid_cents.is_positive() {
+    if apps.has_payment_applications {
         return Err(CommandError::refused(
             "invoice_has_payments",
             "invoice has payments applied; unapply payments first",
@@ -1486,6 +1486,12 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         return Err(CommandError::refused(
             "invoice_has_credits",
             "invoice has credits applied; unapply credits first",
+        ));
+    }
+    if before.amount_paid_cents.is_positive() {
+        return Err(CommandError::refused(
+            "invoice_has_payments",
+            "invoice has payments applied; unapply payments first",
         ));
     }
 

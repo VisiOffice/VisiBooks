@@ -1155,13 +1155,6 @@ pub struct ActiveInvoiceApplications {
 
 /// Checks whether any active payment or credit application references
 /// `invoice_id`.
-///
-/// Active customer payment applications are queried directly from
-/// `payment_applications` (`status = 'active'`, #74).
-///
-/// SEAM(#73): `credit_applications` / `credit_note_applications` (#73) do not
-/// exist on `main` yet. Until #73 lands, the credit half probes
-/// `to_regclass(...)` dynamically and returns `false` when absent.
 pub async fn active_applications(tx: &mut Tx, invoice_id: Uuid) -> anyhow::Result<ActiveInvoiceApplications> {
     let has_payment_applications: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -1173,32 +1166,20 @@ pub async fn active_applications(tx: &mut Tx, invoice_id: Uuid) -> anyhow::Resul
     .bind(invoice_id)
     .fetch_one(&mut **tx)
     .await?;
-    let has_credit_applications = table_has_invoice_reference(tx, "public.credit_applications", invoice_id).await?
-        || table_has_invoice_reference(tx, "public.credit_note_applications", invoice_id).await?;
+    let has_credit_applications: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM credit_note_applications
+             WHERE invoice_id = $1 AND status = 'active'
+         )",
+    )
+    .bind(invoice_id)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(ActiveInvoiceApplications {
         has_payment_applications,
         has_credit_applications,
     })
-}
-
-async fn table_has_invoice_reference(
-    tx: &mut Tx,
-    qualified_table: &'static str,
-    invoice_id: Uuid,
-) -> anyhow::Result<bool> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(qualified_table)
-        .fetch_one(&mut **tx)
-        .await?;
-    if exists.is_none() {
-        return Ok(false);
-    }
-    let sql = format!("SELECT EXISTS (SELECT 1 FROM {qualified_table} WHERE invoice_id = $1)");
-    let has_ref: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(invoice_id)
-        .fetch_one(&mut **tx)
-        .await?;
-    Ok(has_ref)
 }
 
 /// Transitions a posted invoice to `void`, stamping `voided_at` and clearing

@@ -13,6 +13,7 @@ pub mod business_contexts;
 pub mod company_policies;
 pub mod connections;
 pub mod contacts;
+pub mod credit_notes;
 pub mod csv_uploads;
 pub mod events;
 pub mod feed_csv_uploads;
@@ -167,5 +168,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(vendor_payments::VendorPaymentsImporter),
         Box::new(vendor_payments::BillApplicationsImporter),
         Box::new(receipt_documents_importer),
+        Box::new(credit_notes::CreditNotesImporter),
+        Box::new(credit_notes::CreditNoteApplicationsImporter),
     ]
 }

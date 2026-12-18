@@ -217,6 +217,9 @@ pub enum WriteError {
     DuplicateExternalId,
     DuplicateActiveApplication,
     ImmutableApplication,
+    /// Active payment plus credit-note applications would exceed the
+    /// invoice total (`invoice_applications_exceed_total` trigger).
+    ExceedsInvoiceTotal,
     Db(anyhow::Error),
 }
 
@@ -228,6 +231,9 @@ impl fmt::Display for WriteError {
                 f.write_str("payment already has an active application to this invoice")
             }
             WriteError::ImmutableApplication => f.write_str("payment application cannot be deleted or modified"),
+            WriteError::ExceedsInvoiceTotal => {
+                f.write_str("active payment and credit applications would exceed the invoice total")
+            }
             WriteError::Db(e) => fmt::Display::fmt(e, f),
         }
     }
@@ -262,6 +268,10 @@ fn map_write_err(e: sqlx::Error) -> WriteError {
             )
         {
             return WriteError::ImmutableApplication;
+        }
+        if db_err.code().as_deref() == Some("23514") && db_err.constraint() == Some("invoice_applications_exceed_total")
+        {
+            return WriteError::ExceedsInvoiceTotal;
         }
     }
     WriteError::Db(e.into())
