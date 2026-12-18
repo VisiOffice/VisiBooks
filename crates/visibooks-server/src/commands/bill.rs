@@ -16,13 +16,14 @@ use visibooks_domain::invoice::{self as domain_invoice, Quantity};
 use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_domain::tax_rate::{self, TaxAccountDestination, TaxRateAccounts, TaxSide};
+use visibooks_domain::vendor_payment::{self as domain_vendor_payment, BillPaymentStatus};
 use visibooks_store::accounts::{self, Account};
 use visibooks_store::bills::{
     self, Bill, BillFilter, BillLine, BillLinePostUpdate, NewBillLine, NewDraftBill, PostBillUpdate, UpdateDraftBill,
     WriteError,
 };
 use visibooks_store::inventory::{self, InventoryItem, NewInventoryMovement};
-use visibooks_store::{contacts, journal, periods, segments, settings, tax_rates};
+use visibooks_store::{contacts, journal, periods, segments, settings, tax_rates, vendor_payments};
 
 use super::inventory_item as inventory_cmd;
 use super::journal as journal_cmd;
@@ -114,6 +115,8 @@ struct SerializedBill {
     normalized_vendor_invoice_number: Option<String>,
     po_number: Option<String>,
     status: BillStatus,
+    payment_status: Option<BillPaymentStatus>,
+    payment_queued: bool,
     contact_id: Uuid,
     contact_name: String,
     issue_date: NaiveDate,
@@ -161,9 +164,16 @@ struct SerializedBillDetail {
     lines: Vec<SerializedBillLine>,
 }
 
-fn serialize_bill(b: Bill, contact_name: String) -> SerializedBill {
+fn serialize_bill(b: Bill, contact_name: String, has_pending_payment: bool) -> SerializedBill {
     let normalized_vendor_invoice_number = bill::normalize_vendor_invoice_number(b.vendor_invoice_number.as_deref());
     let gl_recorded = b.journal_entry_id.is_some();
+    let payment_queued = b.status == BillStatus::Posted && has_pending_payment;
+    let payment_status = domain_vendor_payment::derive_bill_payment_status(
+        b.status,
+        b.amount_paid_cents,
+        b.balance_due_cents,
+        has_pending_payment,
+    );
     SerializedBill {
         id: b.id,
         bill_number: b.bill_number,
@@ -171,6 +181,8 @@ fn serialize_bill(b: Bill, contact_name: String) -> SerializedBill {
         normalized_vendor_invoice_number,
         po_number: b.po_number,
         status: b.status,
+        payment_status,
+        payment_queued,
         contact_id: b.contact_id,
         contact_name,
         issue_date: b.issue_date,
@@ -372,6 +384,9 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
     )
     .await?;
 
+    let bill_ids: Vec<Uuid> = rows.iter().map(|r| r.bill.id).collect();
+    let pending_bill_ids = vendor_payments::bill_ids_with_pending_payment(&mut cx.tx, &bill_ids).await?;
+
     let mut total_cents = Cents::ZERO;
     let mut balance_due_cents = Cents::ZERO;
     let mut without_ledger_entry = 0usize;
@@ -387,7 +402,8 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
         if row.bill.journal_entry_id.is_none() {
             without_ledger_entry += 1;
         }
-        serialized.push(serialize_bill(row.bill, row.contact_name));
+        let has_pending = pending_bill_ids.contains(&row.bill.id);
+        serialized.push(serialize_bill(row.bill, row.contact_name, has_pending));
     }
 
     Ok(json!({
@@ -413,8 +429,9 @@ async fn get(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         .ok_or(CommandError::NotFound("bill"))?;
     let lines = bills::list_lines(&mut cx.tx, found.bill.id).await?;
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let has_pending = vendor_payments::bill_has_pending_payment(&mut cx.tx, found.bill.id).await?;
     let detail = SerializedBillDetail {
-        bill: serialize_bill(found.bill, found.contact_name),
+        bill: serialize_bill(found.bill, found.contact_name, has_pending),
         lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
     };
     Ok(json!({ "bill": detail }))
@@ -735,7 +752,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     .map_err(write_err)?;
 
     let detail = SerializedBillDetail {
-        bill: serialize_bill(created.clone(), contact_name),
+        bill: serialize_bill(created.clone(), contact_name, false),
         lines: stored_lines
             .into_iter()
             .map(|l| serialize_line(l, &rate_cache))
@@ -1043,7 +1060,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     .ok_or_else(|| CommandError::conflict_with("bill_not_draft", "bill is no longer a draft", Map::new()))?;
 
     let detail = SerializedBillDetail {
-        bill: serialize_bill(updated.clone(), contact_name),
+        bill: serialize_bill(updated.clone(), contact_name, false),
         lines: stored_lines
             .into_iter()
             .map(|l| serialize_line(l, &rate_cache))
@@ -1465,7 +1482,7 @@ async fn post_bill_in_tx(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<PostedBillOut
 
     let stored_lines = bills::list_lines(&mut cx.tx, posted.id).await?;
     let detail = serde_json::to_value(SerializedBillDetail {
-        bill: serialize_bill(posted.clone(), contact.name),
+        bill: serialize_bill(posted.clone(), contact.name, false),
         lines: stored_lines
             .into_iter()
             .map(|l| serialize_line(l, &rate_lookup))
@@ -1612,7 +1629,8 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         ));
     }
 
-    // SEAM(#88, #90): dynamic probe for payment and debit-note applications until those tables land.
+    // Active bill applications are queried directly (#88); SEAM(#90) probes
+    // debit-note applications dynamically until #90 lands.
     let apps = bills::active_applications(&mut cx.tx, before.id).await?;
     if apps.has_payment_applications || before.amount_paid_cents.is_positive() {
         return Err(CommandError::refused(
@@ -1730,7 +1748,7 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         .unwrap_or_default();
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
     let detail = SerializedBillDetail {
-        bill: serialize_bill(voided.clone(), contact_name),
+        bill: serialize_bill(voided.clone(), contact_name, false),
         lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
     };
 

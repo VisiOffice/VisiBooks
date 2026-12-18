@@ -40,6 +40,7 @@ pub mod settings;
 pub mod tax_documents;
 pub mod tax_rates;
 pub mod transaction_matches;
+pub mod vendor_payments;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -158,5 +159,7 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(payments::PaymentApplicationsImporter),
         Box::new(company_policies::CompanyPoliciesImporter),
         Box::new(company_policy_documents_importer),
+        Box::new(vendor_payments::VendorPaymentsImporter),
+        Box::new(vendor_payments::BillApplicationsImporter),
     ]
 }

@@ -49,6 +49,7 @@ pub mod settings;
 pub mod tax_documents;
 pub mod tax_rates;
 pub mod transfers;
+pub mod vendor_payments;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
