@@ -1622,7 +1622,9 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     )
     .map_err(app_err)?;
 
-    let applied_on = input.applied_on.unwrap_or(cn.issue_date);
+    // An application is dated when it is made (Rails: `created_at`), never
+    // the credit note's issue date, which can predate the invoice.
+    let applied_on = input.applied_on.unwrap_or_else(|| cx.now.date_naive());
     let (actor_kind, actor_id) = actor_identity(cx.actor);
 
     let mut applied_rows = Vec::with_capacity(input.applications.len());

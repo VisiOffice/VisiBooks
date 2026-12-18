@@ -719,7 +719,6 @@ impl TableImporter for CreditNoteApplicationsImporter {
                 let raw_amount: i64 = row.get("amount_cents");
                 let created_at: DateTime<Utc> = row.get("created_at");
                 let updated_at: DateTime<Utc> = row.get("updated_at");
-                let cn_issue_date: Option<NaiveDate> = row.get("cn_issue_date");
 
                 let Some(credit_note_id) = cx.lookup_id(RAILS_TABLE_CREDIT_NOTES, rails_cn_id).await? else {
                     outcome.record_skipped();
@@ -757,7 +756,9 @@ impl TableImporter for CreditNoteApplicationsImporter {
                     continue;
                 }
 
-                let applied_on = cn_issue_date.unwrap_or_else(|| created_at.date_naive());
+                // Rails dates a credit application by when it was made
+                // (`created_at`), which is the date cash-basis reporting uses.
+                let applied_on = created_at.date_naive();
                 let existing_id = cx.lookup_id(RAILS_TABLE_CREDIT_APPLICATIONS, rails_id).await?;
 
                 let imp = ImportCreditNoteApplication {

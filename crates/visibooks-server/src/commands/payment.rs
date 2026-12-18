@@ -68,6 +68,7 @@ fn write_err(e: WriteError) -> CommandError {
         WriteError::ImmutableApplication => {
             CommandError::conflict_with("application_immutable", e.to_string(), Map::new())
         }
+        WriteError::ExceedsInvoiceTotal => CommandError::refused("EXCEEDS_INVOICE_BALANCE", e.to_string()),
         WriteError::Db(err) => CommandError::Internal(err),
     }
 }

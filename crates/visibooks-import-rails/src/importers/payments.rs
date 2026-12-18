@@ -371,7 +371,11 @@ impl TableImporter for PaymentsImporter {
                             ),
                         );
                     }
-                    Err(WriteError::DuplicateActiveApplication | WriteError::ImmutableApplication) => {
+                    Err(
+                        WriteError::DuplicateActiveApplication
+                        | WriteError::ImmutableApplication
+                        | WriteError::ExceedsInvoiceTotal,
+                    ) => {
                         outcome.record_skipped();
                         outcome.flag(
                             rails_id,
@@ -648,6 +652,16 @@ impl TableImporter for PaymentApplicationsImporter {
                             rails_id,
                             "constraint_violation",
                             format!("Rails payment_application {rails_id} violated constraint; skipped"),
+                        );
+                    }
+                    Err(WriteError::ExceedsInvoiceTotal) => {
+                        outcome.record_skipped();
+                        outcome.flag(
+                            rails_id,
+                            "exceeds_invoice_total",
+                            format!(
+                                "Rails payment_application {rails_id} would push active payments and credits on invoice {rails_invoice_id} past its total; skipped"
+                            ),
                         );
                     }
                     Err(WriteError::Db(err)) => return Err(err),

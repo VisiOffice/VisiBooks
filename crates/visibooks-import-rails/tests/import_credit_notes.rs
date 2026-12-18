@@ -824,7 +824,8 @@ async fn imports_credit_notes_lines_and_applications_idempotently_with_flagging(
         .unwrap();
     assert_eq!(app.status, ApplicationStatus::Active);
     assert_eq!(app.amount_cents, Cents(3_000));
-    assert_eq!(app.applied_on, issue_date);
+    // Dated when the application was made (Rails `created_at`), as cash basis reads it.
+    assert_eq!(app.applied_on, now.date());
     tx.rollback().await.unwrap();
 
     // Idempotent second run reports zero newly imported/updated rows.
