@@ -1066,7 +1066,8 @@ async fn suite_sign_in_enforces_app_access_claim_and_falls_back_to_userinfo() {
         .unwrap();
     assert_eq!(people_count, 0);
 
-    // 2. Claim absent from both ID token and userinfo -> also refused with no session.
+    // 2. Claim absent from both ID token and userinfo (issuer has no app
+    //    catalogue) -> allowed: only a present claim without "books" refuses.
     let absent_sub = format!("sub-absent-{}", Uuid::new_v4());
     issuer.set_user(FakeOidcUser {
         subject: absent_sub.clone(),
@@ -1075,10 +1076,9 @@ async fn suite_sign_in_enforces_app_access_claim_and_falls_back_to_userinfo() {
         id_token_apps: None,
         userinfo_apps: None,
     });
-    let (status, _, body, sess_cookie) = run_oidc_login_flow(&app, &http).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(sess_cookie.is_none());
-    assert!(body.contains("Open the admin console"));
+    let (status, _, _, sess_cookie) = run_oidc_login_flow(&app, &http).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(sess_cookie.is_some(), "absent claim must not refuse sign-in");
     assert_eq!(
         issuer.userinfo_calls(),
         1,

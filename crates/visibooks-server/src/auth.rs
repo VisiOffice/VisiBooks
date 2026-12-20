@@ -209,7 +209,11 @@ pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -
 
     let hooks = webauth::Hooks::new()
         .before_sign_in(move |identity, _intent, _return_path| {
-            if identity.has_app(&app_key) {
+            // The issuer omits the claim when it has no app catalogue ("show
+            // everything"), so only a claim that is present and lacks this app
+            // refuses. The issuer itself refuses disallowed sign-ins when it
+            // enforces; this is the backstop.
+            if identity.apps.is_none() || identity.has_app(&app_key) {
                 Ok(())
             } else {
                 tracing::warn!(
