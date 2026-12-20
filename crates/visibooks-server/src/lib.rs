@@ -244,9 +244,7 @@ async fn create_company(
     };
     tx.rollback().await.ok();
 
-    let ent_query =
-        entitlement::EntitlementQuery::for_person(person.issuer, person.subject).with_feature("create_company");
-    if let Err(err) = check_entitlement(&state, &ent_query).await {
+    if let Err(err) = check_entitlement(&state, Some(&person.subject), false).await {
         return error_response(&err);
     }
 
@@ -340,19 +338,26 @@ async fn run_command(
 
 pub(crate) async fn check_entitlement(
     state: &AppState,
-    query: &entitlement::EntitlementQuery,
-) -> Result<entitlement::EntitlementDecision, CommandError> {
-    match state.entitlement.check(query).await {
-        Ok(decision) if decision.allowed => Ok(decision),
-        Ok(decision) => {
-            let message = decision
-                .reason
-                .unwrap_or_else(|| "this account is not entitled to perform this action".into());
-            Err(CommandError::NotEntitled(message))
-        }
+    subject: Option<&str>,
+    allowed_in_read_only: bool,
+) -> Result<Option<String>, CommandError> {
+    if !state.entitlement.requires_subject() {
+        return Ok(None);
+    }
+    let res = match subject {
+        Some(sub) => state.entitlement.check(sub).await,
+        None => Err(entitlement::EntitlementError::MissingSubject),
+    };
+    match res {
+        Ok(status) => Ok(status.plan_name().map(str::to_owned)),
         Err(err) => {
-            tracing::error!(error = %err, "entitlement check failed");
-            Err(CommandError::EntitlementUnavailable)
+            if allowed_in_read_only {
+                tracing::warn!(error = %err, "entitlement unavailable; allowing read-only command");
+                Ok(None)
+            } else {
+                tracing::error!(error = %err, "entitlement unavailable; refusing write command");
+                Err(CommandError::EntitlementUnavailable)
+            }
         }
     }
 }

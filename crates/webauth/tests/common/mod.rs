@@ -199,6 +199,31 @@ struct IssuedCode {
     expires: DateTime<Utc>,
 }
 
+struct AccessTokenInfo {
+    subject: String,
+    email: String,
+    name: String,
+    user_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClaimPlacement {
+    /// Emit `claim_name: value` in the ID token (and optionally userinfo).
+    IdToken(String, Value),
+    /// Omit from ID token; emit `claim_name: value` in `/oidc/userinfo`.
+    UserinfoOnly(String, Value),
+    /// Omit from both ID token and `/oidc/userinfo`.
+    Absent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserinfoFault {
+    None,
+    ServerError,
+    WrongSubject,
+    InvalidJson,
+}
+
 struct IssuerState {
     client_id: String,
     client_secret: String,
@@ -206,7 +231,11 @@ struct IssuerState {
     users: HashMap<String, TestUser>,
     fault: Fault,
     codes: HashMap<String, IssuedCode>,
+    access_tokens: HashMap<String, AccessTokenInfo>,
     exchanges: usize,
+    userinfo_calls: usize,
+    claim_placement: ClaimPlacement,
+    userinfo_fault: UserinfoFault,
     suite: HashMap<String, String>,
     sids: HashMap<String, String>,
     last_sid: String,
@@ -255,7 +284,11 @@ impl FixtureIssuer {
                 users,
                 fault: Fault::None,
                 codes: HashMap::new(),
+                access_tokens: HashMap::new(),
                 exchanges: 0,
+                userinfo_calls: 0,
+                claim_placement: ClaimPlacement::Absent,
+                userinfo_fault: UserinfoFault::None,
                 suite: HashMap::new(),
                 sids: HashMap::new(),
                 last_sid: String::new(),
@@ -267,6 +300,7 @@ impl FixtureIssuer {
             .route("/oidc/jwks", get(issuer_jwks))
             .route("/oidc/authorize", get(issuer_authorize))
             .route("/oidc/token", post(issuer_token))
+            .route("/oidc/userinfo", get(issuer_userinfo))
             .route("/oidc/signout", get(issuer_signout))
             .with_state(issuer.clone());
         tokio::spawn(async move {
@@ -289,6 +323,18 @@ impl FixtureIssuer {
 
     pub fn exchanges(&self) -> usize {
         self.state.lock().unwrap().exchanges
+    }
+
+    pub fn userinfo_calls(&self) -> usize {
+        self.state.lock().unwrap().userinfo_calls
+    }
+
+    pub fn set_claim_placement(&self, placement: ClaimPlacement) {
+        self.state.lock().unwrap().claim_placement = placement;
+    }
+
+    pub fn set_userinfo_fault(&self, fault: UserinfoFault) {
+        self.state.lock().unwrap().userinfo_fault = fault;
     }
 
     pub fn last_sid(&self) -> String {
@@ -536,12 +582,13 @@ async fn issuer_token(State(iss): State<FixtureIssuer>, headers: HeaderMap, body
 
     let code = form.get("code").cloned().unwrap_or_default();
     let now = iss.clock.now();
-    let (issued, fault, user) = {
+    let (issued, fault, user, claim_placement) = {
         let mut st = iss.state.lock().unwrap();
         let issued = st.codes.remove(&code);
         let fault = st.fault;
         let user = issued.as_ref().and_then(|c| st.users.get(&c.req.user).cloned());
-        (issued, fault, user)
+        let claim_placement = st.claim_placement.clone();
+        (issued, fault, user, claim_placement)
     };
 
     let Some(got) = issued else {
@@ -574,6 +621,9 @@ async fn issuer_token(State(iss): State<FixtureIssuer>, headers: HeaderMap, body
     }
     if !user.name.is_empty() {
         claims.insert("name".into(), json!(user.name));
+    }
+    if let ClaimPlacement::IdToken(ref claim_name, ref val) = claim_placement {
+        claims.insert(claim_name.clone(), val.clone());
     }
 
     match fault {
@@ -623,8 +673,9 @@ async fn issuer_token(State(iss): State<FixtureIssuer>, headers: HeaderMap, body
     header.kid = Some(kid.to_owned());
     let id_token = jsonwebtoken::encode(&header, &claims, &EncodingKey::from_rsa_der(der)).unwrap();
 
+    let access_token = rand_token();
     let mut out = Map::new();
-    out.insert("access_token".into(), json!(rand_token()));
+    out.insert("access_token".into(), json!(access_token));
     out.insert("token_type".into(), json!("Bearer"));
     out.insert("expires_in".into(), json!(300));
     if fault != Fault::NoIdToken {
@@ -634,11 +685,65 @@ async fn issuer_token(State(iss): State<FixtureIssuer>, headers: HeaderMap, body
     {
         let mut st = iss.state.lock().unwrap();
         st.exchanges += 1;
+        st.access_tokens.insert(
+            access_token,
+            AccessTokenInfo {
+                subject: user.subject.clone(),
+                email: user.email.clone(),
+                name: user.name.clone(),
+                user_key: got.req.user.clone(),
+            },
+        );
         if let Some(s) = claims.get("sid").and_then(Value::as_str) {
             st.last_sid = s.to_owned();
         }
     }
 
+    write_json(StatusCode::OK, &out)
+}
+
+async fn issuer_userinfo(State(iss): State<FixtureIssuer>, headers: HeaderMap) -> Response {
+    let bearer = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::to_owned);
+
+    let (info, placement, fault) = {
+        let mut st = iss.state.lock().unwrap();
+        st.userinfo_calls += 1;
+        let info = bearer
+            .as_deref()
+            .and_then(|tok| st.access_tokens.get(tok))
+            .map(|i| (i.subject.clone(), i.email.clone(), i.name.clone(), i.user_key.clone()));
+        (info, st.claim_placement.clone(), st.userinfo_fault)
+    };
+
+    match fault {
+        UserinfoFault::ServerError => return (StatusCode::INTERNAL_SERVER_ERROR, "userinfo failed").into_response(),
+        UserinfoFault::InvalidJson => return (StatusCode::OK, "not-json").into_response(),
+        UserinfoFault::None | UserinfoFault::WrongSubject => {}
+    }
+
+    let Some((subject, email, name, _user_key)) = info else {
+        return write_json(StatusCode::UNAUTHORIZED, &json!({"error": "invalid_token"}));
+    };
+
+    let mut out = Map::new();
+    let reported_sub = if fault == UserinfoFault::WrongSubject {
+        "sub-somebody-else".to_owned()
+    } else {
+        subject
+    };
+    out.insert("sub".into(), json!(reported_sub));
+    out.insert("email".into(), json!(email));
+    out.insert("email_verified".into(), json!(true));
+    if !name.is_empty() {
+        out.insert("name".into(), json!(name));
+    }
+    if let ClaimPlacement::UserinfoOnly(claim_name, val) = placement {
+        out.insert(claim_name, val);
+    }
     write_json(StatusCode::OK, &out)
 }
 
@@ -745,6 +850,13 @@ pub struct Harness {
 
 impl Harness {
     pub async fn start(configure: impl FnOnce(&mut Config)) -> Self {
+        Self::start_with_hooks(configure, |h| h).await
+    }
+
+    pub async fn start_with_hooks(
+        configure: impl FnOnce(&mut Config),
+        configure_hooks: impl FnOnce(Hooks) -> Hooks,
+    ) -> Self {
         let clock = TestClock::new();
         let issuer = FixtureIssuer::start(clock.clone()).await;
 
@@ -789,6 +901,7 @@ impl Harness {
             .on_session_ended(move |s| {
                 ended_hook.lock().unwrap().push(s.id.clone());
             });
+        let hooks = configure_hooks(hooks);
 
         let auth = Auth::new(cfg, hooks).await.expect("webauth::Auth::new");
 
@@ -815,6 +928,7 @@ impl Harness {
                                 "issuer": s.identity.issuer,
                                 "subject": s.identity.subject,
                                 "email": s.identity.email,
+                                "apps": s.identity.apps,
                                 "sid": s.sid,
                             }),
                         )

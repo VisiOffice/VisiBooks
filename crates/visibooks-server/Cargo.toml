@@ -44,3 +44,6 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 lopdf.workspace = true
+jsonwebtoken = "9"
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"

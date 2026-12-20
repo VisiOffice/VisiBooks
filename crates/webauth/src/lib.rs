@@ -142,6 +142,10 @@ pub struct Config {
     /// Enables whole-suite sign-out through the issuer's `/oidc/signout`.
     /// Off by default (logout returns 204).
     pub suite_sign_out: bool,
+    /// Optional OIDC claim name holding the list of app keys the account may
+    /// use (e.g. `"visi_apps"`). Read from the ID token first, falling back to
+    /// the issuer's userinfo endpoint when absent from the ID token.
+    pub app_access_claim: Option<String>,
 }
 
 impl Default for Config {
@@ -163,6 +167,7 @@ impl Default for Config {
             valid_cache: ValidCache::Default,
             quick_check: false,
             suite_sign_out: false,
+            app_access_claim: None,
         }
     }
 }
@@ -175,6 +180,20 @@ pub struct Identity {
     pub subject: String,
     pub email: String,
     pub name: String,
+    /// App keys reported by the issuer's configured `app_access_claim`
+    /// (from the ID token, or userinfo when absent from the ID token).
+    /// `None` when `app_access_claim` is not configured or the claim was
+    /// absent from both the ID token and userinfo.
+    pub apps: Option<Vec<String>>,
+}
+
+impl Identity {
+    /// Reports whether the issuer's app-access claim explicitly lists `app_key`.
+    pub fn has_app(&self, app_key: &str) -> bool {
+        self.apps
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|k| k == app_key))
+    }
 }
 
 /// An opaque server-side app session.
@@ -191,12 +210,14 @@ pub struct Session {
     pub expires: DateTime<Utc>,
 }
 
+type BeforeSignInHook = Arc<dyn Fn(Identity, String, String) -> BoxFuture<'static, Result<(), Response>> + Send + Sync>;
 type AfterSignInHook = Arc<dyn Fn(Session, String, String) -> BoxFuture<'static, String> + Send + Sync>;
 type SessionEndedHook = Arc<dyn Fn(Session) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Application lifecycle callbacks invoked on sign-in and session termination.
 #[derive(Default, Clone)]
 pub struct Hooks {
+    pub(crate) before_sign_in: Option<BeforeSignInHook>,
     pub(crate) after_sign_in: Option<AfterSignInHook>,
     pub(crate) session_ended: Option<SessionEndedHook>,
 }
@@ -204,6 +225,37 @@ pub struct Hooks {
 impl Hooks {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets a synchronous authorization hook invoked after the ID token (and
+    /// optional userinfo fallback) is verified, before any session is created.
+    ///
+    /// Returning `Err(response)` refuses sign-in without creating a session or
+    /// setting a session cookie, and sends `response` (with `Cache-Control: no-store`)
+    /// directly to the browser.
+    pub fn before_sign_in<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Identity, &str, &str) -> Result<(), Response> + Send + Sync + 'static,
+    {
+        let f = Arc::new(f);
+        self.before_sign_in = Some(Arc::new(move |identity, intent, return_path| {
+            let f = f.clone();
+            Box::pin(async move { f(&identity, &intent, &return_path) })
+        }));
+        self
+    }
+
+    /// Sets an async authorization hook invoked before any session is created.
+    pub fn before_sign_in_async<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(Identity, String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), Response>> + Send + 'static,
+    {
+        let f = Arc::new(f);
+        self.before_sign_in = Some(Arc::new(move |identity, intent, return_path| {
+            Box::pin(f(identity, intent, return_path))
+        }));
+        self
     }
 
     /// Sets a synchronous hook invoked after a callback creates a session.
@@ -292,6 +344,7 @@ pub(crate) struct AuthInner {
     pub failed_path: String,
     pub quick_check: bool,
     pub suite_sign_out: bool,
+    pub app_access_claim: Option<String>,
     pub clock: Clock,
     pub logger: Logger,
     pub hooks: Hooks,
@@ -350,6 +403,7 @@ impl Auth {
             failed_path: validated.failed_path,
             quick_check: validated.quick_check,
             suite_sign_out: validated.suite_sign_out,
+            app_access_claim: validated.app_access_claim,
             clock: validated.clock,
             logger: validated.logger,
             hooks,
@@ -490,6 +544,7 @@ struct ValidatedConfig {
     valid_ttl: Duration,
     quick_check: bool,
     suite_sign_out: bool,
+    app_access_claim: Option<String>,
 }
 
 fn validate_config(cfg: Config) -> Result<ValidatedConfig, Error> {
@@ -561,6 +616,16 @@ fn validate_config(cfg: Config) -> Result<ValidatedConfig, Error> {
         ValidCache::For(d) => d,
         ValidCache::Disabled => Duration::ZERO,
     };
+    let app_access_claim = match cfg.app_access_claim {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::Config("app_access_claim must not be empty".into()));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
 
     Ok(ValidatedConfig {
         issuer: cfg.issuer,
@@ -579,6 +644,7 @@ fn validate_config(cfg: Config) -> Result<ValidatedConfig, Error> {
         valid_ttl,
         quick_check: cfg.quick_check,
         suite_sign_out: cfg.suite_sign_out,
+        app_access_claim,
     })
 }
 

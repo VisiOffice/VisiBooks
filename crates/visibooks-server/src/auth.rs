@@ -4,10 +4,12 @@
 //! when `dev_auth` is explicitly enabled (`--dev-auth`), for local development
 //! and tests.
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::FromRequestParts;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, PRAGMA, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,6 +17,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use visibooks_domain::mail::escape_html;
 use visibooks_store::Store;
 use visibooks_store::access::{self, PersonResolution, ResolvePersonError, ResolvedPerson};
 
@@ -22,6 +25,10 @@ use crate::commands::CommandError;
 use crate::{Actor, AppState, Clock, error_response};
 
 pub const KEY_PREFIX: &str = "vbk_";
+/// Default OIDC claim carrying the list of suite app keys the account may use.
+pub const DEFAULT_APP_ACCESS_CLAIM: &str = "visi_apps";
+/// Default app key expected in the app-access claim for VisiBooks.
+pub const DEFAULT_APP_KEY: &str = "books";
 
 /// A new random agent key and the hash to store for it.
 pub fn new_agent_key() -> (String, Vec<u8>) {
@@ -37,7 +44,7 @@ pub fn hash_key(key: &str) -> Vec<u8> {
 }
 
 /// Configuration for OIDC suite sign-in via [`webauth`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SuiteAuthConfig {
     pub issuer: String,
     pub client_id: String,
@@ -45,6 +52,79 @@ pub struct SuiteAuthConfig {
     pub public_origin: String,
     pub production: bool,
     pub suite_sign_out: bool,
+    /// OIDC claim name listing the app keys the account may use (default `"visi_apps"`).
+    pub app_access_claim: String,
+    /// App key required in `app_access_claim` to sign in (default `"books"`).
+    pub app_key: String,
+    /// Admin console URL linked from the app-access refusal page.
+    /// Defaults to `<issuer>/admin/apps` when unset.
+    pub admin_console_url: Option<String>,
+}
+
+impl fmt::Debug for SuiteAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SuiteAuthConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("public_origin", &self.public_origin)
+            .field("production", &self.production)
+            .field("suite_sign_out", &self.suite_sign_out)
+            .field("app_access_claim", &self.app_access_claim)
+            .field("app_key", &self.app_key)
+            .field("admin_console_url", &self.admin_console_url)
+            .finish()
+    }
+}
+
+/// Validates and resolves the admin console URL linked from the sign-in refusal page.
+pub fn resolve_admin_console_url(issuer: &str, configured: Option<&str>, production: bool) -> anyhow::Result<String> {
+    let raw = match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => u.to_owned(),
+        None => format!("{}/admin/apps", issuer.trim_end_matches('/')),
+    };
+    let parsed = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("invalid admin console URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        anyhow::bail!("admin console URL must use http or https with a host");
+    }
+    if production && parsed.scheme() != "https" {
+        anyhow::bail!("admin console URL must use https in production");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("admin console URL must not include credentials");
+    }
+    Ok(raw)
+}
+
+/// Plain HTML refusal page returned when a signing-in account's app-access
+/// claim does not include the configured VisiBooks app key.
+pub fn app_access_refused_response(admin_console_url: &str) -> Response {
+    let escaped_url = escape_html(admin_console_url);
+    let body = format!(
+        "<!doctype html>\n\
+         <html lang=\"en\">\n\
+         <head>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <title>VisiBooks isn&#39;t switched on</title>\n\
+         </head>\n\
+         <body>\n\
+         <main>\n\
+         <h1>VisiBooks isn&#39;t switched on for your organisation</h1>\n\
+         <p>Your account does not currently have access to VisiBooks. An owner or admin of your organisation can switch VisiBooks on in the admin console.</p>\n\
+         <p><a href=\"{escaped_url}\">Open the admin console</a></p>\n\
+         </main>\n\
+         </body>\n\
+         </html>\n"
+    );
+    let mut resp = (StatusCode::FORBIDDEN, body).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +182,24 @@ pub async fn resolve_identity(
 /// Runs `webauth`'s Postgres migrations (`webauth_sessions`,
 /// `webauth_migrations`) idempotently before constructing [`webauth::Auth`].
 pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -> anyhow::Result<webauth::Auth> {
+    let app_access_claim = {
+        let trimmed = cfg.app_access_claim.trim();
+        if trimmed.is_empty() {
+            DEFAULT_APP_ACCESS_CLAIM.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let app_key = {
+        let trimmed = cfg.app_key.trim();
+        if trimmed.is_empty() {
+            DEFAULT_APP_KEY.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let admin_console_url = resolve_admin_console_url(&cfg.issuer, cfg.admin_console_url.as_deref(), cfg.production)?;
+
     let pg_store = Arc::new(webauth::PgStore::new(store.pool().clone()));
     pg_store.migrate().await?;
 
@@ -109,36 +207,54 @@ pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -
     let store_for_hook = store.clone();
     let clock_for_hook = clock.clone();
 
-    let hooks = webauth::Hooks::new().on_sign_in_async(move |session, _intent, return_path| {
-        let store = store_for_hook.clone();
-        let sessions = sessions_for_hook.clone();
-        let clock = clock_for_hook.clone();
-        async move {
-            let now = clock();
-            match resolve_identity(&store, &session.identity, now).await {
-                Ok(_) => return_path,
-                Err(IdentityResolutionError::AmbiguousEmail { matches }) => {
-                    tracing::warn!(
-                        issuer = %session.identity.issuer,
-                        subject = %session.identity.subject,
-                        matches,
-                        "refused suite sign-in: ambiguous rails-import email match"
-                    );
-                    if let Err(err) = sessions.delete(&session.id).await {
-                        tracing::warn!(error = %err, "failed to delete session after ambiguous email link");
+    let hooks = webauth::Hooks::new()
+        .before_sign_in(move |identity, _intent, _return_path| {
+            // The issuer omits the claim when it has no app catalogue ("show
+            // everything"), so only a claim that is present and lacks this app
+            // refuses. The issuer itself refuses disallowed sign-ins when it
+            // enforces; this is the backstop.
+            if identity.apps.is_none() || identity.has_app(&app_key) {
+                Ok(())
+            } else {
+                tracing::warn!(
+                    issuer = %identity.issuer,
+                    subject = %identity.subject,
+                    app_key = %app_key,
+                    "refused suite sign-in: app key missing from app-access claim"
+                );
+                Err(app_access_refused_response(&admin_console_url))
+            }
+        })
+        .on_sign_in_async(move |session, _intent, return_path| {
+            let store = store_for_hook.clone();
+            let sessions = sessions_for_hook.clone();
+            let clock = clock_for_hook.clone();
+            async move {
+                let now = clock();
+                match resolve_identity(&store, &session.identity, now).await {
+                    Ok(_) => return_path,
+                    Err(IdentityResolutionError::AmbiguousEmail { matches }) => {
+                        tracing::warn!(
+                            issuer = %session.identity.issuer,
+                            subject = %session.identity.subject,
+                            matches,
+                            "refused suite sign-in: ambiguous rails-import email match"
+                        );
+                        if let Err(err) = sessions.delete(&session.id).await {
+                            tracing::warn!(error = %err, "failed to delete session after ambiguous email link");
+                        }
+                        webauth::FAILED_PATH.to_owned()
                     }
-                    webauth::FAILED_PATH.to_owned()
-                }
-                Err(IdentityResolutionError::Internal(err)) => {
-                    tracing::error!(error = ?err, "failed to resolve person during suite sign-in");
-                    if let Err(del_err) = sessions.delete(&session.id).await {
-                        tracing::warn!(error = %del_err, "failed to delete session after sign-in error");
+                    Err(IdentityResolutionError::Internal(err)) => {
+                        tracing::error!(error = ?err, "failed to resolve person during suite sign-in");
+                        if let Err(del_err) = sessions.delete(&session.id).await {
+                            tracing::warn!(error = %del_err, "failed to delete session after sign-in error");
+                        }
+                        webauth::FAILED_PATH.to_owned()
                     }
-                    webauth::FAILED_PATH.to_owned()
                 }
             }
-        }
-    });
+        });
 
     let auth = webauth::Auth::new(
         webauth::Config {
@@ -150,6 +266,7 @@ pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -
             clock: Some(clock),
             sessions: Some(pg_store),
             suite_sign_out: cfg.suite_sign_out,
+            app_access_claim: Some(app_access_claim),
             ..webauth::Config::default()
         },
         hooks,

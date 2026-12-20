@@ -15,25 +15,29 @@ use visibooks_domain::mail::{
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::Actor;
-use visibooks_server::entitlement::{BoxFuture, Entitlement, EntitlementDecision, EntitlementError, EntitlementQuery};
+use visibooks_server::entitlement::{
+    BoxFuture, Entitlement, EntitlementError, EntitlementInfo, EntitlementStatus, Plan,
+};
 use visibooks_server::mailer::RecordingMailer;
 use visibooks_store::mail as mail_store;
 
 struct StaticPlanEntitlement {
-    plan: Option<String>,
+    plan: Plan,
 }
 
 impl Entitlement for StaticPlanEntitlement {
-    fn check<'a>(
-        &'a self,
-        _query: &'a EntitlementQuery,
-    ) -> BoxFuture<'a, Result<EntitlementDecision, EntitlementError>> {
-        let plan = self.plan.clone();
+    fn check<'a>(&'a self, _subject: &'a str) -> BoxFuture<'a, Result<EntitlementStatus, EntitlementError>> {
+        let plan = self.plan;
         Box::pin(async move {
-            Ok(EntitlementDecision {
-                allowed: true,
-                reason: None,
-                plan,
+            Ok(EntitlementStatus::Suite {
+                info: EntitlementInfo {
+                    plan,
+                    until: None,
+                    grace: false,
+                    max_age: 300,
+                    stale_ok: 86_400,
+                },
+                stale: false,
             })
         })
     }
@@ -573,9 +577,7 @@ async fn shared_daily_email_cap_enforces_free_paid_limits_and_resets_next_day() 
     let Some(mut app) = TestApp::new().await else { return };
     let mailer = Arc::new(RecordingMailer::default());
     app.state.mailer = mailer.clone();
-    app.state.entitlement = Arc::new(StaticPlanEntitlement {
-        plan: Some("free".into()),
-    });
+    app.state.entitlement = Arc::new(StaticPlanEntitlement { plan: Plan::Free });
 
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
@@ -646,11 +648,9 @@ async fn shared_daily_email_cap_enforces_free_paid_limits_and_resets_next_day() 
     );
     assert_eq!(other_sent["daily_emails_sent"], 1);
 
-    // Upgrading the company to a paid plan raises the cap from 50 -> 500.
+    // Upgrading the company to the suite bundle (paid) plan raises the cap from 50 -> 500.
     app.set_now(app.now() + Duration::seconds(5));
-    app.state.entitlement = Arc::new(StaticPlanEntitlement {
-        plan: Some("pro".into()),
-    });
+    app.state.entitlement = Arc::new(StaticPlanEntitlement { plan: Plan::Bundle });
     let paid_51 = TestApp::ok(app.confirm(&owner, c, "invoice.send", json!({ "id": inv_id })).await);
     assert_eq!(paid_51["daily_emails_sent"], 51);
     assert_eq!(paid_51["daily_email_cap"], 500);

@@ -4,16 +4,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::header::{HeaderName, HeaderValue, ORIGIN};
-use axum::http::{HeaderMap, Method};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::IntoResponse;
 use chrono::{DateTime, Utc};
 use reqwest::cookie::Jar;
+use serde_json::json;
 use url::Url;
 use webauth::{
     Auth, BoxFuture, CALLBACK_PATH, Config, FAILED_PATH, Hooks, Identity, LOGIN_PATH, LOGOUT_PATH, MemoryStore,
     SIGNUP_PATH, Session, SessionStore, StoreError, ValidCache, safe_return,
 };
 
-use common::{Fault, Harness, TEST_CLIENT_ID};
+use common::{ClaimPlacement, Fault, Harness, TEST_CLIENT_ID, UserinfoFault};
 
 #[tokio::test]
 async fn sign_in_and_out() {
@@ -430,6 +432,10 @@ async fn config_checks() {
             "protocol-relative failed path",
             Box::new(|c| c.failed_path = "//evil.example/".into()),
         ),
+        (
+            "empty app_access_claim",
+            Box::new(|c| c.app_access_claim = Some("   ".into())),
+        ),
     ];
 
     for (name, change) in mutators {
@@ -505,6 +511,7 @@ async fn memory_store_operations() {
             subject: "sub-1".into(),
             email: "a@example.test".into(),
             name: "Alice".into(),
+            apps: Some(vec!["mail".into(), "books".into()]),
         },
         sid: String::new(),
         created: now,
@@ -517,6 +524,7 @@ async fn memory_store_operations() {
             subject: "sub-2".into(),
             email: "b@example.test".into(),
             name: "Bob".into(),
+            apps: None,
         },
         sid: String::new(),
         created: now - chrono::Duration::hours(2),
@@ -715,5 +723,151 @@ async fn valid_cache_logout_external_delete_and_disabled() {
 async fn close_is_idempotent() {
     let h = Harness::start(|_| {}).await;
     h.auth.close().await;
+    h.auth.close().await;
+}
+
+#[tokio::test]
+async fn app_access_claim_reads_id_token_and_falls_back_to_userinfo() {
+    // 1. Custom generic claim name present in ID token -> read directly, userinfo not called.
+    let h = Harness::start(|c| {
+        c.app_access_claim = Some("suite_apps".into());
+    })
+    .await;
+    h.issuer
+        .set_claim_placement(ClaimPlacement::IdToken("suite_apps".into(), json!(["mail", "books"])));
+    let b = h.browser();
+    assert_eq!(b.sign_in("/auth/login", "alice").await, "/");
+    let me = b.get("/me").await;
+    assert_eq!(me.status, 200);
+    assert_eq!(me.json["apps"], json!(["mail", "books"]));
+    assert_eq!(
+        h.issuer.userinfo_calls(),
+        0,
+        "userinfo should not be called when claim is in ID token"
+    );
+
+    // 2. Empty array in ID token is a present claim (not absent) -> userinfo not called.
+    h.issuer
+        .set_claim_placement(ClaimPlacement::IdToken("suite_apps".into(), json!([])));
+    let b2 = h.browser();
+    assert_eq!(b2.sign_in("/auth/login", "bob").await, "/");
+    let me2 = b2.get("/me").await;
+    assert_eq!(me2.json["apps"], json!([]));
+    assert_eq!(h.issuer.userinfo_calls(), 0);
+
+    // 3. Absent from ID token, present in userinfo -> falls back to userinfo with Bearer token.
+    h.issuer.set_claim_placement(ClaimPlacement::UserinfoOnly(
+        "suite_apps".into(),
+        json!(["drive", "books"]),
+    ));
+    let b3 = h.browser();
+    assert_eq!(b3.sign_in("/auth/login", "alice").await, "/");
+    let me3 = b3.get("/me").await;
+    assert_eq!(me3.json["apps"], json!(["drive", "books"]));
+    assert_eq!(h.issuer.userinfo_calls(), 1);
+
+    // 4. Absent from both ID token and userinfo -> apps is None (null).
+    h.issuer.set_claim_placement(ClaimPlacement::Absent);
+    let b4 = h.browser();
+    assert_eq!(b4.sign_in("/auth/login", "alice").await, "/");
+    let me4 = b4.get("/me").await;
+    assert_eq!(me4.json["apps"], serde_json::Value::Null);
+    assert_eq!(h.issuer.userinfo_calls(), 2);
+
+    // 5. Malformed claim in ID token fails sign-in.
+    h.issuer
+        .set_claim_placement(ClaimPlacement::IdToken("suite_apps".into(), json!("books")));
+    let b5 = h.browser();
+    let cb = b5.approve(&b5.begin("/auth/login").await, "alice").await;
+    let r = b5.get(&cb).await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.location, FAILED_PATH);
+    assert!(!b5.signed_in().await);
+
+    // 6. Malformed claim in userinfo fails sign-in.
+    h.issuer
+        .set_claim_placement(ClaimPlacement::UserinfoOnly("suite_apps".into(), json!([123])));
+    let b6 = h.browser();
+    let cb = b6.approve(&b6.begin("/auth/login").await, "alice").await;
+    let r = b6.get(&cb).await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.location, FAILED_PATH);
+    assert!(!b6.signed_in().await);
+
+    // 7. Userinfo 500 or subject mismatch fails sign-in cleanly.
+    h.issuer.set_claim_placement(ClaimPlacement::Absent);
+    for uf in [
+        UserinfoFault::ServerError,
+        UserinfoFault::WrongSubject,
+        UserinfoFault::InvalidJson,
+    ] {
+        h.issuer.set_userinfo_fault(uf);
+        let bf = h.browser();
+        let cb = bf.approve(&bf.begin("/auth/login").await, "alice").await;
+        let r = bf.get(&cb).await;
+        assert_eq!(r.status, 303);
+        assert_eq!(r.location, FAILED_PATH);
+        assert!(!bf.signed_in().await);
+    }
+    h.issuer.set_userinfo_fault(UserinfoFault::None);
+
+    h.auth.close().await;
+
+    // 8. Without app_access_claim configured, userinfo is never called and apps is None.
+    let h_plain = Harness::start(|_| {}).await;
+    h_plain
+        .issuer
+        .set_claim_placement(ClaimPlacement::IdToken("visi_apps".into(), json!(["books"])));
+    let bp = h_plain.browser();
+    assert_eq!(bp.sign_in("/auth/login", "alice").await, "/");
+    assert_eq!(bp.get("/me").await.json["apps"], serde_json::Value::Null);
+    assert_eq!(h_plain.issuer.userinfo_calls(), 0);
+    h_plain.auth.close().await;
+}
+
+#[tokio::test]
+async fn before_sign_in_hook_can_refuse_without_creating_session() {
+    let h = Harness::start_with_hooks(
+        |c| {
+            c.app_access_claim = Some("visi_apps".into());
+        },
+        |hooks| {
+            hooks.before_sign_in(|identity, _intent, _return_path| {
+                if identity.has_app("books") {
+                    Ok(())
+                } else {
+                    Err((StatusCode::FORBIDDEN, "app not enabled").into_response())
+                }
+            })
+        },
+    )
+    .await;
+
+    // Missing app -> 403 refusal page, no session cookie, no session stored, on_sign_in not called.
+    h.issuer
+        .set_claim_placement(ClaimPlacement::IdToken("visi_apps".into(), json!(["mail", "drive"])));
+    let b1 = h.browser();
+    let cb1 = b1.approve(&b1.begin("/auth/login").await, "alice").await;
+    let r1 = b1.get(&cb1).await;
+    assert_eq!(r1.status, 403);
+    assert_eq!(r1.body, "app not enabled");
+    assert!(r1.set_cookie_named("visi_session").is_none());
+    assert_eq!(
+        r1.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(!b1.signed_in().await);
+    assert!(h.recorded_sign_ins().is_empty());
+
+    // Allowed app -> creates session and redirects normally.
+    h.issuer.set_claim_placement(ClaimPlacement::UserinfoOnly(
+        "visi_apps".into(),
+        json!(["mail", "books"]),
+    ));
+    let b2 = h.browser();
+    assert_eq!(b2.sign_in("/auth/login?return=/ok", "alice").await, "/ok");
+    assert!(b2.signed_in().await);
+    assert_eq!(h.recorded_sign_ins(), vec!["sub-alice-7f3a  /ok"]);
+
     h.auth.close().await;
 }

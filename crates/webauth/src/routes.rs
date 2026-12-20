@@ -318,7 +318,7 @@ impl Auth {
             _ => return fail("no code"),
         };
 
-        let raw_id_token = match oidc::exchange_code(
+        let exchange = match oidc::exchange_code(
             &self.inner.http,
             &self.inner.discovery.token_endpoint,
             &self.inner.client_id,
@@ -329,27 +329,59 @@ impl Auth {
         )
         .await
         {
-            Ok(Some(tok)) => tok,
-            Ok(None) => return fail("no ID token"),
+            Ok(ex) => ex,
             Err(err) => return fail(&format!("the code exchange failed: {}", sanitize(&err))),
+        };
+        let Some(raw_id_token) = exchange.id_token else {
+            return fail("no ID token");
         };
 
         let Some(ref jwks) = self.inner.jwks else {
             return fail("the ID token did not verify: no jwks_uri");
         };
-        let verified = match oidc::verify_id_token(
+        let mut verified = match oidc::verify_id_token(
             jwks,
             &raw_id_token,
             &self.inner.issuer,
             &self.inner.client_id,
             &t.nonce,
             now,
+            self.inner.app_access_claim.as_deref(),
         )
         .await
         {
             Ok(v) => v,
             Err(why) => return fail(&sanitize(&why)),
         };
+
+        if let Some(ref claim_name) = self.inner.app_access_claim
+            && verified.identity.apps.is_none()
+            && !self.inner.discovery.userinfo_endpoint.is_empty()
+            && let Some(ref access_token) = exchange.access_token
+        {
+            match oidc::fetch_userinfo_app_access(
+                &self.inner.http,
+                &self.inner.discovery.userinfo_endpoint,
+                access_token,
+                &verified.identity.subject,
+                claim_name,
+            )
+            .await
+            {
+                Ok(apps) => verified.identity.apps = apps,
+                Err(why) => return fail(&sanitize(&why)),
+            }
+        }
+
+        if let Some(ref hook) = self.inner.hooks.before_sign_in
+            && let Err(mut resp) = hook(verified.identity.clone(), t.intent.clone(), t.return_path.clone()).await
+        {
+            if t.silent {
+                return self.fail_check(&t.return_path, "sign-in refused by application");
+            }
+            no_store(resp.headers_mut());
+            return resp;
+        }
 
         let (session, session_cookie_val) = match self.start_session(headers, verified.identity, verified.sid).await {
             Ok(pair) => pair,

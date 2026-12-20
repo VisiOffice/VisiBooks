@@ -52,6 +52,7 @@ fn row_to_session(row: PgRow) -> Result<Session, sqlx::Error> {
             subject: row.try_get("subject")?,
             email: row.try_get("email")?,
             name: row.try_get("name")?,
+            apps: row.try_get("apps")?,
         },
         sid: row.try_get("sid")?,
         created: row.try_get::<DateTime<Utc>, _>("created_at")?,
@@ -66,7 +67,7 @@ impl SessionStore for PgStore {
                 return Ok(None);
             }
             let row = sqlx::query(
-                "SELECT id, issuer, subject, email, name, sid, created_at, expires_at \
+                "SELECT id, issuer, subject, email, name, apps, sid, created_at, expires_at \
                  FROM webauth_sessions \
                  WHERE id = $1 AND expires_at > now()",
             )
@@ -91,13 +92,14 @@ impl SessionStore for PgStore {
             }
             sqlx::query(
                 "INSERT INTO webauth_sessions \
-                 (id, issuer, subject, email, name, sid, created_at, expires_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 (id, issuer, subject, email, name, apps, sid, created_at, expires_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  ON CONFLICT (id) DO UPDATE SET \
                      issuer = EXCLUDED.issuer, \
                      subject = EXCLUDED.subject, \
                      email = EXCLUDED.email, \
                      name = EXCLUDED.name, \
+                     apps = EXCLUDED.apps, \
                      sid = EXCLUDED.sid, \
                      created_at = EXCLUDED.created_at, \
                      expires_at = EXCLUDED.expires_at",
@@ -107,6 +109,7 @@ impl SessionStore for PgStore {
             .bind(&session.identity.subject)
             .bind(&session.identity.email)
             .bind(&session.identity.name)
+            .bind(&session.identity.apps)
             .bind(&session.sid)
             .bind(session.created)
             .bind(session.expires)
@@ -125,7 +128,7 @@ impl SessionStore for PgStore {
             let row = sqlx::query(
                 "DELETE FROM webauth_sessions \
                  WHERE id = $1 \
-                 RETURNING id, issuer, subject, email, name, sid, created_at, expires_at",
+                 RETURNING id, issuer, subject, email, name, apps, sid, created_at, expires_at",
             )
             .bind(id)
             .fetch_optional(&self.pool)
@@ -167,7 +170,7 @@ impl SessionStore for PgStore {
                 sqlx::query(
                     "DELETE FROM webauth_sessions \
                      WHERE issuer = $1 AND sid = $2 AND ($3 = '' OR subject = $3) \
-                     RETURNING id, issuer, subject, email, name, sid, created_at, expires_at",
+                     RETURNING id, issuer, subject, email, name, apps, sid, created_at, expires_at",
                 )
                 .bind(issuer)
                 .bind(sid)
@@ -179,7 +182,7 @@ impl SessionStore for PgStore {
                 sqlx::query(
                     "DELETE FROM webauth_sessions \
                      WHERE issuer = $1 AND subject = $2 \
-                     RETURNING id, issuer, subject, email, name, sid, created_at, expires_at",
+                     RETURNING id, issuer, subject, email, name, apps, sid, created_at, expires_at",
                 )
                 .bind(issuer)
                 .bind(subject)

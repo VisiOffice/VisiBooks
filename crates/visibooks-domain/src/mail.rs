@@ -174,8 +174,9 @@ impl fmt::Display for InvoiceSendStatus {
 /// Resolves the daily email cap for a company from its entitlement `plan`.
 ///
 /// `"free"` (case-insensitive) and unset/blank plans receive the free cap
-/// (`50`/day); any other non-empty plan name (e.g. `"personal"`, `"pro"`,
-/// `"team"`, `"paid"`) receives the paid cap (`500`/day).
+/// (`50`/day); any other non-empty plan name (including the suite `"bundle"`
+/// plan, as well as legacy `"personal"`, `"pro"`, `"team"`, `"paid"`) receives
+/// the paid cap (`500`/day).
 pub fn daily_email_cap_for_plan(plan: Option<&str>) -> i32 {
     match plan.map(str::trim).filter(|s| !s.is_empty()) {
         None => DAILY_EMAIL_CAP_FREE,
@@ -737,6 +738,8 @@ mod tests {
         assert_eq!(daily_email_cap_for_plan(Some("   ")), 50);
         assert_eq!(daily_email_cap_for_plan(Some("free")), 50);
         assert_eq!(daily_email_cap_for_plan(Some("FREE")), 50);
+        assert_eq!(daily_email_cap_for_plan(Some("bundle")), 500);
+        assert_eq!(daily_email_cap_for_plan(Some("BUNDLE")), 500);
         assert_eq!(daily_email_cap_for_plan(Some("personal")), 500);
         assert_eq!(daily_email_cap_for_plan(Some("pro")), 500);
         assert_eq!(daily_email_cap_for_plan(Some("team")), 500);

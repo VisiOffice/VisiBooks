@@ -4,6 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation};
+use reqwest::header::ACCEPT;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,7 @@ pub(crate) struct Discovery {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
+    pub userinfo_endpoint: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +32,8 @@ struct DiscoveryDocument {
     token_endpoint: String,
     #[serde(default)]
     jwks_uri: String,
+    #[serde(default)]
+    userinfo_endpoint: String,
     #[serde(default)]
     code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
@@ -64,6 +68,9 @@ pub(crate) async fn discover(http: &reqwest::Client, issuer: &str) -> Result<Dis
     if !doc.jwks_uri.is_empty() {
         Url::parse(&doc.jwks_uri).map_err(|e| Error::Discovery(format!("invalid jwks_uri: {e}")))?;
     }
+    if !doc.userinfo_endpoint.is_empty() {
+        Url::parse(&doc.userinfo_endpoint).map_err(|e| Error::Discovery(format!("invalid userinfo_endpoint: {e}")))?;
+    }
     if !doc.code_challenge_methods_supported.iter().any(|m| m == "S256") {
         return Err(Error::Discovery("the issuer does not offer S256 PKCE".into()));
     }
@@ -80,6 +87,7 @@ pub(crate) async fn discover(http: &reqwest::Client, issuer: &str) -> Result<Dis
         authorization_endpoint: doc.authorization_endpoint,
         token_endpoint: doc.token_endpoint,
         jwks_uri: doc.jwks_uri,
+        userinfo_endpoint: doc.userinfo_endpoint,
     })
 }
 
@@ -125,6 +133,12 @@ pub(crate) fn build_authorize_url(
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     id_token: Option<String>,
+    access_token: Option<String>,
+}
+
+pub(crate) struct TokenExchange {
+    pub id_token: Option<String>,
+    pub access_token: Option<String>,
 }
 
 /// Exchanges an authorization code at the token endpoint using strictly
@@ -137,7 +151,7 @@ pub(crate) async fn exchange_code(
     redirect_uri: &str,
     code: &str,
     verifier: &str,
-) -> Result<Option<String>, String> {
+) -> Result<TokenExchange, String> {
     let form = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -158,7 +172,10 @@ pub(crate) async fn exchange_code(
         return Err(format!("token endpoint returned {status}: {body}"));
     }
     let parsed: TokenResponse = resp.json().await.map_err(|e| format!("invalid token JSON: {e}"))?;
-    Ok(parsed.id_token.filter(|s| !s.is_empty()))
+    Ok(TokenExchange {
+        id_token: parsed.id_token.filter(|s| !s.is_empty()),
+        access_token: parsed.access_token.filter(|s| !s.is_empty()),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -314,6 +331,7 @@ pub(crate) async fn verify_id_token(
     expected_client_id: &str,
     expected_nonce: &str,
     now: DateTime<Utc>,
+    app_access_claim: Option<&str>,
 ) -> Result<VerifiedIdToken, String> {
     let (header, claims) = jwks
         .verify_rs256(raw)
@@ -373,6 +391,10 @@ pub(crate) async fn verify_id_token(
 
     let name = claims.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
     let sid = claims.get("sid").and_then(Value::as_str).unwrap_or("").to_owned();
+    let apps = match app_access_claim {
+        Some(claim_name) => extract_app_access_claim(&claims, claim_name)?,
+        None => None,
+    };
 
     Ok(VerifiedIdToken {
         identity: Identity {
@@ -380,9 +402,62 @@ pub(crate) async fn verify_id_token(
             subject: sub.to_owned(),
             email: email.to_owned(),
             name,
+            apps,
         },
         sid,
     })
+}
+
+pub(crate) fn extract_app_access_claim(
+    claims: &Map<String, Value>,
+    claim_name: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = claims.get(claim_name) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("the {claim_name:?} claim must be a JSON array of strings"));
+    };
+    let mut apps = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(format!("the {claim_name:?} claim must contain only strings"));
+        };
+        apps.push(s.to_owned());
+    }
+    Ok(Some(apps))
+}
+
+/// Fetches `app_access_claim` from the issuer's OIDC userinfo endpoint using
+/// `Authorization: Bearer <access_token>` and verifies `sub` matches the ID token.
+pub(crate) async fn fetch_userinfo_app_access(
+    http: &reqwest::Client,
+    userinfo_endpoint: &str,
+    access_token: &str,
+    expected_subject: &str,
+    claim_name: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let resp = http
+        .get(userinfo_endpoint)
+        .timeout(TOKEN_EXCHANGE_TIMEOUT)
+        .bearer_auth(access_token)
+        .header(ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("userinfo request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("userinfo endpoint returned {status}"));
+    }
+    let claims: Map<String, Value> = resp.json().await.map_err(|e| format!("invalid userinfo JSON: {e}"))?;
+    match claims.get("sub").and_then(Value::as_str) {
+        Some(sub) if sub == expected_subject => {}
+        _ => return Err("userinfo subject does not match ID token".into()),
+    }
+    extract_app_access_claim(&claims, claim_name)
 }
 
 pub(crate) fn audience_contains(aud: Option<&Value>, client_id: &str) -> bool {
