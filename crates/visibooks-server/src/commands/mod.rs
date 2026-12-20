@@ -67,12 +67,14 @@ use uuid::Uuid;
 use visibooks_domain::commands::{self, CommandSpec, RiskTier};
 use visibooks_domain::mutation_policy::{self, Decision};
 use visibooks_domain::permissions::{self, Role};
+use visibooks_store::access;
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
-use visibooks_store::{Store, Tx, access};
+use visibooks_store::{Store, Tx};
 
 use crate::credentials::CredentialCipher;
 use crate::mailer::Mailer;
+use crate::organisations::OrganisationsClient;
 use crate::provider::ProviderRegistry;
 use crate::storage::BlobStore;
 use crate::{Actor, AppState};
@@ -115,6 +117,8 @@ pub enum CommandError {
     NotEntitled(String),
     #[error("entitlement check unavailable; this company is read-only until entitlement can be verified")]
     EntitlementUnavailable,
+    #[error("organisations check unavailable")]
+    OrganisationsUnavailable,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -142,6 +146,7 @@ impl CommandError {
             CommandError::Forbidden(_) => "forbidden",
             CommandError::NotEntitled(_) => "not_entitled",
             CommandError::EntitlementUnavailable => "entitlement_unavailable",
+            CommandError::OrganisationsUnavailable => "organisations_unavailable",
             CommandError::Internal(_) => "internal",
         }
     }
@@ -159,7 +164,9 @@ impl CommandError {
             | CommandError::MutationNotAuthorized { .. }
             | CommandError::Forbidden(_)
             | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
-            CommandError::EntitlementUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            CommandError::EntitlementUnavailable | CommandError::OrganisationsUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             CommandError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -225,6 +232,10 @@ pub struct Cx<'a> {
     pub mailer: &'a Arc<dyn Mailer>,
     /// Entitlement plan resolved for this company (e.g. `None`, `"free"`, `"pro"`).
     pub entitlement_plan: Option<String>,
+    /// Suite organisations client when running in hosted mode.
+    pub organisations: &'a Option<Arc<OrganisationsClient>>,
+    /// Whether the server is running in hosted suite mode.
+    pub hosted: bool,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -474,7 +485,11 @@ where
         let mut pre_tx = state.store.begin_unscoped().await?;
         let subject = match actor {
             Actor::Person { person_id } => {
-                let role = access::role_of(&mut pre_tx, company_id, *person_id).await?;
+                // Same rule as dispatch below: membership plus a grant, or a
+                // role computed from the person's organisation role.
+                let role =
+                    access_control::resolve_person_role_for_dispatch(state, company_id, *person_id, (state.clock)())
+                        .await?;
                 if role.is_none() {
                     pre_tx.rollback().await.ok();
                     return Err(CommandError::NotFound("company"));
@@ -493,10 +508,9 @@ where
     };
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);
-    let mut tx = state.store.begin(company_id).await?;
     let role = match actor {
         Actor::Person { person_id } => {
-            let role = access::role_of(&mut tx, company_id, *person_id).await?;
+            let role = access_control::resolve_person_role_for_dispatch(state, company_id, *person_id, now).await?;
             if role.is_none() {
                 // Don't reveal whether the company exists.
                 return Err(CommandError::NotFound("company"));
@@ -505,6 +519,7 @@ where
         }
         _ => None,
     };
+    let mut tx = state.store.begin(company_id).await?;
     if matches!(actor, Actor::Agent { .. }) && visibooks_store::settings::is_agents_paused(&mut tx, company_id).await? {
         return Err(CommandError::refused(
             "agents_paused",
@@ -626,6 +641,8 @@ where
         providers: &state.providers,
         mailer: &state.mailer,
         entitlement_plan,
+        organisations: &state.organisations,
+        hosted: state.is_hosted(),
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),

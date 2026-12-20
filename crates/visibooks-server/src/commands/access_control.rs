@@ -1,12 +1,16 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::organisation;
 use visibooks_domain::permissions::{self, GrantPolicyError, Role};
 use visibooks_store::access::{self, NewAgentKey, UpdateAgentKey};
 
 use super::{CommandError, Cx, parse};
-use crate::{Actor, auth};
+use crate::organisations::OrganisationsClient;
+use crate::{Actor, AppState, auth};
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
     match name {
@@ -53,13 +57,15 @@ async fn set_grant(cx: &mut Cx<'_>, input: SetGrant) -> Result<Value, CommandErr
         return Err(CommandError::NotFound("person"));
     }
     let current = access::role_of(&mut cx.tx, cx.company_id, input.person_id).await?;
-    let owners = access::owner_count(&mut cx.tx, cx.company_id).await?;
+    let owners = effective_owner_count(&mut cx.tx, cx.company_id).await?;
     permissions::check_grant_set(actor_role, current, input.role, owners).map_err(|e| match e {
         GrantPolicyError::OwnerRequired => {
             CommandError::refused("owner_required", "only an owner can assign or change an owner grant")
         }
         GrantPolicyError::LastOwner => CommandError::refused("last_owner", "cannot demote the last owner"),
     })?;
+    // SEAM(#231): inviting people who are not yet in the organisation, pending
+    // grants keyed by invitation id, and adding paid seats live in #231.
     if current == Some(input.role) {
         return Err(CommandError::NoChange("grant.set"));
     }
@@ -96,7 +102,7 @@ async fn remove_grant(cx: &mut Cx<'_>, input: RemoveGrant) -> Result<Value, Comm
     let current = access::role_of(&mut cx.tx, cx.company_id, input.person_id)
         .await?
         .ok_or(CommandError::NotFound("grant"))?;
-    let owners = access::owner_count(&mut cx.tx, cx.company_id).await?;
+    let owners = effective_owner_count(&mut cx.tx, cx.company_id).await?;
     permissions::check_grant_remove(actor_role, current, owners).map_err(|e| match e {
         GrantPolicyError::OwnerRequired => CommandError::refused("owner_required", "only an owner can remove an owner"),
         GrantPolicyError::LastOwner => CommandError::refused("last_owner", "cannot remove the last owner"),
@@ -362,4 +368,121 @@ async fn revoke_agent_key(cx: &mut Cx<'_>, input: KeyIdInput) -> Result<Value, C
     )
     .await?;
     Ok(json!({ "agent_key": revoked }))
+}
+
+/// Counts owners for the last-owner invariant. Hosted companies belonging to
+/// a suite organisation always have at least one computed organisation owner
+/// in addition to any explicit `grants` rows.
+async fn effective_owner_count(tx: &mut visibooks_store::Tx, company_id: Uuid) -> Result<i64, CommandError> {
+    let stored = access::owner_count(tx, company_id).await?;
+    let has_org = access::get_company(tx, company_id)
+        .await?
+        .is_some_and(|c| c.organisation_id.is_some());
+    Ok(if has_org { stored + 1 } else { stored })
+}
+
+/// Single access-check rule for resolving a person's effective role on a
+/// company.
+///
+/// - On self-hosted installs (`!hosted`), returns the stored `grants` role.
+/// - On hosted installs (`hosted`), for any company linked to an organisation
+///   (`organisation_id = Some(org_id)`), requires current membership in that
+///   organisation with `app_enabled: true`, computes `owner` for the
+///   organisation owner and `admin` for organisation admins without writing to
+///   `grants`, and requires an explicit grant for regular members. Non-members
+///   (including `not_a_member`) get `None` even if a stale grant exists.
+async fn evaluate_person_role(
+    organisations: Option<&Arc<OrganisationsClient>>,
+    hosted: bool,
+    company_org_id: Option<Uuid>,
+    person_subject: Option<&str>,
+    grant_role: Option<Role>,
+    now: DateTime<Utc>,
+) -> Result<Option<Role>, CommandError> {
+    if !hosted {
+        return Ok(grant_role);
+    }
+    let Some(org_id) = company_org_id else {
+        return Ok(grant_role);
+    };
+    let Some(subject) = person_subject else {
+        return Ok(None);
+    };
+    let org_client = organisations.ok_or(CommandError::OrganisationsUnavailable)?;
+    let membership = org_client.membership(subject, org_id, now).await.map_err(|err| {
+        tracing::error!(error = %err, organisation_id = %org_id, "organisations membership check failed");
+        CommandError::OrganisationsUnavailable
+    })?;
+    let org_role = membership.filter(|m| m.app_enabled).map(|m| m.role);
+    Ok(organisation::effective_hosted_role(org_role, grant_role))
+}
+
+/// Resolves a person's effective role on `company_id` for command dispatch
+/// without holding a Postgres transaction open across the suite HTTP call.
+pub(crate) async fn resolve_person_role_for_dispatch(
+    state: &AppState,
+    company_id: Uuid,
+    person_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Option<Role>, CommandError> {
+    let hosted = state.is_hosted();
+    let mut tx = state.store.begin_unscoped().await?;
+    if !hosted {
+        let role = access::role_of(&mut tx, company_id, person_id).await?;
+        tx.rollback().await.ok();
+        return Ok(role);
+    }
+    let company = access::get_company(&mut tx, company_id).await?;
+    let Some(company) = company else {
+        tx.rollback().await.ok();
+        return Ok(None);
+    };
+    let grant_role = access::role_of(&mut tx, company_id, person_id).await?;
+    let person_subject = if company.organisation_id.is_some() {
+        access::get_person(&mut tx, person_id).await?.map(|p| p.subject)
+    } else {
+        None
+    };
+    tx.rollback().await.ok();
+
+    evaluate_person_role(
+        state.organisations.as_ref(),
+        hosted,
+        company.organisation_id,
+        person_subject.as_deref(),
+        grant_role,
+        now,
+    )
+    .await
+}
+
+/// Resolves a person's effective role on `company_id` inside an existing
+/// command context (used by commands that recheck access or check access on a
+/// second company, e.g. `ledger_export.create` and intercompany accounts).
+pub(crate) async fn resolve_person_role_in_tx(
+    cx: &mut Cx<'_>,
+    company_id: Uuid,
+    person_id: Uuid,
+) -> Result<Option<Role>, CommandError> {
+    if !cx.hosted {
+        return Ok(access::role_of(&mut cx.tx, company_id, person_id).await?);
+    }
+    let Some(company) = access::get_company(&mut cx.tx, company_id).await? else {
+        return Ok(None);
+    };
+    let grant_role = access::role_of(&mut cx.tx, company_id, person_id).await?;
+    let person_subject = if company.organisation_id.is_some() {
+        access::get_person(&mut cx.tx, person_id).await?.map(|p| p.subject)
+    } else {
+        None
+    };
+    evaluate_person_role(
+        cx.organisations.as_ref(),
+        cx.hosted,
+        company.organisation_id,
+        person_subject.as_deref(),
+        grant_role,
+        cx.now,
+    )
+    .await
 }

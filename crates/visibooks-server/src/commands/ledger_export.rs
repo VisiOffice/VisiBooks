@@ -12,7 +12,7 @@ use visibooks_domain::ledger_export::{
 };
 use visibooks_domain::permissions::{self, Permission};
 use visibooks_store::ledger_exports::{self as store, LedgerExportRow, NewLedgerExport, SnapshotLoadError};
-use visibooks_store::{access, new_id};
+use visibooks_store::new_id;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -156,7 +156,7 @@ async fn create(cx: &mut Cx<'_>, _input: CreateInput) -> Result<Value, CommandEr
     // Recheck authorization on cx.tx (READ COMMITTED) after snapshot
     // generation before persisting or delivering a permanent copy.
     if let Actor::Person { person_id } = cx.actor {
-        let current_role = access::role_of(&mut cx.tx, cx.company_id, *person_id).await?;
+        let current_role = super::access_control::resolve_person_role_in_tx(cx, cx.company_id, *person_id).await?;
         if !current_role.is_some_and(|r| permissions::role_allows(r, Permission::Admin)) {
             return Err(CommandError::Forbidden(
                 "ledger_export.create needs the admin permission".into(),

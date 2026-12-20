@@ -6,6 +6,7 @@ use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
+use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::Store;
@@ -144,6 +145,11 @@ struct Args {
     /// Optional custom SES endpoint URL (`--mail-backend=ses`).
     #[arg(long, env = "VISIBOOKS_SES_ENDPOINT")]
     ses_endpoint: Option<String>,
+
+    /// Optional base URL for the suite organisations API (`GET /api/apps/organisations`).
+    /// Defaults to `--auth-issuer` when suite browser sign-in is configured.
+    #[arg(long, env = "VISIBOOKS_ORGANISATIONS_URL")]
+    organisations_url: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -350,6 +356,7 @@ async fn main() -> anyhow::Result<()> {
         bail!("refusing to start with --dev-auth enabled in production (HTTPS) mode");
     }
     let suite_entitlement = parse_entitlement(&args, |name| std::env::var(name))?;
+    let suite_organisations = parse_organisations(&args, suite_cfg.as_ref())?;
 
     let store = Store::connect(&args.database_url).await?;
     let confirm = match args.confirm_key.as_deref() {
@@ -388,6 +395,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(url = %ent.url(), "suite entitlement provider enabled");
         state.entitlement = Arc::new(ent.with_clock(state.clock.clone()));
     }
+    if let Some(orgs) = suite_organisations {
+        tracing::info!(url = %orgs.base_url(), "suite organisations client enabled");
+        state.organisations = Some(Arc::new(orgs));
+    }
 
     let auth_for_shutdown = state.webauth.clone();
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
@@ -401,6 +412,22 @@ async fn main() -> anyhow::Result<()> {
         auth.close().await;
     }
     Ok(())
+}
+
+fn parse_organisations(
+    args: &Args,
+    suite_cfg: Option<&SuiteAuthConfig>,
+) -> anyhow::Result<Option<OrganisationsClient>> {
+    let explicit_url = non_empty(args.organisations_url.as_deref());
+    let Some(cfg) = suite_cfg else {
+        if explicit_url.is_some() {
+            bail!("--organisations-url requires suite OIDC auth configuration (--auth-issuer, --auth-client-id)");
+        }
+        return Ok(None);
+    };
+    let base_url = explicit_url.unwrap_or_else(|| cfg.issuer.clone());
+    let client = OrganisationsClient::new(base_url, &cfg.client_id, &cfg.client_secret)?;
+    Ok(Some(client))
 }
 
 #[cfg(test)]
@@ -443,6 +470,7 @@ mod tests {
             ses_secret_access_key_env: None,
             ses_configuration_set: visibooks_domain::mail::DEFAULT_SES_CONFIGURATION_SET.into(),
             ses_endpoint: None,
+            organisations_url: None,
         }
     }
 
@@ -632,5 +660,34 @@ mod tests {
     fn recording_mailer_is_replaced_by_a_refusing_mailer_in_production() {
         let (_, summary) = parse_mailer(&base_args(), true, |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert!(summary.starts_with("disabled"), "{summary}");
+    }
+
+    #[test]
+    fn organisations_client_defaults_to_issuer_and_allows_url_override() {
+        assert!(parse_organisations(&base_args(), None).unwrap().is_none());
+
+        let mut url_without_issuer = base_args();
+        url_without_issuer.organisations_url = Some("https://accounts.example".into());
+        assert!(parse_organisations(&url_without_issuer, None).is_err());
+
+        let cfg = SuiteAuthConfig {
+            issuer: "https://accounts.example/".into(),
+            client_id: "cid-1".into(),
+            client_secret: "super-secret-value".into(),
+            public_origin: "https://books.example".into(),
+            production: true,
+            suite_sign_out: false,
+            app_access_claim: visibooks_server::auth::DEFAULT_APP_ACCESS_CLAIM.into(),
+            app_key: visibooks_server::auth::DEFAULT_APP_KEY.into(),
+            admin_console_url: Some("https://accounts.example/admin/apps".into()),
+        };
+        let default_client = parse_organisations(&base_args(), Some(&cfg)).unwrap().unwrap();
+        assert_eq!(default_client.base_url(), "https://accounts.example");
+        assert!(!format!("{default_client:?}").contains("super-secret-value"));
+
+        let mut override_args = base_args();
+        override_args.organisations_url = Some("http://127.0.0.1:9001/".into());
+        let override_client = parse_organisations(&override_args, Some(&cfg)).unwrap().unwrap();
+        assert_eq!(override_client.base_url(), "http://127.0.0.1:9001");
     }
 }

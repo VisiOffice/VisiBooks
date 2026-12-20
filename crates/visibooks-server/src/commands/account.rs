@@ -62,9 +62,11 @@ fn validate_number(raw: &str) -> Result<&str, CommandError> {
 
 async fn ensure_counterparty_accessible(cx: &mut Cx<'_>, counterparty_id: Uuid) -> Result<(), CommandError> {
     let accessible = match cx.actor {
-        Actor::Person { person_id } => access::role_of(&mut cx.tx, counterparty_id, *person_id)
-            .await?
-            .is_some(),
+        Actor::Person { person_id } => {
+            super::access_control::resolve_person_role_in_tx(cx, counterparty_id, *person_id)
+                .await?
+                .is_some()
+        }
         Actor::Agent { .. } | Actor::System => access::get_company(&mut cx.tx, counterparty_id).await?.is_some(),
     };
     if !accessible {

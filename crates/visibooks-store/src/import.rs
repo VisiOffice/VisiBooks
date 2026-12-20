@@ -160,9 +160,33 @@ pub async fn upsert_company(
     fiscal_year_start_month: i16,
     created_at: DateTime<Utc>,
 ) -> anyhow::Result<(Company, UpsertOutcome)> {
+    upsert_company_in_organisation(
+        tx,
+        existing_id,
+        name,
+        base_currency,
+        fiscal_year_start_month,
+        None,
+        created_at,
+    )
+    .await
+}
+
+/// Inserts a new company (optionally linked to `organisation_id`) or updates an
+/// existing imported company if any field changed. Refuses if an existing
+/// company belongs to a different organisation.
+pub async fn upsert_company_in_organisation(
+    tx: &mut Tx,
+    existing_id: Option<Uuid>,
+    name: &str,
+    base_currency: &str,
+    fiscal_year_start_month: i16,
+    organisation_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+) -> anyhow::Result<(Company, UpsertOutcome)> {
     if let Some(id) = existing_id {
         let existing = sqlx::query(
-            "SELECT id, name, base_currency, fiscal_year_start_month
+            "SELECT id, name, base_currency, fiscal_year_start_month, organisation_id
              FROM companies WHERE id = $1",
         )
         .bind(id)
@@ -172,6 +196,13 @@ pub async fn upsert_company(
             let cur_name: String = r.get("name");
             let cur_currency: String = r.get("base_currency");
             let cur_fy: i16 = r.get("fiscal_year_start_month");
+            let cur_org: Option<Uuid> = r.get("organisation_id");
+            if cur_org != organisation_id {
+                bail!(
+                    "imported company {id} belongs to organisation {cur_org:?}, \
+                     cannot re-import into organisation {organisation_id:?}"
+                );
+            }
             if cur_name == name && cur_currency == base_currency && cur_fy == fiscal_year_start_month {
                 return Ok((
                     Company {
@@ -179,6 +210,7 @@ pub async fn upsert_company(
                         name: cur_name,
                         base_currency: cur_currency,
                         fiscal_year_start_month: cur_fy,
+                        organisation_id: cur_org,
                     },
                     UpsertOutcome::Unchanged,
                 ));
@@ -187,7 +219,7 @@ pub async fn upsert_company(
                 "UPDATE companies
                  SET name = $2, base_currency = $3, fiscal_year_start_month = $4
                  WHERE id = $1
-                 RETURNING id, name, base_currency, fiscal_year_start_month",
+                 RETURNING id, name, base_currency, fiscal_year_start_month, organisation_id",
             )
             .bind(id)
             .bind(name)
@@ -201,6 +233,7 @@ pub async fn upsert_company(
                     name: r.get("name"),
                     base_currency: r.get("base_currency"),
                     fiscal_year_start_month: r.get("fiscal_year_start_month"),
+                    organisation_id: r.get("organisation_id"),
                 },
                 UpsertOutcome::Updated,
             ));
@@ -209,14 +242,15 @@ pub async fn upsert_company(
 
     let id = existing_id.unwrap_or_else(new_id);
     let r = sqlx::query(
-        "INSERT INTO companies (id, name, base_currency, fiscal_year_start_month, created_at)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, base_currency, fiscal_year_start_month",
+        "INSERT INTO companies (id, name, base_currency, fiscal_year_start_month, organisation_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, name, base_currency, fiscal_year_start_month, organisation_id",
     )
     .bind(id)
     .bind(name)
     .bind(base_currency)
     .bind(fiscal_year_start_month)
+    .bind(organisation_id)
     .bind(created_at)
     .fetch_one(&mut **tx)
     .await?;
@@ -226,6 +260,7 @@ pub async fn upsert_company(
             name: r.get("name"),
             base_currency: r.get("base_currency"),
             fiscal_year_start_month: r.get("fiscal_year_start_month"),
+            organisation_id: r.get("organisation_id"),
         },
         UpsertOutcome::Inserted,
     ))
