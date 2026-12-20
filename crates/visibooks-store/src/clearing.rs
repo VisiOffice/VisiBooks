@@ -240,12 +240,19 @@ pub async fn list_awaiting_customer_payments(
              (p.received_at AT TIME ZONE 'UTC')::date AS dated_on,
              p.external_source,
              p.payment_reference,
-             COALESCE(SUM(jl.amount_cents), 0)::bigint AS clearing_amount_cents
+             -- Refunds paid out of clearing (#75) reduce what is left to settle.
+             (COALESCE(SUM(jl.amount_cents), 0) - COALESCE((
+                 SELECT SUM(r.amount_cents)
+                 FROM payment_refunds r
+                 WHERE r.payment_id = p.id
+                   AND r.status = 'posted'
+                   AND r.cash_account_id = $1
+             ), 0))::bigint AS clearing_amount_cents
          FROM payments p
          JOIN contacts c ON c.id = p.contact_id
          JOIN journal_entries je ON je.id = p.journal_entry_id AND je.status = 'posted'
          JOIN journal_lines jl ON jl.journal_entry_id = je.id AND jl.account_id = $1
-         WHERE p.status = 'confirmed'
+         WHERE p.status IN ('confirmed', 'partially_refunded')
            AND p.gl_status = 'posted'
            AND p.journal_entry_id IS NOT NULL
            AND NOT EXISTS (
@@ -257,7 +264,13 @@ pub async fn list_awaiting_customer_payments(
            AND ($2::date IS NULL OR (p.received_at AT TIME ZONE 'UTC')::date >= $2)
            AND ($3::date IS NULL OR (p.received_at AT TIME ZONE 'UTC')::date <= $3)
          GROUP BY p.id, p.contact_id, c.name, p.received_at, p.external_source, p.payment_reference
-         HAVING COALESCE(SUM(jl.amount_cents), 0) > 0
+         HAVING COALESCE(SUM(jl.amount_cents), 0) - COALESCE((
+                 SELECT SUM(r.amount_cents)
+                 FROM payment_refunds r
+                 WHERE r.payment_id = p.id
+                   AND r.status = 'posted'
+                   AND r.cash_account_id = $1
+             ), 0) > 0
          ORDER BY (p.received_at AT TIME ZONE 'UTC')::date ASC, p.id ASC",
     )
     .bind(clearing_account_id)
@@ -322,13 +335,19 @@ pub async fn lock_customer_payments_for_settle(
              p.gl_status,
              p.journal_entry_id,
              je.status AS journal_entry_status,
-             COALESCE((
+             (COALESCE((
                  SELECT SUM(jl.amount_cents)
                  FROM journal_lines jl
                  WHERE jl.journal_entry_id = je.id
                    AND je.status = 'posted'
                    AND jl.account_id = $2
-             ), 0)::bigint AS clearing_amount_cents,
+             ), 0) - COALESCE((
+                 SELECT SUM(r.amount_cents)
+                 FROM payment_refunds r
+                 WHERE r.payment_id = p.id
+                   AND r.status = 'posted'
+                   AND r.cash_account_id = $2
+             ), 0))::bigint AS clearing_amount_cents,
              EXISTS (
                  SELECT 1
                  FROM clearing_settlements cs
@@ -432,7 +451,7 @@ pub async fn awaiting_invariant_summary(
              FROM payments p
              JOIN journal_entries je ON je.id = p.journal_entry_id AND je.status = 'posted'
              JOIN journal_lines jl ON jl.journal_entry_id = je.id AND jl.account_id = $1
-             WHERE p.status = 'confirmed'
+             WHERE p.status IN ('confirmed', 'partially_refunded')
                AND p.gl_status = 'posted'
                AND p.journal_entry_id IS NOT NULL
                AND NOT EXISTS (
@@ -442,7 +461,13 @@ pub async fn awaiting_invariant_summary(
                      AND cs.payment_id = p.id
                )
              GROUP BY p.id, p.received_at
-             HAVING COALESCE(SUM(jl.amount_cents), 0) > 0
+             HAVING COALESCE(SUM(jl.amount_cents), 0) - COALESCE((
+                     SELECT SUM(r.amount_cents)
+                     FROM payment_refunds r
+                     WHERE r.payment_id = p.id
+                       AND r.status = 'posted'
+                       AND r.cash_account_id = $1
+                 ), 0) > 0
          ) sub",
     )
     .bind(clearing_account_id)

@@ -2361,3 +2361,86 @@ async fn refund_refusals_permissions_and_void_payment_blocked_by_refund() {
     assert_eq!(voided_pmt["payment"]["status"], "void");
     assert_trial_balance_ties(&app, &owner, c, "2026-06-30").await;
 }
+
+/// A refund takes the payment's unapplied money first: returning an
+/// overpayment reopens no invoice, and only the shortfall comes back off
+/// applications. A concession with nothing to take back off an invoice is
+/// refused, and A/R aging still shows a partly refunded payment's remainder.
+#[tokio::test]
+async fn refund_returns_unapplied_money_first_and_aging_keeps_the_remainder() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let ar_setup = setup_ar(&app, &owner, c).await;
+    let customer = create_contact(&app, &owner, c, "Overpaying Customer").await;
+
+    let inv = create_posted_invoice(&app, &owner, c, customer, 6_000, "2026-03-01", "2026-03-31").await;
+    let pay = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "payment.apply",
+            json!({
+                "received_at": "2026-03-05",
+                "receipt_mode": "clearing",
+                "amount_cents": 10_000,
+                "applications": [{ "invoice_id": inv, "amount_cents": 6_000 }],
+            }),
+        )
+        .await,
+    );
+    let p: Uuid = pay["payment_id"].as_str().unwrap().parse().unwrap();
+
+    // Concession on money that never paid an invoice is refused.
+    let refused = app
+        .confirm(
+            &owner,
+            c,
+            "payment.refund",
+            json!({ "payment_id": p, "amount_cents": 3_000, "date": "2026-03-10", "concession": true }),
+        )
+        .await;
+    assert_eq!(code(refused), "nothing_to_concede");
+
+    // 3_000 of the 4_000 overpayment goes back; the invoice stays paid.
+    let r1 = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "payment.refund",
+            json!({ "payment_id": p, "amount_cents": 3_000, "date": "2026-03-10" }),
+        )
+        .await,
+    );
+    assert_eq!(r1["refund"]["unapplied_applications"].as_array().unwrap().len(), 0);
+    assert_eq!(r1["payment"]["status"], "partially_refunded");
+    assert_eq!(r1["payment"]["unapplied_cents"], 1_000);
+    let inv_after = TestApp::ok(app.run(&owner, c, "invoice.get", json!({ "id": inv })).await);
+    assert_eq!(inv_after["invoice"]["balance_due_cents"], 0);
+
+    let aging = TestApp::ok(
+        app.run(&owner, c, "report.ar_aging", json!({ "as_of": "2026-03-31" }))
+            .await,
+    );
+    let usd = &aging["currencies"].as_array().unwrap()[0];
+    assert_eq!(usd["totals"]["unapplied_payments_cents"], 1_000);
+
+    // 3_000 more: 1_000 unapplied first, then 2_000 off the invoice.
+    let r2 = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "payment.refund",
+            json!({ "payment_id": p, "amount_cents": 3_000, "date": "2026-03-12" }),
+        )
+        .await,
+    );
+    let unapplied = r2["refund"]["unapplied_applications"].as_array().unwrap();
+    assert_eq!(unapplied.len(), 1);
+    assert_eq!(unapplied[0]["unapplied_cents"], 2_000);
+    let inv_final = TestApp::ok(app.run(&owner, c, "invoice.get", json!({ "id": inv })).await);
+    assert_eq!(inv_final["invoice"]["balance_due_cents"], 2_000);
+
+    let tb = assert_trial_balance_ties(&app, &owner, c, "2026-03-31").await;
+    assert_eq!(tb_net_debit(&tb, ar_setup.ar), 2_000);
+}

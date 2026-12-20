@@ -221,8 +221,11 @@ pub struct AwaitingCheck {
 /// entry that touches the clearing account for a positive amount, and has not
 /// yet been settled.
 pub fn is_awaiting_settlement(check: &AwaitingCheck) -> bool {
-    check.payment_status == PaymentStatus::Confirmed
-        && check.gl_status == Some(GlStatus::Posted)
+    // A partly refunded payment still has money in clearing to settle (#75).
+    matches!(
+        check.payment_status,
+        PaymentStatus::Confirmed | PaymentStatus::PartiallyRefunded
+    ) && check.gl_status == Some(GlStatus::Posted)
         && check.journal_entry_status == Some(EntryStatus::Posted)
         && check.clearing_amount_cents.0 > 0
         && !check.already_settled

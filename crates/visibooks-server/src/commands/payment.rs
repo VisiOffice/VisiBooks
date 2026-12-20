@@ -2074,7 +2074,31 @@ async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandErr
             created_at: a.created_at,
         })
         .collect();
-    let plan = payment::plan_refund_unapplications(&refundable_apps, input.amount_cents).map_err(refund_err)?;
+    // Money the payment still holds unapplied (an overpayment, or a payment
+    // never fully applied) is refunded first: returning it reopens no invoice.
+    // Only the shortfall is taken back from applications, newest first.
+    let active_applied = active_apps
+        .iter()
+        .try_fold(Cents::ZERO, |acc, a| acc.checked_add(a.amount_cents))
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("payment applications overflow")))?;
+    let unapplied_available =
+        payment::net_unapplied_cents(payment_row.amount_cents, payment_row.refunded_cents, active_applied);
+    let from_applications = Cents(input.amount_cents.0.saturating_sub(unapplied_available.0));
+    let plan = if from_applications > Cents::ZERO {
+        payment::plan_refund_unapplications(&refundable_apps, from_applications).map_err(refund_err)?
+    } else {
+        Vec::new()
+    };
+    let reopened_cents = plan
+        .iter()
+        .try_fold(Cents::ZERO, |acc, p| acc.checked_add(p.unapply_cents))
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("refund plan overflow")))?;
+    if input.concession && reopened_cents <= Cents::ZERO {
+        return Err(CommandError::refused(
+            "nothing_to_concede",
+            "this refund only returns unapplied money, so there is no invoice to keep settled with a credit note; refund it with concession false",
+        ));
+    }
 
     // Lock all affected invoices in deterministic UUID ascending order.
     let mut invoice_ids: Vec<Uuid> = plan.iter().map(|p| p.invoice_id).collect();
@@ -2190,7 +2214,9 @@ async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandErr
                 payment_reference: payment_row.payment_reference.as_deref(),
                 issue_date: input.date,
                 currency: &payment_row.currency,
-                amount_cents: input.amount_cents,
+                // Only the part taken back from invoices is conceded; any
+                // unapplied money refunded alongside it was never revenue.
+                amount_cents: reopened_cents,
                 reason: reason.as_deref(),
                 applications: cn_apps,
             },

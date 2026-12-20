@@ -579,7 +579,13 @@ pub fn compute_ar_aging(input: ArAgingInput<'_>) -> Result<ArAgingReport, ArAgin
     // 5. Collect unapplied confirmed payments received on or before `as_of`
     //    as separate lines (never netted into any aging bucket).
     for pmt in input.payments {
-        if pmt.status != PaymentStatus::Confirmed || pmt.received_on > as_of || !pmt.amount_cents.is_positive() {
+        // Partly refunded payments still hold money; callers pass their amount
+        // net of refunds as of `as_of` (#75).
+        let received = matches!(
+            pmt.status,
+            PaymentStatus::Confirmed | PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded
+        );
+        if !received || pmt.received_on > as_of || !pmt.amount_cents.is_positive() {
             continue;
         }
         let applied_cents = applied_by_payment.get(&pmt.id).copied().unwrap_or(Cents::ZERO);
