@@ -25,6 +25,8 @@ pub const DEFAULT_CURRENCY: &str = "USD";
 pub const CLEARING_ACCOUNT_DEFAULT_NAME: &str = "Undeposited Funds";
 pub const END_REASON_PAYMENT_VOIDED: &str = "payment_voided";
 pub const END_REASON_UNAPPLIED: &str = "unapplied";
+pub const END_REASON_PAYMENT_REFUNDED: &str = "payment_refunded";
+pub const END_REASON_REFUND_VOIDED: &str = "refund_voided";
 
 pub const MAX_REFERENCE_CHARS: usize = 200;
 pub const MAX_NOTES_CHARS: usize = 10_000;
@@ -106,14 +108,14 @@ impl FromStr for PaymentMethod {
 }
 
 /// Lifecycle state of a customer payment.
-///
-/// SEAM(#75): Refund states (`refunded`, `partially_refunded`) land in #75.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaymentStatus {
     Pending,
     #[default]
     Confirmed,
+    PartiallyRefunded,
+    Refunded,
     Void,
 }
 
@@ -122,6 +124,8 @@ impl PaymentStatus {
         match self {
             PaymentStatus::Pending => "pending",
             PaymentStatus::Confirmed => "confirmed",
+            PaymentStatus::PartiallyRefunded => "partially_refunded",
+            PaymentStatus::Refunded => "refunded",
             PaymentStatus::Void => "void",
         }
     }
@@ -130,14 +134,17 @@ impl PaymentStatus {
         Some(match s {
             "pending" => PaymentStatus::Pending,
             "confirmed" => PaymentStatus::Confirmed,
+            "partially_refunded" => PaymentStatus::PartiallyRefunded,
+            "refunded" => PaymentStatus::Refunded,
             "void" => PaymentStatus::Void,
             _ => return None,
         })
     }
 
     /// Maps legacy Rails `books_payments.status` integer values (`0 = pending`,
-    /// `1 = confirmed`, `2 = void`). Refund states (`3 = refunded`,
-    /// `4 = partially_refunded`) return `None` until #75 lands.
+    /// `1 = confirmed`, `2 = void`). Legacy Rails refund states (`3 = refunded`,
+    /// `4 = partially_refunded`) are deliberately not imported because Rails
+    /// modeled refunds without cash movement or `payment_refunds` rows.
     pub fn from_rails_enum(raw: i32) -> Option<Self> {
         Some(match raw {
             0 => PaymentStatus::Pending,
@@ -153,6 +160,14 @@ impl PaymentStatus {
 
     pub const fn can_apply(self) -> bool {
         matches!(self, PaymentStatus::Confirmed)
+    }
+
+    pub const fn can_refund(self) -> bool {
+        matches!(self, PaymentStatus::Confirmed | PaymentStatus::PartiallyRefunded)
+    }
+
+    pub const fn has_refunds(self) -> bool {
+        matches!(self, PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded)
     }
 
     pub const fn can_void(self) -> bool {
@@ -593,6 +608,8 @@ pub enum ApplicationError {
     PaymentVoid,
     #[error("payment is pending and must be confirmed before applying")]
     PaymentPending,
+    #[error("payment has refunds and cannot be applied")]
+    PaymentRefunded,
     #[error("at least one application is required")]
     NoApplications,
     #[error("duplicate invoice {invoice_id} in application list")]
@@ -628,6 +645,7 @@ impl ApplicationError {
         match self {
             ApplicationError::PaymentVoid => "payment_void",
             ApplicationError::PaymentPending => "payment_pending",
+            ApplicationError::PaymentRefunded => "payment_refunded",
             ApplicationError::NoApplications => "NO_APPLICATIONS",
             ApplicationError::DuplicateInvoice { .. } => "duplicate_invoice",
             ApplicationError::AlreadyAppliedToInvoice { .. } => "application_already_exists",
@@ -657,6 +675,7 @@ pub fn validate_application_batch(
     match payment_status {
         PaymentStatus::Void => return Err(ApplicationError::PaymentVoid),
         PaymentStatus::Pending => return Err(ApplicationError::PaymentPending),
+        PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded => return Err(ApplicationError::PaymentRefunded),
         PaymentStatus::Confirmed => {}
     }
 
@@ -757,6 +776,319 @@ pub fn recompute_invoice_balances(
 /// Computes remaining unapplied amount on a payment (`amount_cents - active_applied`).
 pub fn unapplied_cents(payment_amount: Cents, active_applied: Cents) -> Cents {
     Cents(payment_amount.0.saturating_sub(active_applied.0))
+}
+
+/// Computes remaining refundable amount on a payment (`amount_cents - refunded_cents`).
+pub fn refundable_cents(payment_amount: Cents, refunded_cents: Cents) -> Cents {
+    Cents(payment_amount.0.saturating_sub(refunded_cents.0))
+}
+
+/// Computes remaining unapplied amount on a payment net of refunds
+/// (`amount_cents - refunded_cents - active_applied`).
+pub fn net_unapplied_cents(payment_amount: Cents, refunded_cents: Cents, active_applied: Cents) -> Cents {
+    Cents(
+        payment_amount
+            .0
+            .saturating_sub(refunded_cents.0)
+            .saturating_sub(active_applied.0),
+    )
+}
+
+// ── Customer payment refunds (issue #75) ──────────────────────────────────────
+
+/// Lifecycle state of an append-only customer payment refund row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefundStatus {
+    #[default]
+    Posted,
+    Voided,
+}
+
+impl RefundStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RefundStatus::Posted => "posted",
+            RefundStatus::Voided => "voided",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "posted" => RefundStatus::Posted,
+            "voided" => RefundStatus::Voided,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for RefundStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RefundStatus {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| ParseEnumError {
+            kind: "refund_status",
+            value: s.to_owned(),
+        })
+    }
+}
+
+/// Snapshot of one payment application unapplied (wholly or partially) by a
+/// customer payment refund, persisted in `payment_refunds.unapplied_applications`
+/// so `payment.refund_void` can restore the exact invoice applications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnappliedApplicationRecord {
+    pub original_application_id: Uuid,
+    pub invoice_id: Uuid,
+    pub unapplied_cents: Cents,
+    pub original_amount_cents: Cents,
+    pub applied_on: NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_application_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RefundError {
+    #[error("payment is void and cannot be refunded")]
+    PaymentVoid,
+    #[error("payment is pending and must be confirmed before refunding")]
+    PaymentPending,
+    #[error("refund amount must be greater than zero")]
+    NonPositiveAmount,
+    #[error("refund amount ({requested}) exceeds refundable amount ({refundable})")]
+    ExceedsRefundable { requested: Cents, refundable: Cents },
+    #[error("cash_account_id cannot be the same as the accounts receivable account")]
+    SameAccountAsAr,
+    #[error("monetary calculation overflow")]
+    Overflow,
+}
+
+impl RefundError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            RefundError::PaymentVoid => "payment_void",
+            RefundError::PaymentPending => "payment_pending",
+            RefundError::NonPositiveAmount => "invalid_amount",
+            RefundError::ExceedsRefundable { .. } => "exceeds_refundable",
+            RefundError::SameAccountAsAr => "invalid_cash_account",
+            RefundError::Overflow => "amount_overflow",
+        }
+    }
+}
+
+/// New refund totals and payment status resulting from applying a refund.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefundStateAfter {
+    pub new_refunded_cents: Cents,
+    pub new_status: PaymentStatus,
+    pub remaining_refundable_cents: Cents,
+}
+
+/// Validates a requested refund amount against payment status, payment amount,
+/// and already-refunded cents, returning the resulting `refunded_cents` and
+/// payment `status`.
+pub fn validate_refund_amount(
+    status: PaymentStatus,
+    payment_amount: Cents,
+    already_refunded: Cents,
+    refund_amount: Cents,
+) -> Result<RefundStateAfter, RefundError> {
+    match status {
+        PaymentStatus::Void => return Err(RefundError::PaymentVoid),
+        PaymentStatus::Pending => return Err(RefundError::PaymentPending),
+        PaymentStatus::Confirmed | PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded => {}
+    }
+
+    if refund_amount <= Cents::ZERO {
+        return Err(RefundError::NonPositiveAmount);
+    }
+
+    let refundable = payment_amount
+        .checked_sub(already_refunded)
+        .ok_or(RefundError::Overflow)?;
+    if refund_amount > refundable {
+        return Err(RefundError::ExceedsRefundable {
+            requested: refund_amount,
+            refundable,
+        });
+    }
+
+    let new_refunded_cents = already_refunded
+        .checked_add(refund_amount)
+        .ok_or(RefundError::Overflow)?;
+    let remaining_refundable_cents = payment_amount
+        .checked_sub(new_refunded_cents)
+        .ok_or(RefundError::Overflow)?;
+    let new_status = if new_refunded_cents == payment_amount {
+        PaymentStatus::Refunded
+    } else {
+        PaymentStatus::PartiallyRefunded
+    };
+
+    Ok(RefundStateAfter {
+        new_refunded_cents,
+        new_status,
+        remaining_refundable_cents,
+    })
+}
+
+/// Recomputes `(new_refunded_cents, new_status)` on a payment after voiding a
+/// refund of `voided_refund_amount`.
+pub fn status_after_refund_void(
+    payment_amount: Cents,
+    current_refunded: Cents,
+    voided_refund_amount: Cents,
+) -> Result<(Cents, PaymentStatus), RefundError> {
+    if voided_refund_amount <= Cents::ZERO {
+        return Err(RefundError::NonPositiveAmount);
+    }
+    if voided_refund_amount > current_refunded {
+        return Err(RefundError::Overflow);
+    }
+    let new_refunded = current_refunded
+        .checked_sub(voided_refund_amount)
+        .ok_or(RefundError::Overflow)?;
+    let new_status = if new_refunded == Cents::ZERO {
+        PaymentStatus::Confirmed
+    } else if new_refunded >= payment_amount {
+        PaymentStatus::Refunded
+    } else {
+        PaymentStatus::PartiallyRefunded
+    };
+    Ok((new_refunded, new_status))
+}
+
+/// One active payment application available to unapply during a refund.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefundableApplication {
+    pub id: Uuid,
+    pub invoice_id: Uuid,
+    pub amount_cents: Cents,
+    pub applied_on: NaiveDate,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Planned removal (or partial split) of one active payment application during
+/// a refund.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedUnapplication {
+    pub application_id: Uuid,
+    pub invoice_id: Uuid,
+    pub original_amount_cents: Cents,
+    pub unapply_cents: Cents,
+    /// When `Some(rem)`, the original application is voided and replaced by an
+    /// active application for `rem` so `payment_applications` stays append-only.
+    pub remainder_cents: Option<Cents>,
+    pub applied_on: NaiveDate,
+}
+
+/// Plans which active applications to unapply for a refund of `refund_amount`,
+/// walking applications **newest first** (`created_at DESC, id DESC`) up to
+/// `refund_amount`.
+pub fn plan_refund_unapplications(
+    applications: &[RefundableApplication],
+    refund_amount: Cents,
+) -> Result<Vec<PlannedUnapplication>, RefundError> {
+    if refund_amount <= Cents::ZERO {
+        return Err(RefundError::NonPositiveAmount);
+    }
+
+    let mut ordered: Vec<RefundableApplication> = applications.to_vec();
+    ordered.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+
+    let mut remaining = refund_amount;
+    let mut plan = Vec::new();
+    for app in ordered {
+        if remaining <= Cents::ZERO {
+            break;
+        }
+        if app.amount_cents <= Cents::ZERO {
+            continue;
+        }
+        let take = if app.amount_cents <= remaining {
+            app.amount_cents
+        } else {
+            remaining
+        };
+        let rem = app.amount_cents.checked_sub(take).ok_or(RefundError::Overflow)?;
+        remaining = remaining.checked_sub(take).ok_or(RefundError::Overflow)?;
+        plan.push(PlannedUnapplication {
+            application_id: app.id,
+            invoice_id: app.invoice_id,
+            original_amount_cents: app.amount_cents,
+            unapply_cents: take,
+            remainder_cents: if rem > Cents::ZERO { Some(rem) } else { None },
+            applied_on: app.applied_on,
+        });
+    }
+
+    Ok(plan)
+}
+
+/// Inputs to the pure customer payment refund journal-entry builder.
+#[derive(Debug, Clone)]
+pub struct RefundGlInput<'a> {
+    pub payment_id: Uuid,
+    pub contact_id: Uuid,
+    pub customer_name: &'a str,
+    pub refund_date: NaiveDate,
+    pub amount_cents: Cents,
+    pub reason: Option<&'a str>,
+    pub ar_account_id: Uuid,
+    pub cash_account_id: Uuid,
+}
+
+/// Builds the balanced journal entry for a customer payment refund:
+/// - **Dr Accounts Receivable** for `amount_cents`
+/// - **Cr Cash/Bank/Clearing** for `amount_cents`
+///
+/// Money always leaves the books on `refund_date`. When `concession: true`, a
+/// separate credit note entry (`Dr Revenue / Cr A/R`) offsets the A/R debit so
+/// the net effect across the two entries is `Dr Revenue / Cr Cash`.
+pub fn build_refund_gl_entry(input: &RefundGlInput<'_>) -> Result<BuiltPaymentGlEntry, RefundError> {
+    if input.amount_cents <= Cents::ZERO {
+        return Err(RefundError::NonPositiveAmount);
+    }
+    if input.ar_account_id == input.cash_account_id {
+        return Err(RefundError::SameAccountAsAr);
+    }
+
+    let customer = input.customer_name.trim();
+    let reason_trimmed = input.reason.map(str::trim).filter(|s| !s.is_empty());
+    let memo = match (customer.is_empty(), reason_trimmed) {
+        (false, Some(r)) => format!("Customer refund — {customer}: {r}"),
+        (false, None) => format!("Customer refund — {customer}"),
+        (true, Some(r)) => format!("Customer refund: {r}"),
+        (true, None) => "Customer refund".to_owned(),
+    };
+    let ar_memo = reason_trimmed.unwrap_or("Customer payment refund").to_owned();
+    let cash_memo = format!("Refund of payment {}", input.payment_id);
+
+    Ok(BuiltPaymentGlEntry {
+        entry_date: input.refund_date,
+        memo,
+        contact_id: input.contact_id,
+        lines: vec![
+            PaymentGlLine {
+                account_id: input.ar_account_id,
+                side: Side::Debit,
+                amount: input.amount_cents,
+                memo: ar_memo,
+            },
+            PaymentGlLine {
+                account_id: input.cash_account_id,
+                side: Side::Credit,
+                amount: input.amount_cents,
+                memo: cash_memo,
+            },
+        ],
+    })
 }
 
 // ── Invariant check: applied_payments_reached_the_ledger ──────────────────────
@@ -1175,5 +1507,183 @@ mod tests {
             prop_assert_eq!(res.amount_paid_cents.0, paid + credit);
             prop_assert_eq!(res.amount_paid_cents.0 + res.balance_due_cents.0, total);
         }
+
+        #[test]
+        fn refund_gl_entry_always_balances(
+            amount in 1i64..100_000_000,
+        ) {
+            let ar = Uuid::now_v7();
+            let cash = Uuid::now_v7();
+            let built = build_refund_gl_entry(&RefundGlInput {
+                payment_id: Uuid::now_v7(),
+                contact_id: Uuid::now_v7(),
+                customer_name: "Refund Customer",
+                refund_date: d(2026, 7, 15),
+                amount_cents: Cents(amount),
+                reason: Some("Returned item"),
+                ar_account_id: ar,
+                cash_account_id: cash,
+            })
+            .unwrap();
+
+            let debits: i64 = built.lines.iter().filter(|l| l.side == Side::Debit).map(|l| l.amount.0).sum();
+            let credits: i64 = built.lines.iter().filter(|l| l.side == Side::Credit).map(|l| l.amount.0).sum();
+            prop_assert_eq!(debits, amount);
+            prop_assert_eq!(credits, amount);
+            prop_assert_eq!(built.lines.len(), 2);
+            prop_assert_eq!(built.lines[0].account_id, ar);
+            prop_assert_eq!(built.lines[1].account_id, cash);
+        }
+
+        #[test]
+        fn refund_and_void_round_trip_restores_status_and_totals(
+            payment_amount in 2i64..100_000_000,
+            already_frac in 0.0f64..1.0,
+            refund_frac in 0.01f64..=1.0,
+        ) {
+            let already = ((payment_amount as f64) * already_frac).floor() as i64;
+            let already = already.clamp(0, payment_amount - 1);
+            let remaining = payment_amount - already;
+            let refund = (((remaining as f64) * refund_frac).round() as i64).clamp(1, remaining);
+            let initial_status = if already == 0 {
+                PaymentStatus::Confirmed
+            } else {
+                PaymentStatus::PartiallyRefunded
+            };
+
+            let after = validate_refund_amount(
+                initial_status,
+                Cents(payment_amount),
+                Cents(already),
+                Cents(refund),
+            )
+            .unwrap();
+            prop_assert_eq!(after.new_refunded_cents.0, already + refund);
+            prop_assert_eq!(after.remaining_refundable_cents.0, payment_amount - already - refund);
+
+            let (restored_refunded, restored_status) = status_after_refund_void(
+                Cents(payment_amount),
+                after.new_refunded_cents,
+                Cents(refund),
+            )
+            .unwrap();
+            prop_assert_eq!(restored_refunded.0, already);
+            prop_assert_eq!(restored_status, initial_status);
+        }
+
+        #[test]
+        fn plan_refund_unapplications_consumes_newest_first_up_to_amount(
+            amounts in proptest::collection::vec(1i64..100_000, 0..8),
+            refund_amount in 1i64..500_000,
+        ) {
+            let base = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 1, 0, 0, 0).unwrap();
+            let apps: Vec<RefundableApplication> = amounts
+                .iter()
+                .enumerate()
+                .map(|(idx, &amt)| RefundableApplication {
+                    id: Uuid::now_v7(),
+                    invoice_id: Uuid::now_v7(),
+                    amount_cents: Cents(amt),
+                    applied_on: d(2026, 7, 1),
+                    created_at: base + chrono::Duration::seconds(idx as i64),
+                })
+                .collect();
+
+            let plan = plan_refund_unapplications(&apps, Cents(refund_amount)).unwrap();
+            let total_apps: i64 = amounts.iter().sum();
+            let total_unapplied: i64 = plan.iter().map(|p| p.unapply_cents.0).sum();
+            prop_assert_eq!(total_unapplied, refund_amount.min(total_apps));
+
+            for item in &plan {
+                prop_assert!(item.unapply_cents > Cents::ZERO);
+                prop_assert_eq!(
+                    item.unapply_cents.0 + item.remainder_cents.map(|c| c.0).unwrap_or(0),
+                    item.original_amount_cents.0
+                );
+            }
+            // At most the last planned item has a remainder.
+            if plan.len() > 1 {
+                for item in &plan[..plan.len() - 1] {
+                    prop_assert!(item.remainder_cents.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refund_validation_and_newest_first_planning() {
+        // Void and pending payments refused.
+        assert_eq!(
+            validate_refund_amount(PaymentStatus::Void, Cents(10_000), Cents::ZERO, Cents(1_000))
+                .unwrap_err()
+                .code(),
+            "payment_void"
+        );
+        assert_eq!(
+            validate_refund_amount(PaymentStatus::Pending, Cents(10_000), Cents::ZERO, Cents(1_000))
+                .unwrap_err()
+                .code(),
+            "payment_pending"
+        );
+        // Zero and over-refundable refused.
+        assert_eq!(
+            validate_refund_amount(PaymentStatus::Confirmed, Cents(10_000), Cents::ZERO, Cents::ZERO)
+                .unwrap_err()
+                .code(),
+            "invalid_amount"
+        );
+        assert_eq!(
+            validate_refund_amount(
+                PaymentStatus::PartiallyRefunded,
+                Cents(10_000),
+                Cents(6_000),
+                Cents(4_001)
+            )
+            .unwrap_err()
+            .code(),
+            "exceeds_refundable"
+        );
+        // Partial then full transitions.
+        let part = validate_refund_amount(PaymentStatus::Confirmed, Cents(10_000), Cents::ZERO, Cents(4_000)).unwrap();
+        assert_eq!(part.new_status, PaymentStatus::PartiallyRefunded);
+        assert_eq!(part.new_refunded_cents, Cents(4_000));
+        assert_eq!(part.remaining_refundable_cents, Cents(6_000));
+
+        let full =
+            validate_refund_amount(part.new_status, Cents(10_000), part.new_refunded_cents, Cents(6_000)).unwrap();
+        assert_eq!(full.new_status, PaymentStatus::Refunded);
+        assert_eq!(full.new_refunded_cents, Cents(10_000));
+        assert_eq!(full.remaining_refundable_cents, Cents::ZERO);
+
+        // Newest-first unapplication ordering.
+        let t1 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 1, 10, 0, 0).unwrap();
+        let t2 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 2, 10, 0, 0).unwrap();
+        let older_inv = Uuid::now_v7();
+        let newer_inv = Uuid::now_v7();
+        let apps = vec![
+            RefundableApplication {
+                id: Uuid::now_v7(),
+                invoice_id: older_inv,
+                amount_cents: Cents(6_000),
+                applied_on: d(2026, 7, 1),
+                created_at: t1,
+            },
+            RefundableApplication {
+                id: Uuid::now_v7(),
+                invoice_id: newer_inv,
+                amount_cents: Cents(4_000),
+                applied_on: d(2026, 7, 2),
+                created_at: t2,
+            },
+        ];
+
+        let plan = plan_refund_unapplications(&apps, Cents(7_000)).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].invoice_id, newer_inv);
+        assert_eq!(plan[0].unapply_cents, Cents(4_000));
+        assert_eq!(plan[0].remainder_cents, None);
+        assert_eq!(plan[1].invoice_id, older_inv);
+        assert_eq!(plan[1].unapply_cents, Cents(3_000));
+        assert_eq!(plan[1].remainder_cents, Some(Cents(3_000)));
     }
 }

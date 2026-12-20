@@ -1901,3 +1901,160 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
         "reversal_entry_id": reversal_entry_id,
     }))
 }
+
+// ── Internal helpers for customer payment refunds (#75) ───────────────────────
+
+pub(crate) struct RefundCreditNoteParams<'a> {
+    pub contact_id: Uuid,
+    pub payment_id: Uuid,
+    pub payment_reference: Option<&'a str>,
+    pub issue_date: NaiveDate,
+    pub currency: &'a str,
+    pub amount_cents: Cents,
+    pub reason: Option<&'a str>,
+    pub applications: Vec<(Uuid, Cents)>,
+}
+
+/// Creates, posts, and applies a concession credit note for a customer payment
+/// refund inside the caller's transaction, reusing the canonical `create`,
+/// `post`, and `apply` credit note paths.
+pub(crate) async fn issue_and_apply_for_refund(
+    cx: &mut Cx<'_>,
+    params: RefundCreditNoteParams<'_>,
+) -> Result<(Uuid, Value), CommandError> {
+    let label = params
+        .payment_reference
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| params.payment_id.to_string());
+    let reason_trimmed = params.reason.map(str::trim).filter(|s| !s.is_empty());
+    let line_description = reason_trimmed.unwrap_or("Refund").to_owned();
+    let notes = Some(
+        reason_trimmed
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Refund of payment {label}")),
+    );
+
+    let created = create(
+        cx,
+        CreateInput {
+            contact_id: params.contact_id,
+            credit_note_number: None,
+            issue_date: params.issue_date,
+            currency: Some(params.currency.to_owned()),
+            reason: reason_trimmed.map(str::to_owned),
+            notes,
+            refunded_payment_id: Some(params.payment_id),
+            originated_from: None,
+            external_source: None,
+            external_id: None,
+            lines: vec![LineInput {
+                description: line_description,
+                quantity: None,
+                unit_price_cents: params.amount_cents,
+                position: Some(1),
+                tax_rate_id: None,
+                revenue_account_id: None,
+                external_source: None,
+                external_id: None,
+            }],
+        },
+    )
+    .await?;
+
+    let cn_id: Uuid = created["credit_note"]["id"]
+        .as_str()
+        .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("credit_note.create missing id")))?
+        .parse()
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("invalid credit_note id: {e}")))?;
+
+    post(cx, IdInput { id: cn_id }).await?;
+
+    if !params.applications.is_empty() {
+        let app_inputs = params
+            .applications
+            .into_iter()
+            .map(|(invoice_id, amount_cents)| ApplyItemInput {
+                invoice_id,
+                amount_cents,
+            })
+            .collect();
+        apply(
+            cx,
+            ApplyInput {
+                id: cn_id,
+                applications: app_inputs,
+                applied_on: Some(params.issue_date),
+            },
+        )
+        .await?;
+    }
+
+    let detail = load_credit_note_detail(cx, cn_id).await?;
+    let detail_json = serde_json::to_value(&detail).map_err(|e| CommandError::Internal(e.into()))?;
+    Ok((cn_id, detail_json))
+}
+
+/// Unapplies all active applications on a refund's concession credit note and
+/// voids the credit note in place, refusing if the credit note's journal entry
+/// period is closed.
+pub(crate) async fn unapply_and_void_for_refund(
+    cx: &mut Cx<'_>,
+    credit_note_id: Uuid,
+    reason: &str,
+) -> Result<Option<Uuid>, CommandError> {
+    let cn = credit_notes::get_for_update(&mut cx.tx, credit_note_id)
+        .await?
+        .ok_or(CommandError::NotFound("credit_note"))?;
+
+    if cn.status == CreditNoteStatus::Void {
+        return Ok(None);
+    }
+
+    // Refuse in a closed period rather than void-reversing into a later period.
+    if let Some(je_id) = cn.journal_entry_id
+        && let Some(je) = journal::get_for_update(&mut cx.tx, je_id).await?
+        && je.status == EntryStatus::Posted
+        && je.reversed_by_id.is_none()
+    {
+        let orig_period = periods::get_for_update(&mut cx.tx, je.period_id)
+            .await?
+            .ok_or(CommandError::NotFound("period"))?;
+        if !orig_period.status.accepts_edits() {
+            return Err(CommandError::refused(
+                "period_closed",
+                "cannot void refund credit note because its accounting period is closed",
+            ));
+        }
+    }
+
+    let active_apps = credit_notes::list_active_applications_for_credit_note(&mut cx.tx, cn.id).await?;
+    for app in active_apps {
+        unapply(
+            cx,
+            UnapplyInput {
+                application_id: app.id,
+                reason: Some(reason.to_owned()),
+            },
+        )
+        .await?;
+    }
+
+    let voided = void(
+        cx,
+        VoidInput {
+            id: cn.id,
+            reversal_date: None,
+        },
+    )
+    .await?;
+
+    let reversal_entry_id = voided["reversal_entry_id"]
+        .as_str()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("invalid reversal_entry_id: {e}")))?;
+
+    Ok(reversal_entry_id)
+}

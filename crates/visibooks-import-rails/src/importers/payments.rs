@@ -374,6 +374,7 @@ impl TableImporter for PaymentsImporter {
                     Err(
                         WriteError::DuplicateActiveApplication
                         | WriteError::ImmutableApplication
+                        | WriteError::ImmutableRefund
                         | WriteError::ExceedsInvoiceTotal,
                     ) => {
                         outcome.record_skipped();
@@ -646,7 +647,7 @@ impl TableImporter for PaymentApplicationsImporter {
                             ),
                         );
                     }
-                    Err(WriteError::DuplicateExternalId) => {
+                    Err(WriteError::DuplicateExternalId | WriteError::ImmutableRefund) => {
                         outcome.record_skipped();
                         outcome.flag(
                             rails_id,

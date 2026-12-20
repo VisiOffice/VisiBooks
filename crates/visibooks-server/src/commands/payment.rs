@@ -5,22 +5,26 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::account::AccountType;
+use visibooks_domain::invoice::InvoiceStatus;
 use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::payment::{
-    self, ApplicationError, ApplicationStatus, ApplicationTarget, END_REASON_PAYMENT_VOIDED, END_REASON_UNAPPLIED,
-    GlStatus, MAX_EXTERNAL_CHARS, MAX_FEE_DESCRIPTION_CHARS, MAX_NOTES_CHARS, MAX_ORIGINATED_FROM_CHARS,
-    MAX_PROCESSOR_CHARS, MAX_PROCESSOR_ID_CHARS, MAX_REASON_CHARS, MAX_REFERENCE_CHARS, PaymentGlInput, PaymentMethod,
-    PaymentStatus, PaymentValidationError, ReceiptMode,
+    self, ApplicationError, ApplicationStatus, ApplicationTarget, END_REASON_PAYMENT_REFUNDED,
+    END_REASON_PAYMENT_VOIDED, END_REASON_REFUND_VOIDED, END_REASON_UNAPPLIED, GlStatus, MAX_EXTERNAL_CHARS,
+    MAX_FEE_DESCRIPTION_CHARS, MAX_NOTES_CHARS, MAX_ORIGINATED_FROM_CHARS, MAX_PROCESSOR_CHARS, MAX_PROCESSOR_ID_CHARS,
+    MAX_REASON_CHARS, MAX_REFERENCE_CHARS, PaymentGlInput, PaymentMethod, PaymentStatus, PaymentValidationError,
+    ReceiptMode, RefundError, RefundGlInput, RefundStatus, RefundableApplication, UnappliedApplicationRecord,
 };
 use visibooks_store::accounts::{self, Account};
 use visibooks_store::events::ActorKind;
 use visibooks_store::invoices::{self, Invoice};
 use visibooks_store::payments::{
-    self, NewPayment, NewPaymentApplication, Payment, PaymentApplication, PaymentApplicationWithInvoice, PaymentFilter,
-    UpdatePayment, WriteError,
+    self, NewPayment, NewPaymentApplication, NewPaymentRefund, Payment, PaymentApplication,
+    PaymentApplicationWithInvoice, PaymentFilter, PaymentRefund, UpdatePayment, WriteError,
 };
-use visibooks_store::{contacts, credit_notes, journal, periods, settings};
+use visibooks_store::{bank_transactions, contacts, credit_notes, journal, periods, settings};
 
+use super::credit_note as credit_note_cmd;
 use super::journal as journal_cmd;
 use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
@@ -39,6 +43,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "payment.unapply" => unapply(cx, parse(input)?).await,
         "payment.void" => void(cx, parse(input)?).await,
         "payment.post_gl" => post_gl(cx, parse(input)?).await,
+        "payment.refund" => refund(cx, parse(input)?).await,
+        "payment.refund_void" => refund_void(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -68,6 +74,7 @@ fn write_err(e: WriteError) -> CommandError {
         WriteError::ImmutableApplication => {
             CommandError::conflict_with("application_immutable", e.to_string(), Map::new())
         }
+        WriteError::ImmutableRefund => CommandError::conflict_with("refund_immutable", e.to_string(), Map::new()),
         WriteError::ExceedsInvoiceTotal => CommandError::refused("EXCEEDS_INVOICE_BALANCE", e.to_string()),
         WriteError::Db(err) => CommandError::Internal(err),
     }
@@ -153,6 +160,8 @@ struct SerializedPaymentSummary {
     contact_name: String,
     received_at: DateTime<Utc>,
     amount_cents: Cents,
+    refunded_cents: Cents,
+    refundable_cents: Cents,
     applied_cents: Cents,
     unapplied_cents: Cents,
     applied_invoice_numbers: Vec<String>,
@@ -180,11 +189,61 @@ struct SerializedPaymentSummary {
 }
 
 #[derive(Serialize)]
+struct SerializedPaymentRefund {
+    id: Uuid,
+    payment_id: Uuid,
+    amount_cents: Cents,
+    refund_date: NaiveDate,
+    reason: Option<String>,
+    concession: bool,
+    cash_account_id: Uuid,
+    journal_entry_id: Uuid,
+    credit_note_id: Option<Uuid>,
+    unapplied_applications: Vec<UnappliedApplicationRecord>,
+    status: RefundStatus,
+    reversal_entry_id: Option<Uuid>,
+    created_by_kind: Option<ActorKind>,
+    created_by_id: Option<Uuid>,
+    voided_at: Option<DateTime<Utc>>,
+    voided_by_kind: Option<ActorKind>,
+    voided_by_id: Option<Uuid>,
+    void_reason: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
 struct SerializedPaymentDetail {
     #[serde(flatten)]
     summary: SerializedPaymentSummary,
     applications: Vec<SerializedApplication>,
     application_history: Vec<SerializedApplication>,
+    refunds: Vec<SerializedPaymentRefund>,
+}
+
+fn serialize_refund(r: PaymentRefund) -> SerializedPaymentRefund {
+    SerializedPaymentRefund {
+        id: r.id,
+        payment_id: r.payment_id,
+        amount_cents: r.amount_cents,
+        refund_date: r.refund_date,
+        reason: r.reason,
+        concession: r.concession,
+        cash_account_id: r.cash_account_id,
+        journal_entry_id: r.journal_entry_id,
+        credit_note_id: r.credit_note_id,
+        unapplied_applications: r.unapplied_applications,
+        status: r.status,
+        reversal_entry_id: r.reversal_entry_id,
+        created_by_kind: r.created_by_kind,
+        created_by_id: r.created_by_id,
+        voided_at: r.voided_at,
+        voided_by_kind: r.voided_by_kind,
+        voided_by_id: r.voided_by_id,
+        void_reason: r.void_reason,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
 }
 
 fn serialize_application(app: PaymentApplication, invoice_number: Option<String>) -> SerializedApplication {
@@ -215,7 +274,12 @@ fn serialize_payment_summary(
     active_apps: &[PaymentApplicationWithInvoice],
 ) -> SerializedPaymentSummary {
     let applied_cents = Cents(active_apps.iter().map(|a| a.application.amount_cents.0).sum());
-    let unapplied_cents = payment::unapplied_cents(p.amount_cents, applied_cents);
+    let unapplied_cents = payment::net_unapplied_cents(p.amount_cents, p.refunded_cents, applied_cents);
+    let refundable_cents = if p.status == PaymentStatus::Void {
+        Cents::ZERO
+    } else {
+        payment::refundable_cents(p.amount_cents, p.refunded_cents)
+    };
     let applied_invoice_numbers: Vec<String> = active_apps.iter().filter_map(|a| a.invoice_number.clone()).collect();
 
     SerializedPaymentSummary {
@@ -224,6 +288,8 @@ fn serialize_payment_summary(
         contact_name,
         received_at: p.received_at,
         amount_cents: p.amount_cents,
+        refunded_cents: p.refunded_cents,
+        refundable_cents,
         applied_cents,
         unapplied_cents,
         applied_invoice_numbers,
@@ -256,6 +322,11 @@ async fn load_payment_detail(cx: &mut Cx<'_>, payment_id: Uuid) -> Result<Serial
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
     let all_apps = payments::list_applications_for_payment(&mut cx.tx, found.payment.id).await?;
+    let refunds = payments::list_refunds_for_payment(&mut cx.tx, found.payment.id)
+        .await?
+        .into_iter()
+        .map(serialize_refund)
+        .collect();
     let active_refs: Vec<PaymentApplicationWithInvoice> = all_apps
         .iter()
         .filter(|a| a.application.status == ApplicationStatus::Active)
@@ -275,6 +346,7 @@ async fn load_payment_detail(cx: &mut Cx<'_>, payment_id: Uuid) -> Result<Serial
         summary,
         applications: active,
         application_history: history,
+        refunds,
     })
 }
 
@@ -644,9 +716,9 @@ async fn record(cx: &mut Cx<'_>, input: RecordInput) -> Result<Value, CommandErr
     let currency = payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
     let method = input.method.unwrap_or_default();
     let status = input.status.unwrap_or(PaymentStatus::Confirmed);
-    if status == PaymentStatus::Void {
+    if !matches!(status, PaymentStatus::Pending | PaymentStatus::Confirmed) {
         return Err(CommandError::Invalid(
-            "cannot record a payment with status void; record as pending or confirmed".into(),
+            "cannot record a payment with status void or refunded; record as pending or confirmed".into(),
         ));
     }
     let receipt_mode = input.receipt_mode.unwrap_or_default();
@@ -809,6 +881,12 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             "use payment.void to void a payment",
         ));
     }
+    if status.has_refunds() && status != before.status {
+        return Err(CommandError::refused(
+            "use_payment_refund",
+            "use payment.refund to refund a payment",
+        ));
+    }
     let receipt_mode = input.receipt_mode.unwrap_or(before.receipt_mode);
     let gross_amount_cents = match input.gross_amount_cents {
         Some(g) => payment::validate_gross_amount(g).map_err(validation_err)?,
@@ -865,16 +943,23 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         None => before.external_id.clone(),
     };
 
-    if has_gl
-        && (contact_id != before.contact_id
-            || received_at != before.received_at
-            || amount_cents != before.amount_cents
-            || currency != before.currency
-            || receipt_mode != before.receipt_mode
-            || fee_cents != before.fee_cents
-            || fee_account_id != before.fee_account_id
-            || status != before.status)
-    {
+    let financial_changed = contact_id != before.contact_id
+        || received_at != before.received_at
+        || amount_cents != before.amount_cents
+        || currency != before.currency
+        || receipt_mode != before.receipt_mode
+        || fee_cents != before.fee_cents
+        || fee_account_id != before.fee_account_id
+        || status != before.status;
+
+    if (before.status.has_refunds() || before.refunded_cents > Cents::ZERO) && financial_changed {
+        return Err(CommandError::refused(
+            "payment_refunded",
+            "cannot modify financial fields after the payment has been refunded",
+        ));
+    }
+
+    if has_gl && financial_changed {
         return Err(CommandError::refused(
             "payment_gl_posted",
             "cannot modify financial fields after the payment's journal entry has posted; void the payment instead",
@@ -1516,6 +1601,13 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
         ));
     }
 
+    if payment_row.status.has_refunds() || payment_row.refunded_cents > Cents::ZERO {
+        return Err(CommandError::refused(
+            "payment_refunded",
+            "cannot manually unapply from a refunded payment",
+        ));
+    }
+
     // Re-read after locking payment so concurrent unapply cannot double-void.
     let fresh_app = payments::get_application_by_id(&mut cx.tx, input.application_id)
         .await?
@@ -1535,20 +1627,8 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
         ));
     }
 
-    let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
-    let voided_app =
-        payments::void_application(&mut cx.tx, fresh_app.id, voided_by_kind, voided_by_id, &reason, cx.now)
-            .await
-            .map_err(write_err)?
-            .ok_or_else(|| {
-                CommandError::conflict_with(
-                    "application_already_voided",
-                    "payment application is already voided",
-                    Map::new(),
-                )
-            })?;
-
-    let updated_invoice = recompute_and_save_invoice_balances(cx, &invoice_row).await?;
+    let (voided_app, updated_invoice) =
+        void_application_and_recompute_invoice(cx, fresh_app.id, &invoice_row, &reason).await?;
 
     // If a clearing payment's GL had failed and no active applications remain,
     // clear the failure marker so the invariant check stops flagging it.
@@ -1602,6 +1682,16 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     let before = payments::get_for_update(&mut cx.tx, input.id)
         .await?
         .ok_or(CommandError::NotFound("payment"))?;
+
+    if before.status.has_refunds()
+        || before.refunded_cents > Cents::ZERO
+        || payments::has_active_refunds(&mut cx.tx, before.id).await?
+    {
+        return Err(CommandError::refused(
+            "payment_refunded",
+            "cannot void a payment that has refunds; void its refunds first",
+        ));
+    }
 
     if !before.status.can_void() {
         return Err(CommandError::conflict_with(
@@ -1741,6 +1831,12 @@ async fn post_gl(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError>
                 "pending payments must be confirmed and applied before posting to the ledger",
             ));
         }
+        PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded => {
+            return Err(CommandError::refused(
+                "payment_refunded",
+                "refunded payments cannot post a new clearing journal entry",
+            ));
+        }
         PaymentStatus::Confirmed => {}
     }
 
@@ -1781,5 +1877,607 @@ async fn post_gl(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError>
         "journal_entry_id": journal_entry_id,
         "gl_status": final_payment.gl_status,
         "gl_error": gl_error,
+    }))
+}
+
+// ── Customer payment refunds (issue #75) ──────────────────────────────────────
+
+fn refund_err(e: RefundError) -> CommandError {
+    match e {
+        RefundError::NonPositiveAmount => CommandError::Invalid(e.to_string()),
+        _ => CommandError::refused(e.code(), e.to_string()),
+    }
+}
+
+/// Shared application-removal path used by both `payment.unapply` and
+/// `payment.refund`: voids an active payment application (append-only) and
+/// recomputes the affected invoice's paid and balance due amounts.
+async fn void_application_and_recompute_invoice(
+    cx: &mut Cx<'_>,
+    application_id: Uuid,
+    invoice_row: &Invoice,
+    reason: &str,
+) -> Result<(PaymentApplication, Invoice), CommandError> {
+    let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
+    let voided_app =
+        payments::void_application(&mut cx.tx, application_id, voided_by_kind, voided_by_id, reason, cx.now)
+            .await
+            .map_err(write_err)?
+            .ok_or_else(|| {
+                CommandError::conflict_with(
+                    "application_already_voided",
+                    "payment application is already voided",
+                    Map::new(),
+                )
+            })?;
+    let updated_invoice = recompute_and_save_invoice_balances(cx, invoice_row).await?;
+    Ok((voided_app, updated_invoice))
+}
+
+/// Resolves the cash/bank/clearing account credited when refunding `payment`:
+/// 1. Explicit `cash_account_id` override (must be an active asset account != A/R).
+/// 2. `ReceiptMode::Clearing`: the same clearing-account resolver the payment used
+///    (`resolve_clearing_account`).
+/// 3. `ReceiptMode::BankDeposit`: the bank GL account from a linked imported
+///    transaction (if recorded in application evidence), otherwise the company's
+///    default active bank/cash asset account.
+async fn resolve_refund_cash_account(
+    cx: &mut Cx<'_>,
+    payment_row: &Payment,
+    company_settings: &settings::CompanySettings,
+    ar_account_id: Uuid,
+    cash_account_override: Option<Uuid>,
+) -> Result<Account, CommandError> {
+    if let Some(id) = cash_account_override {
+        let Some(acct) = accounts::get_by_id(&mut cx.tx, id).await? else {
+            return Err(CommandError::refused(
+                "cash_account_not_found",
+                "specified cash_account_id not found",
+            ));
+        };
+        if !acct.active {
+            return Err(CommandError::refused(
+                "cash_account_inactive",
+                format!("cash account '{}' is inactive", acct.name),
+            ));
+        }
+        if acct.account_type != AccountType::Asset {
+            return Err(CommandError::refused(
+                "invalid_cash_account",
+                format!("cash account '{}' must be an asset account", acct.name),
+            ));
+        }
+        if acct.id == ar_account_id {
+            return Err(CommandError::refused(
+                "invalid_cash_account",
+                "cash_account_id cannot be the same as the accounts receivable account",
+            ));
+        }
+        return Ok(acct);
+    }
+
+    match payment_row.receipt_mode {
+        ReceiptMode::Clearing => {
+            let clearing = resolve_clearing_account(cx, company_settings.payment_clearing_account_id).await?;
+            if clearing.id == ar_account_id {
+                return Err(CommandError::refused(
+                    "invalid_cash_account",
+                    "payment clearing account cannot be the same as the accounts receivable account",
+                ));
+            }
+            Ok(clearing)
+        }
+        ReceiptMode::BankDeposit => {
+            // If an application captured the imported bank transaction id, use
+            // that feed account's mapped bank GL account.
+            let apps = payments::list_applications_for_payment(&mut cx.tx, payment_row.id).await?;
+            for item in apps.iter().rev() {
+                if let Some(txn_str) = item
+                    .application
+                    .evidence
+                    .get("imported_transaction_id")
+                    .and_then(Value::as_str)
+                    && let Ok(txn_id) = txn_str.parse::<Uuid>()
+                    && let Some(txn) = bank_transactions::get(&mut cx.tx, txn_id).await?
+                    && let Some(bank_gl_id) = txn.feed_account_gl_account_id
+                    && let Some(acct) = accounts::get_by_id(&mut cx.tx, bank_gl_id).await?
+                    && acct.active
+                    && acct.account_type == AccountType::Asset
+                    && acct.id != ar_account_id
+                {
+                    return Ok(acct);
+                }
+            }
+
+            if let Some(bank_acct) =
+                payments::find_default_bank_cash_account(&mut cx.tx, company_settings.payment_clearing_account_id)
+                    .await?
+                && bank_acct.id != ar_account_id
+            {
+                return Ok(bank_acct);
+            }
+
+            Err(CommandError::refused(
+                "cash_account_missing",
+                "no active bank or cash asset account found for refund; pass cash_account_id or add an active bank/cash account",
+            ))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefundInput {
+    payment_id: Uuid,
+    amount_cents: Cents,
+    date: NaiveDate,
+    reason: Option<String>,
+    #[serde(default)]
+    concession: bool,
+    cash_account_id: Option<Uuid>,
+}
+
+async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandError> {
+    let reason = payment::normalize_optional_text(input.reason.as_deref(), "reason", MAX_REASON_CHARS)
+        .map_err(validation_err)?;
+
+    let payment_row = payments::get_for_update(&mut cx.tx, input.payment_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment"))?;
+
+    let state_after = payment::validate_refund_amount(
+        payment_row.status,
+        payment_row.amount_cents,
+        payment_row.refunded_cents,
+        input.amount_cents,
+    )
+    .map_err(refund_err)?;
+
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    if company_settings.ledger_start_date.is_none() {
+        return Err(CommandError::refused(
+            "ledger_start_date_missing",
+            "opening balances must be saved before refunding payments",
+        ));
+    }
+
+    let ar_account = resolve_ar_account(cx, company_settings.ar_account_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("ar_account_missing", "No accounts receivable account"))?;
+
+    let cash_account = resolve_refund_cash_account(
+        cx,
+        &payment_row,
+        &company_settings,
+        ar_account.id,
+        input.cash_account_id,
+    )
+    .await?;
+
+    let period = period_cmd::find_or_create_open_period_for_date(cx, input.date).await?;
+
+    let contact_name = contacts::get_by_id(&mut cx.tx, payment_row.contact_id)
+        .await?
+        .map(|c| c.name)
+        .unwrap_or_default();
+
+    // Plan newest-first application removals before mutating anything.
+    let active_apps = payments::list_active_applications_for_payment(&mut cx.tx, payment_row.id).await?;
+    let evidence_by_app_id: HashMap<Uuid, Value> = active_apps.iter().map(|a| (a.id, a.evidence.clone())).collect();
+    let refundable_apps: Vec<RefundableApplication> = active_apps
+        .iter()
+        .map(|a| RefundableApplication {
+            id: a.id,
+            invoice_id: a.invoice_id,
+            amount_cents: a.amount_cents,
+            applied_on: a.applied_on,
+            created_at: a.created_at,
+        })
+        .collect();
+    let plan = payment::plan_refund_unapplications(&refundable_apps, input.amount_cents).map_err(refund_err)?;
+
+    // Lock all affected invoices in deterministic UUID ascending order.
+    let mut invoice_ids: Vec<Uuid> = plan.iter().map(|p| p.invoice_id).collect();
+    invoice_ids.sort();
+    invoice_ids.dedup();
+    let locked_invoices = invoices::get_many_for_update(&mut cx.tx, &invoice_ids).await?;
+    let invoices_by_id: HashMap<Uuid, Invoice> = locked_invoices.into_iter().map(|i| (i.id, i)).collect();
+
+    // Money always leaves: post Dr A/R, Cr bank/clearing (or cash_account_id override).
+    let built = payment::build_refund_gl_entry(&RefundGlInput {
+        payment_id: payment_row.id,
+        contact_id: payment_row.contact_id,
+        customer_name: &contact_name,
+        refund_date: input.date,
+        amount_cents: input.amount_cents,
+        reason: reason.as_deref(),
+        ar_account_id: ar_account.id,
+        cash_account_id: cash_account.id,
+    })
+    .map_err(refund_err)?;
+
+    let je_lines: Vec<journal_cmd::LineInput> = built
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| journal_cmd::LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: Some(l.memo.clone()),
+            contact_id: None,
+            position: Some((idx as i32) + 1),
+            segments: Vec::new(),
+        })
+        .collect();
+
+    let (refund_je, _totals) = journal_cmd::create_and_post_entry_in_tx(
+        cx,
+        journal_cmd::PostEntryParams {
+            period,
+            entry_date: built.entry_date,
+            memo: Some(built.memo),
+            entry_type: EntryType::Standard,
+            source: EntrySource::Manual,
+            contact_id: Some(built.contact_id),
+            lines: je_lines,
+        },
+    )
+    .await?;
+
+    // Unapply applications newest first through the shared removal path.
+    let (actor_kind, actor_id) = actor_identity(cx.actor);
+    let mut unapplied_records: Vec<UnappliedApplicationRecord> = Vec::with_capacity(plan.len());
+    for item in &plan {
+        let inv = invoices_by_id
+            .get(&item.invoice_id)
+            .ok_or(CommandError::NotFound("invoice"))?;
+
+        let (_voided_app, _updated_after_void) =
+            void_application_and_recompute_invoice(cx, item.application_id, inv, END_REASON_PAYMENT_REFUNDED).await?;
+
+        let replacement_application_id = if let Some(rem) = item.remainder_cents {
+            let orig_evidence = evidence_by_app_id
+                .get(&item.application_id)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let replacement = payments::create_application(
+                &mut cx.tx,
+                cx.company_id,
+                NewPaymentApplication {
+                    payment_id: payment_row.id,
+                    invoice_id: inv.id,
+                    amount_cents: rem,
+                    applied_on: item.applied_on,
+                    created_by_kind: actor_kind,
+                    created_by_id: actor_id,
+                    mutation_decision_id: cx.mutation_decision_id,
+                    evidence: &orig_evidence,
+                },
+                cx.now,
+            )
+            .await
+            .map_err(write_err)?;
+            recompute_and_save_invoice_balances(cx, inv).await?;
+            Some(replacement.id)
+        } else {
+            None
+        };
+
+        unapplied_records.push(UnappliedApplicationRecord {
+            original_application_id: item.application_id,
+            invoice_id: item.invoice_id,
+            unapplied_cents: item.unapply_cents,
+            original_amount_cents: item.original_amount_cents,
+            applied_on: item.applied_on,
+            replacement_application_id,
+        });
+    }
+
+    // When `concession: true`, issue, post, and apply a credit note for the
+    // same amount to the unapplied invoices through the existing credit_note
+    // functions so those invoices stay settled (net effect: Dr revenue, Cr cash).
+    let (credit_note_id, credit_note_json) = if input.concession {
+        let cn_apps: Vec<(Uuid, Cents)> = unapplied_records
+            .iter()
+            .map(|r| (r.invoice_id, r.unapplied_cents))
+            .collect();
+        let (cn_id, cn_val) = credit_note_cmd::issue_and_apply_for_refund(
+            cx,
+            credit_note_cmd::RefundCreditNoteParams {
+                contact_id: payment_row.contact_id,
+                payment_id: payment_row.id,
+                payment_reference: payment_row.payment_reference.as_deref(),
+                issue_date: input.date,
+                currency: &payment_row.currency,
+                amount_cents: input.amount_cents,
+                reason: reason.as_deref(),
+                applications: cn_apps,
+            },
+        )
+        .await?;
+        (Some(cn_id), Some(cn_val))
+    } else {
+        (None, None)
+    };
+
+    let created_refund = payments::create_refund(
+        &mut cx.tx,
+        cx.company_id,
+        NewPaymentRefund {
+            payment_id: payment_row.id,
+            amount_cents: input.amount_cents,
+            refund_date: input.date,
+            reason: reason.as_deref(),
+            concession: input.concession,
+            cash_account_id: cash_account.id,
+            journal_entry_id: refund_je.id,
+            credit_note_id,
+            unapplied_applications: &unapplied_records,
+            created_by_kind: actor_kind,
+            created_by_id: actor_id,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    let updated_payment = payments::update_refund_totals(
+        &mut cx.tx,
+        payment_row.id,
+        state_after.new_refunded_cents,
+        state_after.new_status,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| CommandError::conflict_with("payment_void", "payment is void", Map::new()))?;
+
+    let full_refund = updated_payment.status == PaymentStatus::Refunded;
+    cx.emit(
+        "payment_refunded",
+        Some(updated_payment.id),
+        json!({
+            "refund_id": created_refund.id,
+            "payment_id": updated_payment.id,
+            "contact_id": updated_payment.contact_id,
+            "amount_cents": created_refund.amount_cents,
+            "refund_date": created_refund.refund_date,
+            "reason": created_refund.reason,
+            "concession": created_refund.concession,
+            "cash_account_id": created_refund.cash_account_id,
+            "journal_entry_id": created_refund.journal_entry_id,
+            "credit_note_id": created_refund.credit_note_id,
+            "refunded_cents": updated_payment.refunded_cents,
+            "status": updated_payment.status,
+            "full_refund": full_refund,
+            "unapplied_applications": &created_refund.unapplied_applications,
+        }),
+    )
+    .await?;
+
+    let detail = load_payment_detail(cx, updated_payment.id).await?;
+    Ok(json!({
+        "refund": serialize_refund(created_refund),
+        "payment": detail,
+        "journal_entry_id": refund_je.id,
+        "credit_note_id": credit_note_id,
+        "credit_note": credit_note_json,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefundVoidInput {
+    refund_id: Uuid,
+    reason: Option<String>,
+}
+
+async fn refund_void(cx: &mut Cx<'_>, input: RefundVoidInput) -> Result<Value, CommandError> {
+    let void_reason = payment::normalize_optional_text(input.reason.as_deref(), "reason", MAX_REASON_CHARS)
+        .map_err(validation_err)?
+        .unwrap_or_else(|| END_REASON_REFUND_VOIDED.to_owned());
+
+    let refund_row = payments::get_refund_for_update(&mut cx.tx, input.refund_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment_refund"))?;
+
+    if refund_row.status == RefundStatus::Voided {
+        return Err(CommandError::conflict_with(
+            "refund_already_voided",
+            "payment refund is already voided",
+            Map::new(),
+        ));
+    }
+
+    let payment_row = payments::get_for_update(&mut cx.tx, refund_row.payment_id)
+        .await?
+        .ok_or(CommandError::NotFound("payment"))?;
+
+    if payment_row.status == PaymentStatus::Void {
+        return Err(CommandError::conflict_with(
+            "payment_void",
+            "cannot void a refund on a void payment",
+            Map::new(),
+        ));
+    }
+
+    let (new_refunded_cents, new_payment_status) = payment::status_after_refund_void(
+        payment_row.amount_cents,
+        payment_row.refunded_cents,
+        refund_row.amount_cents,
+    )
+    .map_err(refund_err)?;
+
+    // Check the refund's journal entry period is open (refuse in a closed period).
+    let refund_je = journal::get_for_update(&mut cx.tx, refund_row.journal_entry_id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+    let orig_period = periods::get_for_update(&mut cx.tx, refund_je.period_id)
+        .await?
+        .ok_or(CommandError::NotFound("period"))?;
+    if !orig_period.status.accepts_edits() {
+        return Err(CommandError::refused(
+            "period_closed",
+            "cannot void a refund in a closed accounting period",
+        ));
+    }
+
+    // If this was a concession refund, unapply and void the credit note FIRST
+    // (also refusing if its period is closed) so invoice headroom is freed
+    // before we restore the payment applications.
+    let credit_note_reversal_entry_id = if let Some(cn_id) = refund_row.credit_note_id {
+        credit_note_cmd::unapply_and_void_for_refund(cx, cn_id, &void_reason).await?
+    } else {
+        None
+    };
+
+    // Reverse the refund journal entry in place in its open period.
+    let reversal_entry_id = match refund_je.status {
+        EntryStatus::Posted if refund_je.reversed_by_id.is_none() => {
+            let (_updated_orig, rev) = journal_cmd::reverse_entry_in_tx(cx, refund_je, &orig_period, None).await?;
+            rev.id
+        }
+        EntryStatus::Reversed => refund_je
+            .reversed_by_id
+            .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("reversed refund entry missing reversed_by_id")))?,
+        other => {
+            return Err(CommandError::conflict_with(
+                "journal_entry_not_posted",
+                format!("refund journal entry is not posted (status: {})", other.as_str()),
+                Map::new(),
+            ));
+        }
+    };
+
+    // Restore the unapplied payment applications.
+    let mut invoice_ids: Vec<Uuid> = refund_row.unapplied_applications.iter().map(|r| r.invoice_id).collect();
+    invoice_ids.sort();
+    invoice_ids.dedup();
+    let locked_invoices = invoices::get_many_for_update(&mut cx.tx, &invoice_ids).await?;
+    let invoices_by_id: HashMap<Uuid, Invoice> = locked_invoices.into_iter().map(|i| (i.id, i)).collect();
+
+    let current_active = payments::list_active_applications_for_payment(&mut cx.tx, payment_row.id).await?;
+    let mut active_by_invoice: HashMap<Uuid, PaymentApplication> =
+        current_active.into_iter().map(|a| (a.invoice_id, a)).collect();
+
+    let (actor_kind, actor_id) = actor_identity(cx.actor);
+    let mut restored_count = 0usize;
+
+    for rec in &refund_row.unapplied_applications {
+        let inv = invoices_by_id
+            .get(&rec.invoice_id)
+            .ok_or(CommandError::NotFound("invoice"))?;
+
+        if inv.status != InvoiceStatus::Posted {
+            return Err(CommandError::refused(
+                "INVOICE_NOT_POSTED",
+                format!(
+                    "cannot restore application on invoice {} because its status is {}",
+                    inv.id, inv.status
+                ),
+            ));
+        }
+
+        if inv.balance_due_cents < rec.unapplied_cents {
+            return Err(CommandError::refused(
+                "EXCEEDS_INVOICE_BALANCE",
+                format!(
+                    "cannot restore {} to invoice {} (remaining balance due is {})",
+                    rec.unapplied_cents, inv.id, inv.balance_due_cents
+                ),
+            ));
+        }
+
+        let (new_amount, evidence) = if let Some(cur_app) = active_by_invoice.remove(&inv.id) {
+            payments::void_application(&mut cx.tx, cur_app.id, actor_kind, actor_id, &void_reason, cx.now)
+                .await
+                .map_err(write_err)?;
+            let combined = cur_app
+                .amount_cents
+                .checked_add(rec.unapplied_cents)
+                .ok_or_else(|| refund_err(RefundError::Overflow))?;
+            let mut ev_map = match cur_app.evidence {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            ev_map.insert("restored_from_refund_id".to_owned(), json!(refund_row.id));
+            (combined, Value::Object(ev_map))
+        } else {
+            (rec.unapplied_cents, json!({ "restored_from_refund_id": refund_row.id }))
+        };
+
+        let restored = payments::create_application(
+            &mut cx.tx,
+            cx.company_id,
+            NewPaymentApplication {
+                payment_id: payment_row.id,
+                invoice_id: inv.id,
+                amount_cents: new_amount,
+                applied_on: rec.applied_on,
+                created_by_kind: actor_kind,
+                created_by_id: actor_id,
+                mutation_decision_id: cx.mutation_decision_id,
+                evidence: &evidence,
+            },
+            cx.now,
+        )
+        .await
+        .map_err(write_err)?;
+        active_by_invoice.insert(inv.id, restored);
+        recompute_and_save_invoice_balances(cx, inv).await?;
+        restored_count += 1;
+    }
+
+    let voided_refund = payments::mark_refund_void(
+        &mut cx.tx,
+        refund_row.id,
+        reversal_entry_id,
+        actor_kind,
+        actor_id,
+        &void_reason,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| {
+        CommandError::conflict_with("refund_already_voided", "payment refund is already voided", Map::new())
+    })?;
+
+    let updated_payment = payments::update_refund_totals(
+        &mut cx.tx,
+        payment_row.id,
+        new_refunded_cents,
+        new_payment_status,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| CommandError::conflict_with("payment_void", "payment is void", Map::new()))?;
+
+    cx.emit(
+        "payment.refund_voided",
+        Some(updated_payment.id),
+        json!({
+            "refund_id": voided_refund.id,
+            "payment_id": updated_payment.id,
+            "reversal_entry_id": reversal_entry_id,
+            "credit_note_id": voided_refund.credit_note_id,
+            "credit_note_reversal_entry_id": credit_note_reversal_entry_id,
+            "restored_application_count": restored_count,
+            "refunded_cents": updated_payment.refunded_cents,
+            "status": updated_payment.status,
+            "reason": void_reason,
+        }),
+    )
+    .await?;
+
+    let detail = load_payment_detail(cx, updated_payment.id).await?;
+    Ok(json!({
+        "refund": serialize_refund(voided_refund),
+        "payment": detail,
+        "reversal_entry_id": reversal_entry_id,
+        "credit_note_reversal_entry_id": credit_note_reversal_entry_id,
+        "restored_application_count": restored_count,
     }))
 }
