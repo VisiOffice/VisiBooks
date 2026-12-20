@@ -9,9 +9,11 @@ pub mod entitlement;
 pub mod invariants;
 pub mod mailer;
 pub mod mcp;
+pub mod organisations;
 pub mod provider;
 pub mod storage;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -25,6 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::attachment::sanitize_content_disposition_filename;
+use visibooks_domain::organisation::{OrgRole, effective_hosted_role};
 use visibooks_domain::permissions::{Permission, Role, RolePermissions, permissions_for_role};
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::{Store, access};
@@ -57,6 +60,9 @@ pub struct AppState {
     pub providers: Arc<provider::ProviderRegistry>,
     /// Outbound email transport (defaults to [`mailer::RecordingMailer`]).
     pub mailer: Arc<dyn mailer::Mailer>,
+    /// Suite organisations client for hosted installs. `None` on self-hosted
+    /// installs.
+    pub organisations: Option<Arc<organisations::OrganisationsClient>>,
 }
 
 impl AppState {
@@ -78,7 +84,14 @@ impl AppState {
             credential_cipher,
             providers: Arc::new(provider::ProviderRegistry::default()),
             mailer: Arc::new(mailer::RecordingMailer::default()),
+            organisations: None,
         }
+    }
+
+    /// Whether this server is running in hosted suite mode (an issuer or
+    /// organisations provider is configured).
+    pub fn is_hosted(&self) -> bool {
+        self.organisations.is_some() || self.webauth.is_some()
     }
 }
 
@@ -108,6 +121,8 @@ pub fn router(state: AppState) -> Router {
     // (`/public/invoices/{token}/view`, `/public/invoices/{token}/pdf`,
     // `/public/pay/{token}`) and the AWS SES delivery webhook
     // (`/webhooks/ses`) land in #78.
+    // SEAM(#231): Suite membership webhook route, invitations, and paid seats
+    // land in #231.
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
@@ -145,6 +160,8 @@ struct CompanySummary {
     name: String,
     base_currency: String,
     fiscal_year_start_month: i16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    organisation_id: Option<Uuid>,
     role: Role,
     permissions: RolePermissions,
 }
@@ -153,18 +170,108 @@ async fn list_companies(State(state): State<AppState>, actor: auth::Authenticate
     let Actor::Person { person_id } = actor.0 else {
         return error_response(&CommandError::Forbidden("only a person can list companies".into()));
     };
-    let mut tx = match state.store.begin_unscoped().await {
-        Ok(tx) => tx,
-        Err(e) => return error_response(&e.into()),
-    };
-    let rows = match access::companies_for(&mut tx, person_id).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            tx.rollback().await.ok();
-            return error_response(&e.into());
+    let rows: Vec<(access::Company, Role)> = if state.is_hosted() {
+        let now = (state.clock)();
+        let Some(org_client) = state.organisations.as_ref() else {
+            return error_response(&CommandError::OrganisationsUnavailable);
+        };
+        let mut tx = match state.store.begin_unscoped().await {
+            Ok(tx) => tx,
+            Err(e) => return error_response(&e.into()),
+        };
+        let person = match access::get_person(&mut tx, person_id).await {
+            Ok(p) => p,
+            Err(e) => {
+                tx.rollback().await.ok();
+                return error_response(&e.into());
+            }
+        };
+        tx.rollback().await.ok();
+        let Some(person) = person else {
+            return companies_list_response(Vec::new());
+        };
+
+        let (enabled_list, truncated) = match org_client
+            .list_organisations_with_truncation(&person.subject, now)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to list suite organisations");
+                return error_response(&CommandError::OrganisationsUnavailable);
+            }
+        };
+        let mut enabled_orgs: HashMap<Uuid, OrgRole> = enabled_list
+            .into_iter()
+            .filter(|m| m.app_enabled)
+            .map(|m| (m.organisation_id, m.role))
+            .collect();
+        let org_ids: Vec<Uuid> = enabled_orgs.keys().copied().collect();
+
+        let mut tx = match state.store.begin_unscoped().await {
+            Ok(tx) => tx,
+            Err(e) => return error_response(&e.into()),
+        };
+        let candidates = match access::hosted_candidate_companies(&mut tx, person_id, &org_ids).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tx.rollback().await.ok();
+                return error_response(&e.into());
+            }
+        };
+        tx.rollback().await.ok();
+
+        // The suite lists at most 20 organisations per person. When the answer
+        // is full, a granted company (an outside accountant's client, say) may
+        // sit in an organisation the list left out: check those one by one
+        // rather than hiding companies the person can open.
+        if truncated {
+            let missing: std::collections::BTreeSet<Uuid> = candidates
+                .iter()
+                .filter(|(_, grant)| grant.is_some())
+                .filter_map(|(c, _)| c.organisation_id)
+                .filter(|org_id| !enabled_orgs.contains_key(org_id))
+                .collect();
+            for org_id in missing {
+                match org_client.membership(&person.subject, org_id, now).await {
+                    Ok(Some(m)) if m.app_enabled => {
+                        enabled_orgs.insert(org_id, m.role);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::error!(error = %err, organisation_id = %org_id, "organisations membership check failed");
+                        return error_response(&CommandError::OrganisationsUnavailable);
+                    }
+                }
+            }
         }
+
+        candidates
+            .into_iter()
+            .filter_map(|(c, grant_role)| {
+                let role = match c.organisation_id {
+                    Some(org_id) => effective_hosted_role(enabled_orgs.get(&org_id).copied(), grant_role),
+                    None => grant_role,
+                }?;
+                Some((c, role))
+            })
+            .collect()
+    } else {
+        let mut tx = match state.store.begin_unscoped().await {
+            Ok(tx) => tx,
+            Err(e) => return error_response(&e.into()),
+        };
+        let rows = match access::companies_for(&mut tx, person_id).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tx.rollback().await.ok();
+                return error_response(&e.into());
+            }
+        };
+        tx.rollback().await.ok();
+        rows
     };
-    tx.rollback().await.ok();
+
     let companies: Vec<CompanySummary> = rows
         .into_iter()
         .map(|(c, role)| CompanySummary {
@@ -172,10 +279,15 @@ async fn list_companies(State(state): State<AppState>, actor: auth::Authenticate
             name: c.name,
             base_currency: c.base_currency,
             fiscal_year_start_month: c.fiscal_year_start_month,
+            organisation_id: c.organisation_id,
             role,
             permissions: permissions_for_role(role),
         })
         .collect();
+    companies_list_response(companies)
+}
+
+fn companies_list_response(companies: Vec<CompanySummary>) -> Response {
     let revision = hex::encode(Sha256::digest(
         serde_json::to_vec(&companies).expect("serialize company list"),
     ));
@@ -193,6 +305,7 @@ pub struct CreateCompanyRequest {
     pub name: String,
     pub base_currency: Option<String>,
     pub fiscal_year_start_month: Option<i16>,
+    pub organisation_id: Option<Uuid>,
 }
 
 async fn create_company(
@@ -244,6 +357,47 @@ async fn create_company(
     };
     tx.rollback().await.ok();
 
+    let (target_org_id, created_role) = if state.is_hosted() {
+        let Some(org_id) = req.organisation_id else {
+            return error_response(&CommandError::refused(
+                "organisation_id_required",
+                "organisation_id is required when creating a company",
+            ));
+        };
+        let Some(org_client) = state.organisations.as_ref() else {
+            return error_response(&CommandError::OrganisationsUnavailable);
+        };
+        let membership = match org_client.membership(&person.subject, org_id, now).await {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::error!(error = %err, organisation_id = %org_id, "organisations membership check failed during company create");
+                return error_response(&CommandError::OrganisationsUnavailable);
+            }
+        };
+        let Some(m) = membership.filter(|m| m.app_enabled) else {
+            return error_response(&CommandError::Forbidden(
+                "you must be an owner or admin of an organisation with VisiBooks enabled to create a company".into(),
+            ));
+        };
+        if !m.role.can_manage_companies() {
+            return error_response(&CommandError::Forbidden(
+                "only an organisation owner or admin can create a company".into(),
+            ));
+        }
+        let role = m
+            .role
+            .computed_company_role()
+            .expect("org owner or admin always maps to a computed role");
+        (Some(org_id), role)
+    } else {
+        if req.organisation_id.is_some() {
+            return error_response(&CommandError::Invalid(
+                "organisation_id is only supported on hosted installations".into(),
+            ));
+        }
+        (None, Role::Owner)
+    };
+
     if let Err(err) = check_entitlement(&state, Some(&person.subject), false).await {
         return error_response(&err);
     }
@@ -252,8 +406,13 @@ async fn create_company(
         Ok(tx) => tx,
         Err(e) => return error_response(&e.into()),
     };
-    let company = match access::create_company_with_options(&mut tx, name, currency, fiscal_month, person_id, now).await
-    {
+    let company = match target_org_id {
+        Some(org_id) => {
+            access::create_company_in_organisation(&mut tx, name, currency, fiscal_month, org_id, now).await
+        }
+        None => access::create_company_with_options(&mut tx, name, currency, fiscal_month, person_id, now).await,
+    };
+    let company = match company {
         Ok(c) => c,
         Err(e) => {
             tx.rollback().await.ok();
@@ -268,11 +427,14 @@ async fn create_company(
         tx.rollback().await.ok();
         return error_response(&CommandError::from(e));
     }
-    let payload = json!({
+    let mut payload = json!({
         "name": company.name,
         "base_currency": company.base_currency,
         "fiscal_year_start_month": company.fiscal_year_start_month,
     });
+    if let Some(org_id) = company.organisation_id {
+        payload["organisation_id"] = json!(org_id);
+    }
     if let Err(e) = events::append(
         &mut tx,
         NewEvent {
@@ -299,8 +461,8 @@ async fn create_company(
         StatusCode::CREATED,
         Json(json!({
             "company": company,
-            "role": Role::Owner,
-            "permissions": permissions_for_role(Role::Owner),
+            "role": created_role,
+            "permissions": permissions_for_role(created_role),
         })),
     )
         .into_response()

@@ -82,6 +82,19 @@ pub async fn import_company(
     rails_company_id: i64,
     now: DateTime<Utc>,
 ) -> anyhow::Result<(Uuid, TableOutcome)> {
+    import_company_in_organisation(rails_tx, target_tx, rails_company_id, None, now).await
+}
+
+/// Imports the Rails `teams` row identified by `rails_company_id` into
+/// VisiBooks `companies`, optionally linking it to `organisation_id`, scopes
+/// `target_tx` to the company's RLS context, and records the id mapping.
+pub async fn import_company_in_organisation(
+    rails_tx: &mut Tx,
+    target_tx: &mut Tx,
+    rails_company_id: i64,
+    organisation_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(Uuid, TableOutcome)> {
     let row = sqlx::query(
         "SELECT id, name, currency, fiscal_year_start_month, created_at::timestamptz AS created_at
          FROM teams
@@ -102,12 +115,13 @@ pub async fn import_company(
 
     let existing_id = import::find_company_by_rails_id(target_tx, RAILS_TABLE_TEAMS, rails_company_id).await?;
 
-    let (company, upsert) = import::upsert_company(
+    let (company, upsert) = import::upsert_company_in_organisation(
         target_tx,
         existing_id,
         &normalized.name,
         &normalized.base_currency,
         normalized.fiscal_year_start_month,
+        organisation_id,
         created_at,
     )
     .await

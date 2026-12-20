@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::mail::escape_html;
 use visibooks_store::Store;
-use visibooks_store::access::{self, PersonResolution, ResolvePersonError, ResolvedPerson};
+use visibooks_store::access::{self, ResolvedPerson};
 
 use crate::commands::CommandError;
 use crate::{Actor, AppState, Clock, error_response};
@@ -127,22 +127,14 @@ pub fn app_access_refused_response(admin_console_url: &str) -> Response {
     resp
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum IdentityResolutionError {
-    #[error("ambiguous email link: {matches} imported people share this verified email")]
-    AmbiguousEmail { matches: usize },
-    #[error(transparent)]
-    Internal(#[from] anyhow::Error),
-}
-
-/// Resolves a verified [`webauth::Identity`] to a VisiBooks `Person`, linking a
-/// unique `rails-import` person by verified email on first sign-in or creating
-/// a new person. Refuses ambiguous email matches without modifying any rows.
+/// Resolves a verified [`webauth::Identity`] to a VisiBooks `Person` by
+/// `(issuer, subject)` only (never by email), creating a new person on first
+/// sign-in.
 pub async fn resolve_identity(
     store: &Store,
     identity: &webauth::Identity,
     now: DateTime<Utc>,
-) -> Result<ResolvedPerson, IdentityResolutionError> {
+) -> anyhow::Result<ResolvedPerson> {
     let mut tx = store.begin_unscoped().await?;
     match access::resolve_suite_person(
         &mut tx,
@@ -155,23 +147,12 @@ pub async fn resolve_identity(
     .await
     {
         Ok(resolved) => {
-            tx.commit().await.map_err(anyhow::Error::from)?;
-            if resolved.outcome == PersonResolution::LinkedFromImport {
-                tracing::info!(
-                    person_id = %resolved.person.id,
-                    issuer = %identity.issuer,
-                    "linked imported person to suite identity"
-                );
-            }
+            tx.commit().await?;
             Ok(resolved)
         }
-        Err(ResolvePersonError::AmbiguousEmail { matches }) => {
+        Err(err) => {
             tx.rollback().await.ok();
-            Err(IdentityResolutionError::AmbiguousEmail { matches })
-        }
-        Err(ResolvePersonError::Db(err)) => {
-            tx.rollback().await.ok();
-            Err(IdentityResolutionError::Internal(err.into()))
+            Err(err.into())
         }
     }
 }
@@ -233,19 +214,7 @@ pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -
                 let now = clock();
                 match resolve_identity(&store, &session.identity, now).await {
                     Ok(_) => return_path,
-                    Err(IdentityResolutionError::AmbiguousEmail { matches }) => {
-                        tracing::warn!(
-                            issuer = %session.identity.issuer,
-                            subject = %session.identity.subject,
-                            matches,
-                            "refused suite sign-in: ambiguous rails-import email match"
-                        );
-                        if let Err(err) = sessions.delete(&session.id).await {
-                            tracing::warn!(error = %err, "failed to delete session after ambiguous email link");
-                        }
-                        webauth::FAILED_PATH.to_owned()
-                    }
-                    Err(IdentityResolutionError::Internal(err)) => {
+                    Err(err) => {
                         tracing::error!(error = ?err, "failed to resolve person during suite sign-in");
                         if let Err(del_err) = sessions.delete(&session.id).await {
                             tracing::warn!(error = %del_err, "failed to delete session after sign-in error");
@@ -364,25 +333,7 @@ impl FromRequestParts<AppState> for Authenticated {
                         person_id: resolved.person.id,
                     }));
                 }
-                Err(IdentityResolutionError::AmbiguousEmail { matches }) => {
-                    tracing::warn!(
-                        issuer = %session.identity.issuer,
-                        subject = %session.identity.subject,
-                        matches,
-                        "refused suite session: ambiguous rails-import email match"
-                    );
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        Json(json!({
-                            "error": {
-                                "code": "ambiguous_identity",
-                                "message": "sign-in refused: multiple imported accounts match your verified email",
-                            }
-                        })),
-                    )
-                        .into_response());
-                }
-                Err(IdentityResolutionError::Internal(err)) => {
+                Err(err) => {
                     return Err(error_response(&CommandError::Internal(err)));
                 }
             }

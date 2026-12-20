@@ -2,7 +2,20 @@
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use visibooks_domain::permissions::Role;
 use visibooks_store::import::UpsertOutcome;
+
+/// A legacy Rails user who held a company role but is not a current member of
+/// the target suite organisation and therefore received no access during a
+/// hosted import. Listed in [`ImportReport::to_invite`] so an organisation
+/// owner or admin can invite them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToInvite {
+    pub rails_user_id: i64,
+    pub email: String,
+    pub name: String,
+    pub role: Role,
+}
 
 /// Complete report for importing one Rails company.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -13,6 +26,10 @@ pub struct ImportReport {
     pub tables: Vec<TableReport>,
     pub totals: TableCounts,
     pub flagged: Vec<FlaggedItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organisation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_invite: Vec<ToInvite>,
 }
 
 impl ImportReport {
@@ -24,6 +41,8 @@ impl ImportReport {
             tables: Vec::new(),
             totals: TableCounts::default(),
             flagged: Vec::new(),
+            organisation_id: None,
+            to_invite: Vec::new(),
         }
     }
 

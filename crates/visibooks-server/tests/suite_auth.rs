@@ -19,6 +19,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -27,12 +28,11 @@ use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 use visibooks_domain::permissions::Permission;
-use visibooks_server::auth::{
-    self, DEFAULT_APP_ACCESS_CLAIM, DEFAULT_APP_KEY, IdentityResolutionError, SuiteAuthConfig,
-};
+use visibooks_server::auth::{self, DEFAULT_APP_ACCESS_CLAIM, DEFAULT_APP_KEY, SuiteAuthConfig};
 use visibooks_server::entitlement::{
     AlwaysEntitled, Entitlement, EntitlementError, EntitlementInfo, EntitlementStatus, Plan, SuiteEntitlement,
 };
+use visibooks_server::organisations::OrganisationsClient;
 use visibooks_store::access::{self, PersonResolution, RAILS_IMPORT_ISSUER};
 use webauth::{Identity, PgStore, Session, SessionStore};
 
@@ -55,40 +55,69 @@ fn webauth_session_id(raw_cookie: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-/// Starts a minimal OIDC discovery server on loopback so `webauth::Auth::new`
-/// completes discovery cleanly in tests.
-async fn start_stub_oidc_issuer() -> String {
+#[derive(Deserialize)]
+struct StubOrgQuery {
+    #[allow(dead_code)]
+    sub: String,
+    organisation_id: Option<Uuid>,
+}
+
+/// Starts a minimal OIDC discovery + organisations server on loopback so
+/// `webauth::Auth::new` and hosted company checks complete cleanly in tests.
+async fn start_stub_oidc_issuer(default_org_id: Uuid) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let issuer = format!("http://{addr}");
     let issuer_for_route = issuer.clone();
-    let router = Router::new().route(
-        "/.well-known/openid-configuration",
-        get(move || {
-            let iss = issuer_for_route.clone();
-            async move {
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let iss = issuer_for_route.clone();
+                async move {
+                    axum::Json(json!({
+                        "issuer": iss,
+                        "authorization_endpoint": format!("{iss}/oidc/authorize"),
+                        "token_endpoint": format!("{iss}/oidc/token"),
+                        "jwks_uri": format!("{iss}/oidc/jwks"),
+                        "response_types_supported": ["code"],
+                        "subject_types_supported": ["public"],
+                        "id_token_signing_alg_values_supported": ["RS256"],
+                        "code_challenge_methods_supported": ["S256"],
+                        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/apps/organisations",
+            get(move |Query(q): Query<StubOrgQuery>| async move {
+                if let Some(org_id) = q.organisation_id
+                    && org_id != default_org_id
+                {
+                    return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "not_a_member" }))).into_response();
+                }
                 axum::Json(json!({
-                    "issuer": iss,
-                    "authorization_endpoint": format!("{iss}/oidc/authorize"),
-                    "token_endpoint": format!("{iss}/oidc/token"),
-                    "jwks_uri": format!("{iss}/oidc/jwks"),
-                    "response_types_supported": ["code"],
-                    "subject_types_supported": ["public"],
-                    "id_token_signing_alg_values_supported": ["RS256"],
-                    "code_challenge_methods_supported": ["S256"],
-                    "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                    "entitlement": { "plan": "bundle", "until": null, "grace": false, "max_age": 300, "stale_ok": 86400 },
+                    "organisations": [{
+                        "organisation_id": default_org_id,
+                        "name": "Stub Suite Org",
+                        "role": "owner",
+                        "app_enabled": true
+                    }]
                 }))
-            }
-        }),
-    );
+                .into_response()
+            }),
+        );
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     issuer
 }
 
-async fn setup_webauth(app: &mut TestApp) -> (String, PgStore, webauth::Auth) {
-    let issuer = start_stub_oidc_issuer().await;
+async fn setup_webauth(app: &mut TestApp) -> (String, Uuid, PgStore, webauth::Auth) {
+    let org_id = Uuid::new_v4();
+    let issuer = start_stub_oidc_issuer(org_id).await;
     // Align app clock to real UTC because webauth::PgStore::get compares `expires_at > now()`.
     app.state.clock = Arc::new(Utc::now);
     let auth = auth::init_suite_auth(
@@ -109,8 +138,11 @@ async fn setup_webauth(app: &mut TestApp) -> (String, PgStore, webauth::Auth) {
     .await
     .expect("init_suite_auth");
     app.state.webauth = Some(auth.clone());
+    app.state.organisations = Some(Arc::new(
+        OrganisationsClient::new(&issuer, TEST_ISSUER_CLIENT_ID, TEST_ISSUER_CLIENT_SECRET).unwrap(),
+    ));
     let pg_store = PgStore::new(app.store.pool().clone());
-    (issuer, pg_store, auth)
+    (issuer, org_id, pg_store, auth)
 }
 
 async fn insert_stub_session(pg_store: &PgStore, raw_cookie: &str, identity: Identity, expires: chrono::DateTime<Utc>) {
@@ -126,14 +158,14 @@ async fn insert_stub_session(pg_store: &PgStore, raw_cookie: &str, identity: Ide
 }
 
 #[tokio::test]
-async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
+async fn identity_resolution_keys_only_on_issuer_and_subject_never_email() {
     let Some(app) = TestApp::new().await else {
         return;
     };
     let issuer = "https://suite.example.test";
     let now = app.now();
 
-    // 1. First sign-in with no imported person creates a new person.
+    // 1. First sign-in creates a new person keyed on (issuer, subject).
     let new_email = format!("brand-new-{}@example.test", Uuid::new_v4());
     let new_sub = format!("sub-new-{}", Uuid::new_v4());
     let created = auth::resolve_identity(
@@ -176,7 +208,8 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
     assert_eq!(again.person.email, updated_email);
     assert_eq!(again.person.name, "New User");
 
-    // 2. Unique rails-import match (case-insensitive) links once, keeping id and grants.
+    // 2. A legacy rails-import person with the same email is NEVER linked on sign-in.
+    // Old users get no access by email alone; signing in creates a fresh suite person.
     let import_email_mixed = format!("Alice.Import.{}@Example.TEST", Uuid::new_v4());
     let import_email_lower = import_email_mixed.to_ascii_lowercase();
     let mut tx = app.store.begin_unscoped().await.unwrap();
@@ -190,17 +223,17 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
     )
     .await
     .unwrap();
-    let company = access::create_company(&mut tx, "Imported Books", imported.id, now)
+    let _company = access::create_company(&mut tx, "Imported Books", imported.id, now)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
-    let linked_sub = format!("sub-alice-{}", Uuid::new_v4());
-    let linked = auth::resolve_identity(
+    let suite_sub = format!("sub-alice-{}", Uuid::new_v4());
+    let suite_person = auth::resolve_identity(
         &app.store,
         &Identity {
             issuer: issuer.into(),
-            subject: linked_sub.clone(),
+            subject: suite_sub.clone(),
             email: import_email_lower.clone(),
             name: "Alice Suite".into(),
             apps: None,
@@ -209,56 +242,25 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
     )
     .await
     .unwrap();
-    assert_eq!(linked.outcome, PersonResolution::LinkedFromImport);
-    assert_eq!(linked.person.id, imported.id);
-    assert_eq!(linked.person.issuer, issuer);
-    assert_eq!(linked.person.subject, linked_sub);
-    assert_eq!(linked.person.email, import_email_lower);
-    assert_eq!(linked.person.name, "Alice Suite");
+    assert_eq!(suite_person.outcome, PersonResolution::Created);
+    assert_ne!(suite_person.person.id, imported.id);
+    assert_eq!(suite_person.person.issuer, issuer);
+    assert_eq!(suite_person.person.subject, suite_sub);
 
-    // Grants on the imported person survived linking intact.
+    // Imported row is untouched and the new suite person received NO grants from it.
     let mut tx = app.store.begin_unscoped().await.unwrap();
-    let companies = access::companies_for(&mut tx, linked.person.id).await.unwrap();
+    assert_eq!(
+        access::get_person(&mut tx, imported.id).await.unwrap().unwrap().issuer,
+        RAILS_IMPORT_ISSUER
+    );
+    let suite_companies = access::companies_for(&mut tx, suite_person.person.id).await.unwrap();
     tx.rollback().await.ok();
-    assert_eq!(companies.len(), 1);
-    assert_eq!(companies[0].0.id, company.id);
+    assert!(suite_companies.is_empty());
 
-    // Subsequent sign-in resolves directly by (issuer, subject) even if another
-    // rails-import row with the same email is later created.
-    let mut tx = app.store.begin_unscoped().await.unwrap();
-    access::upsert_person(
-        &mut tx,
-        RAILS_IMPORT_ISSUER,
-        &format!("rails-late-{}", Uuid::new_v4()),
-        &import_email_lower,
-        "Late Duplicate",
-        now,
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-
-    let subsequent = auth::resolve_identity(
-        &app.store,
-        &Identity {
-            issuer: issuer.into(),
-            subject: linked_sub.clone(),
-            email: import_email_lower.clone(),
-            name: "Alice Suite".into(),
-            apps: None,
-        },
-        now,
-    )
-    .await
-    .unwrap();
-    assert_eq!(subsequent.outcome, PersonResolution::Existing);
-    assert_eq!(subsequent.person.id, imported.id);
-
-    // 3. Ambiguous rails-import match (2+ rows share email) is refused without
-    // modifying existing rows or inserting a new person.
+    // 3. Multiple rails-import rows sharing an email do not interfere with suite sign-in.
     let dup_email = format!("dup-{}@example.test", Uuid::new_v4());
     let mut tx = app.store.begin_unscoped().await.unwrap();
-    let imp_a = access::upsert_person(
+    access::upsert_person(
         &mut tx,
         RAILS_IMPORT_ISSUER,
         &format!("rails-a-{}", Uuid::new_v4()),
@@ -268,7 +270,7 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
     )
     .await
     .unwrap();
-    let imp_b = access::upsert_person(
+    access::upsert_person(
         &mut tx,
         RAILS_IMPORT_ISSUER,
         &format!("rails-b-{}", Uuid::new_v4()),
@@ -281,7 +283,7 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
     tx.commit().await.unwrap();
 
     let dup_sub = format!("sub-dup-{}", Uuid::new_v4());
-    let err = auth::resolve_identity(
+    let resolved_dup = auth::resolve_identity(
         &app.store,
         &Identity {
             issuer: issuer.into(),
@@ -293,30 +295,11 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
         now,
     )
     .await
-    .unwrap_err();
-    assert!(matches!(err, IdentityResolutionError::AmbiguousEmail { matches: 2 }));
+    .unwrap();
+    assert_eq!(resolved_dup.outcome, PersonResolution::Created);
+    assert_eq!(resolved_dup.person.subject, dup_sub);
 
-    // Neither imported row was modified and no new row was created for dup_sub.
-    let mut tx = app.store.begin_unscoped().await.unwrap();
-    assert_eq!(
-        access::get_person(&mut tx, imp_a.id).await.unwrap().unwrap().issuer,
-        RAILS_IMPORT_ISSUER
-    );
-    assert_eq!(
-        access::get_person(&mut tx, imp_b.id).await.unwrap().unwrap().issuer,
-        RAILS_IMPORT_ISSUER
-    );
-    let suite_count: i64 = sqlx::query("SELECT count(*) AS n FROM people WHERE issuer = $1 AND subject = $2")
-        .bind(issuer)
-        .bind(&dup_sub)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap()
-        .get("n");
-    tx.rollback().await.ok();
-    assert_eq!(suite_count, 0);
-
-    // 4. Non-imported person with the same email is never linked; a separate person is created.
+    // 4. Non-imported person from another issuer with the same email is never linked.
     let shared_email = format!("shared-{}@example.test", Uuid::new_v4());
     let mut tx = app.store.begin_unscoped().await.unwrap();
     let other_issuer_person = access::upsert_person(
@@ -346,36 +329,6 @@ async fn person_linking_creates_links_unique_import_and_refuses_ambiguous() {
     .unwrap();
     assert_eq!(separate.outcome, PersonResolution::Created);
     assert_ne!(separate.person.id, other_issuer_person.id);
-
-    // 5. Blank email never links to a blank-email rails-import row.
-    let mut tx = app.store.begin_unscoped().await.unwrap();
-    let blank_import = access::upsert_person(
-        &mut tx,
-        RAILS_IMPORT_ISSUER,
-        &format!("rails-blank-{}", Uuid::new_v4()),
-        "",
-        "Blank Email Import",
-        now,
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-
-    let blank_suite = auth::resolve_identity(
-        &app.store,
-        &Identity {
-            issuer: issuer.into(),
-            subject: format!("sub-blank-{}", Uuid::new_v4()),
-            email: "   ".into(),
-            name: "Blank Suite".into(),
-            apps: None,
-        },
-        now,
-    )
-    .await
-    .unwrap();
-    assert_eq!(blank_suite.outcome, PersonResolution::Created);
-    assert_ne!(blank_suite.person.id, blank_import.id);
 }
 
 #[tokio::test]
@@ -424,7 +377,7 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
         return;
     };
     app.state.dev_auth = false;
-    let (issuer, pg_store, auth_handle) = setup_webauth(&mut app).await;
+    let (issuer, org_id, pg_store, auth_handle) = setup_webauth(&mut app).await;
 
     // Verify webauth_sessions migration ran and every company table still has forced RLS.
     let sessions_table: Option<String> = sqlx::query_scalar("SELECT to_regclass('webauth_sessions')::text")
@@ -459,35 +412,39 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
     assert!(loc.starts_with(&format!("{issuer}/oidc/authorize?")));
     assert!(loc.contains("code_challenge_method=S256"));
 
-    // Seed a rails-import person owning a company.
-    let linked_email = format!("extractor-link-{}@example.test", Uuid::new_v4());
+    // Seed an existing suite person matching (issuer, sub) and an unrelated
+    // rails-import person with the same email (which must NOT be linked).
+    let email = format!("extractor-user-{}@example.test", Uuid::new_v4());
+    let sub = format!("sub-ext-{}", Uuid::new_v4());
     let mut tx = app.store.begin_unscoped().await.unwrap();
-    let imported = access::upsert_person(
+    let legacy_imported = access::upsert_person(
         &mut tx,
         RAILS_IMPORT_ISSUER,
         &format!("rails-ext-{}", Uuid::new_v4()),
-        &linked_email,
-        "Imported Owner",
+        &email,
+        "Legacy Owner",
         Utc::now(),
     )
     .await
     .unwrap();
-    let imported_co = access::create_company(&mut tx, "Legacy Co", imported.id, Utc::now())
+    let _legacy_co = access::create_company(&mut tx, "Legacy Co", legacy_imported.id, Utc::now())
+        .await
+        .unwrap();
+    let suite_co = access::create_company_in_organisation(&mut tx, "Org Co", "USD", 1, org_id, Utc::now())
         .await
         .unwrap();
     tx.commit().await.unwrap();
 
-    // Stub a live session in Postgres for that person's verified email.
+    // Stub a live session in Postgres for (issuer, sub).
     let raw_cookie = format!("tok-live-{}", Uuid::new_v4());
-    let sub = format!("sub-ext-{}", Uuid::new_v4());
     insert_stub_session(
         &pg_store,
         &raw_cookie,
         Identity {
             issuer: issuer.clone(),
             subject: sub.clone(),
-            email: linked_email.clone(),
-            name: "Linked Owner".into(),
+            email: email.clone(),
+            name: "Suite Owner".into(),
             apps: Some(vec!["books".into()]),
         },
         Utc::now() + Duration::hours(1),
@@ -505,10 +462,10 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(sess_body["signedIn"], true);
-    assert_eq!(sess_body["user"]["email"], linked_email);
+    assert_eq!(sess_body["user"]["email"], email);
 
-    // GET /api/companies resolves the stubbed session to Actor::Person, linking
-    // the rails-import person and returning their existing company.
+    // GET /api/companies resolves the stubbed session to a fresh suite person
+    // (NOT linked to legacy_imported), and lists the organisation's company.
     let (status, _, list_body) = send(
         &app,
         Request::get("/api/companies")
@@ -520,15 +477,20 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
     assert_eq!(status, StatusCode::OK);
     let companies = list_body["companies"].as_array().unwrap();
     assert_eq!(companies.len(), 1);
-    assert_eq!(companies[0]["id"], imported_co.id.to_string());
-    assert_eq!(companies[0]["name"], "Legacy Co");
+    assert_eq!(companies[0]["id"], suite_co.id.to_string());
+    assert_eq!(companies[0]["name"], "Org Co");
+    assert_eq!(companies[0]["organisation_id"], org_id.to_string());
+    assert_eq!(companies[0]["role"], "owner");
 
-    // Confirm issuer/subject were rewritten on the existing person row.
+    // Legacy rails-import row was NOT rewritten by email.
     let mut tx = app.store.begin_unscoped().await.unwrap();
-    let updated_person = access::get_person(&mut tx, imported.id).await.unwrap().unwrap();
+    let legacy_after = access::get_person(&mut tx, legacy_imported.id).await.unwrap().unwrap();
+    let resolved_suite = access::resolve_suite_person(&mut tx, &issuer, &sub, &email, "", Utc::now())
+        .await
+        .unwrap();
     tx.rollback().await.ok();
-    assert_eq!(updated_person.issuer, issuer);
-    assert_eq!(updated_person.subject, sub);
+    assert_eq!(legacy_after.issuer, RAILS_IMPORT_ISSUER);
+    assert_ne!(resolved_suite.person.id, legacy_imported.id);
 
     // Unsafe cookie-authenticated requests require matching same-origin header.
     let (status, _, err_body) = send(
@@ -536,7 +498,9 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
         Request::post("/api/companies")
             .header(COOKIE, format!("visi_session={raw_cookie}"))
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "name": "No Origin Co" }).to_string()))
+            .body(Body::from(
+                json!({ "name": "No Origin Co", "organisation_id": org_id }).to_string(),
+            ))
             .unwrap(),
     )
     .await;
@@ -549,21 +513,25 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
             .header(COOKIE, format!("visi_session={raw_cookie}"))
             .header(ORIGIN, "http://evil.example")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "name": "Evil Origin Co" }).to_string()))
+            .body(Body::from(
+                json!({ "name": "Evil Origin Co", "organisation_id": org_id }).to_string(),
+            ))
             .unwrap(),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(err_body["error"]["code"], "forbidden_origin");
 
-    // With matching Origin, POST /api/companies and POST /api/companies/{id}/commands/... succeed.
+    // With matching Origin and organisation_id, POST /api/companies and POST /api/companies/{id}/commands/... succeed.
     let (status, _, created_co) = send(
         &app,
         Request::post("/api/companies")
             .header(COOKIE, format!("visi_session={raw_cookie}"))
             .header(ORIGIN, TEST_PUBLIC_ORIGIN)
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "name": "Suite Created Co" }).to_string()))
+            .body(Body::from(
+                json!({ "name": "Suite Created Co", "organisation_id": org_id }).to_string(),
+            ))
             .unwrap(),
     )
     .await;
@@ -584,7 +552,9 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
     assert_eq!(cmd_res["company"]["name"], "Suite Created Co");
 
     // Agent Bearer token still works without cookies or Origin header.
-    let owner_actor = visibooks_server::Actor::Person { person_id: imported.id };
+    let owner_actor = visibooks_server::Actor::Person {
+        person_id: resolved_suite.person.id,
+    };
     let (_, agent_key) = app.agent(new_co_id, &owner_actor, &[Permission::Read]).await;
     let (status, _, agent_res) = send(
         &app,
@@ -597,57 +567,6 @@ async fn authenticated_extractor_resolves_stubbed_webauth_pg_session_and_enforce
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(agent_res["company"]["id"], new_co_id.to_string());
-
-    // Ambiguous rails-import email is refused by the extractor with 403 ambiguous_identity.
-    let ambig_email = format!("ambig-ext-{}@example.test", Uuid::new_v4());
-    let mut tx = app.store.begin_unscoped().await.unwrap();
-    access::upsert_person(
-        &mut tx,
-        RAILS_IMPORT_ISSUER,
-        &format!("rails-amb1-{}", Uuid::new_v4()),
-        &ambig_email,
-        "Ambig 1",
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    access::upsert_person(
-        &mut tx,
-        RAILS_IMPORT_ISSUER,
-        &format!("rails-amb2-{}", Uuid::new_v4()),
-        &ambig_email,
-        "Ambig 2",
-        Utc::now(),
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-
-    let ambig_cookie = format!("tok-ambig-{}", Uuid::new_v4());
-    insert_stub_session(
-        &pg_store,
-        &ambig_cookie,
-        Identity {
-            issuer: issuer.clone(),
-            subject: format!("sub-ambig-{}", Uuid::new_v4()),
-            email: ambig_email,
-            name: "Ambig Suite".into(),
-            apps: Some(vec!["books".into()]),
-        },
-        Utc::now() + Duration::hours(1),
-    )
-    .await;
-
-    let (status, _, ambig_body) = send(
-        &app,
-        Request::get("/api/companies")
-            .header(COOKIE, format!("visi_session={ambig_cookie}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(ambig_body["error"]["code"], "ambiguous_identity");
 
     // Expired session and unknown cookie are rejected.
     let expired_cookie = format!("tok-exp-{}", Uuid::new_v4());

@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::Row;
+use visibooks_domain::organisation::{self, MemberEmailMatch};
 use visibooks_store::import;
 
 use crate::ImportContext;
@@ -41,6 +42,77 @@ impl TableImporter for PeopleImporter {
                 let created_at: DateTime<Utc> = row.get("created_at");
 
                 let email = raw_email.trim();
+                let name = raw_name.as_deref().unwrap_or("").trim();
+
+                if cx.hosted_org.is_some() {
+                    let (suite_issuer, matched, unmatched_reason) = {
+                        let hosted = cx.hosted_org.as_ref().expect("checked above");
+                        match organisation::match_member_by_email(&hosted.members_by_email, email) {
+                            MemberEmailMatch::Matched(member) => {
+                                (hosted.suite_issuer.clone(), Some(member.clone()), None)
+                            }
+                            MemberEmailMatch::Blank => (
+                                hosted.suite_issuer.clone(),
+                                None,
+                                Some((
+                                    "empty_email",
+                                    format!(
+                                        "Rails user {rails_user_id} has a blank email address; cannot match organisation member"
+                                    ),
+                                )),
+                            ),
+                            MemberEmailMatch::Unmatched => (hosted.suite_issuer.clone(), None, None),
+                            MemberEmailMatch::Ambiguous(count) => (
+                                hosted.suite_issuer.clone(),
+                                None,
+                                Some((
+                                    "ambiguous_org_member_email",
+                                    format!(
+                                        "Rails user {rails_user_id} ({email}) matched {count} members in the target organisation; skipped"
+                                    ),
+                                )),
+                            ),
+                        }
+                    };
+
+                    if let Some(member) = matched {
+                        let member_name = if member.name.trim().is_empty() {
+                            name
+                        } else {
+                            member.name.trim()
+                        };
+                        let (person, upsert) = import::upsert_person(
+                            &mut cx.target_tx,
+                            &suite_issuer,
+                            &member.sub,
+                            member.email.trim(),
+                            member_name,
+                            created_at,
+                        )
+                        .await?;
+                        cx.record_id(RAILS_TABLE_USERS, rails_user_id, person.id).await?;
+                        cx.hosted_org
+                            .as_mut()
+                            .expect("checked above")
+                            .matched_members
+                            .insert(rails_user_id, member);
+                        outcome.record_upsert(upsert);
+                    } else {
+                        // Old users get no access by email alone: do not create a
+                        // `people` row; `GrantsImporter` lists them under `to_invite`.
+                        outcome.record_skipped();
+                        if let Some((code, reason)) = unmatched_reason {
+                            outcome.flag(rails_user_id, code, reason);
+                        }
+                        cx.hosted_org
+                            .as_mut()
+                            .expect("checked above")
+                            .unmatched_users
+                            .insert(rails_user_id, (email.to_owned(), name.to_owned()));
+                    }
+                    continue;
+                }
+
                 if email.is_empty() {
                     outcome.flag(
                         rails_user_id,
@@ -48,7 +120,6 @@ impl TableImporter for PeopleImporter {
                         format!("Rails user {rails_user_id} has a blank email address"),
                     );
                 }
-                let name = raw_name.as_deref().unwrap_or("").trim();
                 let subject = rails_user_id.to_string();
 
                 let (person, upsert) =

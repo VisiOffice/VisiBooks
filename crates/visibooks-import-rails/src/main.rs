@@ -6,10 +6,11 @@ use anyhow::{Context, bail};
 use chrono::Utc;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 use visibooks_import_rails::{
-    BlobCopier, BlobSource, BlobTarget, DEFAULT_ISSUER, ImportOptions, LocalBlobTarget, S3BlobClient, S3ClientConfig,
-    VerifiedBlobCopier, VerifyOptions, default_importers_with_copier, run_import_with_importers, run_verify,
-    write_verify_outputs,
+    BlobCopier, BlobSource, BlobTarget, DEFAULT_ISSUER, HostedImportTarget, ImportOptions, LocalBlobTarget,
+    S3BlobClient, S3ClientConfig, VerifiedBlobCopier, VerifyOptions, default_importers_with_copier,
+    run_hosted_import_with_importers, run_import_with_importers, run_verify, write_verify_outputs,
 };
 
 const ENV_RAILS_S3_ACCESS_KEY_ID: &str = "RAILS_S3_ACCESS_KEY_ID";
@@ -18,6 +19,8 @@ const ENV_RAILS_ARCHIVE_S3_ACCESS_KEY_ID: &str = "RAILS_ARCHIVE_S3_ACCESS_KEY_ID
 const ENV_RAILS_ARCHIVE_S3_SECRET_ACCESS_KEY: &str = "RAILS_ARCHIVE_S3_SECRET_ACCESS_KEY";
 const ENV_TARGET_S3_ACCESS_KEY_ID: &str = "VISIBOOKS_S3_ACCESS_KEY_ID";
 const ENV_TARGET_S3_SECRET_ACCESS_KEY: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
+const ENV_AUTH_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET_ENV";
+const DEFAULT_AUTH_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,7 +50,38 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_ISSUER)]
     issuer: String,
     #[command(flatten)]
+    hosted: HostedImportArgs,
+    #[command(flatten)]
     blobs: BlobCopyArgs,
+}
+
+/// Optional hosted suite-organisation target for `visibooks-import-rails`.
+///
+/// The trusted-app client secret is read exclusively from the environment
+/// variable named by `VISIBOOKS_AUTH_CLIENT_SECRET_ENV` (defaulting to
+/// `VISIBOOKS_AUTH_CLIENT_SECRET`) and is never accepted as a CLI flag or logged.
+#[derive(Debug, Clone, Default, Args, PartialEq, Eq)]
+struct HostedImportArgs {
+    /// Target Visi suite organisation UUID (`companies.organisation_id`).
+    /// Required on hosted imports.
+    #[arg(long, env = "VISIBOOKS_ORGANISATION_ID")]
+    organisation_id: Option<Uuid>,
+    /// Suite OIDC subject (`sub`) of the person running the hosted import.
+    /// Must be an owner or admin of `--organisation-id`.
+    #[arg(long, visible_alias = "runner-sub", env = "VISIBOOKS_IMPORT_RUNNER_SUBJECT")]
+    runner_subject: Option<String>,
+    /// Suite OIDC issuer URL (written to `people.issuer` for matched members
+    /// and used as the default organisations API base URL).
+    #[arg(long, env = "VISIBOOKS_AUTH_ISSUER")]
+    auth_issuer: Option<String>,
+    /// Optional base URL override for the suite organisations API (defaults to
+    /// `--auth-issuer`).
+    #[arg(long, env = "VISIBOOKS_ORGANISATIONS_URL")]
+    organisations_url: Option<String>,
+    /// Trusted-app OIDC client ID used for HTTP Basic auth to the suite
+    /// organisations API.
+    #[arg(long, env = "VISIBOOKS_AUTH_CLIENT_ID")]
+    auth_client_id: Option<String>,
 }
 
 /// Optional S3-compatible source (Rails R2/B2) and target VisiBooks blob store
@@ -136,6 +170,8 @@ struct ImportArgs {
     #[arg(long, default_value = DEFAULT_ISSUER)]
     issuer: String,
     #[command(flatten)]
+    hosted: HostedImportArgs,
+    #[command(flatten)]
     blobs: BlobCopyArgs,
 }
 
@@ -198,6 +234,7 @@ impl Cli {
                     dry_run: self.dry_run,
                     rails_schema: self.rails_schema,
                     issuer: self.issuer,
+                    hosted: self.hosted,
                     blobs: self.blobs,
                 })))
             }
@@ -368,9 +405,53 @@ fn build_blob_copier(
     Ok(Some((Arc::new(copier), summary)))
 }
 
+fn build_hosted_target(
+    args: &HostedImportArgs,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<HostedImportTarget>> {
+    let org_id = args.organisation_id;
+    let runner_subject = non_empty(args.runner_subject.as_deref());
+    let auth_issuer = non_empty(args.auth_issuer.as_deref());
+    let orgs_url = non_empty(args.organisations_url.as_deref());
+    let client_id = non_empty(args.auth_client_id.as_deref());
+
+    if org_id.is_none()
+        && runner_subject.is_none()
+        && auth_issuer.is_none()
+        && orgs_url.is_none()
+        && client_id.is_none()
+    {
+        return Ok(None);
+    }
+
+    let organisation_id =
+        org_id.context("--organisation-id (VISIBOOKS_ORGANISATION_ID) is required for hosted imports")?;
+    let runner_subject =
+        runner_subject.context("--runner-subject (VISIBOOKS_IMPORT_RUNNER_SUBJECT) is required for hosted imports")?;
+    let suite_issuer = auth_issuer.context("--auth-issuer (VISIBOOKS_AUTH_ISSUER) is required for hosted imports")?;
+    let client_id = client_id.context("--auth-client-id (VISIBOOKS_AUTH_CLIENT_ID) is required for hosted imports")?;
+    let organisations_url = orgs_url.unwrap_or_else(|| suite_issuer.clone());
+
+    let secret_env_name = read_env(ENV_AUTH_CLIENT_SECRET_ENV)
+        .ok()
+        .and_then(|v| non_empty(Some(&v)))
+        .unwrap_or_else(|| DEFAULT_AUTH_CLIENT_SECRET_ENV.to_owned());
+    let client_secret = require_env(&read_env, &secret_env_name, "Suite organisations client secret")?;
+
+    Ok(Some(HostedImportTarget {
+        organisation_id,
+        runner_subject,
+        suite_issuer,
+        organisations_url,
+        client_id,
+        client_secret,
+    }))
+}
+
 async fn run(action: ResolvedAction) -> anyhow::Result<ExitCode> {
     match action {
         ResolvedAction::Import(args) => {
+            let hosted_target = build_hosted_target(&args.hosted, |name| std::env::var(name))?;
             let copier = match build_blob_copier(&args.blobs, |name| std::env::var(name))? {
                 Some((copier, summary)) => {
                     tracing::info!(blobs = %summary, "blob copying configured");
@@ -387,7 +468,11 @@ async fn run(action: ResolvedAction) -> anyhow::Result<ExitCode> {
                 issuer: args.issuer,
                 now: Utc::now(),
             };
-            let report = run_import_with_importers(&opts, default_importers_with_copier(copier)).await?;
+            let importers = default_importers_with_copier(copier);
+            let report = match hosted_target {
+                Some(ref hosted) => run_hosted_import_with_importers(&opts, hosted, importers).await?,
+                None => run_import_with_importers(&opts, importers).await?,
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -671,5 +756,56 @@ mod tests {
         for s in secret_vals {
             assert!(!full_summary.contains(s));
         }
+    }
+
+    #[test]
+    fn hosted_import_config_requires_organisation_id_runner_and_secret_env() {
+        // Unconfigured -> self-hosted (None).
+        assert!(
+            build_hosted_target(&HostedImportArgs::default(), |_| Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
+
+        // Hosted issuer set without --organisation-id -> refused.
+        let missing_org = HostedImportArgs {
+            auth_issuer: Some("https://accounts.example".into()),
+            runner_subject: Some("sub-runner".into()),
+            auth_client_id: Some("cid-1".into()),
+            ..HostedImportArgs::default()
+        };
+        let err = build_hosted_target(&missing_org, |_| Ok("sec".into())).unwrap_err();
+        assert!(err.to_string().contains("--organisation-id"), "{err}");
+
+        // Missing runner subject -> refused.
+        let missing_runner = HostedImportArgs {
+            organisation_id: Some(Uuid::new_v4()),
+            auth_issuer: Some("https://accounts.example".into()),
+            auth_client_id: Some("cid-1".into()),
+            ..HostedImportArgs::default()
+        };
+        let err = build_hosted_target(&missing_runner, |_| Ok("sec".into())).unwrap_err();
+        assert!(err.to_string().contains("--runner-subject"), "{err}");
+
+        // Secret read via VISIBOOKS_AUTH_CLIENT_SECRET_ENV indirection and never leaked in Debug.
+        let org_id = Uuid::new_v4();
+        let ok_args = HostedImportArgs {
+            organisation_id: Some(org_id),
+            runner_subject: Some("sub-runner".into()),
+            auth_issuer: Some("https://accounts.example".into()),
+            organisations_url: None,
+            auth_client_id: Some("cid-1".into()),
+        };
+        let secret = "never-leak-hosted-import-secret";
+        let target = build_hosted_target(&ok_args, |name| match name {
+            ENV_AUTH_CLIENT_SECRET_ENV => Ok("CUSTOM_SUITE_SECRET".into()),
+            "CUSTOM_SUITE_SECRET" => Ok(secret.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap()
+        .expect("hosted target");
+        assert_eq!(target.organisation_id, org_id);
+        assert_eq!(target.organisations_url, "https://accounts.example");
+        assert!(!format!("{target:?}").contains(secret));
     }
 }

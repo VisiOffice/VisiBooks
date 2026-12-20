@@ -8,10 +8,12 @@
 pub mod blobs;
 pub mod company;
 pub mod importers;
+pub mod organisations;
 pub mod report;
 pub mod verify;
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -19,6 +21,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
+use visibooks_domain::organisation::{self, OrgMember};
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::import;
 use visibooks_store::{Store, Tx};
@@ -28,7 +31,8 @@ pub use blobs::{
     S3BlobClient, S3ClientConfig, VerifiedBlobCopier,
 };
 pub use importers::{BoxFuture, TableImporter, default_importers, default_importers_with_copier};
-pub use report::{FlaggedItem, ImportReport, TableCounts, TableOutcome, TableReport};
+pub use organisations::SuiteOrganisationsClient;
+pub use report::{FlaggedItem, ImportReport, TableCounts, TableOutcome, TableReport, ToInvite};
 pub use verify::{
     ArAgingCurrencyDifference, ArAgingVerification, DifferenceClassification, ExplanationRule,
     GeneralLedgerAccountDifference, GeneralLedgerSnapshot, GeneralLedgerVerification, MappingDifference,
@@ -60,6 +64,52 @@ pub struct ImportOptions {
     pub now: DateTime<Utc>,
 }
 
+/// Target suite organisation configuration for a hosted import run.
+#[derive(Clone)]
+pub struct HostedImportTarget {
+    /// Target Visi suite organisation UUID (`companies.organisation_id`).
+    pub organisation_id: Uuid,
+    /// OIDC `sub` of the person running the import (must be owner or admin of
+    /// `organisation_id` with `app_enabled: true`).
+    pub runner_subject: String,
+    /// Suite OIDC issuer URL recorded in `people.issuer` for matched members.
+    pub suite_issuer: String,
+    /// Base URL for the suite organisations API (usually `suite_issuer`).
+    pub organisations_url: String,
+    /// Trusted-app OIDC client ID for HTTP Basic authentication.
+    pub client_id: String,
+    /// Trusted-app OIDC client secret for HTTP Basic authentication (never logged).
+    pub client_secret: String,
+}
+
+impl fmt::Debug for HostedImportTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostedImportTarget")
+            .field("organisation_id", &self.organisation_id)
+            .field("runner_subject", &self.runner_subject)
+            .field("suite_issuer", &self.suite_issuer)
+            .field("organisations_url", &self.organisations_url)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Per-run hosted organisation state passed to table importers.
+pub struct HostedOrgContext {
+    pub organisation_id: Uuid,
+    pub suite_issuer: String,
+    pub members_by_email: HashMap<String, Vec<OrgMember>>,
+    /// Rails `users.id` -> matched current suite member (populated by `PeopleImporter`).
+    pub matched_members: HashMap<i64, OrgMember>,
+    /// Rails `users.id` -> `(email, name)` for Rails users not matched to an
+    /// organisation member (populated by `PeopleImporter`).
+    pub unmatched_users: HashMap<i64, (String, String)>,
+    /// Legacy Rails users who held memberships on this company but are not
+    /// current members of the target organisation.
+    pub to_invite: Vec<ToInvite>,
+}
+
 /// Shared state passed to every [`TableImporter`] inside a single company import.
 pub struct ImportContext {
     /// Read-only transaction on the Rails database (`SET TRANSACTION READ ONLY`).
@@ -78,6 +128,8 @@ pub struct ImportContext {
     pub issuer: String,
     /// Whether the target transaction will be rolled back at the end.
     pub dry_run: bool,
+    /// Present on hosted imports targeting a suite organisation.
+    pub hosted_org: Option<HostedOrgContext>,
     copied_blobs: Vec<(Arc<dyn BlobCopier>, String)>,
 }
 
@@ -202,16 +254,96 @@ pub async fn run_import_on_pools(
     opts: &ImportOptions,
     importers: Vec<Box<dyn TableImporter>>,
 ) -> anyhow::Result<ImportReport> {
+    run_import_on_pools_inner(rails_pool, target, opts, None, importers).await
+}
+
+/// Connects to both databases and runs a hosted import targeting a suite
+/// organisation. Verifies that `hosted.runner_subject` is an owner or admin of
+/// `hosted.organisation_id` before writing anything.
+pub async fn run_hosted_import(opts: &ImportOptions, hosted: &HostedImportTarget) -> anyhow::Result<ImportReport> {
+    run_hosted_import_with_importers(opts, hosted, default_importers()).await
+}
+
+/// Connects to both databases and runs a hosted import with custom table importers.
+pub async fn run_hosted_import_with_importers(
+    opts: &ImportOptions,
+    hosted: &HostedImportTarget,
+    importers: Vec<Box<dyn TableImporter>>,
+) -> anyhow::Result<ImportReport> {
+    let hosted_ctx = prepare_hosted_context(hosted).await?;
+    let rails_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&opts.rails_url)
+        .await
+        .context("connect to Rails database")?;
+    let target = Store::connect(&opts.target_url)
+        .await
+        .context("connect to target VisiBooks database")?;
+    let res = run_import_on_pools_inner(&rails_pool, &target, opts, Some(hosted_ctx), importers).await;
+    rails_pool.close().await;
+    res
+}
+
+/// Runs a hosted import against an already-connected Rails pool and VisiBooks
+/// [`Store`], verifying runner authorization and matching members against the
+/// target suite organisation before importing.
+pub async fn run_hosted_import_on_pools(
+    rails_pool: &PgPool,
+    target: &Store,
+    opts: &ImportOptions,
+    hosted: &HostedImportTarget,
+    importers: Vec<Box<dyn TableImporter>>,
+) -> anyhow::Result<ImportReport> {
+    let hosted_ctx = prepare_hosted_context(hosted).await?;
+    run_import_on_pools_inner(rails_pool, target, opts, Some(hosted_ctx), importers).await
+}
+
+async fn prepare_hosted_context(hosted: &HostedImportTarget) -> anyhow::Result<HostedOrgContext> {
+    let suite_issuer = hosted.suite_issuer.trim();
+    if suite_issuer.is_empty() {
+        bail!("suite issuer must not be empty for hosted imports");
+    }
+    let client = SuiteOrganisationsClient::new(&hosted.organisations_url, &hosted.client_id, &hosted.client_secret)?;
+    client
+        .verify_runner_admin(&hosted.runner_subject, hosted.organisation_id)
+        .await?;
+    let members = client.list_members(hosted.organisation_id).await?;
+    let members_by_email = organisation::index_members_by_email(&members);
+    Ok(HostedOrgContext {
+        organisation_id: hosted.organisation_id,
+        suite_issuer: suite_issuer.to_owned(),
+        members_by_email,
+        matched_members: HashMap::new(),
+        unmatched_users: HashMap::new(),
+        to_invite: Vec::new(),
+    })
+}
+
+async fn run_import_on_pools_inner(
+    rails_pool: &PgPool,
+    target: &Store,
+    opts: &ImportOptions,
+    hosted_org: Option<HostedOrgContext>,
+    importers: Vec<Box<dyn TableImporter>>,
+) -> anyhow::Result<ImportReport> {
+    let organisation_id = hosted_org.as_ref().map(|h| h.organisation_id);
     let mut rails_tx = open_rails_read_only_tx(rails_pool, opts.rails_schema.as_deref()).await?;
     let mut target_tx = target
         .begin_unscoped()
         .await
         .context("begin target VisiBooks transaction")?;
 
-    let (company_id, company_outcome) =
-        company::import_company(&mut rails_tx, &mut target_tx, opts.rails_company_id, opts.now).await?;
+    let (company_id, company_outcome) = company::import_company_in_organisation(
+        &mut rails_tx,
+        &mut target_tx,
+        opts.rails_company_id,
+        organisation_id,
+        opts.now,
+    )
+    .await?;
 
     let mut report = ImportReport::new(opts.rails_company_id, company_id, opts.dry_run);
+    report.organisation_id = organisation_id;
     report.push_table(company_outcome);
 
     let mut cx = ImportContext {
@@ -223,6 +355,7 @@ pub async fn run_import_on_pools(
         now: opts.now,
         issuer: opts.issuer.clone(),
         dry_run: opts.dry_run,
+        hosted_org,
         copied_blobs: Vec::new(),
     };
 
@@ -236,11 +369,15 @@ pub async fn run_import_on_pools(
         }
 
         if report.totals.imported > 0 || report.totals.updated > 0 {
-            let payload = json!({
+            let mut payload = json!({
                 "rails_company_id": opts.rails_company_id,
                 "totals": &report.totals,
                 "flagged_count": report.flagged.len(),
             });
+            if let Some(ref hosted) = cx.hosted_org {
+                payload["organisation_id"] = json!(hosted.organisation_id);
+                payload["to_invite_count"] = json!(hosted.to_invite.len());
+            }
             events::append(
                 &mut cx.target_tx,
                 NewEvent {
@@ -265,9 +402,14 @@ pub async fn run_import_on_pools(
     let ImportContext {
         rails_tx,
         target_tx,
+        hosted_org,
         copied_blobs,
         ..
     } = cx;
+
+    if let Some(hosted) = hosted_org {
+        report.to_invite = hosted.to_invite;
+    }
 
     if let Err(err) = run_res {
         target_tx.rollback().await.ok();

@@ -279,6 +279,26 @@ impl TableImporter for AgentKeysImporter {
                 return Ok(outcome);
             }
 
+            // On hosted imports targeting a suite organisation, agent keys are
+            // never carried across from Rails; owners create fresh keys after
+            // import.
+            if cx.hosted_org.is_some() {
+                for row in &rows {
+                    let rails_id: i64 = row.get("id");
+                    let raw_name: String = row.get("name");
+                    outcome.record_skipped();
+                    outcome.flag(
+                        rails_id,
+                        "agent_key_not_imported",
+                        format!(
+                            "Rails api_key {rails_id} ('{}') was not imported: agent keys are not carried across on hosted imports",
+                            raw_name.trim()
+                        ),
+                    );
+                }
+                return Ok(outcome);
+            }
+
             let mut users_map = cx.load_id_map(RAILS_TABLE_USERS).await?;
             let existing_map = cx.load_id_map(RAILS_TABLE_API_KEYS).await?;
 

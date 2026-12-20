@@ -5,13 +5,14 @@
 
 use chrono::{DateTime, Utc};
 use sqlx::Row;
+use visibooks_domain::organisation::OrgRole;
 use visibooks_domain::permissions::Role;
 use visibooks_store::import;
 
 use crate::ImportContext;
 use crate::importers::people::RAILS_TABLE_USERS;
 use crate::importers::{BoxFuture, TableImporter};
-use crate::report::TableOutcome;
+use crate::report::{TableOutcome, ToInvite};
 
 pub const RAILS_TABLE_MEMBERSHIPS: &str = "memberships";
 
@@ -134,19 +135,6 @@ impl TableImporter for GrantsImporter {
                 let books_scopes: Option<Vec<String>> = row.get("books_scopes");
                 let created_at: DateTime<Utc> = row.get("created_at");
 
-                let Some(person_id) = cx.lookup_id(RAILS_TABLE_USERS, rails_user_id).await? else {
-                    outcome.record_skipped();
-                    outcome.flag(
-                        membership_id,
-                        "missing_user",
-                        format!(
-                            "Rails membership {membership_id} references user {rails_user_id} \
-                             which was not found in imported users"
-                        ),
-                    );
-                    continue;
-                };
-
                 let translated = match translate_membership_role(legacy_role, books_role, books_scopes.as_deref()) {
                     Ok(t) => t,
                     Err(RoleTranslationError::UnknownBooksRole(v)) => {
@@ -167,6 +155,129 @@ impl TableImporter for GrantsImporter {
                         );
                         continue;
                     }
+                };
+
+                if cx.hosted_org.is_some() {
+                    let matched_org_role = cx
+                        .hosted_org
+                        .as_ref()
+                        .expect("checked above")
+                        .matched_members
+                        .get(&rails_user_id)
+                        .map(|m| m.role);
+
+                    match matched_org_role {
+                        Some(OrgRole::Owner | OrgRole::Admin) => {
+                            // Organisation owners and admins receive computed
+                            // VisiBooks roles from live membership; never write
+                            // a stored `grants` row for them.
+                            outcome.record_skipped();
+                            continue;
+                        }
+                        Some(OrgRole::Member) => {
+                            let Some(person_id) = cx.lookup_id(RAILS_TABLE_USERS, rails_user_id).await? else {
+                                outcome.record_skipped();
+                                outcome.flag(
+                                    membership_id,
+                                    "missing_user",
+                                    format!(
+                                        "Rails membership {membership_id} references user {rails_user_id} \
+                                         which was not found in imported users"
+                                    ),
+                                );
+                                continue;
+                            };
+                            let upsert = import::upsert_grant(
+                                &mut cx.target_tx,
+                                cx.company_id,
+                                person_id,
+                                translated.role,
+                                created_at,
+                            )
+                            .await?;
+                            cx.record_id(RAILS_TABLE_MEMBERSHIPS, membership_id, person_id).await?;
+                            outcome.record_upsert(upsert);
+                            for (code, reason) in translated.flags {
+                                outcome.flag(membership_id, code, reason);
+                            }
+                            continue;
+                        }
+                        None => {
+                            // Not a current member of the target organisation:
+                            // grant no access and record in `to_invite`.
+                            let (email, name) = match cx
+                                .hosted_org
+                                .as_ref()
+                                .expect("checked above")
+                                .unmatched_users
+                                .get(&rails_user_id)
+                                .cloned()
+                            {
+                                Some(pair) => pair,
+                                None => {
+                                    let u = sqlx::query("SELECT email, name FROM users WHERE id = $1")
+                                        .bind(rails_user_id)
+                                        .fetch_optional(&mut *cx.rails_tx)
+                                        .await?;
+                                    match u {
+                                        Some(r) => (
+                                            r.get::<String, _>("email").trim().to_owned(),
+                                            r.get::<Option<String>, _>("name")
+                                                .as_deref()
+                                                .unwrap_or("")
+                                                .trim()
+                                                .to_owned(),
+                                        ),
+                                        None => {
+                                            outcome.record_skipped();
+                                            outcome.flag(
+                                                membership_id,
+                                                "missing_user",
+                                                format!(
+                                                    "Rails membership {membership_id} references user {rails_user_id} \
+                                                     which does not exist in Rails users"
+                                                ),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                            };
+                            outcome.record_skipped();
+                            let to_invite = &mut cx.hosted_org.as_mut().expect("checked above").to_invite;
+                            if !to_invite.iter().any(|entry| entry.rails_user_id == rails_user_id) {
+                                to_invite.push(ToInvite {
+                                    rails_user_id,
+                                    email: email.clone(),
+                                    name,
+                                    role: translated.role,
+                                });
+                            }
+                            outcome.flag(
+                                membership_id,
+                                "to_invite",
+                                format!(
+                                    "Rails user {rails_user_id} ({email}) is not a member of the target organisation; \
+                                     invite to grant '{}' access",
+                                    translated.role.as_str()
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(person_id) = cx.lookup_id(RAILS_TABLE_USERS, rails_user_id).await? else {
+                    outcome.record_skipped();
+                    outcome.flag(
+                        membership_id,
+                        "missing_user",
+                        format!(
+                            "Rails membership {membership_id} references user {rails_user_id} \
+                             which was not found in imported users"
+                        ),
+                    );
+                    continue;
                 };
 
                 let upsert =

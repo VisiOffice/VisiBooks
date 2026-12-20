@@ -73,9 +73,6 @@ pub const RAILS_IMPORT_ISSUER: &str = "rails-import";
 pub enum PersonResolution {
     /// Matched an existing person by `(issuer, subject)`.
     Existing,
-    /// Linked a unique imported (`rails-import`) person by verified email,
-    /// rewriting their `(issuer, subject)` while keeping their `id` and grants.
-    LinkedFromImport,
     /// Created a new person row.
     Created,
 }
@@ -86,27 +83,11 @@ pub struct ResolvedPerson {
     pub outcome: PersonResolution,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum ResolvePersonError {
-    #[error("ambiguous email link: {matches} imported people share this verified email")]
-    AmbiguousEmail { matches: usize },
-    #[error(transparent)]
-    Db(#[from] sqlx::Error),
-}
-
 /// Resolves a verified suite identity `(issuer, subject)` to a VisiBooks `Person`.
 ///
-/// 1. Looks up an existing person by `(issuer, subject)` and refreshes email/name
-///    if changed.
-/// 2. If none exists and `email` is non-blank (and `issuer != RAILS_IMPORT_ISSUER`),
-///    looks for imported people (`issuer = 'rails-import'`) matching `email`
-///    case-insensitively:
-///    - Exactly one match: rewrites their `(issuer, subject)` in place so all
-///      existing grants survive, and refreshes email/non-empty name.
-///    - More than one match: returns [`ResolvePersonError::AmbiguousEmail`]
-///      without modifying or creating any row.
-/// 3. Otherwise creates a new person row (`ON CONFLICT (issuer, subject)` handles
-///    concurrent first sign-ins cleanly).
+/// Identity is `(issuer, subject)` only — never email. Matches an existing
+/// person by `(issuer, subject)` (refreshing email/non-empty name) or creates
+/// a new person row.
 pub async fn resolve_suite_person(
     tx: &mut Tx,
     issuer: &str,
@@ -114,7 +95,7 @@ pub async fn resolve_suite_person(
     email: &str,
     name: &str,
     now: DateTime<Utc>,
-) -> Result<ResolvedPerson, ResolvePersonError> {
+) -> Result<ResolvedPerson, sqlx::Error> {
     let trimmed_email = email.trim();
     let trimmed_name = name.trim();
 
@@ -157,52 +138,6 @@ pub async fn resolve_suite_person(
         });
     }
 
-    if !trimmed_email.is_empty() && issuer != RAILS_IMPORT_ISSUER {
-        let candidates = sqlx::query(
-            "SELECT id, issuer, subject, email, name
-             FROM people
-             WHERE issuer = $1 AND lower(btrim(email)) = lower($2)
-             ORDER BY id
-             FOR UPDATE",
-        )
-        .bind(RAILS_IMPORT_ISSUER)
-        .bind(trimmed_email)
-        .fetch_all(&mut **tx)
-        .await?;
-
-        match candidates.len() {
-            0 => {}
-            1 => {
-                let candidate = person(&candidates[0]);
-                let next_name = if trimmed_name.is_empty() {
-                    candidate.name.as_str()
-                } else {
-                    trimmed_name
-                };
-                let linked = sqlx::query(
-                    "UPDATE people
-                     SET issuer = $2, subject = $3, email = $4, name = $5
-                     WHERE id = $1
-                     RETURNING id, issuer, subject, email, name",
-                )
-                .bind(candidate.id)
-                .bind(issuer)
-                .bind(subject)
-                .bind(trimmed_email)
-                .bind(next_name)
-                .fetch_one(&mut **tx)
-                .await?;
-                return Ok(ResolvedPerson {
-                    person: person(&linked),
-                    outcome: PersonResolution::LinkedFromImport,
-                });
-            }
-            matches => {
-                return Err(ResolvePersonError::AmbiguousEmail { matches });
-            }
-        }
-    }
-
     let inserted = sqlx::query(
         "INSERT INTO people (id, issuer, subject, email, name, created_at)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -238,6 +173,8 @@ pub struct Company {
     pub name: String,
     pub base_currency: String,
     pub fiscal_year_start_month: i16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organisation_id: Option<Uuid>,
 }
 
 fn company(r: &sqlx::postgres::PgRow) -> Company {
@@ -246,6 +183,7 @@ fn company(r: &sqlx::postgres::PgRow) -> Company {
         name: r.get("name"),
         base_currency: r.get("base_currency"),
         fiscal_year_start_month: r.get("fiscal_year_start_month"),
+        organisation_id: r.get("organisation_id"),
     }
 }
 
@@ -269,7 +207,7 @@ pub async fn create_company_with_options(
     let r = sqlx::query(
         "INSERT INTO companies (id, name, base_currency, fiscal_year_start_month, created_at)
          VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, base_currency, fiscal_year_start_month",
+         RETURNING id, name, base_currency, fiscal_year_start_month, organisation_id",
     )
     .bind(id)
     .bind(name)
@@ -288,10 +226,12 @@ pub async fn create_company_with_options(
 }
 
 pub async fn get_company(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Company>> {
-    let r = sqlx::query("SELECT id, name, base_currency, fiscal_year_start_month FROM companies WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let r = sqlx::query(
+        "SELECT id, name, base_currency, fiscal_year_start_month, organisation_id FROM companies WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(r.as_ref().map(company))
 }
 
@@ -317,7 +257,7 @@ pub async fn rename_company(tx: &mut Tx, id: Uuid, name: &str) -> anyhow::Result
 /// The companies a person can open, with their role, deterministically ordered.
 pub async fn companies_for(tx: &mut Tx, person_id: Uuid) -> anyhow::Result<Vec<(Company, Role)>> {
     let rows = sqlx::query(
-        "SELECT c.id, c.name, c.base_currency, c.fiscal_year_start_month, g.role
+        "SELECT c.id, c.name, c.base_currency, c.fiscal_year_start_month, c.organisation_id, g.role
          FROM grants g JOIN companies c ON c.id = g.company_id
          WHERE g.person_id = $1
          ORDER BY c.name, c.id",
@@ -722,4 +662,62 @@ pub async fn company_owner_subject(tx: &mut Tx, company_id: Uuid) -> anyhow::Res
     .fetch_optional(&mut **tx)
     .await?;
     Ok(row.map(|r| r.get("subject")))
+}
+
+/// Creates a hosted company belonging to `organisation_id`.
+///
+/// Does not write a `grants` row: on hosted installs the organisation's owner
+/// and admins get computed roles from live membership on each check.
+pub async fn create_company_in_organisation(
+    tx: &mut Tx,
+    name: &str,
+    base_currency: &str,
+    fiscal_year_start_month: i16,
+    organisation_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Company> {
+    let id = new_id();
+    let r = sqlx::query(
+        "INSERT INTO companies (id, name, base_currency, fiscal_year_start_month, organisation_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, name, base_currency, fiscal_year_start_month, organisation_id",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(base_currency)
+    .bind(fiscal_year_start_month)
+    .bind(organisation_id)
+    .bind(now)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(company(&r))
+}
+
+/// Returns every candidate company for a hosted person's company list:
+/// companies belonging to any of `organisation_ids` plus companies where the
+/// person holds an explicit grant, paired with their stored grant role (if any),
+/// deterministically ordered by `(name, id)`.
+pub async fn hosted_candidate_companies(
+    tx: &mut Tx,
+    person_id: Uuid,
+    organisation_ids: &[Uuid],
+) -> anyhow::Result<Vec<(Company, Option<Role>)>> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.name, c.base_currency, c.fiscal_year_start_month, c.organisation_id, g.role
+         FROM companies c
+         LEFT JOIN grants g ON g.company_id = c.id AND g.person_id = $1
+         WHERE c.organisation_id = ANY($2) OR g.person_id IS NOT NULL
+         ORDER BY c.name, c.id",
+    )
+    .bind(person_id)
+    .bind(organisation_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let role = r.get::<Option<&str>, _>("role").and_then(Role::parse);
+            (company(r), role)
+        })
+        .collect())
 }
