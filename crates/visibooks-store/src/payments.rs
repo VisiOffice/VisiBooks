@@ -9,7 +9,9 @@ use sqlx::{Acquire, PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType, CashFlowCategory, NormalBalance};
-use visibooks_domain::payment::{ApplicationStatus, GlStatus, PaymentMethod, PaymentStatus, ReceiptMode};
+use visibooks_domain::payment::{
+    ApplicationStatus, GlStatus, PaymentMethod, PaymentStatus, ReceiptMode, RefundStatus, UnappliedApplicationRecord,
+};
 
 use crate::accounts::Account;
 use crate::events::ActorKind;
@@ -23,6 +25,7 @@ pub struct Payment {
     pub contact_id: Uuid,
     pub received_at: DateTime<Utc>,
     pub amount_cents: Cents,
+    pub refunded_cents: Cents,
     pub currency: String,
     pub method: PaymentMethod,
     pub status: PaymentStatus,
@@ -110,13 +113,13 @@ pub struct FailedGlSummary {
     pub reasons: Vec<String>,
 }
 
-const PAYMENT_COLS: &str = "id, contact_id, received_at, amount_cents, currency, method, status, \
+const PAYMENT_COLS: &str = "id, contact_id, received_at, amount_cents, refunded_cents, currency, method, status, \
     receipt_mode, payment_reference, notes, gross_amount_cents, fee_cents, fee_account_id, \
     fee_description, processor, processor_id, journal_entry_id, reversal_entry_id, gl_status, \
     gl_error, originated_from, external_source, external_id, external_created_at, \
     external_updated_at, created_at, updated_at";
 
-const PAYMENT_COLS_ALIASED: &str = "p.id, p.contact_id, p.received_at, p.amount_cents, p.currency, \
+const PAYMENT_COLS_ALIASED: &str = "p.id, p.contact_id, p.received_at, p.amount_cents, p.refunded_cents, p.currency, \
     p.method, p.status, p.receipt_mode, p.payment_reference, p.notes, p.gross_amount_cents, \
     p.fee_cents, p.fee_account_id, p.fee_description, p.processor, p.processor_id, \
     p.journal_entry_id, p.reversal_entry_id, p.gl_status, p.gl_error, p.originated_from, \
@@ -162,6 +165,7 @@ fn payment_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Payment> {
         contact_id: r.get("contact_id"),
         received_at: r.get("received_at"),
         amount_cents: Cents(r.get("amount_cents")),
+        refunded_cents: Cents(r.get("refunded_cents")),
         currency: r.get("currency"),
         method,
         status,
@@ -217,6 +221,7 @@ pub enum WriteError {
     DuplicateExternalId,
     DuplicateActiveApplication,
     ImmutableApplication,
+    ImmutableRefund,
     /// Active payment plus credit-note applications would exceed the
     /// invoice total (`invoice_applications_exceed_total` trigger).
     ExceedsInvoiceTotal,
@@ -231,6 +236,7 @@ impl fmt::Display for WriteError {
                 f.write_str("payment already has an active application to this invoice")
             }
             WriteError::ImmutableApplication => f.write_str("payment application cannot be deleted or modified"),
+            WriteError::ImmutableRefund => f.write_str("payment refund cannot be deleted or modified"),
             WriteError::ExceedsInvoiceTotal => {
                 f.write_str("active payment and credit applications would exceed the invoice total")
             }
@@ -268,6 +274,19 @@ fn map_write_err(e: sqlx::Error) -> WriteError {
             )
         {
             return WriteError::ImmutableApplication;
+        }
+        if db_err.code().as_deref() == Some("23514")
+            && matches!(
+                db_err.constraint(),
+                Some(
+                    "payment_refunds_never_deleted"
+                        | "payment_refunds_immutable_fields"
+                        | "payment_refunds_immutable_when_voided"
+                        | "payment_refunds_invalid_transition"
+                )
+            )
+        {
+            return WriteError::ImmutableRefund;
         }
         if db_err.code().as_deref() == Some("23514") && db_err.constraint() == Some("invoice_applications_exceed_total")
         {
@@ -1316,4 +1335,253 @@ pub async fn import_upsert_application_in_savepoint(
             Err(err)
         }
     }
+}
+
+// ── Payment refunds (issue #75) ───────────────────────────────────────────────
+
+/// Stored append-only customer payment refund row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentRefund {
+    pub id: Uuid,
+    pub payment_id: Uuid,
+    pub amount_cents: Cents,
+    pub refund_date: NaiveDate,
+    pub reason: Option<String>,
+    pub concession: bool,
+    pub cash_account_id: Uuid,
+    pub journal_entry_id: Uuid,
+    pub credit_note_id: Option<Uuid>,
+    pub unapplied_applications: Vec<UnappliedApplicationRecord>,
+    pub status: RefundStatus,
+    pub reversal_entry_id: Option<Uuid>,
+    pub created_by_kind: Option<ActorKind>,
+    pub created_by_id: Option<Uuid>,
+    pub voided_at: Option<DateTime<Utc>>,
+    pub voided_by_kind: Option<ActorKind>,
+    pub voided_by_id: Option<Uuid>,
+    pub void_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub struct NewPaymentRefund<'a> {
+    pub payment_id: Uuid,
+    pub amount_cents: Cents,
+    pub refund_date: NaiveDate,
+    pub reason: Option<&'a str>,
+    pub concession: bool,
+    pub cash_account_id: Uuid,
+    pub journal_entry_id: Uuid,
+    pub credit_note_id: Option<Uuid>,
+    pub unapplied_applications: &'a [UnappliedApplicationRecord],
+    pub created_by_kind: Option<ActorKind>,
+    pub created_by_id: Option<Uuid>,
+}
+
+const REFUND_COLS: &str = "id, payment_id, amount_cents, refund_date, reason, concession, \
+    cash_account_id, journal_entry_id, credit_note_id, unapplied_applications, status, \
+    reversal_entry_id, created_by_kind, created_by_id, voided_at, voided_by_kind, \
+    voided_by_id, void_reason, created_at, updated_at";
+
+fn refund_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<PaymentRefund> {
+    let raw_status: &str = r.get("status");
+    let status = RefundStatus::parse(raw_status)
+        .ok_or_else(|| anyhow::anyhow!("invalid payment_refund status in db: {raw_status}"))?;
+    let raw_unapplied: Value = r.get("unapplied_applications");
+    let unapplied_applications: Vec<UnappliedApplicationRecord> = serde_json::from_value(raw_unapplied)
+        .map_err(|e| anyhow::anyhow!("invalid payment_refunds.unapplied_applications json: {e}"))?;
+    Ok(PaymentRefund {
+        id: r.get("id"),
+        payment_id: r.get("payment_id"),
+        amount_cents: Cents(r.get("amount_cents")),
+        refund_date: r.get("refund_date"),
+        reason: r.get("reason"),
+        concession: r.get("concession"),
+        cash_account_id: r.get("cash_account_id"),
+        journal_entry_id: r.get("journal_entry_id"),
+        credit_note_id: r.get("credit_note_id"),
+        unapplied_applications,
+        status,
+        reversal_entry_id: r.get("reversal_entry_id"),
+        created_by_kind: parse_actor_kind(r.get("created_by_kind"))?,
+        created_by_id: r.get("created_by_id"),
+        voided_at: r.get("voided_at"),
+        voided_by_kind: parse_actor_kind(r.get("voided_by_kind"))?,
+        voided_by_id: r.get("voided_by_id"),
+        void_reason: r.get("void_reason"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+pub async fn update_refund_totals(
+    tx: &mut Tx,
+    payment_id: Uuid,
+    refunded_cents: Cents,
+    status: PaymentStatus,
+    now: DateTime<Utc>,
+) -> Result<Option<Payment>, WriteError> {
+    let sql = format!(
+        "UPDATE payments \
+         SET refunded_cents = $2, \
+             status = $3, \
+             updated_at = $4 \
+         WHERE id = $1 AND status <> 'void' \
+         RETURNING {PAYMENT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(payment_id)
+        .bind(refunded_cents.0)
+        .bind(status.as_str())
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(payment_from_row).transpose().map_err(WriteError::Db)
+}
+
+pub async fn create_refund(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewPaymentRefund<'_>,
+    now: DateTime<Utc>,
+) -> Result<PaymentRefund, WriteError> {
+    let id = new_id();
+    let unapplied_json = serde_json::to_value(new.unapplied_applications).map_err(|e| WriteError::Db(e.into()))?;
+    let sql = format!(
+        "INSERT INTO payment_refunds ( \
+             id, company_id, payment_id, amount_cents, refund_date, reason, concession, \
+             cash_account_id, journal_entry_id, credit_note_id, unapplied_applications, \
+             status, created_by_kind, created_by_id, created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, $5, $6, $7, \
+             $8, $9, $10, $11, \
+             'posted', $12, $13, $14, $14 \
+         ) RETURNING {REFUND_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(new.payment_id)
+        .bind(new.amount_cents.0)
+        .bind(new.refund_date)
+        .bind(new.reason)
+        .bind(new.concession)
+        .bind(new.cash_account_id)
+        .bind(new.journal_entry_id)
+        .bind(new.credit_note_id)
+        .bind(unapplied_json)
+        .bind(new.created_by_kind.map(ActorKind::as_str))
+        .bind(new.created_by_id)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    refund_from_row(&row).map_err(WriteError::Db)
+}
+
+pub async fn get_refund_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PaymentRefund>> {
+    let sql = format!("SELECT {REFUND_COLS} FROM payment_refunds WHERE id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(refund_from_row).transpose()
+}
+
+pub async fn get_refund_for_update(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PaymentRefund>> {
+    let sql = format!("SELECT {REFUND_COLS} FROM payment_refunds WHERE id = $1 FOR UPDATE");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(refund_from_row).transpose()
+}
+
+pub async fn list_refunds_for_payment(tx: &mut Tx, payment_id: Uuid) -> anyhow::Result<Vec<PaymentRefund>> {
+    let sql = format!(
+        "SELECT {REFUND_COLS} \
+         FROM payment_refunds \
+         WHERE payment_id = $1 \
+         ORDER BY created_at DESC, id DESC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(payment_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(refund_from_row).collect()
+}
+
+pub async fn mark_refund_void(
+    tx: &mut Tx,
+    id: Uuid,
+    reversal_entry_id: Uuid,
+    voided_by_kind: Option<ActorKind>,
+    voided_by_id: Option<Uuid>,
+    void_reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<PaymentRefund>, WriteError> {
+    let sql = format!(
+        "UPDATE payment_refunds \
+         SET status = 'voided', \
+             reversal_entry_id = $2, \
+             voided_at = $3, \
+             voided_by_kind = $4, \
+             voided_by_id = $5, \
+             void_reason = $6, \
+             updated_at = $3 \
+         WHERE id = $1 AND status = 'posted' \
+         RETURNING {REFUND_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(reversal_entry_id)
+        .bind(now)
+        .bind(voided_by_kind.map(ActorKind::as_str))
+        .bind(voided_by_id)
+        .bind(void_reason)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(refund_from_row).transpose().map_err(WriteError::Db)
+}
+
+pub async fn has_active_refunds(tx: &mut Tx, payment_id: Uuid) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM payment_refunds \
+             WHERE payment_id = $1 AND status = 'posted' \
+         )",
+    )
+    .bind(payment_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
+/// Finds the default active bank or cash asset account for refunding a
+/// `bank_deposit` payment when no explicit `cash_account_id` or linked bank
+/// transaction is available. Prefers `sub_type = 'bank'`, then `sub_type = 'cash'`
+/// excluding `clearing_account_id` and accounts named `"Undeposited%"`.
+pub async fn find_default_bank_cash_account(
+    tx: &mut Tx,
+    clearing_account_id: Option<Uuid>,
+) -> anyhow::Result<Option<Account>> {
+    let row = sqlx::query(
+        "SELECT id, number, name, account_type, sub_type, normal_balance, active,
+                cash_flow_category, is_1099_reportable, parent_id,
+                counterparty_company_id, faces_owner, created_at, updated_at
+         FROM accounts
+         WHERE account_type = 'asset'
+           AND active = true
+           AND sub_type IN ('bank', 'cash')
+           AND ($1::uuid IS NULL OR id <> $1)
+           AND name NOT ILIKE 'undeposited%'
+         ORDER BY CASE WHEN sub_type = 'bank' THEN 0 ELSE 1 END ASC, number ASC, id ASC
+         LIMIT 1",
+    )
+    .bind(clearing_account_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(account_from_row).transpose()
 }

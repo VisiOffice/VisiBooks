@@ -155,13 +155,21 @@ pub async fn load_ar_aging_inputs(
              c.name AS contact_name,
              p.currency,
              p.received_at,
-             p.amount_cents,
+             -- Net of refunds dated on or before as_of (#75), so a partly
+             -- refunded payment's unapplied remainder still shows.
+             (p.amount_cents - COALESCE((
+                 SELECT SUM(r.amount_cents)
+                 FROM payment_refunds r
+                 WHERE r.payment_id = p.id
+                   AND r.status = 'posted'
+                   AND r.refund_date <= $4
+             ), 0))::bigint AS amount_cents,
              p.status,
              p.payment_reference,
              p.journal_entry_id
          FROM payments p
          JOIN contacts c ON c.id = p.contact_id
-         WHERE p.status = 'confirmed'
+         WHERE p.status IN ('confirmed', 'partially_refunded', 'refunded')
            AND ($1::timestamptz IS NULL OR p.received_at < $1)
            AND ($2::uuid IS NULL OR p.contact_id = $2)
            AND ($3::text IS NULL OR p.currency = $3)
@@ -170,6 +178,7 @@ pub async fn load_ar_aging_inputs(
     .bind(to_exclusive_ts)
     .bind(filter.contact_id)
     .bind(currency_filter)
+    .bind(as_of)
     .fetch_all(&mut **tx)
     .await?;
 
