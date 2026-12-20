@@ -2366,16 +2366,20 @@ async fn refund_refusals_permissions_and_void_payment_blocked_by_refund() {
 /// overpayment reopens no invoice, and only the shortfall comes back off
 /// applications. A concession with nothing to take back off an invoice is
 /// refused, and A/R aging still shows a partly refunded payment's remainder.
+/// A clearing payment's unapplied money was never booked, so refunding only
+/// that is refused.
 #[tokio::test]
 async fn refund_returns_unapplied_money_first_and_aging_keeps_the_remainder() {
     let Some(app) = TestApp::new().await else { return };
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
     let ar_setup = setup_ar(&app, &owner, c).await;
+    let bank = create_account(&app, &owner, c, "Operating Bank", "asset", Some("bank")).await;
     let customer = create_contact(&app, &owner, c, "Overpaying Customer").await;
 
-    let inv = create_posted_invoice(&app, &owner, c, customer, 6_000, "2026-03-01", "2026-03-31").await;
-    let pay = TestApp::ok(
+    // Clearing payment: its unapplied 4_000 never reached the ledger.
+    let inv_c = create_posted_invoice(&app, &owner, c, customer, 6_000, "2026-03-01", "2026-03-31").await;
+    let pay_c = TestApp::ok(
         app.run(
             &owner,
             c,
@@ -2384,12 +2388,55 @@ async fn refund_returns_unapplied_money_first_and_aging_keeps_the_remainder() {
                 "received_at": "2026-03-05",
                 "receipt_mode": "clearing",
                 "amount_cents": 10_000,
+                "applications": [{ "invoice_id": inv_c, "amount_cents": 6_000 }],
+            }),
+        )
+        .await,
+    );
+    let pc: Uuid = pay_c["payment_id"].as_str().unwrap().parse().unwrap();
+    let refused = app
+        .confirm(
+            &owner,
+            c,
+            "payment.refund",
+            json!({ "payment_id": pc, "amount_cents": 3_000, "date": "2026-03-10" }),
+        )
+        .await;
+    assert_eq!(code(refused), "unapplied_clearing_money_not_booked");
+    // 5_000 from clearing: 4_000 unapplied (not posted) plus 1_000 off the invoice.
+    let rc = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "payment.refund",
+            json!({ "payment_id": pc, "amount_cents": 5_000, "date": "2026-03-10" }),
+        )
+        .await,
+    );
+    assert_eq!(rc["refund"]["unapplied_applications"][0]["unapplied_cents"], 1_000);
+    let inv_c_after = TestApp::ok(app.run(&owner, c, "invoice.get", json!({ "id": inv_c })).await);
+    assert_eq!(inv_c_after["invoice"]["balance_due_cents"], 1_000);
+    let tb_c = assert_trial_balance_ties(&app, &owner, c, "2026-03-31").await;
+    assert_eq!(tb_net_debit(&tb_c, ar_setup.ar), 1_000);
+
+    // Bank-deposit payment: the whole deposit relieved A/R.
+    let inv = create_posted_invoice(&app, &owner, c, customer, 6_000, "2026-03-01", "2026-03-31").await;
+    let pay = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "payment.apply",
+            json!({
+                "received_at": "2026-03-05",
+                "receipt_mode": "bank_deposit",
+                "amount_cents": 10_000,
                 "applications": [{ "invoice_id": inv, "amount_cents": 6_000 }],
             }),
         )
         .await,
     );
     let p: Uuid = pay["payment_id"].as_str().unwrap().parse().unwrap();
+    post_manual_entry(&app, &owner, c, "2026-03-05", bank, ar_setup.ar, 10_000).await;
 
     // Concession on money that never paid an invoice is refused.
     let refused = app
@@ -2441,6 +2488,8 @@ async fn refund_returns_unapplied_money_first_and_aging_keeps_the_remainder() {
     let inv_final = TestApp::ok(app.run(&owner, c, "invoice.get", json!({ "id": inv })).await);
     assert_eq!(inv_final["invoice"]["balance_due_cents"], 2_000);
 
+    // A/R: 1_000 still owed on the clearing invoice plus 2_000 on this one.
     let tb = assert_trial_balance_ties(&app, &owner, c, "2026-03-31").await;
-    assert_eq!(tb_net_debit(&tb, ar_setup.ar), 2_000);
+    assert_eq!(tb_net_debit(&tb, ar_setup.ar), 3_000);
+    assert_eq!(tb_net_debit(&tb, bank), 4_000);
 }

@@ -2093,6 +2093,21 @@ async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandErr
         .iter()
         .try_fold(Cents::ZERO, |acc, p| acc.checked_add(p.unapply_cents))
         .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("refund plan overflow")))?;
+    // What the refund entry moves. A bank-deposit payment relieved A/R for its
+    // whole deposit, so every refunded cent goes back through A/R. A clearing
+    // payment books only what was applied (`build_payment_gl_entry`): its
+    // unapplied money never reached the ledger, so only the part taken back
+    // off invoices is posted.
+    let gl_amount = match payment_row.receipt_mode {
+        ReceiptMode::BankDeposit => input.amount_cents,
+        ReceiptMode::Clearing => reopened_cents,
+    };
+    if gl_amount <= Cents::ZERO {
+        return Err(CommandError::refused(
+            "unapplied_clearing_money_not_booked",
+            "this refund only returns unapplied money from a clearing payment, which was never posted to the books; apply it to an invoice first or record the refund outside VisiBooks",
+        ));
+    }
     if input.concession && reopened_cents <= Cents::ZERO {
         return Err(CommandError::refused(
             "nothing_to_concede",
@@ -2113,7 +2128,7 @@ async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandErr
         contact_id: payment_row.contact_id,
         customer_name: &contact_name,
         refund_date: input.date,
-        amount_cents: input.amount_cents,
+        amount_cents: gl_amount,
         reason: reason.as_deref(),
         ar_account_id: ar_account.id,
         cash_account_id: cash_account.id,
