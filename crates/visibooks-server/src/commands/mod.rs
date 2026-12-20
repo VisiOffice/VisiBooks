@@ -113,7 +113,7 @@ pub enum CommandError {
     Forbidden(String),
     #[error("{0}")]
     NotEntitled(String),
-    #[error("entitlement check unavailable")]
+    #[error("entitlement check unavailable; this company is read-only until entitlement can be verified")]
     EntitlementUnavailable,
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
@@ -470,8 +470,27 @@ where
             "this agent key belongs to another company".into(),
         ));
     }
-    let entitlement_decision =
-        crate::check_entitlement(state, &crate::entitlement::EntitlementQuery::for_company(company_id)).await?;
+    let entitlement_plan = if state.entitlement.requires_subject() {
+        let mut pre_tx = state.store.begin_unscoped().await?;
+        let subject = match actor {
+            Actor::Person { person_id } => {
+                let role = access::role_of(&mut pre_tx, company_id, *person_id).await?;
+                if role.is_none() {
+                    pre_tx.rollback().await.ok();
+                    return Err(CommandError::NotFound("company"));
+                }
+                access::get_person(&mut pre_tx, *person_id).await?.map(|p| p.subject)
+            }
+            // SEAM(#230): When companies belong to suite organisations (#230),
+            // resolve the organisation's payer/owner subject here for agent and
+            // system actors instead of the earliest company owner.
+            Actor::Agent { .. } | Actor::System => access::company_owner_subject(&mut pre_tx, company_id).await?,
+        };
+        pre_tx.rollback().await.ok();
+        crate::check_entitlement(state, subject.as_deref(), spec.allowed_in_read_only()).await?
+    } else {
+        None
+    };
     let now = (state.clock)();
     let preview = matches!(mode, Mode::Preview);
     let mut tx = state.store.begin(company_id).await?;
@@ -606,7 +625,7 @@ where
         credential_cipher: &state.credential_cipher,
         providers: &state.providers,
         mailer: &state.mailer,
-        entitlement_plan: entitlement_decision.plan,
+        entitlement_plan,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),

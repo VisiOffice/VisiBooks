@@ -702,3 +702,24 @@ pub async fn touch_agent_key_last_used(tx: &mut Tx, key_id: Uuid, now: DateTime<
     .await?;
     Ok(())
 }
+
+/// Resolves a deterministic owner's OIDC `subject` for `company_id`, preferring
+/// suite-linked owners over legacy `rails-import` rows.
+///
+/// Used when an agent key or background system actor needs to check the
+/// company's entitlement against the suite accounts service.
+pub async fn company_owner_subject(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<Option<String>> {
+    let row = sqlx::query(
+        "SELECT p.subject
+         FROM grants g
+         JOIN people p ON p.id = g.person_id
+         WHERE g.company_id = $1 AND g.role = 'owner'
+         ORDER BY (p.issuer = $2) ASC, g.created_at ASC, g.person_id ASC
+         LIMIT 1",
+    )
+    .bind(company_id)
+    .bind(RAILS_IMPORT_ISSUER)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|r| r.get("subject")))
+}

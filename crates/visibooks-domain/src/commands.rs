@@ -81,6 +81,26 @@ pub struct CommandSpec {
     pub input_schema: &'static str,
 }
 
+impl CommandSpec {
+    /// Whether this command only reads state (never mutates the ledger or emits events).
+    pub const fn is_read(&self) -> bool {
+        matches!(self.tier, RiskTier::Read)
+    }
+
+    /// Whether this command mutates state.
+    pub const fn is_write(&self) -> bool {
+        !self.is_read()
+    }
+
+    /// Whether this command stays available when a company is in read-only mode
+    /// (e.g. entitlement unavailable past `stale_ok`): every read command
+    /// (including reports and downloads) plus ledger export commands, so people
+    /// can always read and export their books.
+    pub fn allowed_in_read_only(&self) -> bool {
+        self.is_read() || self.name.starts_with("ledger_export.")
+    }
+}
+
 /// Every area's commands. Add one line per area, keeping the list sorted (one
 /// line each, so parallel branches merge without conflicts).
 #[rustfmt::skip]
@@ -184,5 +204,32 @@ mod tests {
         for c in all().filter(|c| c.tier == RiskTier::Read) {
             assert!(!c.person_only, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn read_only_classification_allows_reads_reports_and_ledger_export_only() {
+        for c in all() {
+            assert_eq!(c.is_read(), !c.is_write(), "{}", c.name);
+            if c.is_read() {
+                assert!(c.allowed_in_read_only(), "read {} must work in read-only mode", c.name);
+            } else if c.name.starts_with("ledger_export.") {
+                assert!(
+                    c.allowed_in_read_only(),
+                    "ledger export {} must work in read-only mode",
+                    c.name
+                );
+            } else {
+                assert!(
+                    !c.allowed_in_read_only(),
+                    "write {} must be refused in read-only mode",
+                    c.name
+                );
+            }
+        }
+        assert!(find("report.trial_balance").unwrap().allowed_in_read_only());
+        assert!(find("ledger_export.create").unwrap().allowed_in_read_only());
+        assert!(find("ledger_export.list").unwrap().allowed_in_read_only());
+        assert!(!find("account.create").unwrap().allowed_in_read_only());
+        assert!(!find("journal.post").unwrap().allowed_in_read_only());
     }
 }

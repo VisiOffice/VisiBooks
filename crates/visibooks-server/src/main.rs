@@ -49,15 +49,22 @@ struct Args {
     /// Enable whole-suite sign-out via the issuer's `/oidc/signout`.
     #[arg(long, env = "VISIBOOKS_AUTH_SUITE_SIGN_OUT", default_value_t = false)]
     auth_suite_sign_out: bool,
+    /// OIDC claim name listing the app keys the account may use.
+    #[arg(long, env = "VISIBOOKS_AUTH_APP_ACCESS_CLAIM", default_value = auth::DEFAULT_APP_ACCESS_CLAIM)]
+    auth_app_access_claim: String,
+    /// App key required in the app-access claim to open VisiBooks.
+    #[arg(long, env = "VISIBOOKS_AUTH_APP_KEY", default_value = auth::DEFAULT_APP_KEY)]
+    auth_app_key: String,
+    /// Admin console URL linked from the app-access refusal page.
+    /// Defaults to `<issuer>/admin/apps` when unset.
+    #[arg(long, env = "VISIBOOKS_AUTH_ADMIN_CONSOLE_URL")]
+    auth_admin_console_url: Option<String>,
 
-    /// Suite entitlement HTTP endpoint URL. When unset, self-hosted "always yes"
-    /// entitlement is used.
+    /// Suite entitlement HTTP endpoint URL (e.g. `<issuer>/api/apps/entitlement`).
+    /// Uses HTTP Basic with `--auth-client-id` and the secret named by
+    /// `--auth-client-secret-env`. When unset, self-hosted `AlwaysEntitled` is used.
     #[arg(long, env = "VISIBOOKS_ENTITLEMENT_URL")]
     entitlement_url: Option<String>,
-    /// Optional name of the environment variable holding a Bearer token sent
-    /// to `--entitlement-url`.
-    #[arg(long, env = "VISIBOOKS_ENTITLEMENT_TOKEN_ENV")]
-    entitlement_token_env: Option<String>,
 
     /// Domain used for receipt inbox addresses (`receipts+<token>@<domain>`).
     #[arg(
@@ -172,6 +179,13 @@ fn parse_suite_auth_config(
     }
 
     let production = args.auth_production || public_origin.starts_with("https://");
+    let app_access_claim =
+        non_empty(Some(&args.auth_app_access_claim)).unwrap_or_else(|| auth::DEFAULT_APP_ACCESS_CLAIM.to_owned());
+    let app_key = non_empty(Some(&args.auth_app_key)).unwrap_or_else(|| auth::DEFAULT_APP_KEY.to_owned());
+    let admin_console_url = non_empty(args.auth_admin_console_url.as_deref());
+    // Validate admin console URL eagerly so bad config fails at startup.
+    auth::resolve_admin_console_url(&issuer, admin_console_url.as_deref(), production)?;
+
     Ok(Some(SuiteAuthConfig {
         issuer,
         client_id,
@@ -179,6 +193,9 @@ fn parse_suite_auth_config(
         public_origin,
         production,
         suite_sign_out: args.auth_suite_sign_out,
+        app_access_claim,
+        app_key,
+        admin_console_url,
     }))
 }
 
@@ -186,25 +203,20 @@ fn parse_entitlement(
     args: &Args,
     read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> anyhow::Result<Option<SuiteEntitlement>> {
-    let url = non_empty(args.entitlement_url.as_deref());
-    let token_env = non_empty(args.entitlement_token_env.as_deref());
-
-    let Some(url) = url else {
-        if token_env.is_some() {
-            bail!("--entitlement-token-env requires --entitlement-url");
-        }
+    let Some(url) = non_empty(args.entitlement_url.as_deref()) else {
         return Ok(None);
     };
-
-    let mut client = SuiteEntitlement::new(url)?;
-    if let Some(env_name) = token_env {
-        let token =
-            read_env(&env_name).with_context(|| format!("entitlement token env var {env_name:?} is not set"))?;
-        if token.is_empty() {
-            bail!("entitlement token env var {env_name:?} must not be empty");
-        }
-        client = client.with_bearer_token(token);
+    let client_id = non_empty(args.auth_client_id.as_deref())
+        .context("--auth-client-id (VISIBOOKS_AUTH_CLIENT_ID) is required when --entitlement-url is set")?;
+    let secret_env = non_empty(args.auth_client_secret_env.as_deref());
+    let secret_env_name = secret_env.as_deref().unwrap_or(DEFAULT_CLIENT_SECRET_ENV);
+    let client_secret = read_env(secret_env_name)
+        .with_context(|| format!("OIDC client secret env var {secret_env_name:?} is not set"))?;
+    if client_secret.is_empty() {
+        bail!("OIDC client secret env var {secret_env_name:?} must not be empty");
     }
+
+    let client = SuiteEntitlement::new(url, client_id, client_secret)?;
     Ok(Some(client))
 }
 
@@ -374,7 +386,7 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(ent) = suite_entitlement {
         tracing::info!(url = %ent.url(), "suite entitlement provider enabled");
-        state.entitlement = Arc::new(ent);
+        state.entitlement = Arc::new(ent.with_clock(state.clock.clone()));
     }
 
     let auth_for_shutdown = state.webauth.clone();
@@ -407,8 +419,10 @@ mod tests {
             auth_public_origin: None,
             auth_production: false,
             auth_suite_sign_out: false,
+            auth_app_access_claim: auth::DEFAULT_APP_ACCESS_CLAIM.into(),
+            auth_app_key: auth::DEFAULT_APP_KEY.into(),
+            auth_admin_console_url: None,
             entitlement_url: None,
-            entitlement_token_env: None,
             inbox_domain: visibooks_domain::settings::DEFAULT_INBOX_DOMAIN.into(),
             storage_backend: "local".into(),
             storage_dir: "./data/blobs".into(),
@@ -492,27 +506,74 @@ mod tests {
     }
 
     #[test]
-    fn entitlement_config_handles_default_and_named_token_env() {
+    fn entitlement_config_uses_oidc_client_id_and_secret_env() {
         assert!(
             parse_entitlement(&base_args(), |_| Err(std::env::VarError::NotPresent))
                 .unwrap()
                 .is_none()
         );
 
-        let mut bad = base_args();
-        bad.entitlement_token_env = Some("TOK".into());
-        assert!(parse_entitlement(&bad, |_| Ok("val".into())).is_err());
+        // Missing client_id fails.
+        let mut missing_cid = base_args();
+        missing_cid.entitlement_url = Some("http://127.0.0.1:9999/api/apps/entitlement".into());
+        assert!(parse_entitlement(&missing_cid, |_| Ok("sec".into())).is_err());
 
-        let mut ok = base_args();
-        ok.entitlement_url = Some("http://127.0.0.1:9999/check".into());
-        ok.entitlement_token_env = Some("SUITE_ENT_TOK".into());
-        let ent = parse_entitlement(&ok, |name| match name {
-            "SUITE_ENT_TOK" => Ok("tok-123".into()),
+        // Missing secret env fails with the env var name (not a secret).
+        let mut missing_sec = base_args();
+        missing_sec.entitlement_url = Some("http://127.0.0.1:9999/api/apps/entitlement".into());
+        missing_sec.auth_client_id = Some("cid-1".into());
+        missing_sec.auth_client_secret_env = Some("MY_SUITE_SECRET".into());
+        let err = parse_entitlement(&missing_sec, |_| Err(std::env::VarError::NotPresent)).unwrap_err();
+        assert!(err.to_string().contains("MY_SUITE_SECRET"));
+
+        // Configured client reads secret through VISIBOOKS_AUTH_CLIENT_SECRET_ENV and never exposes it in Debug.
+        let secret = "super-secret-basic-password";
+        let ent = parse_entitlement(&missing_sec, |name| match name {
+            "MY_SUITE_SECRET" => Ok(secret.into()),
             _ => Err(std::env::VarError::NotPresent),
         })
         .unwrap()
         .expect("configured");
-        assert_eq!(ent.url(), "http://127.0.0.1:9999/check");
+        assert_eq!(ent.url(), "http://127.0.0.1:9999/api/apps/entitlement");
+        let debug_str = format!("{ent:?}");
+        assert!(!debug_str.contains(secret));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn auth_config_parses_app_key_and_validates_admin_console_url() {
+        let mut args = base_args();
+        args.auth_issuer = Some("https://accounts.example.test".into());
+        args.auth_client_id = Some("cid-1".into());
+        args.auth_public_origin = Some("https://books.example.test".into());
+        args.auth_app_key = "custom_books".into();
+        args.auth_admin_console_url = Some("https://accounts.example.test/admin/apps".into());
+
+        let cfg = parse_suite_auth_config(&args, |name| match name {
+            DEFAULT_CLIENT_SECRET_ENV => Ok("secret-value".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.app_key, "custom_books");
+        assert_eq!(cfg.app_access_claim, "visi_apps");
+        assert_eq!(
+            cfg.admin_console_url.as_deref(),
+            Some("https://accounts.example.test/admin/apps")
+        );
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("secret-value"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // Production rejects non-HTTPS admin console URL.
+        args.auth_admin_console_url = Some("http://accounts.example.test/admin/apps".into());
+        assert!(
+            parse_suite_auth_config(&args, |name| match name {
+                DEFAULT_CLIENT_SECRET_ENV => Ok("secret-value".into()),
+                _ => Err(std::env::VarError::NotPresent),
+            })
+            .is_err()
+        );
     }
 
     #[test]
