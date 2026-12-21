@@ -336,20 +336,33 @@ async fn ensure_contact(cx: &mut Cx<'_>, contact_id: Uuid, allow_archived: bool)
 async fn ensure_duplicate_target(
     cx: &mut Cx<'_>,
     self_id: Option<Uuid>,
+    contact_id: Uuid,
     duplicate_of_id: Uuid,
-) -> Result<(), CommandError> {
+) -> Result<VendorPayment, CommandError> {
     if self_id == Some(duplicate_of_id) {
         return Err(CommandError::Invalid(
             "duplicate_of_vendor_payment_id cannot reference the same vendor payment".into(),
         ));
     }
-    if vendor_payments::get_by_id(&mut cx.tx, duplicate_of_id).await?.is_none() {
+    let Some(target) = vendor_payments::get_by_id(&mut cx.tx, duplicate_of_id).await? else {
         return Err(CommandError::refused(
             "duplicate_of_not_found",
             "duplicate_of_vendor_payment_id does not exist in this company",
         ));
+    };
+    if target.payment.status == VendorPaymentStatus::Void {
+        return Err(CommandError::refused(
+            "duplicate_of_void",
+            "duplicate_of_vendor_payment_id cannot reference a void vendor payment",
+        ));
     }
-    Ok(())
+    if target.payment.contact_id != contact_id {
+        return Err(CommandError::refused(
+            "different_vendor",
+            "duplicate_of_vendor_payment_id belongs to a different vendor",
+        ));
+    }
+    Ok(target.payment)
 }
 
 /// Recomputes and persists `amount_paid_cents` and `balance_due_cents` on a
@@ -734,7 +747,7 @@ async fn record(cx: &mut Cx<'_>, input: RecordInput) -> Result<Value, CommandErr
 
     let _contact_name = ensure_contact(cx, input.contact_id, false).await?;
     if let Some(dup_id) = input.duplicate_of_vendor_payment_id {
-        ensure_duplicate_target(cx, None, dup_id).await?;
+        ensure_duplicate_target(cx, None, input.contact_id, dup_id).await?;
     }
 
     let created = vendor_payments::create(
@@ -920,9 +933,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         ensure_contact(cx, contact_id, false).await?;
     }
     if let Some(dup_id) = duplicate_of_vendor_payment_id
-        && duplicate_of_vendor_payment_id != before.duplicate_of_vendor_payment_id
+        && (duplicate_of_vendor_payment_id != before.duplicate_of_vendor_payment_id || contact_id != before.contact_id)
     {
-        ensure_duplicate_target(cx, Some(before.id), dup_id).await?;
+        ensure_duplicate_target(cx, Some(before.id), contact_id, dup_id).await?;
     }
 
     let mut changes = Map::new();
@@ -1106,8 +1119,17 @@ struct ApplyItemInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApplyInput {
-    vendor_payment_id: Uuid,
+    vendor_payment_id: Option<Uuid>,
+    duplicate_of_vendor_payment_id: Option<Uuid>,
+    #[serde(default)]
     applications: Vec<ApplyItemInput>,
+    contact_id: Option<Uuid>,
+    paid_at: Option<String>,
+    amount_cents: Option<Cents>,
+    currency: Option<String>,
+    method: Option<VendorPaymentMethod>,
+    payment_reference: Option<String>,
+    notes: Option<String>,
     applied_on: Option<NaiveDate>,
     #[serde(default)]
     post_gl: bool,
@@ -1115,13 +1137,68 @@ struct ApplyInput {
     evidence: Option<Value>,
 }
 
+impl ApplyInput {
+    fn has_new_payment_fields(&self) -> bool {
+        self.contact_id.is_some()
+            || self.paid_at.is_some()
+            || self.amount_cents.is_some()
+            || self.currency.is_some()
+            || self.method.is_some()
+            || self.payment_reference.is_some()
+            || self.notes.is_some()
+    }
+}
+
+fn build_duplicate_payment_notes(
+    caller_notes: Option<String>,
+    twin_id: Uuid,
+    imported_transaction_id: Option<Uuid>,
+) -> Result<Option<String>, CommandError> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = caller_notes {
+        parts.push(n);
+    }
+    parts.push(format!("Duplicate of vendor payment {twin_id}"));
+    if let Some(txn_id) = imported_transaction_id {
+        parts.push(format!("imported transaction {txn_id}"));
+    }
+    let joined = parts.join(" — ");
+    vendor_payment::normalize_optional_text(Some(&joined), "notes", MAX_NOTES_CHARS).map_err(validation_err)
+}
+
 async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError> {
-    if input.applications.is_empty() {
-        return Err(app_err(BillApplicationError::NoApplications));
+    if input.vendor_payment_id.is_some() && input.duplicate_of_vendor_payment_id.is_some() {
+        return Err(CommandError::refused(
+            "duplicate_of_conflict",
+            "duplicate_of_vendor_payment_id describes a new payment; it cannot be combined with vendor_payment_id",
+        ));
+    }
+
+    if input.vendor_payment_id.is_some() && input.has_new_payment_fields() {
+        return Err(CommandError::Invalid(
+            "cannot combine vendor_payment_id with new-payment fields".into(),
+        ));
+    }
+
+    if input.applications.is_empty() && input.duplicate_of_vendor_payment_id.is_none() {
+        return Err(CommandError::refused(
+            "no_applications",
+            "applications is required, unless recording a duplicate payment as credit (duplicate_of_vendor_payment_id)",
+        ));
+    }
+
+    if input.vendor_payment_id.is_none() && input.duplicate_of_vendor_payment_id.is_none() {
+        // SEAM(#99): Atomic record-and-apply of a brand-new non-duplicate vendor
+        // payment (and `notify_vendor`) belongs to issue #99.
+        return Err(CommandError::refused(
+            "payment_required",
+            "vendor_payment_id or duplicate_of_vendor_payment_id is required; atomic record-and-apply of a new non-duplicate vendor payment is tracked by #99",
+        ));
     }
 
     let mut unique_bill_ids = Vec::with_capacity(input.applications.len());
     let mut seen_req = HashSet::with_capacity(input.applications.len());
+    let mut requested_sum = Cents::ZERO;
     for item in &input.applications {
         if !seen_req.insert(item.bill_id) {
             return Err(app_err(BillApplicationError::DuplicateBill { bill_id: item.bill_id }));
@@ -1129,6 +1206,9 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         if item.amount_cents <= Cents::ZERO {
             return Err(app_err(BillApplicationError::NonPositiveAmount));
         }
+        requested_sum = requested_sum
+            .checked_add(item.amount_cents)
+            .ok_or_else(|| app_err(BillApplicationError::Overflow))?;
         unique_bill_ids.push(item.bill_id);
     }
     unique_bill_ids.sort();
@@ -1141,75 +1221,270 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     if let Some(txn_id) = input.imported_transaction_id {
         evidence_map.insert("imported_transaction_id".to_owned(), json!(txn_id));
     }
+    if matches!(cx.actor, Actor::Agent { .. }) && !evidence_map.contains_key("source") {
+        evidence_map.insert("source".to_owned(), json!("agent.apply_vendor_payment"));
+    }
     let evidence = Value::Object(evidence_map);
 
-    // Canonical lock order: lock vendor_payment FIRST, then bills in ascending ID order.
-    let payment_row = vendor_payments::get_for_update(&mut cx.tx, input.vendor_payment_id)
-        .await?
-        .ok_or(CommandError::NotFound("vendor_payment"))?;
+    let (payment_row, locked_bills, already_applied, existing_bill_ids, draws_down_existing, unapplied_before) =
+        if let Some(vp_id) = input.vendor_payment_id {
+            // Canonical lock order: lock vendor_payment FIRST, then bills in ascending ID order.
+            let payment_row = vendor_payments::get_for_update(&mut cx.tx, vp_id)
+                .await?
+                .ok_or(CommandError::NotFound("vendor_payment"))?;
 
-    if payment_row.status == VendorPaymentStatus::Void {
-        return Err(app_err(BillApplicationError::PaymentVoid));
-    }
-    if input.post_gl && payment_row.status == VendorPaymentStatus::Pending {
-        return Err(CommandError::refused(
-            "vendor_payment_pending",
-            "pending vendor payments cannot post a clearing GL entry until confirmed",
-        ));
-    }
-    if payment_row.journal_entry_id.is_some() {
-        return Err(CommandError::refused(
-            "vendor_payment_already_posted",
-            "this vendor payment has already posted its clearing ledger entry; void and record it again to change its applications",
-        ));
-    }
+            if payment_row.status == VendorPaymentStatus::Void {
+                return Err(app_err(BillApplicationError::PaymentVoid));
+            }
+            if input.post_gl && payment_row.status == VendorPaymentStatus::Pending {
+                return Err(CommandError::refused(
+                    "vendor_payment_pending",
+                    "pending vendor payments cannot post a clearing GL entry until confirmed",
+                ));
+            }
+            if payment_row.journal_entry_id.is_some() {
+                return Err(CommandError::refused(
+                    "vendor_payment_already_posted",
+                    "this vendor payment has already posted its clearing ledger entry; void and record it again to change its applications",
+                ));
+            }
 
-    let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
+            let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
+            let existing_apps =
+                vendor_payments::list_active_applications_for_payment(&mut cx.tx, payment_row.id).await?;
+            let already_applied = Cents(existing_apps.iter().map(|a| a.amount_cents.0).sum());
+            let unapplied_before = vendor_payment::unapplied_cents(payment_row.amount_cents, already_applied);
+            if unapplied_before <= Cents::ZERO {
+                return Err(CommandError::refused(
+                    "no_credit",
+                    format!("vendor payment {} has no unapplied balance", payment_row.id),
+                ));
+            }
+            let existing_bill_ids: HashSet<Uuid> = existing_apps.into_iter().map(|a| a.bill_id).collect();
+
+            (
+                payment_row,
+                locked_bills,
+                already_applied,
+                existing_bill_ids,
+                true,
+                Some(unapplied_before),
+            )
+        } else {
+            // Typed duplicate payment recorded as credit on account (and optionally
+            // applied to bills in the same transaction — never a compensating delete).
+            let twin_id = input
+                .duplicate_of_vendor_payment_id
+                .expect("checked duplicate_of_vendor_payment_id is present");
+            let Some(twin_found) = vendor_payments::get_by_id(&mut cx.tx, twin_id).await? else {
+                return Err(CommandError::refused(
+                    "duplicate_of_not_found",
+                    "duplicate_of_vendor_payment_id does not exist in this company",
+                ));
+            };
+            let twin = twin_found.payment;
+            if twin.status == VendorPaymentStatus::Void {
+                return Err(CommandError::refused(
+                    "duplicate_of_void",
+                    "duplicate_of_vendor_payment_id cannot reference a void vendor payment",
+                ));
+            }
+            if let Some(cid) = input.contact_id
+                && cid != twin.contact_id
+            {
+                return Err(CommandError::refused(
+                    "different_vendor",
+                    "duplicate_of_vendor_payment_id belongs to a different vendor",
+                ));
+            }
+            let contact_id = twin.contact_id;
+            let _contact_name = ensure_contact(cx, contact_id, false).await?;
+
+            let amount_cents = match input.amount_cents {
+                Some(a) => vendor_payment::validate_amount(a).map_err(validation_err)?,
+                None if requested_sum > Cents::ZERO => requested_sum,
+                None => {
+                    return Err(CommandError::refused(
+                        "invalid_amount",
+                        "amount_cents must be greater than zero",
+                    ));
+                }
+            };
+            let paid_at = match input.paid_at {
+                Some(ref raw) => parse_paid_at(raw)?,
+                None => cx.now,
+            };
+            let currency = vendor_payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
+            let method = input.method.unwrap_or_default();
+            let payment_reference = vendor_payment::normalize_optional_text(
+                input.payment_reference.as_deref(),
+                "payment_reference",
+                MAX_REFERENCE_CHARS,
+            )
+            .map_err(validation_err)?;
+            let caller_notes =
+                vendor_payment::normalize_optional_text(input.notes.as_deref(), "notes", MAX_NOTES_CHARS)
+                    .map_err(validation_err)?;
+            let notes = build_duplicate_payment_notes(caller_notes, twin.id, input.imported_transaction_id)?;
+
+            // Lock and validate any bills BEFORE inserting the new duplicate payment.
+            let locked_bills = if unique_bill_ids.is_empty() {
+                Vec::new()
+            } else {
+                let locked = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
+                let by_id: HashMap<Uuid, &Bill> = locked.iter().map(|b| (b.id, b)).collect();
+                let mut missing = Vec::new();
+                for item in &input.applications {
+                    if !by_id.contains_key(&item.bill_id) {
+                        missing.push(item.bill_id.to_string());
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(CommandError::refused(
+                        "bill_not_found",
+                        format!("bill(s) not found: {}", missing.join(", ")),
+                    ));
+                }
+                let vendors: HashSet<Uuid> = locked.iter().map(|b| b.contact_id).collect();
+                if vendors.len() > 1 {
+                    return Err(CommandError::refused(
+                        "mixed_vendors",
+                        format!(
+                            "bills belong to {} different vendors; one payment settles one vendor",
+                            vendors.len()
+                        ),
+                    ));
+                }
+                let mut targets = Vec::with_capacity(input.applications.len());
+                for item in &input.applications {
+                    let bill = by_id[&item.bill_id];
+                    let active_bill_payments =
+                        vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
+                    // SEAM(#90): query active debit_applications sum once vendor debit notes (#90) land.
+                    let active_bill_debits = Cents::ZERO;
+                    targets.push(BillApplicationTarget {
+                        bill_id: bill.id,
+                        amount: item.amount_cents,
+                        bill_status: bill.status,
+                        bill_contact_id: bill.contact_id,
+                        bill_total_cents: bill.total_cents,
+                        active_payment_applied_cents: active_bill_payments,
+                        active_debit_applied_cents: active_bill_debits,
+                    });
+                }
+                vendor_payment::validate_bill_application_batch(
+                    VendorPaymentStatus::Confirmed,
+                    contact_id,
+                    amount_cents,
+                    Cents::ZERO,
+                    &HashSet::new(),
+                    &targets,
+                )
+                .map_err(app_err)?;
+                locked
+            };
+
+            let created = vendor_payments::create(
+                &mut cx.tx,
+                cx.company_id,
+                NewVendorPayment {
+                    contact_id,
+                    paid_at,
+                    amount_cents,
+                    currency: &currency,
+                    method,
+                    status: VendorPaymentStatus::Confirmed,
+                    payment_reference: payment_reference.as_deref(),
+                    notes: notes.as_deref(),
+                    duplicate_of_vendor_payment_id: Some(twin.id),
+                    originated_from: None,
+                    external_source: None,
+                    external_id: None,
+                },
+                cx.now,
+            )
+            .await
+            .map_err(write_err)?;
+
+            cx.emit(
+                "vendor_payment.recorded",
+                Some(created.id),
+                json!({
+                    "payment_id": created.id,
+                    "vendor_payment_id": created.id,
+                    "contact_id": created.contact_id,
+                    "amount_cents": created.amount_cents,
+                    "currency": created.currency,
+                    "method": created.method,
+                    "status": created.status,
+                    "duplicate_of_vendor_payment_id": created.duplicate_of_vendor_payment_id,
+                    "paid_on": created.paid_at.date_naive().to_string(),
+                    "paid_at": created.paid_at.to_rfc3339(),
+                }),
+            )
+            .await?;
+
+            (created, locked_bills, Cents::ZERO, HashSet::new(), false, None)
+        };
+
     let bill_by_id: HashMap<Uuid, &Bill> = locked_bills.iter().map(|b| (b.id, b)).collect();
 
-    let mut missing = Vec::new();
-    for item in &input.applications {
-        if !bill_by_id.contains_key(&item.bill_id) {
-            missing.push(item.bill_id.to_string());
+    if draws_down_existing {
+        let mut missing = Vec::new();
+        for item in &input.applications {
+            if !bill_by_id.contains_key(&item.bill_id) {
+                missing.push(item.bill_id.to_string());
+            }
         }
-    }
-    if !missing.is_empty() {
-        return Err(CommandError::refused(
-            "bill_not_found",
-            format!("bill(s) not found: {}", missing.join(", ")),
-        ));
+        if !missing.is_empty() {
+            return Err(CommandError::refused(
+                "bill_not_found",
+                format!("bill(s) not found: {}", missing.join(", ")),
+            ));
+        }
+
+        let mut targets = Vec::with_capacity(input.applications.len());
+        for item in &input.applications {
+            let bill = bill_by_id[&item.bill_id];
+            let active_bill_payments = vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
+            // SEAM(#90): query active debit_applications sum once vendor debit notes (#90) land.
+            let active_bill_debits = Cents::ZERO;
+            targets.push(BillApplicationTarget {
+                bill_id: bill.id,
+                amount: item.amount_cents,
+                bill_status: bill.status,
+                bill_contact_id: bill.contact_id,
+                bill_total_cents: bill.total_cents,
+                active_payment_applied_cents: active_bill_payments,
+                active_debit_applied_cents: active_bill_debits,
+            });
+        }
+
+        vendor_payment::validate_bill_application_batch(
+            payment_row.status,
+            payment_row.contact_id,
+            payment_row.amount_cents,
+            already_applied,
+            &existing_bill_ids,
+            &targets,
+        )
+        .map_err(|e| match e {
+            BillApplicationError::ExceedsPaymentAmount { .. } => {
+                let avail = unapplied_before
+                    .unwrap_or_else(|| vendor_payment::unapplied_cents(payment_row.amount_cents, already_applied));
+                CommandError::refused(
+                    e.code(),
+                    format!(
+                        "applications total {} exceeds the payment's unapplied balance of {}",
+                        requested_sum.0, avail.0
+                    ),
+                )
+            }
+            other => app_err(other),
+        })?;
     }
 
-    let existing_apps = vendor_payments::list_active_applications_for_payment(&mut cx.tx, payment_row.id).await?;
-    let already_applied = Cents(existing_apps.iter().map(|a| a.amount_cents.0).sum());
-    let existing_bill_ids: HashSet<Uuid> = existing_apps.into_iter().map(|a| a.bill_id).collect();
-
-    let mut targets = Vec::with_capacity(input.applications.len());
-    for item in &input.applications {
-        let bill = bill_by_id[&item.bill_id];
-        let active_bill_payments = vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
-        // SEAM(#90): query active debit_applications sum once vendor debit notes (#90) land.
-        let active_bill_debits = Cents::ZERO;
-        targets.push(BillApplicationTarget {
-            bill_id: bill.id,
-            amount: item.amount_cents,
-            bill_status: bill.status,
-            bill_contact_id: bill.contact_id,
-            bill_total_cents: bill.total_cents,
-            active_payment_applied_cents: active_bill_payments,
-            active_debit_applied_cents: active_bill_debits,
-        });
-    }
-
-    let batch_applied = vendor_payment::validate_bill_application_batch(
-        payment_row.status,
-        payment_row.contact_id,
-        payment_row.amount_cents,
-        already_applied,
-        &existing_bill_ids,
-        &targets,
-    )
-    .map_err(app_err)?;
+    let batch_applied = requested_sum;
 
     // SEAM(#96, #97): Payvy AP ownership guard (`refuse_payvy_bill!`) belongs to
     // Payvy; when Payvy AP ownership lands, enforce that Payvy-posted bills only
@@ -1222,10 +1497,15 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     let mut bills_out = Vec::with_capacity(input.applications.len());
     let mut event_apps = Vec::with_capacity(input.applications.len());
     let mut paid_bills_payloads = Vec::new();
+    let mut bills_without_ledger_entry = 0usize;
 
     for item in &input.applications {
         let bill = bill_by_id[&item.bill_id];
         let balance_before = bill.balance_due_cents;
+        let gl_recorded = bill.journal_entry_id.is_some();
+        if !gl_recorded {
+            bills_without_ledger_entry += 1;
+        }
 
         let created_app = vendor_payments::create_application(
             &mut cx.tx,
@@ -1275,6 +1555,7 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
             "balance_before_cents": balance_before,
             "applying_cents": item.amount_cents,
             "balance_after_cents": balance_after,
+            "gl_recorded": gl_recorded,
             "payment_status": state.payment_status,
             "payment_queued": state.payment_queued,
         }));
@@ -1289,23 +1570,27 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         }));
     }
 
-    cx.emit(
-        "vendor_payment_applied",
-        Some(payment_row.id),
-        json!({
-            "payment_id": payment_row.id,
-            "vendor_payment_id": payment_row.id,
-            "contact_id": payment_row.contact_id,
-            "paid_on": payment_row.paid_at.date_naive().to_string(),
-            "paid_at": payment_row.paid_at.to_rfc3339(),
-            "amount_cents": payment_row.amount_cents,
-            "applied_cents": batch_applied,
-            "imported_transaction_id": input.imported_transaction_id,
-            "applications": event_apps,
-            "paid_bills": paid_bills_payloads,
-        }),
-    )
-    .await?;
+    if !event_apps.is_empty() {
+        cx.emit(
+            "vendor_payment_applied",
+            Some(payment_row.id),
+            json!({
+                "payment_id": payment_row.id,
+                "vendor_payment_id": payment_row.id,
+                "contact_id": payment_row.contact_id,
+                "paid_on": payment_row.paid_at.date_naive().to_string(),
+                "paid_at": payment_row.paid_at.to_rfc3339(),
+                "amount_cents": payment_row.amount_cents,
+                "applied_cents": batch_applied,
+                "drew_down_existing": draws_down_existing,
+                "duplicate_of_vendor_payment_id": payment_row.duplicate_of_vendor_payment_id,
+                "imported_transaction_id": input.imported_transaction_id,
+                "applications": event_apps,
+                "paid_bills": paid_bills_payloads,
+            }),
+        )
+        .await?;
+    }
 
     // SEAM(#85): Enqueue `books.vendor_payment.applied` (carrying `payment_id`,
     // `vendor_payment_id`, `contact_id`, `paid_on`, `paid_at`, `applications`)
@@ -1317,7 +1602,7 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         .checked_add(batch_applied)
         .ok_or_else(|| app_err(BillApplicationError::Overflow))?;
 
-    let (final_payment, journal_entry_id, gl_error) = if input.post_gl {
+    let (final_payment, journal_entry_id, gl_error) = if input.post_gl && total_active_applied > Cents::ZERO {
         let vendor_name = contacts::get_by_id(&mut cx.tx, payment_row.contact_id)
             .await?
             .map(|c| c.name)
@@ -1337,13 +1622,19 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     Ok(json!({
         "dry_run": cx.preview,
         "vendor_payment_id": final_payment.id,
+        "draws_down_existing": draws_down_existing,
+        "duplicate_of_vendor_payment_id": final_payment.duplicate_of_vendor_payment_id,
         "vendor_payment": detail,
         "contact_id": final_payment.contact_id,
         "paid_on": final_payment.paid_at.date_naive().to_string(),
         "paid_at": final_payment.paid_at.to_rfc3339(),
         "amount_cents": final_payment.amount_cents,
+        "unapplied_before_cents": unapplied_before,
         "applied_cents": batch_applied,
         "unapplied_cents": unapplied_after,
+        "notify_vendor": false,
+        "posts_to_ledger": input.post_gl,
+        "bills_without_ledger_entry": bills_without_ledger_entry,
         "applications": applied_rows,
         "bills": bills_out,
         "paid_bills": paid_bills_payloads,

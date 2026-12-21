@@ -320,7 +320,7 @@ async fn record_list_get_update_and_duplicate_link_validation() {
         .await;
     assert_eq!(code(self_dup), "invalid_input");
 
-    // Update payment 2 notes & vendor.
+    // Update payment 2 notes & vendor (clearing duplicate_of first since vp1 belongs to v1).
     let upd = TestApp::ok(
         app.run(
             &owner,
@@ -329,6 +329,7 @@ async fn record_list_get_update_and_duplicate_link_validation() {
             json!({
                 "id": vp2_id,
                 "contact_id": v2,
+                "duplicate_of_vendor_payment_id": null,
                 "notes": "Updated note",
             }),
         )

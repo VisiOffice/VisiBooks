@@ -30,7 +30,8 @@ use visibooks_domain::invariants::{
 use visibooks_domain::ledger::AccountTotals;
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::{
-    Tx, accounts, bills, clearing, feed_health, inventory, journal, payments, reports, settings, vendor_payments,
+    Tx, accounts, bills, clearing, feed_health, inventory, journal, payments, reports, settings, vendor_credits,
+    vendor_payments,
 };
 
 /// Read-only context supplied to each invariant check inside its savepoint.
@@ -78,10 +79,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_SUBLEDGER_MATCHES_CONTROL,
         run: subledger_matches_control,
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_VENDORS_HOLD_CREDIT,
-        issue: 91,
-        reason: "vendor payments and credit on account are not yet available",
+        run: vendors_hold_credit,
     },
     RegisteredCheck::Active {
         name: CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
@@ -494,7 +494,6 @@ pub fn applied_payments_reached_the_ledger<'a>(cx: &'a mut CheckContext<'_>) -> 
 /// SEAM(#70, #73): Add the Accounts Receivable (`accounts_receivable` /
 /// `"invoices"`) check alongside AP once AR tie-out and credit notes land.
 /// SEAM(#90): Wire unapplied posted debit-note balances once debit notes land.
-/// SEAM(#91): Wire vendor credit held on account once vendor credits land.
 pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
         let mut ap_accounts: Vec<accounts::Account> = accounts::list(cx.tx, None, None)
@@ -554,8 +553,7 @@ pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFutur
         let subledger = bills::ap_subledger_summary(cx.tx).await?;
         // SEAM(#90): Subtract unapplied posted debit-note balances once debit notes land.
         let unapplied_debit_notes = Cents::ZERO;
-        // SEAM(#91): Subtract vendor credit held on account once vendor credits land.
-        let vendor_credit_held = Cents::ZERO;
+        let vendor_credit_held = vendor_credits::total_held_cents(cx.tx).await?;
 
         let input = domain::ControlTieOutInput {
             account_label,
@@ -615,6 +613,17 @@ pub fn clearing_comes_back_to_zero<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
             Some(&input),
             cx.now.date_naive(),
         ))
+    })
+}
+
+/// `vendors_hold_credit` (issue #91): lists every vendor holding unapplied
+/// credit on account from overpayments or duplicate payments. Warning severity,
+/// escalating to critical once the oldest held credit is over 90 days old.
+pub fn vendors_hold_credit<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let inputs = vendor_credits::load_credit_inputs(cx.tx, None).await?;
+        let summary = visibooks_domain::vendor_credit::summarize_by_vendor(&inputs, cx.now.date_naive());
+        Ok(visibooks_domain::vendor_credit::check_vendors_hold_credit(&summary))
     })
 }
 
