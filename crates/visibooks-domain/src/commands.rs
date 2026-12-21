@@ -181,9 +181,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} is not area.verb", c.name));
             assert!(!area.is_empty() && !verb.is_empty(), "{}", c.name);
             assert!(
-                c.name
-                    .chars()
-                    .all(|ch| ch.is_ascii_lowercase() || ch == '_' || ch == '.'),
+                area.starts_with(|ch: char| ch.is_ascii_lowercase())
+                    && verb.starts_with(|ch: char| ch.is_ascii_lowercase())
+                    && c.name
+                        .chars()
+                        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '.'),
                 "{} must be lowercase snake_case",
                 c.name
             );

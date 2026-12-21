@@ -98,4 +98,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"as_of":{"type":"string","format":"date","description":"Inclusive cutoff date (YYYY-MM-DD). Defaults to today."},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$","description":"3-letter ISO currency code. Defaults to USD."}}}"#,
     },
+    CommandSpec {
+        name: "report.vendor_1099",
+        summary: "Compute the 1099-NEC vendor payment report for a calendar year (default current year): for each 1099-eligible vendor, totals active bill applications from non-void, non-card vendor payments dated in the year where every bill line hits a 1099-reportable account, returns masked tax IDs, box NEC, bill counts, grand total, and lists excluded bills with reasons.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"year":{"type":"integer","minimum":1900,"maximum":2100,"description":"Calendar year (UTC) to report on. Defaults to the current year."}}}"#,
+    },
 ];

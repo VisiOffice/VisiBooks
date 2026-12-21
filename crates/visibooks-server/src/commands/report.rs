@@ -20,10 +20,12 @@ use visibooks_domain::profit_loss::{
     ProfitLossCompare, ProfitLossGroupBy, ProfitLossVariance,
 };
 use visibooks_domain::settings::AccountingBasis;
+use visibooks_domain::vendor_1099::{self, Vendor1099Error};
 use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
 use visibooks_store::reports::{RangeLineFilter, ReportLineFilter, SegmentFilter};
 use visibooks_store::{
     accounts, bills, contacts, feed_health as store_feed_health, periods, reports, segments, settings,
+    vendor_1099 as store_vendor_1099,
 };
 
 use super::period as period_cmd;
@@ -45,6 +47,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.feed_health" => feed_health(cx, parse(input)?).await,
         "report.ar_aging" => ar_aging(cx, parse(input)?).await,
         "report.ap_aging" => ap_aging_command(cx, parse(input)?).await,
+        "report.vendor_1099" => vendor_1099_command(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1665,6 +1668,45 @@ async fn ap_aging_command(cx: &mut Cx<'_>, input: ApAgingInput) -> Result<Value,
             "params": {
                 "as_of": report.as_of,
                 "currency": report.currency,
+            },
+        },
+    }))
+}
+
+// ── 1099-NEC vendor payment report (issue #94) ────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vendor1099Input {
+    year: Option<i32>,
+}
+
+async fn vendor_1099_command(cx: &mut Cx<'_>, input: Vendor1099Input) -> Result<Value, CommandError> {
+    let raw_year = input.year.unwrap_or_else(|| cx.now.date_naive().year());
+    let year = vendor_1099::validate_year(raw_year).map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    let loaded = store_vendor_1099::load_vendor_1099_inputs(&mut cx.tx, year).await?;
+    let report =
+        vendor_1099::vendor_1099_report(&loaded.contacts, &loaded.applications, year).map_err(|e| match e {
+            Vendor1099Error::InvalidYear(_) => CommandError::Invalid(e.to_string()),
+            Vendor1099Error::AmountOverflow => {
+                CommandError::Internal(anyhow::anyhow!("1099 report calculation failed: {e}"))
+            }
+        })?;
+
+    Ok(json!({
+        "year": report.year,
+        "rule": report.rule,
+        "vendors": report.vendors,
+        "grand_total": report.grand_total,
+        "total_bill_count": report.total_bill_count,
+        "excluded_bills": report.excluded_bills,
+        "excluded_total_cents": report.excluded_total_cents,
+        "meta": {
+            "generated_at": cx.now,
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "params": {
+                "year": report.year,
             },
         },
     }))

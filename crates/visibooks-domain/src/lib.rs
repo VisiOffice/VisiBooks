@@ -61,6 +61,7 @@ pub mod settings;
 pub mod tax_document;
 pub mod tax_rate;
 pub mod transfer;
+pub mod vendor_1099;
 pub mod vendor_payment;
 pub mod verb_map;
 
