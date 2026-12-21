@@ -1697,35 +1697,34 @@ async fn isolation_basis_permissions_rest_mcp_and_zero_events() {
     assert_eq!(all_a["line_count"], 2);
     assert_eq!(all_a["lines"][0]["debit"], 12_300);
 
-    // Cash basis refusal (explicit + via default_basis) and accrual override.
-    let cash_err = app
-        .run(
+    // Cash basis (explicit + via default_basis) and accrual override.
+    let cash_gl = TestApp::ok(
+        app.run(
             &owner_a,
             co_a,
             "report.general_ledger",
             json!({ "account_id": cash_a, "from": "2026-01-01", "to": "2026-01-31", "basis": "cash" }),
         )
-        .await
-        .unwrap_err();
-    assert_eq!(cash_err.code(), "cash_basis_not_yet_supported");
-    assert!(cash_err.to_string().contains("#39"));
+        .await,
+    );
+    assert_eq!(cash_gl["basis"], "cash");
+    assert_eq!(cash_gl["closing_balance"], 12_300);
 
     TestApp::ok(
         app.run(&owner_a, co_a, "settings.update", json!({ "default_basis": "cash" }))
             .await,
     );
-    assert_eq!(
-        code(
-            app.run(
-                &owner_a,
-                co_a,
-                "report.general_ledger",
-                json!({ "from": "2026-01-01", "to": "2026-01-31" }),
-            )
-            .await
-        ),
-        "cash_basis_not_yet_supported"
+    let default_cash_gl = TestApp::ok(
+        app.run(
+            &owner_a,
+            co_a,
+            "report.general_ledger",
+            json!({ "from": "2026-01-01", "to": "2026-01-31" }),
+        )
+        .await,
     );
+    assert_eq!(default_cash_gl["basis"], "cash");
+    assert_eq!(default_cash_gl["line_count"], 2);
     let override_ok = TestApp::ok(
         app.run(
             &owner_a,

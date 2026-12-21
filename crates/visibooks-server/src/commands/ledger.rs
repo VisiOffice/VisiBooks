@@ -7,9 +7,9 @@ use visibooks_domain::account::{self, AccountSubType, AccountType, NormalBalance
 use visibooks_domain::bank_transaction::TransactionStatus;
 use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::lineage::{
-    self as domain_lineage, AuthorizationRecord, EvidenceEvent, LifecycleLink, LifecycleState, LineAccounting,
-    LineageEvidence, LineageLifecycle, LineageResolution, LineageSubject, OpeningBoundary, OriginRecord, RecordRef,
-    RuleRecord,
+    self as domain_lineage, AuthorizationRecord, CashBasisApplicationEvidence, EvidenceEvent, LifecycleLink,
+    LifecycleState, LineAccounting, LineageEvidence, LineageLifecycle, LineageResolution, LineageSubject,
+    OpeningBoundary, OriginRecord, RecordRef, RuleRecord,
 };
 use visibooks_domain::opening_balance::OPENING_EQUITY_ACCOUNT_NAME;
 use visibooks_store::accounts::{self, Account, NewAccount, WriteError as AccountWriteError};
@@ -171,6 +171,8 @@ async fn resolve_journal_entry(
     };
     let child_adjustments = store_lineage::adjustments_for_entry(&mut cx.tx, entry.id).await?;
     let posting_links = bank_transactions::list_postings_for_journal_entry(&mut cx.tx, entry.id).await?;
+    let (doc_origins, doc_applications) =
+        store_lineage::document_origins_and_applications_for_entry(&mut cx.tx, entry.id).await?;
 
     // Collect mutation decision IDs and subject IDs from events, proposals, and posting links.
     let mut decision_id_set: HashSet<Uuid> = HashSet::new();
@@ -314,6 +316,12 @@ async fn resolve_journal_entry(
         o.sha256 = Some(upload.sha256.clone());
         o.grouping_mode = Some(upload.grouping_mode.as_str().to_owned());
         origins.push(o);
+        has_domain_origin = true;
+    }
+
+    for doc in &doc_origins {
+        let doc_ref = RecordRef::named(doc.record_type, doc.id, doc.label.clone());
+        origins.push(OriginRecord::new(doc_ref, doc.relationship));
         has_domain_origin = true;
     }
 
@@ -703,6 +711,32 @@ async fn resolve_journal_entry(
         });
     }
 
+    for doc in &doc_origins {
+        links.push(LifecycleLink {
+            relationship: doc.relationship.to_owned(),
+            record: RecordRef::named(doc.record_type, doc.id, doc.label.clone()),
+            lifecycle_status: if entry.status == EntryStatus::Reversed {
+                "reversed".to_owned()
+            } else {
+                "active".to_owned()
+            },
+            version_number: None,
+            ended_at: None,
+            end_reason: None,
+        });
+    }
+
+    for app in &doc_applications {
+        links.push(LifecycleLink {
+            relationship: app.application_type.to_owned(),
+            record: RecordRef::typed(app.application_type, app.application_id),
+            lifecycle_status: app.lifecycle_status.clone(),
+            version_number: None,
+            ended_at: None,
+            end_reason: None,
+        });
+    }
+
     for pl in &posting_links {
         let txn_ref = attach_rails_origin(
             cx,
@@ -755,6 +789,18 @@ async fn resolve_journal_entry(
             .iter()
             .map(serialize_posting_link)
             .collect::<Result<Vec<_>, _>>()?,
+        cash_basis_applications: doc_applications
+            .into_iter()
+            .map(|app| CashBasisApplicationEvidence {
+                application_type: app.application_type.to_owned(),
+                application_id: app.application_id,
+                parent: RecordRef::typed(app.parent_type, app.parent_id),
+                applied_amount: app.applied_amount,
+                source_total: app.source_total,
+                cash_date: app.cash_date,
+                lifecycle_status: app.lifecycle_status,
+            })
+            .collect(),
     };
 
     let (subject, accounting) = match line_override {
@@ -1080,6 +1126,7 @@ async fn resolve_bank_transaction(cx: &mut Cx<'_>, txn_id: Uuid) -> Result<Linea
             .iter()
             .map(serialize_posting_link)
             .collect::<Result<Vec<_>, _>>()?,
+        cash_basis_applications: Vec::new(),
     };
 
     Ok(domain_lineage::build_resolution(

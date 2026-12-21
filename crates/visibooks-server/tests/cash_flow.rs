@@ -1233,23 +1233,33 @@ async fn basis_auth_mcp_rest_events_and_company_isolation() {
     assert_eq!(c2_cf["cash_start"], 0);
     assert_eq!(c2_cf["cash_end"], 0);
 
-    // Basis handling: cash refused until #39; company default cash refuses when
-    // basis omitted, but explicit accrual succeeds.
-    assert_eq!(
-        code(
-            app.run(&owner, c1, "report.cash_flow", json!({ "basis": "cash" }))
-                .await
-        ),
-        "cash_basis_not_yet_supported"
+    // Basis handling: cash succeeds explicitly and via company default_basis,
+    // and explicit accrual overrides.
+    let cash_ok = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "report.cash_flow",
+            json!({ "from": "2026-02-01", "to": "2026-02-28", "basis": "cash" }),
+        )
+        .await,
     );
+    assert_eq!(cash_ok["basis"], "cash");
+    assert_eq!(cash_ok["net_change"], 75_000);
     TestApp::ok(
         app.run(&owner, c1, "settings.update", json!({ "default_basis": "cash" }))
             .await,
     );
-    assert_eq!(
-        code(app.run(&owner, c1, "report.cash_flow", empty()).await),
-        "cash_basis_not_yet_supported"
+    let default_cash = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "report.cash_flow",
+            json!({ "from": "2026-02-01", "to": "2026-02-28" }),
+        )
+        .await,
     );
+    assert_eq!(default_cash["basis"], "cash");
     let accrual_ok = TestApp::ok(
         app.run(
             &owner,

@@ -416,12 +416,29 @@ pub struct EvidenceEvent {
     pub payload: Value,
 }
 
+/// Persisted application link tying an invoice or bill posting entry to the
+/// payment or credit note application that drives cash-basis recognition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CashBasisApplicationEvidence {
+    pub application_type: String,
+    pub application_id: Uuid,
+    pub parent: RecordRef,
+    pub applied_amount: Cents,
+    pub source_total: Cents,
+    pub cash_date: NaiveDate,
+    pub lifecycle_status: String,
+}
+
 /// Durable event and relationship evidence supporting the resolved lineage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LineageEvidence {
     pub events: Vec<EvidenceEvent>,
-    /// Reserved for bank transaction posting links once bank feeds land.
+    /// Bank transaction posting links.
     pub posting_links: Vec<Value>,
+    /// Persisted payment, credit-note, and bill applications linked to this
+    /// entry's source invoice or bill (used for cash-basis synthetic line lineage).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cash_basis_applications: Vec<CashBasisApplicationEvidence>,
 }
 
 /// Complete resolved lineage payload returned by `ledger.lineage`.

@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::Cents;
 use crate::account::{AccountType, NormalBalance};
+use crate::cash_basis::CashBasisLineage;
 use crate::ledger::{AccountTotals, EntryStatus, EntryType, LedgerError, Side, TrialBalanceAccount};
 
 /// Maximum number of lines returned by an all-accounts `report.general_ledger`
@@ -124,6 +125,10 @@ pub struct GeneralLedgerLine {
     /// Running balance after this line, signed in the account's normal
     /// direction.
     pub running_balance: Cents,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_journal_line_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cash_basis_event: Option<CashBasisLineage>,
 }
 
 /// Single-account general ledger for `from..=to`.
@@ -204,6 +209,8 @@ pub fn account_general_ledger(
             debit,
             credit,
             running_balance: running,
+            source_journal_line_id: None,
+            cash_basis_event: None,
         });
     }
 
@@ -238,6 +245,10 @@ pub struct AllAccountsGeneralLedgerLine {
     pub contact_id: Option<Uuid>,
     pub debit: Cents,
     pub credit: Cents,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_journal_line_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cash_basis_event: Option<CashBasisLineage>,
 }
 
 /// All-accounts flat general ledger for `from..=to`.
@@ -352,6 +363,8 @@ pub fn all_accounts_general_ledger(
             contact_id: line.entry_contact_id,
             debit: line.debit(),
             credit: line.credit(),
+            source_journal_line_id: None,
+            cash_basis_event: None,
         })
         .collect();
 
@@ -410,6 +423,10 @@ pub struct AccountActivityLine {
     pub memo: Option<String>,
     pub debit: Cents,
     pub credit: Cents,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_journal_line_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cash_basis_event: Option<CashBasisLineage>,
 }
 
 /// One page of compact account activity over `from..=to`.
@@ -491,6 +508,8 @@ pub fn account_activity(
             memo,
             debit,
             credit,
+            source_journal_line_id: None,
+            cash_basis_event: None,
         });
     }
 
@@ -542,6 +561,48 @@ fn checked_signed_balance(normal_balance: NormalBalance, debit: Cents, credit: C
         NormalBalance::Credit => credit.checked_sub(debit),
     }
     .ok_or(LedgerError::AmountOverflow)
+}
+
+impl AccountGeneralLedger {
+    /// Attaches synthetic cash-basis lineage (`source_journal_line_id` and
+    /// `cash_basis_event`) to any synthetic line produced by
+    /// [`crate::cash_basis::transform_to_cash_basis`].
+    pub fn attach_cash_basis_lineage(&mut self, lookup: impl Fn(Uuid) -> Option<CashBasisLineage>) {
+        for line in &mut self.lines {
+            if let Some(lineage) = lookup(line.id) {
+                line.source_journal_line_id = Some(lineage.source_journal_line_id);
+                line.cash_basis_event = Some(lineage);
+            }
+        }
+    }
+}
+
+impl AllAccountsGeneralLedger {
+    /// Attaches synthetic cash-basis lineage (`source_journal_line_id` and
+    /// `cash_basis_event`) to any synthetic line produced by
+    /// [`crate::cash_basis::transform_to_cash_basis`].
+    pub fn attach_cash_basis_lineage(&mut self, lookup: impl Fn(Uuid) -> Option<CashBasisLineage>) {
+        for line in &mut self.lines {
+            if let Some(lineage) = lookup(line.id) {
+                line.source_journal_line_id = Some(lineage.source_journal_line_id);
+                line.cash_basis_event = Some(lineage);
+            }
+        }
+    }
+}
+
+impl AccountActivity {
+    /// Attaches synthetic cash-basis lineage (`source_journal_line_id` and
+    /// `cash_basis_event`) to any synthetic line produced by
+    /// [`crate::cash_basis::transform_to_cash_basis`].
+    pub fn attach_cash_basis_lineage(&mut self, lookup: impl Fn(Uuid) -> Option<CashBasisLineage>) {
+        for line in &mut self.lines {
+            if let Some(lineage) = lookup(line.id) {
+                line.source_journal_line_id = Some(lineage.source_journal_line_id);
+                line.cash_basis_event = Some(lineage);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

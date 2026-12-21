@@ -7,6 +7,7 @@ use uuid::Uuid;
 use visibooks_domain::ap_aging::{self, ApAgingBillInput, ApAgingError};
 use visibooks_domain::ar_aging::{self as domain_ar_aging, AgingDateBasis};
 use visibooks_domain::bill;
+use visibooks_domain::cash_basis::{self, CashBasisAccountMeta, CashBasisLedger};
 use visibooks_domain::cash_flow::{self, CashFlowAccount};
 use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::general_ledger::{
@@ -95,26 +96,30 @@ struct CloseReadinessInput {
     period_id: Uuid,
 }
 
-async fn resolve_basis(
-    cx: &mut Cx<'_>,
-    explicit: Option<AccountingBasis>,
-    report_label: &str,
-) -> Result<AccountingBasis, CommandError> {
-    let basis = match explicit {
-        Some(b) => b,
-        None => settings::get_or_default(&mut cx.tx, cx.company_id).await?.default_basis,
-    };
-
-    if basis == AccountingBasis::Cash {
-        return Err(CommandError::refused(
-            "cash_basis_not_yet_supported",
-            format!(
-                "cash-basis {report_label} is not yet supported (tracked in issue #39); pass basis=\"accrual\" for accrual reporting"
-            ),
-        ));
+async fn resolve_basis(cx: &mut Cx<'_>, explicit: Option<AccountingBasis>) -> Result<AccountingBasis, CommandError> {
+    match explicit {
+        Some(b) => Ok(b),
+        None => Ok(settings::get_or_default(&mut cx.tx, cx.company_id).await?.default_basis),
     }
+}
 
-    Ok(basis)
+async fn load_cash_basis_ledger(
+    cx: &mut Cx<'_>,
+    cutoff: NaiveDate,
+    filter: ReportLineFilter,
+    group_by_segment_type_id: Option<Uuid>,
+) -> Result<CashBasisLedger, CommandError> {
+    let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
+    let metas: Vec<CashBasisAccountMeta> = all_accounts
+        .into_iter()
+        .map(|a| CashBasisAccountMeta {
+            id: a.id,
+            sub_type: a.sub_type,
+        })
+        .collect();
+    let input = reports::load_cash_basis_inputs(&mut cx.tx, metas, cutoff, filter, group_by_segment_type_id).await?;
+    cash_basis::transform_to_cash_basis(&input)
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis transformation failed: {e}")))
 }
 
 async fn resolve_segment_filter(
@@ -319,13 +324,31 @@ fn comparison_by_contact_json(prior: &ProfitLossByContact, variance: ProfitLossV
 
 async fn trial_balance(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value, CommandError> {
     let as_of = input.as_of.unwrap_or_else(|| cx.now.date_naive());
-    let basis = resolve_basis(cx, input.basis, "trial balance").await?;
+    let basis = resolve_basis(cx, input.basis).await?;
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
 
     let tb_accounts = load_report_accounts(cx).await?;
-    let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, segment).await?;
-    let report = ledger::trial_balance(&lines, &tb_accounts, as_of)
-        .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?;
+    let report = match basis {
+        AccountingBasis::Accrual => {
+            let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, segment).await?;
+            ledger::trial_balance(&lines, &tb_accounts, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?
+        }
+        AccountingBasis::Cash => {
+            let filter = ReportLineFilter {
+                segment_type_id: segment.and_then(|s| s.segment_type_id),
+                segment_id: segment.and_then(|s| s.segment_id),
+                contact_id: None,
+            };
+            let cash_ledger = load_cash_basis_ledger(cx, as_of, filter, None).await?;
+            let lines = cash_ledger
+                .to_as_of_posted_lines(as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis trial balance lines failed: {e}")))?;
+            let accounts_with_unapplied = cash_basis::accounts_with_synthetic(&tb_accounts);
+            ledger::trial_balance(&lines, &accounts_with_unapplied, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?
+        }
+    };
 
     Ok(json!({
         "as_of": report.as_of,
@@ -341,13 +364,31 @@ async fn trial_balance(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value,
 
 async fn balance_sheet(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value, CommandError> {
     let as_of = input.as_of.unwrap_or_else(|| cx.now.date_naive());
-    let basis = resolve_basis(cx, input.basis, "balance sheet").await?;
+    let basis = resolve_basis(cx, input.basis).await?;
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
 
     let tb_accounts = load_report_accounts(cx).await?;
-    let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, segment).await?;
-    let report = ledger::balance_sheet(&lines, &tb_accounts, as_of)
-        .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?;
+    let report = match basis {
+        AccountingBasis::Accrual => {
+            let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, segment).await?;
+            ledger::balance_sheet(&lines, &tb_accounts, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?
+        }
+        AccountingBasis::Cash => {
+            let filter = ReportLineFilter {
+                segment_type_id: segment.and_then(|s| s.segment_type_id),
+                segment_id: segment.and_then(|s| s.segment_id),
+                contact_id: None,
+            };
+            let cash_ledger = load_cash_basis_ledger(cx, as_of, filter, None).await?;
+            let lines = cash_ledger
+                .to_as_of_posted_lines(as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis balance sheet lines failed: {e}")))?;
+            let accounts_with_unapplied = cash_basis::accounts_with_synthetic(&tb_accounts);
+            ledger::balance_sheet(&lines, &accounts_with_unapplied, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?
+        }
+    };
 
     Ok(json!({
         "as_of": report.as_of,
@@ -394,9 +435,7 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
         (Some(ProfitLossGroupBy::Contact), None) | (None, None) => None,
     };
 
-    // Enforce basis BEFORE branching on grouping so grouped views never
-    // silently fall back to accrual when cash basis is requested or configured.
-    let basis = resolve_basis(cx, input.basis, "profit & loss").await?;
+    let basis = resolve_basis(cx, input.basis).await?;
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
     let contact_id = resolve_contact_filter(cx, input.contact_id).await?;
     let filter = ReportLineFilter {
@@ -414,12 +453,25 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
     };
     let earliest_from = prior_range.map_or(from, |(pf, _)| pf);
 
-    let pl_accounts = load_profit_loss_accounts(cx).await?;
+    let base_pl_accounts = load_profit_loss_accounts(cx).await?;
+    let pl_accounts = match basis {
+        AccountingBasis::Accrual => base_pl_accounts,
+        AccountingBasis::Cash => cash_basis::pl_accounts_with_synthetic(&base_pl_accounts),
+    };
 
     match input.group_by {
         None => {
-            let rows = reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, None).await?;
-            let lines: Vec<_> = rows.into_iter().map(|r| r.line).collect();
+            let lines = match basis {
+                AccountingBasis::Accrual => {
+                    let rows = reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, None)
+                        .await?;
+                    rows.into_iter().map(|r| r.line).collect()
+                }
+                AccountingBasis::Cash => {
+                    let cash_ledger = load_cash_basis_ledger(cx, to, filter, None).await?;
+                    cash_ledger.to_posted_lines()
+                }
+            };
             let report = profit_loss::profit_loss(&lines, &pl_accounts, from, to)
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("profit & loss calculation failed: {e}")))?;
 
@@ -468,16 +520,28 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
                 .await?
                 .require_full_classification;
 
-            let rows =
-                reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, Some(seg_type.id))
+            let grouped: Vec<GroupedPostedLine> = match basis {
+                AccountingBasis::Accrual => {
+                    let rows = reports::posted_lines_with_dimensions(
+                        &mut cx.tx,
+                        Some(earliest_from),
+                        to,
+                        filter,
+                        Some(seg_type.id),
+                    )
                     .await?;
-            let grouped: Vec<GroupedPostedLine> = rows
-                .into_iter()
-                .map(|r| GroupedPostedLine {
-                    line: r.line,
-                    group_id: r.group_segment_id,
-                })
-                .collect();
+                    rows.into_iter()
+                        .map(|r| GroupedPostedLine {
+                            line: r.line,
+                            group_id: r.group_segment_id,
+                        })
+                        .collect()
+                }
+                AccountingBasis::Cash => {
+                    let cash_ledger = load_cash_basis_ledger(cx, to, filter, Some(seg_type.id)).await?;
+                    cash_ledger.to_grouped_posted_lines(false)
+                }
+            };
 
             let report = profit_loss::profit_loss_by_segment(
                 &grouped,
@@ -572,14 +636,22 @@ async fn profit_loss_command(cx: &mut Cx<'_>, input: ProfitLossInput) -> Result<
             Ok(Value::Object(out))
         }
         Some(ProfitLossGroupBy::Contact) => {
-            let rows = reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, None).await?;
-            let grouped: Vec<GroupedPostedLine> = rows
-                .into_iter()
-                .map(|r| GroupedPostedLine {
-                    line: r.line,
-                    group_id: r.contact_id,
-                })
-                .collect();
+            let grouped: Vec<GroupedPostedLine> = match basis {
+                AccountingBasis::Accrual => {
+                    let rows = reports::posted_lines_with_dimensions(&mut cx.tx, Some(earliest_from), to, filter, None)
+                        .await?;
+                    rows.into_iter()
+                        .map(|r| GroupedPostedLine {
+                            line: r.line,
+                            group_id: r.contact_id,
+                        })
+                        .collect()
+                }
+                AccountingBasis::Cash => {
+                    let cash_ledger = load_cash_basis_ledger(cx, to, filter, None).await?;
+                    cash_ledger.to_grouped_posted_lines(true)
+                }
+            };
             // Load company contact names (including archived contacts so
             // historical entries keep their name) for every contact referenced
             // across the current and optional prior comparison ranges.
@@ -724,7 +796,7 @@ async fn cash_flow_command(cx: &mut Cx<'_>, input: CashFlowInput) -> Result<Valu
         return Err(CommandError::Invalid("from date must be on or before to date".into()));
     }
 
-    let basis = resolve_basis(cx, input.basis, "cash flow").await?;
+    let basis = resolve_basis(cx, input.basis).await?;
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
 
     let cf_accounts = load_cash_flow_accounts(cx).await?;
@@ -779,14 +851,32 @@ async fn snapshot(cx: &mut Cx<'_>, input: SnapshotInput) -> Result<Value, Comman
         ));
     }
 
-    let basis = resolve_basis(cx, input.basis, "snapshot").await?;
+    let basis = resolve_basis(cx, input.basis).await?;
 
     let tb_accounts = load_report_accounts(cx).await?;
-    let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, None).await?;
-    let bs = ledger::balance_sheet(&lines, &tb_accounts, as_of)
-        .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?;
-    let pl = ledger::profit_loss_totals(&lines, &tb_accounts, from, as_of)
-        .map_err(|e| CommandError::Internal(anyhow::anyhow!("profit & loss calculation failed: {e}")))?;
+    let (bs, pl) = match basis {
+        AccountingBasis::Accrual => {
+            let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, None).await?;
+            let bs = ledger::balance_sheet(&lines, &tb_accounts, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?;
+            let pl = ledger::profit_loss_totals(&lines, &tb_accounts, from, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("profit & loss calculation failed: {e}")))?;
+            (bs, pl)
+        }
+        AccountingBasis::Cash => {
+            let cash_ledger = load_cash_basis_ledger(cx, as_of, ReportLineFilter::default(), None).await?;
+            let bs_lines = cash_ledger
+                .to_as_of_posted_lines(as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis snapshot lines failed: {e}")))?;
+            let pl_lines = cash_ledger.to_posted_lines();
+            let accounts_with_unapplied = cash_basis::accounts_with_synthetic(&tb_accounts);
+            let bs = ledger::balance_sheet(&bs_lines, &accounts_with_unapplied, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?;
+            let pl = ledger::profit_loss_totals(&pl_lines, &accounts_with_unapplied, from, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("profit & loss calculation failed: {e}")))?;
+            (bs, pl)
+        }
+    };
     let draft_entries = reports::count_draft_entries(&mut cx.tx).await?;
 
     Ok(json!({
@@ -865,6 +955,7 @@ struct AccountActivityInput {
     segment_id: Option<Uuid>,
     limit: Option<i64>,
     cursor: Option<String>,
+    basis: Option<AccountingBasis>,
 }
 
 fn to_report_account(a: accounts::Account) -> TrialBalanceAccount {
@@ -882,12 +973,18 @@ async fn resolve_optional_account(
     cx: &mut Cx<'_>,
     account_id: Option<Uuid>,
     account_number: Option<String>,
+    basis: AccountingBasis,
 ) -> Result<Option<TrialBalanceAccount>, CommandError> {
     match (account_id, account_number) {
         (Some(_), Some(_)) => Err(CommandError::Invalid(
             "provide at most one of account_id or account_number".into(),
         )),
         (Some(id), None) => {
+            if basis == AccountingBasis::Cash
+                && let Some(synth) = cash_basis::resolve_synthetic_account(Some(id), None)
+            {
+                return Ok(Some(synth));
+            }
             let acct = accounts::get_by_id(&mut cx.tx, id)
                 .await?
                 .ok_or(CommandError::NotFound("account"))?;
@@ -897,6 +994,11 @@ async fn resolve_optional_account(
             let num = raw.trim();
             if num.is_empty() || num.chars().count() > 50 {
                 return Err(CommandError::Invalid("account_number must be 1-50 characters".into()));
+            }
+            if basis == AccountingBasis::Cash
+                && let Some(synth) = cash_basis::resolve_synthetic_account(None, Some(num))
+            {
+                return Ok(Some(synth));
             }
             let acct = accounts::get_by_number(&mut cx.tx, num)
                 .await?
@@ -927,31 +1029,65 @@ async fn general_ledger(cx: &mut Cx<'_>, input: GeneralLedgerInput) -> Result<Va
         None => GENERAL_LEDGER_MAX_LINES,
     };
 
-    let basis = resolve_basis(cx, input.basis, "general ledger").await?;
+    let basis = resolve_basis(cx, input.basis).await?;
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
-    let account = resolve_optional_account(cx, input.account_id, input.account_number).await?;
+    let account = resolve_optional_account(cx, input.account_id, input.account_number, basis).await?;
 
     if let Some(acct) = account {
-        let filter = RangeLineFilter {
-            from,
-            to,
-            account_id: Some(acct.id),
-            exclude_closing: input.exclude_closing,
-            segment,
-        };
-        let opening_totals = if input.exclude_closing {
-            ledger::AccountTotals {
-                account_id: acct.id,
-                debit: visibooks_domain::Cents::ZERO,
-                credit: visibooks_domain::Cents::ZERO,
+        let report = match basis {
+            AccountingBasis::Accrual => {
+                let filter = RangeLineFilter {
+                    from,
+                    to,
+                    account_id: Some(acct.id),
+                    exclude_closing: input.exclude_closing,
+                    segment,
+                };
+                let opening_totals = if input.exclude_closing {
+                    ledger::AccountTotals {
+                        account_id: acct.id,
+                        debit: visibooks_domain::Cents::ZERO,
+                        credit: visibooks_domain::Cents::ZERO,
+                    }
+                } else {
+                    reports::posted_account_totals_before(&mut cx.tx, acct.id, from, segment).await?
+                };
+                let lines = reports::posted_detail_lines_in_range(&mut cx.tx, &filter, None, None).await?;
+                general_ledger::account_general_ledger(&acct, opening_totals, &lines, from, to, input.exclude_closing)
+                    .map_err(|e| CommandError::Internal(anyhow::anyhow!("general ledger calculation failed: {e}")))?
             }
-        } else {
-            reports::posted_account_totals_before(&mut cx.tx, acct.id, from, segment).await?
-        };
-        let lines = reports::posted_detail_lines_in_range(&mut cx.tx, &filter, None, None).await?;
-        let report =
-            general_ledger::account_general_ledger(&acct, opening_totals, &lines, from, to, input.exclude_closing)
+            AccountingBasis::Cash => {
+                let filter = ReportLineFilter {
+                    segment_type_id: segment.and_then(|s| s.segment_type_id),
+                    segment_id: segment.and_then(|s| s.segment_id),
+                    contact_id: None,
+                };
+                let cash_ledger = load_cash_basis_ledger(cx, to, filter, None).await?;
+                let opening_totals = if input.exclude_closing {
+                    ledger::AccountTotals {
+                        account_id: acct.id,
+                        debit: visibooks_domain::Cents::ZERO,
+                        credit: visibooks_domain::Cents::ZERO,
+                    }
+                } else {
+                    cash_ledger.opening_totals_before(acct.id, from).map_err(|e| {
+                        CommandError::Internal(anyhow::anyhow!("cash-basis opening balance failed: {e}"))
+                    })?
+                };
+                let detail_lines = cash_ledger.to_detail_lines();
+                let mut report = general_ledger::account_general_ledger(
+                    &acct,
+                    opening_totals,
+                    &detail_lines,
+                    from,
+                    to,
+                    input.exclude_closing,
+                )
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("general ledger calculation failed: {e}")))?;
+                report.attach_cash_basis_lineage(|id| cash_ledger.lineage_for(id).cloned());
+                report
+            }
+        };
 
         let mut params = Map::new();
         params.insert("account_id".into(), json!(acct.id));
@@ -987,34 +1123,70 @@ async fn general_ledger(cx: &mut Cx<'_>, input: GeneralLedgerInput) -> Result<Va
     }
 
     // All-accounts general ledger: enforce cap before materializing all rows.
-    let filter = RangeLineFilter {
-        from,
-        to,
-        account_id: None,
-        exclude_closing: input.exclude_closing,
-        segment,
-    };
-    let count = reports::count_posted_lines_in_range(&mut cx.tx, &filter).await?;
-    if count as usize > max_lines {
-        let err = GeneralLedgerError::ReportTooLarge {
-            count: count as usize,
-            cap: max_lines,
-            from,
-            to,
-        };
-        return Err(CommandError::refused(err.code(), err.to_string()));
-    }
+    let report = match basis {
+        AccountingBasis::Accrual => {
+            let filter = RangeLineFilter {
+                from,
+                to,
+                account_id: None,
+                exclude_closing: input.exclude_closing,
+                segment,
+            };
+            let count = reports::count_posted_lines_in_range(&mut cx.tx, &filter).await?;
+            if count as usize > max_lines {
+                let err = GeneralLedgerError::ReportTooLarge {
+                    count: count as usize,
+                    cap: max_lines,
+                    from,
+                    to,
+                };
+                return Err(CommandError::refused(err.code(), err.to_string()));
+            }
 
-    let all_accounts = load_report_accounts(cx).await?;
-    let lines = reports::posted_detail_lines_in_range(&mut cx.tx, &filter, None, None).await?;
-    let report =
-        general_ledger::all_accounts_general_ledger(&all_accounts, &lines, from, to, input.exclude_closing, max_lines)
+            let all_accounts = load_report_accounts(cx).await?;
+            let lines = reports::posted_detail_lines_in_range(&mut cx.tx, &filter, None, None).await?;
+            general_ledger::all_accounts_general_ledger(
+                &all_accounts,
+                &lines,
+                from,
+                to,
+                input.exclude_closing,
+                max_lines,
+            )
+            .map_err(|e| match e {
+                GeneralLedgerError::ReportTooLarge { .. } => CommandError::refused(e.code(), e.to_string()),
+                GeneralLedgerError::Ledger(le) => {
+                    CommandError::Internal(anyhow::anyhow!("general ledger failed: {le}"))
+                }
+            })?
+        }
+        AccountingBasis::Cash => {
+            let filter = ReportLineFilter {
+                segment_type_id: segment.and_then(|s| s.segment_type_id),
+                segment_id: segment.and_then(|s| s.segment_id),
+                contact_id: None,
+            };
+            let cash_ledger = load_cash_basis_ledger(cx, to, filter, None).await?;
+            let detail_lines = cash_ledger.to_detail_lines();
+            let all_accounts = cash_basis::accounts_with_synthetic(&load_report_accounts(cx).await?);
+            let mut report = general_ledger::all_accounts_general_ledger(
+                &all_accounts,
+                &detail_lines,
+                from,
+                to,
+                input.exclude_closing,
+                max_lines,
+            )
             .map_err(|e| match e {
                 GeneralLedgerError::ReportTooLarge { .. } => CommandError::refused(e.code(), e.to_string()),
                 GeneralLedgerError::Ledger(le) => {
                     CommandError::Internal(anyhow::anyhow!("general ledger failed: {le}"))
                 }
             })?;
+            report.attach_cash_basis_lineage(|id| cash_ledger.lineage_for(id).cloned());
+            report
+        }
+    };
 
     let mut params = Map::new();
     params.insert("from".into(), json!(report.from));
@@ -1050,7 +1222,8 @@ async fn general_ledger(cx: &mut Cx<'_>, input: GeneralLedgerInput) -> Result<Va
 }
 
 async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Result<Value, CommandError> {
-    let acct = resolve_optional_account(cx, input.account_id, input.account_number)
+    let basis = resolve_basis(cx, input.basis).await?;
+    let acct = resolve_optional_account(cx, input.account_id, input.account_number, basis)
         .await?
         .ok_or_else(|| CommandError::Invalid("provide either account_id or account_number".into()))?;
 
@@ -1079,24 +1252,45 @@ async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Resul
     };
 
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
-    let filter = RangeLineFilter {
-        from,
-        to,
-        account_id: Some(acct.id),
-        exclude_closing: false,
-        segment,
+    let (report, range_totals) = match basis {
+        AccountingBasis::Accrual => {
+            let filter = RangeLineFilter {
+                from,
+                to,
+                account_id: Some(acct.id),
+                exclude_closing: false,
+                segment,
+            };
+            // Fetch limit + 1 rows so we know whether additional lines exist without a
+            // separate count query and never truncate silently.
+            let fetched =
+                reports::posted_detail_lines_in_range(&mut cx.tx, &filter, cursor, Some((limit + 1) as i64)).await?;
+            let report = general_ledger::account_activity(&acct, &fetched, from, to, cursor, limit)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("account activity calculation failed: {e}")))?;
+            // Compute the whole-range net change across from..=to using the exact same
+            // RangeLineFilter so paginated callers reading any single page still see
+            // the full range change (equals general ledger closing - opening).
+            let range_totals = reports::posted_account_totals_in_range(&mut cx.tx, acct.id, &filter).await?;
+            (report, range_totals)
+        }
+        AccountingBasis::Cash => {
+            let filter = ReportLineFilter {
+                segment_type_id: segment.and_then(|s| s.segment_type_id),
+                segment_id: segment.and_then(|s| s.segment_id),
+                contact_id: None,
+            };
+            let cash_ledger = load_cash_basis_ledger(cx, to, filter, None).await?;
+            let detail_lines = cash_ledger.to_detail_lines();
+            let mut report = general_ledger::account_activity(&acct, &detail_lines, from, to, cursor, limit)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("account activity calculation failed: {e}")))?;
+            report.attach_cash_basis_lineage(|id| cash_ledger.lineage_for(id).cloned());
+            let range_totals = cash_ledger
+                .range_totals(acct.id, from, to, false)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis range totals failed: {e}")))?;
+            (report, range_totals)
+        }
     };
 
-    // Fetch limit + 1 rows so we know whether additional lines exist without a
-    // separate count query and never truncate silently.
-    let fetched = reports::posted_detail_lines_in_range(&mut cx.tx, &filter, cursor, Some((limit + 1) as i64)).await?;
-    let report = general_ledger::account_activity(&acct, &fetched, from, to, cursor, limit)
-        .map_err(|e| CommandError::Internal(anyhow::anyhow!("account activity calculation failed: {e}")))?;
-
-    // Compute the whole-range net change across from..=to using the exact same
-    // RangeLineFilter so paginated callers reading any single page still see
-    // the full range change (equals general ledger closing - opening).
-    let range_totals = reports::posted_account_totals_in_range(&mut cx.tx, acct.id, &filter).await?;
     let range_net_change = match acct.normal_balance {
         visibooks_domain::account::NormalBalance::Debit => range_totals.debit.checked_sub(range_totals.credit),
         visibooks_domain::account::NormalBalance::Credit => range_totals.credit.checked_sub(range_totals.debit),
@@ -1107,6 +1301,7 @@ async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Resul
     params.insert("account_id".into(), json!(acct.id));
     params.insert("from".into(), json!(report.from));
     params.insert("to".into(), json!(report.to));
+    params.insert("basis".into(), json!(basis));
     params.insert("limit".into(), json!(limit));
     if let Some(raw_cursor) = input.cursor {
         params.insert("cursor".into(), json!(raw_cursor));
@@ -1124,6 +1319,7 @@ async fn account_activity(cx: &mut Cx<'_>, input: AccountActivityInput) -> Resul
         "account": report.account,
         "from": report.from,
         "to": report.to,
+        "basis": basis,
         "line_count": report.line_count,
         "net_change": report.net_change,
         "range_net_change": range_net_change,

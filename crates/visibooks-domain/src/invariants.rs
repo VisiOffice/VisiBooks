@@ -213,8 +213,6 @@ pub fn format_dollars(cents: Cents) -> String {
 /// line in the ledger balances (`sum(debits) == sum(credits)`). This is the
 /// same set of lines `report.trial_balance` reads, so a pass here means the
 /// report ties. Draft lines are ignored.
-///
-/// The cash-basis counterpart lands with cash-basis reporting (issue #39).
 pub fn check_trial_balance_ties(lines: &[PostedLine]) -> Result<CheckOutcome, LedgerError> {
     let (mut debits, mut credits) = (Cents::ZERO, Cents::ZERO);
     for line in lines.iter().filter(|l| l.status != EntryStatus::Draft) {
@@ -240,6 +238,52 @@ pub fn check_trial_balance_ties(lines: &[PostedLine]) -> Result<CheckOutcome, Le
         }),
         fix_hint: "A posted entry is unbalanced. Find it before trusting any report.".to_owned(),
     }))
+}
+
+/// `trial_balance_ties` (cash basis): verifies that the transformed cash-basis
+/// lines balance (`sum(debits) == sum(credits)`).
+pub fn check_cash_trial_balance_ties(lines: &[PostedLine]) -> Result<CheckOutcome, LedgerError> {
+    let (mut debits, mut credits) = (Cents::ZERO, Cents::ZERO);
+    for line in lines.iter().filter(|l| l.status != EntryStatus::Draft) {
+        let total = match line.side {
+            Side::Debit => &mut debits,
+            Side::Credit => &mut credits,
+        };
+        *total = total.checked_add(line.amount).ok_or(LedgerError::AmountOverflow)?;
+    }
+    if debits == credits {
+        return Ok(CheckOutcome::Passed);
+    }
+    let difference = debits - credits;
+    Ok(CheckOutcome::failed(CheckFailure {
+        check: CHECK_TRIAL_BALANCE_TIES.to_owned(),
+        severity: Severity::Critical,
+        summary: format!("Cash-basis trial balance is out by {}", format_dollars(difference)),
+        evidence: json!({
+            "basis": "cash",
+            "debits_minor": debits,
+            "credits_minor": credits,
+            "difference_minor": difference,
+        }),
+        fix_hint: "Cash-basis lines do not balance. Inspect unapplied payments or AR/AP postings.".to_owned(),
+    }))
+}
+
+/// Runs both accrual and cash-basis `trial_balance_ties` checks, returning
+/// `Passed` only when both bases tie and collecting failures from both bases
+/// otherwise.
+pub fn check_trial_balance_ties_both(
+    accrual_lines: &[PostedLine],
+    cash_lines: &[PostedLine],
+) -> Result<CheckOutcome, LedgerError> {
+    let mut failures = Vec::new();
+    if let CheckOutcome::Failed(mut f) = check_trial_balance_ties(accrual_lines)? {
+        failures.append(&mut f);
+    }
+    if let CheckOutcome::Failed(mut f) = check_cash_trial_balance_ties(cash_lines)? {
+        failures.append(&mut f);
+    }
+    Ok(CheckOutcome::from_failures(failures))
 }
 
 /// `balances_visible_in_reports`: flags inactive accounts carrying a non-zero
@@ -574,6 +618,58 @@ mod tests {
             },
         ];
         assert_eq!(check_trial_balance_ties(&lines).unwrap(), CheckOutcome::Passed);
+        assert_eq!(check_cash_trial_balance_ties(&lines).unwrap(), CheckOutcome::Passed);
+        assert_eq!(
+            check_trial_balance_ties_both(&lines, &lines).unwrap(),
+            CheckOutcome::Passed
+        );
+    }
+
+    #[test]
+    fn cash_trial_balance_ties_reports_critical_failure_with_cash_evidence() {
+        let balanced = vec![
+            PostedLine {
+                account_id: acc(1),
+                side: Side::Debit,
+                amount: Cents(5_000),
+                date: d(2026, 3, 10),
+                status: EntryStatus::Posted,
+                entry_type: crate::ledger::EntryType::Standard,
+            },
+            PostedLine {
+                account_id: acc(2),
+                side: Side::Credit,
+                amount: Cents(5_000),
+                date: d(2026, 3, 10),
+                status: EntryStatus::Posted,
+                entry_type: crate::ledger::EntryType::Standard,
+            },
+        ];
+        let unbalanced_cash = vec![PostedLine {
+            account_id: acc(1),
+            side: Side::Debit,
+            amount: Cents(2_500),
+            date: d(2026, 3, 10),
+            status: EntryStatus::Posted,
+            entry_type: crate::ledger::EntryType::Standard,
+        }];
+
+        let CheckOutcome::Failed(failures) = check_trial_balance_ties_both(&balanced, &unbalanced_cash).unwrap() else {
+            panic!("expected unbalanced cash trial balance to fail");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].check, CHECK_TRIAL_BALANCE_TIES);
+        assert_eq!(failures[0].severity, Severity::Critical);
+        assert_eq!(failures[0].summary, "Cash-basis trial balance is out by $25.00");
+        assert_eq!(
+            failures[0].evidence,
+            json!({
+                "basis": "cash",
+                "debits_minor": 2_500,
+                "credits_minor": 0,
+                "difference_minor": 2_500,
+            })
+        );
     }
 
     #[test]

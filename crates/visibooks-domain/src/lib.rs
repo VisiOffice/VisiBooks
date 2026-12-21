@@ -10,6 +10,7 @@ pub mod automation;
 pub mod bank_transaction;
 pub mod bill;
 pub mod business_context;
+pub mod cash_basis;
 pub mod cash_flow;
 pub mod categorization;
 pub mod chart;

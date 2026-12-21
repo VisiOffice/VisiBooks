@@ -887,26 +887,21 @@ async fn basis_defaults_cash_and_segment_refusals_and_input_validation() {
     let owner = app.person("Owner").await;
     let c = app.company(&owner).await;
 
-    // Explicit basis=cash is refused with cash_basis_not_yet_supported (issue #39).
-    let err = app
-        .run(&owner, c, "report.trial_balance", json!({ "basis": "cash" }))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), "cash_basis_not_yet_supported");
-    assert!(
-        err.to_string().contains("#39"),
-        "expected cash refusal to reference issue #39, got: {err}"
+    // Explicit basis=cash succeeds (issue #39).
+    let cash_ok = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "basis": "cash" }))
+            .await,
     );
+    assert_eq!(cash_ok["basis"], "cash");
+    assert_eq!(cash_ok["in_balance"], true);
 
     // Company default_basis=cash is honored when basis is omitted, and can be overridden with basis=accrual.
     TestApp::ok(
         app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
             .await,
     );
-    assert_eq!(
-        code(app.run(&owner, c, "report.trial_balance", empty()).await),
-        "cash_basis_not_yet_supported"
-    );
+    let default_cash = TestApp::ok(app.run(&owner, c, "report.trial_balance", empty()).await);
+    assert_eq!(default_cash["basis"], "cash");
     let override_ok = TestApp::ok(
         app.run(&owner, c, "report.trial_balance", json!({ "basis": "accrual" }))
             .await,
@@ -2184,24 +2179,20 @@ async fn snapshot_and_balance_sheet_workload_validation_permissions_rest_mcp_and
             .any(|item| item["field"] == "workload.pending_by_feed" && item["issue"] == 50)
     );
 
-    // Cash basis refusal (explicit and via default_basis) + accrual override.
+    // Cash basis (explicit and via default_basis) + accrual override.
     for cmd in ["report.balance_sheet", "report.snapshot"] {
-        let err = app.run(&owner, c, cmd, json!({ "basis": "cash" })).await.unwrap_err();
-        assert_eq!(err.code(), "cash_basis_not_yet_supported");
-        assert!(err.to_string().contains("#39"));
+        let ok = TestApp::ok(app.run(&owner, c, cmd, json!({ "basis": "cash" })).await);
+        assert_eq!(ok["basis"], "cash");
     }
     TestApp::ok(
         app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
             .await,
     );
-    assert_eq!(
-        code(app.run(&owner, c, "report.balance_sheet", empty()).await),
-        "cash_basis_not_yet_supported"
-    );
-    assert_eq!(
-        code(app.run(&owner, c, "report.snapshot", empty()).await),
-        "cash_basis_not_yet_supported"
-    );
+    let default_bs = TestApp::ok(app.run(&owner, c, "report.balance_sheet", empty()).await);
+    assert_eq!(default_bs["basis"], "cash");
+    assert_eq!(default_bs["in_balance"], true);
+    let default_snap = TestApp::ok(app.run(&owner, c, "report.snapshot", empty()).await);
+    assert_eq!(default_snap["basis"], "cash");
     let override_snap = TestApp::ok(
         app.run(
             &owner,
