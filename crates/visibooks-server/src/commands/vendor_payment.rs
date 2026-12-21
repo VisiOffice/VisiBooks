@@ -933,8 +933,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         ensure_contact(cx, contact_id, false).await?;
     }
     if let Some(dup_id) = duplicate_of_vendor_payment_id
-        && (duplicate_of_vendor_payment_id != before.duplicate_of_vendor_payment_id
-            || contact_id != before.contact_id)
+        && (duplicate_of_vendor_payment_id != before.duplicate_of_vendor_payment_id || contact_id != before.contact_id)
     {
         ensure_duplicate_target(cx, Some(before.id), contact_id, dup_id).await?;
     }
@@ -1359,7 +1358,8 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
                 let mut targets = Vec::with_capacity(input.applications.len());
                 for item in &input.applications {
                     let bill = by_id[&item.bill_id];
-                    let active_bill_payments = vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
+                    let active_bill_payments =
+                        vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
                     // SEAM(#90): query active debit_applications sum once vendor debit notes (#90) land.
                     let active_bill_debits = Cents::ZERO;
                     targets.push(BillApplicationTarget {
@@ -1470,9 +1470,8 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         )
         .map_err(|e| match e {
             BillApplicationError::ExceedsPaymentAmount { .. } => {
-                let avail = unapplied_before.unwrap_or_else(|| {
-                    vendor_payment::unapplied_cents(payment_row.amount_cents, already_applied)
-                });
+                let avail = unapplied_before
+                    .unwrap_or_else(|| vendor_payment::unapplied_cents(payment_row.amount_cents, already_applied));
                 CommandError::refused(
                     e.code(),
                     format!(

@@ -300,13 +300,8 @@ async fn vendor_credits_availability_and_draw_down_match_rails_spec() {
 
     // Preview rolls back cleanly.
     let preview = TestApp::ok(
-        app.preview(
-            &s.owner,
-            s.company,
-            "vendor_credit.draw_down",
-            json!({ "bill_id": b2 }),
-        )
-        .await,
+        app.preview(&s.owner, s.company, "vendor_credit.draw_down", json!({ "bill_id": b2 }))
+            .await,
     );
     assert_eq!(preview["applied_cents"], 38_000);
     assert_eq!(preview["balance_before_cents"], 200_000);
@@ -316,13 +311,8 @@ async fn vendor_credits_availability_and_draw_down_match_rails_spec() {
 
     // Commit applies credit and never posts to ledger or emails.
     let dd = TestApp::ok(
-        app.run(
-            &s.owner,
-            s.company,
-            "vendor_credit.draw_down",
-            json!({ "bill_id": b2 }),
-        )
-        .await,
+        app.run(&s.owner, s.company, "vendor_credit.draw_down", json!({ "bill_id": b2 }))
+            .await,
     );
     assert_eq!(dd["applied_cents"], 38_000);
     assert_eq!(dd["balance_after_cents"], 162_000);
@@ -337,13 +327,8 @@ async fn vendor_credits_availability_and_draw_down_match_rails_spec() {
     // 5. Does nothing (no_change) when there is no credit, leaving bill unchanged.
     assert_eq!(
         code(
-            app.run(
-                &s.owner,
-                s.company,
-                "vendor_credit.draw_down",
-                json!({ "bill_id": b2 }),
-            )
-            .await
+            app.run(&s.owner, s.company, "vendor_credit.draw_down", json!({ "bill_id": b2 }),)
+                .await
         ),
         "no_change"
     );
@@ -693,9 +678,15 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     let other = create_vendor(&app, &s, "Porta Stor").await;
 
     let (_, post_key) = app
-        .agent(s.company, &s.owner, &[Permission::Read, Permission::Prepare, Permission::Post])
+        .agent(
+            s.company,
+            &s.owner,
+            &[Permission::Read, Permission::Prepare, Permission::Post],
+        )
         .await;
-    let (_, read_only_key) = app.agent(s.company, &s.owner, &[Permission::Read, Permission::Prepare]).await;
+    let (_, read_only_key) = app
+        .agent(s.company, &s.owner, &[Permission::Read, Permission::Prepare])
+        .await;
 
     // 1. `apply_vendor_payment` is advertised in MCP tools/list with dry_run default true.
     let tools_res = mcp(
@@ -768,7 +759,10 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     assert_eq!(rws_contact["vendor_credits"].as_array().unwrap().len(), 1);
     assert_eq!(rws_contact["vendor_credits"][0]["unapplied_cents"], 38_000);
 
-    let other_contact = TestApp::ok(app.run(&s.owner, s.company, "contact.get", json!({ "id": other })).await);
+    let other_contact = TestApp::ok(
+        app.run(&s.owner, s.company, "contact.get", json!({ "id": other }))
+            .await,
+    );
     assert_eq!(other_contact["credit_on_account_cents"], 0);
     assert_eq!(other_contact["vendor_credits"].as_array().unwrap().len(), 0);
 
@@ -830,7 +824,12 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     assert_eq!(over_res["result"]["isError"], true);
     let over_err: Value = serde_json::from_str(over_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(over_err["code"], "exceeds_payment_amount");
-    assert!(over_err["message"].as_str().unwrap().contains("unapplied balance of 38000"));
+    assert!(
+        over_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("unapplied balance of 38000")
+    );
 
     //    c) Refuses another vendor's bill.
     let foreign_bill = posted_bill(&app, &s, other, 10_000, "PS-1").await;
@@ -1019,8 +1018,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     )
     .await;
     assert_eq!(conflict["result"]["isError"], true);
-    let conflict_err: Value =
-        serde_json::from_str(conflict["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let conflict_err: Value = serde_json::from_str(conflict["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(conflict_err["code"], "duplicate_of_conflict");
 
     //    e) SEAM(#99): non-duplicate new payment creation and notify_vendor=true are refused clearly.

@@ -127,7 +127,7 @@ pub fn available_credits(payments: &[VendorCreditPaymentInput]) -> Vec<VendorCre
         })
         .collect();
 
-    items.sort_by(|a, b| (a.paid_at, a.vendor_payment_id).cmp(&(b.paid_at, b.vendor_payment_id)));
+    items.sort_by_key(|a| (a.paid_at, a.vendor_payment_id));
     items
 }
 
@@ -155,7 +155,7 @@ pub fn summarize_by_vendor(payments: &[VendorCreditPaymentInput], as_of: NaiveDa
     let mut vendors: Vec<VendorCreditSummary> = by_contact
         .into_iter()
         .map(|(contact_id, mut list)| {
-            list.sort_by(|a, b| (a.paid_at, a.vendor_payment_id).cmp(&(b.paid_at, b.vendor_payment_id)));
+            list.sort_by_key(|a| (a.paid_at, a.vendor_payment_id));
             let vendor = list[0].contact_name.clone();
             let credit_cents: Cents = list.iter().map(|i| i.unapplied_cents).sum();
             let oldest_paid_on = list.iter().map(|i| i.paid_on).min().expect("non-empty group");
@@ -202,7 +202,7 @@ pub fn plan_draw_down(
     }
 
     let mut ordered: Vec<&VendorCreditItem> = available.iter().filter(|i| i.unapplied_cents > Cents::ZERO).collect();
-    ordered.sort_by(|a, b| (a.paid_at, a.vendor_payment_id).cmp(&(b.paid_at, b.vendor_payment_id)));
+    ordered.sort_by_key(|a| (a.paid_at, a.vendor_payment_id));
 
     let mut remaining = cap;
     let mut applied = Cents::ZERO;
@@ -347,11 +347,27 @@ mod tests {
     #[test]
     fn available_credits_filters_void_and_fully_applied_and_orders_oldest_first() {
         let rows = vec![
-            payment(3, 10, "RWS", dt(2026, 8, 6), 304_000, 266_000, VendorPaymentStatus::Confirmed),
+            payment(
+                3,
+                10,
+                "RWS",
+                dt(2026, 8, 6),
+                304_000,
+                266_000,
+                VendorPaymentStatus::Confirmed,
+            ),
             payment(2, 10, "RWS", dt(2026, 5, 1), 30_000, 0, VendorPaymentStatus::Confirmed),
             payment(1, 10, "RWS", dt(2026, 5, 1), 20_000, 0, VendorPaymentStatus::Pending),
             payment(4, 10, "RWS", dt(2026, 4, 1), 50_000, 0, VendorPaymentStatus::Void),
-            payment(5, 10, "RWS", dt(2026, 4, 2), 100_000, 100_000, VendorPaymentStatus::Confirmed),
+            payment(
+                5,
+                10,
+                "RWS",
+                dt(2026, 4, 2),
+                100_000,
+                100_000,
+                VendorPaymentStatus::Confirmed,
+            ),
         ];
 
         let credits = available_credits(&rows);
@@ -401,9 +417,25 @@ mod tests {
         let empty = summarize_by_vendor(&[], date(2026, 9, 1));
         assert_eq!(check_vendors_hold_credit(&empty), CheckOutcome::Passed);
 
-        let mut p1 = payment(101, 10, "RWS", dt(2026, 6, 3), 304_000, 266_000, VendorPaymentStatus::Confirmed);
+        let mut p1 = payment(
+            101,
+            10,
+            "RWS",
+            dt(2026, 6, 3),
+            304_000,
+            266_000,
+            VendorPaymentStatus::Confirmed,
+        );
         p1.duplicate_of_vendor_payment_id = Some(id(100));
-        let p2 = payment(102, 20, "Acme", dt(2026, 8, 1), 100_000, 0, VendorPaymentStatus::Confirmed);
+        let p2 = payment(
+            102,
+            20,
+            "Acme",
+            dt(2026, 8, 1),
+            100_000,
+            0,
+            VendorPaymentStatus::Confirmed,
+        );
 
         // Exactly 90 days old (2026-06-03 -> 2026-09-01 = 90 days): WARNING.
         let at_90 = summarize_by_vendor(&[p1.clone(), p2.clone()], date(2026, 9, 1));

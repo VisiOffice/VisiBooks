@@ -47,9 +47,7 @@ async fn draw_down(cx: &mut Cx<'_>, input: DrawDownInput) -> Result<Value, Comma
     if let Some(limit) = input.limit_cents
         && limit <= Cents::ZERO
     {
-        return Err(CommandError::Invalid(
-            "limit_cents must be greater than zero".into(),
-        ));
+        return Err(CommandError::Invalid("limit_cents must be greater than zero".into()));
     }
 
     let found = bills::get_by_id(&mut cx.tx, input.bill_id)
