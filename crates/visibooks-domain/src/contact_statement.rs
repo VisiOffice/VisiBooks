@@ -661,11 +661,17 @@ fn build_ar_section(
     //    `unapplied_payment` line (or rolls into opening balance when received
     //    before `from`).
     //
-    // SEAM(#75): Once customer payment refunds (#75) land, subtract refunded
-    // amounts from unapplied payment remainders and emit refund lines in range
-    // so refunded payments never double-decrease the statement balance.
+    // Refunds (#75): the store passes each payment's amount net of refunds
+    // dated on or before `to`, and a refund unapplies the money it returns, so
+    // a partly refunded payment still shows its remaining unapplied money and
+    // a concession refund's credit note is counted once, below. This is the
+    // same status rule `ar_aging::compute_ar_aging` uses.
     for pmt in payments {
-        if pmt.status != PaymentStatus::Confirmed || pmt.received_on > to || !pmt.amount_cents.is_positive() {
+        let received = matches!(
+            pmt.status,
+            PaymentStatus::Confirmed | PaymentStatus::PartiallyRefunded | PaymentStatus::Refunded
+        );
+        if !received || pmt.received_on > to || !pmt.amount_cents.is_positive() {
             continue;
         }
         let applied = applied_by_payment.get(&pmt.id).copied().unwrap_or(Cents::ZERO);
@@ -1377,6 +1383,44 @@ mod tests {
             applied_on,
             active: true,
         }
+    }
+
+    #[test]
+    fn partly_refunded_payment_keeps_its_unapplied_line_and_matches_aging() {
+        let cid = 1;
+        let invoices = vec![inv(10, cid, "INV-001", d(2026, 2, 1), d(2026, 3, 1), 100_000)];
+        // $1,000 received, $500 applied, $200 refunded from the unapplied part:
+        // the store passes the amount net of the refund ($800), leaving $300 unapplied.
+        let mut refunded = pmt(20, cid, d(2026, 2, 10), 80_000, Some("CHK-7"));
+        refunded.status = PaymentStatus::PartiallyRefunded;
+        let payments = vec![refunded];
+        let apps = vec![pmt_app(30, 20, 10, 50_000, d(2026, 2, 10))];
+
+        let stmt = compute_contact_statement(&ContactStatementInput {
+            contact: customer(cid, "Harbor Works"),
+            from: Some(d(2026, 2, 1)),
+            to: d(2026, 2, 28),
+            currency: "USD",
+            include_ap: false,
+            invoices: &invoices,
+            payment_applications: &apps,
+            payments: &payments,
+            credit_notes: &[],
+            credit_note_applications: &[],
+            bills: &[],
+            vendor_payments: &[],
+            bill_applications: &[],
+        })
+        .unwrap();
+
+        let ar = stmt.ar.as_ref().unwrap();
+        assert!(
+            ar.lines
+                .iter()
+                .any(|l| l.line_type == StatementLineType::UnappliedPayment && l.amount_cents == Cents(30_000))
+        );
+        assert_eq!(stmt.balance_due_cents, Cents(20_000));
+        assert_eq!(ar.aging.net_balance_cents, stmt.balance_due_cents);
     }
 
     #[test]

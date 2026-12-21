@@ -204,9 +204,9 @@ pub async fn load_ar_aging_inputs(
     // 4. Posted credit notes (issue_date <= as_of) and active credit note
     //    applications (applied_on <= as_of).
     //
-    //    SEAM(#75): Once customer payment refunds (#75) land, coordinate
-    //    refund-linked credit notes (`refunded_payment_id IS NOT NULL`) with
-    //    refunded payments so neither AR aging nor statements double-decrease.
+    //    A concession refund (#75) unapplies the payment and applies its own
+    //    credit note (`refunded_payment_id`) instead, while the payment's
+    //    amount above is net of the refund, so the money is counted once.
     let cn_rows = sqlx::query(
         "SELECT
              cn.id,
