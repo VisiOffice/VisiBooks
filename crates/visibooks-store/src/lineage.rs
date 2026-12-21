@@ -678,7 +678,27 @@ pub async fn document_origins_and_applications_for_entry(
             });
         }
 
-        // SEAM(#90): Load debit_note_applications for bill_id once debit notes (#90) land.
+        let dna_rows = sqlx::query(
+            "SELECT dna.id, dna.debit_note_id, dna.amount_cents, dna.applied_on, dna.status
+             FROM debit_note_applications dna
+             WHERE dna.bill_id = $1
+             ORDER BY dna.applied_on ASC, dna.id ASC",
+        )
+        .bind(bill_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for dna in &dna_rows {
+            applications.push(CashBasisApplicationRow {
+                application_type: "debit_note_application",
+                application_id: dna.get("id"),
+                parent_type: "debit_note",
+                parent_id: dna.get("debit_note_id"),
+                applied_amount: Cents(dna.get("amount_cents")),
+                source_total: total,
+                cash_date: dna.get("applied_on"),
+                lifecycle_status: dna.get("status"),
+            });
+        }
     }
 
     // Credit notes
@@ -697,6 +717,26 @@ pub async fn document_origins_and_applications_for_entry(
             relationship: "credit_note_posting",
             id: r.get("id"),
             label: r.get("credit_note_number"),
+            total_cents: Some(Cents(r.get("total_cents"))),
+        });
+    }
+
+    // Debit notes
+    let dn_rows = sqlx::query(
+        "SELECT id, debit_note_number, total_cents
+         FROM debit_notes
+         WHERE journal_entry_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for r in &dn_rows {
+        origins.push(DocumentOriginRow {
+            record_type: "debit_note",
+            relationship: "debit_note_posting",
+            id: r.get("id"),
+            label: r.get("debit_note_number"),
             total_cents: Some(Cents(r.get("total_cents"))),
         });
     }

@@ -493,7 +493,6 @@ pub fn applied_payments_reached_the_ledger<'a>(cx: &'a mut CheckContext<'_>) -> 
 ///
 /// SEAM(#70, #73): Add the Accounts Receivable (`accounts_receivable` /
 /// `"invoices"`) check alongside AP once AR tie-out and credit notes land.
-/// SEAM(#90): Wire unapplied posted debit-note balances once debit notes land.
 pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
         let mut ap_accounts: Vec<accounts::Account> = accounts::list(cx.tx, None, None)
@@ -551,8 +550,7 @@ pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFutur
 
         // Read open bill balances ONLY through `store::bills` so #88/#90 balance changes flow through.
         let subledger = bills::ap_subledger_summary(cx.tx).await?;
-        // SEAM(#90): Subtract unapplied posted debit-note balances once debit notes land.
-        let unapplied_debit_notes = Cents::ZERO;
+        let unapplied_debit_notes = visibooks_store::debit_notes::unapplied_posted_sum(cx.tx).await?;
         let vendor_credit_held = vendor_credits::total_held_cents(cx.tx).await?;
 
         let input = domain::ControlTieOutInput {

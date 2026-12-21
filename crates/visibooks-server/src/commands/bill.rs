@@ -1629,10 +1629,9 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         ));
     }
 
-    // Active bill applications are queried directly (#88); SEAM(#90) probes
-    // debit-note applications dynamically until #90 lands.
+    // Active vendor payment (#88) and debit-note (#90) applications are queried directly.
     let apps = bills::active_applications(&mut cx.tx, before.id).await?;
-    if apps.has_payment_applications || before.amount_paid_cents.is_positive() {
+    if apps.has_payment_applications {
         return Err(CommandError::refused(
             "bill_has_payments",
             "bill has payments applied; unapply payments first",
@@ -1642,6 +1641,12 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         return Err(CommandError::refused(
             "bill_has_debit_notes",
             "bill has debit notes applied; unapply debit notes first",
+        ));
+    }
+    if before.amount_paid_cents.is_positive() {
+        return Err(CommandError::refused(
+            "bill_has_payments",
+            "bill has payments applied; unapply payments first",
         ));
     }
 

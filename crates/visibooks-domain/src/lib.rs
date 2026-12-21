@@ -24,6 +24,7 @@ pub mod contact_statement;
 pub mod contact_statement_pdf;
 pub mod credit_note;
 pub mod csv_import;
+pub mod debit_note;
 pub mod existing_entry_match;
 pub mod feed_csv;
 pub mod feed_health;

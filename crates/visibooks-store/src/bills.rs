@@ -705,12 +705,9 @@ pub struct ActiveBillApplications {
 /// Checks whether any active payment or debit-note application references
 /// `bill_id`.
 ///
-/// Active vendor payment applications are queried directly from
-/// `bill_applications` (`status = 'active'`, #88).
-///
-/// SEAM(#90): `debit_applications` / `debit_note_applications` (#90) do not
-/// exist on `main` yet. Until #90 lands, the debit-note half probes
-/// `to_regclass(...)` dynamically and returns `false` when absent.
+/// Active vendor payment applications are queried from `bill_applications`
+/// (`status = 'active'`, #88) and active debit note applications from
+/// `debit_note_applications` (`status = 'active'`, #90).
 pub async fn active_applications(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<ActiveBillApplications> {
     let has_payment_applications: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -722,28 +719,20 @@ pub async fn active_applications(tx: &mut Tx, bill_id: Uuid) -> anyhow::Result<A
     .bind(bill_id)
     .fetch_one(&mut **tx)
     .await?;
-    let has_debit_note_applications = table_has_bill_reference(tx, "public.debit_applications", bill_id).await?
-        || table_has_bill_reference(tx, "public.debit_note_applications", bill_id).await?;
+    let has_debit_note_applications: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM debit_note_applications
+             WHERE bill_id = $1 AND status = 'active'
+         )",
+    )
+    .bind(bill_id)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(ActiveBillApplications {
         has_payment_applications,
         has_debit_note_applications,
     })
-}
-
-async fn table_has_bill_reference(tx: &mut Tx, qualified_table: &'static str, bill_id: Uuid) -> anyhow::Result<bool> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(qualified_table)
-        .fetch_one(&mut **tx)
-        .await?;
-    if exists.is_none() {
-        return Ok(false);
-    }
-    let sql = format!("SELECT EXISTS (SELECT 1 FROM {qualified_table} WHERE bill_id = $1)");
-    let has_ref: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(bill_id)
-        .fetch_one(&mut **tx)
-        .await?;
-    Ok(has_ref)
 }
 
 /// Original (non-reversal) inventory movements sourced from any of `line_ids`
@@ -1325,49 +1314,64 @@ pub struct OpenBillAsOfRow {
 ///   `as_of` and whose void-reversal entry is dated strictly after `as_of`,
 ///   preserving historical balance-sheet AP tie-out across closed-period voids.
 ///
-/// SEAM(#88, #90): Once `bill_applications` (#88) and `debit_applications`
-/// (#90) land, compute each bill's balance as of `as_of` by subtracting active
-/// applications dated `applied_on <= as_of` from `b.total_cents` (retaining
-/// `b.balance_due_cents` fallback only for imported bills lacking application
-/// rows) so historical `as_of` dates reflect what was owed on that date.
+/// Computes each bill's balance as of `as_of` by adding back any active
+/// `bill_applications` (#88) and `debit_note_applications` (#90) dated
+/// strictly after `as_of` (preserving `b.balance_due_cents` verbatim for
+/// imported bills lacking application rows).
 pub async fn open_bills_as_of(tx: &mut Tx, as_of: NaiveDate, currency: &str) -> anyhow::Result<Vec<OpenBillAsOfRow>> {
     let rows = sqlx::query(
-        "SELECT
-             b.id,
-             b.bill_number,
-             b.contact_id,
-             c.name AS contact_name,
-             b.issue_date,
-             b.due_date,
-             COALESCE(je.entry_date, b.issue_date) AS posted_on,
-             b.currency,
-             CASE
-                 WHEN b.status = 'void' THEN b.total_cents - b.amount_paid_cents
-                 ELSE b.balance_due_cents
-             END AS balance_due_as_of
-         FROM bills b
-         JOIN contacts c ON c.id = b.contact_id
-         LEFT JOIN journal_entries je ON je.id = b.journal_entry_id
-         LEFT JOIN journal_entries rev ON rev.id = je.reversed_by_id
-         WHERE b.currency = $2
-           AND (
-               (b.status = 'posted' AND COALESCE(je.entry_date, b.issue_date) <= $1)
-               OR (
-                   b.status = 'void'
-                   AND je.id IS NOT NULL
-                   AND je.entry_date <= $1
-                   AND rev.id IS NOT NULL
-                   AND rev.status IN ('posted', 'reversed')
-                   AND rev.entry_date > $1
+        "WITH dated_bills AS (
+             SELECT
+                 b.id,
+                 b.bill_number,
+                 b.contact_id,
+                 c.name AS contact_name,
+                 b.issue_date,
+                 b.due_date,
+                 COALESCE(je.entry_date, b.issue_date) AS posted_on,
+                 b.currency,
+                 (
+                     CASE
+                         WHEN b.status = 'void' THEN b.total_cents - b.amount_paid_cents
+                         ELSE b.balance_due_cents
+                     END
+                     + COALESCE((
+                         SELECT SUM(ba.amount_cents)::bigint
+                         FROM bill_applications ba
+                         WHERE ba.bill_id = b.id
+                           AND ba.status = 'active'
+                           AND ba.applied_on > $1
+                     ), 0)
+                     + COALESCE((
+                         SELECT SUM(dna.amount_cents)::bigint
+                         FROM debit_note_applications dna
+                         WHERE dna.bill_id = b.id
+                           AND dna.status = 'active'
+                           AND dna.applied_on > $1
+                     ), 0)
+                 )::bigint AS balance_due_as_of
+             FROM bills b
+             JOIN contacts c ON c.id = b.contact_id
+             LEFT JOIN journal_entries je ON je.id = b.journal_entry_id
+             LEFT JOIN journal_entries rev ON rev.id = je.reversed_by_id
+             WHERE b.currency = $2
+               AND (
+                   (b.status = 'posted' AND COALESCE(je.entry_date, b.issue_date) <= $1)
+                   OR (
+                       b.status = 'void'
+                       AND je.id IS NOT NULL
+                       AND je.entry_date <= $1
+                       AND rev.id IS NOT NULL
+                       AND rev.status IN ('posted', 'reversed')
+                       AND rev.entry_date > $1
+                   )
                )
-           )
-           AND (
-               CASE
-                   WHEN b.status = 'void' THEN b.total_cents - b.amount_paid_cents
-                   ELSE b.balance_due_cents
-               END
-           ) > 0
-         ORDER BY b.due_date ASC, b.issue_date ASC, b.bill_number ASC NULLS LAST, b.id ASC",
+         )
+         SELECT id, bill_number, contact_id, contact_name, issue_date, due_date,
+                posted_on, currency, balance_due_as_of
+         FROM dated_bills
+         WHERE balance_due_as_of > 0
+         ORDER BY due_date ASC, issue_date ASC, bill_number ASC NULLS LAST, id ASC",
     )
     .bind(as_of)
     .bind(currency)
@@ -1403,9 +1407,9 @@ pub struct ApSubledgerSummary {
 /// and the subset that has never posted to the ledger (`journal_entry_id IS NULL`)
 /// for AP control account tie-out (#92).
 ///
-/// SEAM(#88, #90): Reads open bill balances from `bills.balance_due_cents`
-/// through this single store entry point so #88/#90's updates to bill balance
-/// maintenance flow directly into the invariant check.
+/// Reads open bill balances from `bills.balance_due_cents` through this single
+/// store entry point so vendor payment (#88) and debit note (#90) balance
+/// updates flow directly into the invariant check.
 pub async fn ap_subledger_summary(tx: &mut Tx) -> anyhow::Result<ApSubledgerSummary> {
     let row = sqlx::query(
         "SELECT

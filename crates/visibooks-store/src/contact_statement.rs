@@ -13,7 +13,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::bill::BillStatus;
 use visibooks_domain::contact::ContactType;
 use visibooks_domain::contact_statement::{
-    ContactStatementInput, StatementBill, StatementBillApplication, StatementContact, StatementVendorPayment,
+    ContactStatementInput, StatementBill, StatementBillApplication, StatementContact, StatementDebitNote,
+    StatementDebitNoteApplication, StatementVendorPayment,
 };
 use visibooks_domain::payment::ApplicationStatus;
 use visibooks_domain::vendor_payment::VendorPaymentStatus;
@@ -30,6 +31,8 @@ pub struct LoadedContactStatementInputs {
     pub bills: Vec<StatementBill>,
     pub vendor_payments: Vec<StatementVendorPayment>,
     pub bill_applications: Vec<StatementBillApplication>,
+    pub debit_notes: Vec<StatementDebitNote>,
+    pub debit_note_applications: Vec<StatementDebitNoteApplication>,
 }
 
 impl LoadedContactStatementInputs {
@@ -65,6 +68,8 @@ impl LoadedContactStatementInputs {
             bills: &self.bills,
             vendor_payments: &self.vendor_payments,
             bill_applications: &self.bill_applications,
+            debit_notes: &self.debit_notes,
+            debit_note_applications: &self.debit_note_applications,
         }
     }
 }
@@ -115,6 +120,8 @@ pub async fn load_contact_statement_inputs(
         bills: ap_inputs.bills,
         vendor_payments: ap_inputs.vendor_payments,
         bill_applications: ap_inputs.bill_applications,
+        debit_notes: ap_inputs.debit_notes,
+        debit_note_applications: ap_inputs.debit_note_applications,
     })
 }
 
@@ -123,6 +130,8 @@ struct LoadedApStatementInputs {
     bills: Vec<StatementBill>,
     vendor_payments: Vec<StatementVendorPayment>,
     bill_applications: Vec<StatementBillApplication>,
+    debit_notes: Vec<StatementDebitNote>,
+    debit_note_applications: Vec<StatementDebitNoteApplication>,
 }
 
 async fn load_ap_statement_inputs(
@@ -259,12 +268,88 @@ async fn load_ap_statement_inputs(
         });
     }
 
-    // SEAM(#90): load posted debit notes (issue_date <= as_of) and active
-    // debit note applications (applied_on <= as_of) here once #90 lands.
+    let dn_rows = sqlx::query(
+        "SELECT
+             dn.id,
+             dn.debit_note_number,
+             dn.contact_id,
+             c.name AS contact_name,
+             dn.currency,
+             dn.issue_date,
+             dn.total_cents,
+             dn.journal_entry_id
+         FROM debit_notes dn
+         JOIN contacts c ON c.id = dn.contact_id
+         WHERE dn.contact_id = $1
+           AND dn.currency = $2
+           AND dn.status = 'posted'
+           AND dn.issue_date <= $3
+         ORDER BY dn.issue_date ASC, dn.id ASC",
+    )
+    .bind(contact_id)
+    .bind(currency)
+    .bind(as_of)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut debit_notes = Vec::with_capacity(dn_rows.len());
+    for r in &dn_rows {
+        debit_notes.push(StatementDebitNote {
+            id: r.get("id"),
+            debit_note_number: r.get("debit_note_number"),
+            contact_id: r.get("contact_id"),
+            contact_name: r.get("contact_name"),
+            currency: r.get("currency"),
+            issue_date: r.get("issue_date"),
+            total_cents: Cents(r.get("total_cents")),
+            posted: true,
+            journal_entry_id: r.get("journal_entry_id"),
+        });
+    }
+
+    let dna_rows = sqlx::query(
+        "SELECT
+             dna.id,
+             dna.debit_note_id,
+             dna.bill_id,
+             dna.amount_cents,
+             dna.applied_on,
+             dna.status
+         FROM debit_note_applications dna
+         JOIN bills b ON b.id = dna.bill_id
+         WHERE dna.status = 'active'
+           AND dna.applied_on <= $1
+           AND b.contact_id = $2
+           AND b.currency = $3
+           AND b.status = 'posted'
+         ORDER BY dna.applied_on ASC, dna.id ASC",
+    )
+    .bind(as_of)
+    .bind(contact_id)
+    .bind(currency)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut debit_note_applications = Vec::with_capacity(dna_rows.len());
+    for r in &dna_rows {
+        let raw_status: &str = r.get("status");
+        let status = ApplicationStatus::parse(raw_status)
+            .ok_or_else(|| anyhow::anyhow!("invalid debit_note_application status in db: {raw_status}"))?;
+        debit_note_applications.push(StatementDebitNoteApplication {
+            id: r.get("id"),
+            debit_note_id: r.get("debit_note_id"),
+            bill_id: r.get("bill_id"),
+            amount_cents: Cents(r.get("amount_cents")),
+            applied_on: r.get("applied_on"),
+            status,
+        });
+    }
 
     Ok(LoadedApStatementInputs {
         bills,
         vendor_payments,
         bill_applications,
+        debit_notes,
+        debit_note_applications,
     })
 }

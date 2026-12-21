@@ -630,6 +630,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 

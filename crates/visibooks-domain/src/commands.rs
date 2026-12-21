@@ -25,6 +25,7 @@ mod contact;
 mod contact_statement;
 mod credit_note;
 mod csv_import;
+mod debit_note;
 mod escrow_change;
 mod existing_entry_match;
 mod feed_csv_upload;
@@ -124,6 +125,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     contact_statement::COMMANDS,
     credit_note::COMMANDS,
     csv_import::COMMANDS,
+    debit_note::COMMANDS,
     escrow_change::COMMANDS,
     existing_entry_match::COMMANDS,
     feed_csv_upload::COMMANDS,

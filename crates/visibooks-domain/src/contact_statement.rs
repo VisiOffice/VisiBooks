@@ -18,9 +18,6 @@
 //! - `SEAM(#75)`: customer payment refunds are built in parallel under #75;
 //!   once refunds land, refunded payment amounts will enter the AR statement
 //!   lines and adjust unapplied payment remainders here.
-//! - `SEAM(#90)`: vendor debit notes are not yet built (#90); once debit notes
-//!   land, posted debit notes and their bill applications will enter the AP
-//!   section and AP aging here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -92,8 +89,8 @@ pub enum StatementLineType {
     Bill,
     VendorPayment,
     UnappliedVendorPayment,
+    DebitNote,
     // SEAM(#75): PaymentRefund will enter AR lines when customer payment refunds land.
-    // SEAM(#90): DebitNote will enter AP lines when vendor debit notes land.
 }
 
 impl StatementLineType {
@@ -106,6 +103,7 @@ impl StatementLineType {
             StatementLineType::Bill => "bill",
             StatementLineType::VendorPayment => "vendor_payment",
             StatementLineType::UnappliedVendorPayment => "unapplied_vendor_payment",
+            StatementLineType::DebitNote => "debit_note",
         }
     }
 
@@ -118,6 +116,7 @@ impl StatementLineType {
             StatementLineType::Bill => "Bill",
             StatementLineType::VendorPayment => "Vendor Payment",
             StatementLineType::UnappliedVendorPayment => "Unapplied Vendor Payment",
+            StatementLineType::DebitNote => "Debit Note",
         }
     }
 
@@ -126,7 +125,7 @@ impl StatementLineType {
             StatementLineType::Invoice | StatementLineType::Bill => 0,
             StatementLineType::Payment | StatementLineType::VendorPayment => 1,
             StatementLineType::UnappliedPayment | StatementLineType::UnappliedVendorPayment => 2,
-            StatementLineType::CreditNote => 3,
+            StatementLineType::CreditNote | StatementLineType::DebitNote => 3,
         }
     }
 }
@@ -282,6 +281,31 @@ pub struct StatementBillApplication {
     pub status: ApplicationStatus,
 }
 
+/// One posted vendor debit note input for the AP section (`include_ap = true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementDebitNote {
+    pub id: Uuid,
+    pub debit_note_number: Option<String>,
+    pub contact_id: Uuid,
+    pub contact_name: String,
+    pub currency: String,
+    pub issue_date: NaiveDate,
+    pub total_cents: Cents,
+    pub posted: bool,
+    pub journal_entry_id: Option<Uuid>,
+}
+
+/// One active debit note application input for the AP section (`include_ap = true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementDebitNoteApplication {
+    pub id: Uuid,
+    pub debit_note_id: Uuid,
+    pub bill_id: Uuid,
+    pub amount_cents: Cents,
+    pub applied_on: NaiveDate,
+    pub status: ApplicationStatus,
+}
+
 /// Complete pure input for [`compute_contact_statement`].
 #[derive(Debug, Clone)]
 pub struct ContactStatementInput<'a> {
@@ -306,7 +330,8 @@ pub struct ContactStatementInput<'a> {
     pub bills: &'a [StatementBill],
     pub vendor_payments: &'a [StatementVendorPayment],
     pub bill_applications: &'a [StatementBillApplication],
-    // SEAM(#90): vendor debit notes and debit note applications will be passed here once #90 lands.
+    pub debit_notes: &'a [StatementDebitNote],
+    pub debit_note_applications: &'a [StatementDebitNoteApplication],
 }
 
 /// Complete computed statement for one contact.
@@ -486,6 +511,8 @@ pub fn compute_contact_statement(input: &ContactStatementInput<'_>) -> Result<Co
             input.bills,
             input.vendor_payments,
             input.bill_applications,
+            input.debit_notes,
+            input.debit_note_applications,
         )?)
     } else {
         None
@@ -532,6 +559,7 @@ pub fn compute_contact_statement(input: &ContactStatementInput<'_>) -> Result<Co
             &pre.eligible_bills,
             input.vendor_payments,
             input.bill_applications,
+            input.debit_notes,
             &pre.applied_by_vp,
             pre.aging,
         )?)
@@ -813,6 +841,7 @@ struct PrecomputedApAging<'a> {
     applied_by_vp: HashMap<Uuid, Cents>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_ap_aging_as_of<'a>(
     contact_id: Uuid,
     currency: &str,
@@ -820,6 +849,8 @@ fn compute_ap_aging_as_of<'a>(
     bills: &'a [StatementBill],
     vendor_payments: &'a [StatementVendorPayment],
     bill_applications: &'a [StatementBillApplication],
+    debit_notes: &'a [StatementDebitNote],
+    debit_note_applications: &'a [StatementDebitNoteApplication],
 ) -> Result<PrecomputedApAging<'a>, ContactStatementError> {
     let mut eligible_bills: HashMap<Uuid, &'a StatementBill> = HashMap::new();
     for b in bills {
@@ -852,6 +883,26 @@ fn compute_ap_aging_as_of<'a>(
         *vp_slot = vp_slot
             .checked_add(app.amount_cents)
             .ok_or(ContactStatementError::Overflow("AP vendor payment applied total"))?;
+    }
+
+    let mut applied_by_dn: HashMap<Uuid, Cents> = HashMap::new();
+    for app in debit_note_applications {
+        if app.status != ApplicationStatus::Active
+            || app.applied_on > as_of
+            || !app.amount_cents.is_positive()
+            || !eligible_bills.contains_key(&app.bill_id)
+        {
+            continue;
+        }
+        let b_slot = applied_by_bill.entry(app.bill_id).or_insert(Cents::ZERO);
+        *b_slot = b_slot
+            .checked_add(app.amount_cents)
+            .ok_or(ContactStatementError::Overflow("AP debit note bill applications"))?;
+
+        let dn_slot = applied_by_dn.entry(app.debit_note_id).or_insert(Cents::ZERO);
+        *dn_slot = dn_slot
+            .checked_add(app.amount_cents)
+            .ok_or(ContactStatementError::Overflow("AP debit note applied total"))?;
     }
 
     let mut buckets = AgingBuckets::default();
@@ -939,8 +990,49 @@ fn compute_ap_aging_as_of<'a>(
             .then_with(|| a.vendor_payment_id.cmp(&b.vendor_payment_id))
     });
 
-    // SEAM(#90): subtract unapplied posted debit notes here once debit notes land.
-    let unapplied_debit_notes_cents = Cents::ZERO;
+    let mut unapplied_debit_notes_cents = Cents::ZERO;
+    let mut unapplied_debit_notes = Vec::new();
+    for dn in debit_notes {
+        if dn.contact_id != contact_id
+            || !dn.currency.trim().eq_ignore_ascii_case(currency)
+            || !dn.posted
+            || dn.issue_date > as_of
+            || !dn.total_cents.is_positive()
+        {
+            continue;
+        }
+        let applied_cents = applied_by_dn.get(&dn.id).copied().unwrap_or(Cents::ZERO);
+        let unapplied_cents = dn
+            .total_cents
+            .checked_sub(applied_cents)
+            .ok_or(ContactStatementError::Overflow("AP debit note unapplied"))?;
+        if !unapplied_cents.is_positive() {
+            continue;
+        }
+        unapplied_debit_notes_cents = unapplied_debit_notes_cents
+            .checked_add(unapplied_cents)
+            .ok_or(ContactStatementError::Overflow("AP unapplied debit notes total"))?;
+        unapplied_debit_notes.push(UnappliedCreditNoteRow {
+            credit_note_id: dn.id,
+            credit_note_number: dn.debit_note_number.clone(),
+            contact_id: dn.contact_id,
+            contact_name: dn.contact_name.clone(),
+            currency: currency.to_owned(),
+            issue_date: dn.issue_date,
+            total_cents: dn.total_cents,
+            applied_cents,
+            unapplied_cents,
+            journal_entry_id: dn.journal_entry_id,
+            gl_recorded: dn.journal_entry_id.is_some(),
+        });
+    }
+    unapplied_debit_notes.sort_by(|a, b| {
+        a.issue_date
+            .cmp(&b.issue_date)
+            .then_with(|| a.credit_note_number.cmp(&b.credit_note_number))
+            .then_with(|| a.credit_note_id.cmp(&b.credit_note_id))
+    });
+
     let net_balance_cents = gross_balance_due_cents
         .checked_sub(unapplied_payments_cents)
         .and_then(|v| v.checked_sub(unapplied_debit_notes_cents))
@@ -959,7 +1051,7 @@ fn compute_ap_aging_as_of<'a>(
         overdue_cents,
         items,
         unapplied_payments: Vec::new(),
-        unapplied_credit_notes: Vec::new(),
+        unapplied_credit_notes: unapplied_debit_notes,
         unapplied_vendor_payments,
     };
 
@@ -979,6 +1071,7 @@ fn build_ap_section(
     eligible_bills: &HashMap<Uuid, &StatementBill>,
     vendor_payments: &[StatementVendorPayment],
     bill_applications: &[StatementBillApplication],
+    debit_notes: &[StatementDebitNote],
     applied_by_vp: &HashMap<Uuid, Cents>,
     aging: StatementAging,
 ) -> Result<StatementSection, ContactStatementError> {
@@ -1102,8 +1195,44 @@ fn build_ap_section(
         }
     }
 
-    // SEAM(#90): posted debit notes dated `issue_date <= to` will decrease AP
-    // balance and emit `debit_note` lines here once #90 lands.
+    // 4. Posted debit notes (issue_date <= to).
+    for dn in debit_notes {
+        if dn.contact_id != contact_id
+            || !dn.currency.trim().eq_ignore_ascii_case(currency)
+            || !dn.posted
+            || dn.issue_date > to
+            || !dn.total_cents.is_positive()
+        {
+            continue;
+        }
+        if dn.issue_date < from {
+            opening = opening
+                .checked_sub(dn.total_cents)
+                .ok_or(ContactStatementError::Overflow("AP opening debit notes"))?;
+        } else {
+            let num = dn
+                .debit_note_number
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let description = match num {
+                Some(n) => format!("Debit Note {n}"),
+                None => "Debit Note".to_owned(),
+            };
+            pending.push(PendingLine {
+                date: dn.issue_date,
+                line_type: StatementLineType::DebitNote,
+                number: num.map(str::to_owned),
+                description,
+                amount_cents: dn.total_cents,
+                effect: StatementLineEffect::Decrease,
+                id: dn.id,
+                payment_id: None,
+                invoice_id: None,
+                bill_id: None,
+            });
+        }
+    }
 
     let (lines, closing_balance_cents) = finalize_lines(opening, pending)?;
 
@@ -1410,6 +1539,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 
@@ -1448,6 +1579,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 
@@ -1504,6 +1637,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 
@@ -1532,6 +1667,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 
@@ -1561,6 +1698,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 
@@ -1609,6 +1748,8 @@ mod tests {
             bills: &bills,
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
         assert!(default_stmt.ar.is_some());
@@ -1630,6 +1771,8 @@ mod tests {
             bills: &bills,
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
         assert_eq!(with_ap.ar.as_ref().unwrap().closing_balance_cents, Cents(20_000));
@@ -1657,6 +1800,8 @@ mod tests {
             bills: &[],
             vendor_payments: &[],
             bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
         })
         .unwrap();
 
@@ -1786,6 +1931,8 @@ mod tests {
                 bills: &[],
                 vendor_payments: &[],
                 bill_applications: &[],
+            debit_notes: &[],
+            debit_note_applications: &[],
             })
             .unwrap();
 
