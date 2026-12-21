@@ -1531,6 +1531,23 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         vendor_payment_cmd::check_bill_payable_for_application(target, dn.contact_id)?;
     }
 
+    // A debit note only reduces bills in its own currency: amounts are cents of
+    // one currency, never converted.
+    for item in &input.applications {
+        let bill = bill_by_id[&item.bill_id];
+        if bill.currency != dn.currency {
+            return Err(CommandError::refused(
+                "currency_mismatch",
+                format!(
+                    "debit note is in {} but bill {} is in {}; apply it only to bills in the same currency",
+                    dn.currency,
+                    bill.bill_number.as_deref().unwrap_or("(unnumbered)"),
+                    bill.currency
+                ),
+            ));
+        }
+    }
+
     let applied_on = input.applied_on.unwrap_or_else(|| cx.now.date_naive());
     let (actor_kind, actor_id) = actor_identity(cx.actor);
 

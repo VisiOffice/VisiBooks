@@ -1604,3 +1604,57 @@ async fn period_lock_void_reversal_for_debit_note() {
 
     assert_books_tie(&app, &owner, fx.company, "2026-03-31").await;
 }
+
+#[tokio::test]
+async fn apply_refuses_a_bill_in_another_currency() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 25, 12, 0, 0).unwrap());
+
+    let owner = app.person("Owner").await;
+    let fx = setup_ap_company(&app, &owner).await;
+
+    let usd_bill = post_bill_with_lines(
+        &app,
+        &owner,
+        fx.company,
+        fx.vendor,
+        "2026-01-10",
+        "2026-02-10",
+        json!([{ "account_id": fx.expense, "description": "USD bill", "unit_price_cents": 50_000 }]),
+    )
+    .await;
+    let usd_bill_id = id_of(&usd_bill, "bill");
+
+    let eur_dn = TestApp::ok(
+        app.run(
+            &owner,
+            fx.company,
+            "debit_note.create",
+            json!({
+                "contact_id": fx.vendor,
+                "issue_date": "2026-01-22",
+                "currency": "EUR",
+                "lines": [{ "account_id": fx.expense, "description": "Price correction", "unit_price_cents": 10_000 }],
+            }),
+        )
+        .await,
+    );
+    let eur_dn_id = id_of(&eur_dn, "debit_note");
+    TestApp::ok(
+        app.confirm(&owner, fx.company, "debit_note.post", json!({ "id": eur_dn_id }))
+            .await,
+    );
+
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                fx.company,
+                "debit_note.apply",
+                json!({ "id": eur_dn_id, "applications": [{ "bill_id": usd_bill_id, "amount_cents": 5_000 }] }),
+            )
+            .await
+        ),
+        "currency_mismatch"
+    );
+}
