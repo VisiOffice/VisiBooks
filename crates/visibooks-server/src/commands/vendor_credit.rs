@@ -78,8 +78,14 @@ async fn draw_down(cx: &mut Cx<'_>, input: DrawDownInput) -> Result<Value, Comma
 
     // Canonical lock order: lock candidate vendor_payments in ascending ID
     // order FIRST, before `vendor_payment.apply` locks the bill.
-    let raw_credits =
-        vendor_credits::lock_drawable_credits_for_bill(&mut cx.tx, bill.contact_id, &contact_name, bill.id).await?;
+    let raw_credits = vendor_credits::lock_drawable_credits_for_bill(
+        &mut cx.tx,
+        bill.contact_id,
+        &contact_name,
+        bill.id,
+        &bill.currency,
+    )
+    .await?;
     let available = vendor_credit::available_credits(&raw_credits);
     let plan = vendor_credit::plan_draw_down(bill.balance_due_cents, input.limit_cents, &available);
 

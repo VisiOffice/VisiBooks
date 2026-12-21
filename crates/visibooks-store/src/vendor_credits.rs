@@ -95,12 +95,14 @@ pub async fn total_held_cents(tx: &mut Tx) -> anyhow::Result<Cents> {
 /// (respecting the canonical lock order `vendor_payments -> bills` before
 /// `vendor_payment.apply` locks the bill) and returns those eligible to be
 /// drawn down against `bill_id` (excluding payments that already have an active
-/// application to `bill_id`).
+/// application to `bill_id`). Only payments in the bill's `currency` are
+/// eligible: credit held in one currency never settles a bill in another.
 pub async fn lock_drawable_credits_for_bill(
     tx: &mut Tx,
     contact_id: Uuid,
     contact_name: &str,
     bill_id: Uuid,
+    currency: &str,
 ) -> anyhow::Result<Vec<VendorCreditPaymentInput>> {
     // Lock candidate vendor payments in ascending ID order first.
     let payment_rows = sqlx::query(
@@ -108,12 +110,14 @@ pub async fn lock_drawable_credits_for_bill(
                 payment_reference, notes, duplicate_of_vendor_payment_id \
          FROM vendor_payments \
          WHERE contact_id = $1 \
+           AND currency = $2 \
            AND status <> 'void' \
            AND journal_entry_id IS NULL \
          ORDER BY id ASC \
          FOR UPDATE",
     )
     .bind(contact_id)
+    .bind(currency)
     .fetch_all(&mut **tx)
     .await?;
 

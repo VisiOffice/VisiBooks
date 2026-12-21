@@ -1117,3 +1117,65 @@ async fn vendor_credits_are_strictly_isolated_by_company_rls() {
         "duplicate_of_not_found"
     );
 }
+
+/// Credit held in one currency never settles a bill in another: a EUR
+/// overpayment is not drawn down against a USD bill.
+#[tokio::test]
+async fn draw_down_only_spends_credit_in_the_bill_currency() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let s = setup_company(&app).await;
+    let vendor = create_vendor(&app, &s, "Charlie Freight").await;
+
+    let eur_payment = id_of(
+        &TestApp::ok(
+            app.run(
+                &s.owner,
+                s.company,
+                "vendor_payment.record",
+                json!({
+                    "contact_id": vendor,
+                    "paid_at": "2026-08-06",
+                    "amount_cents": 50_000,
+                    "currency": "EUR",
+                    "method": "other",
+                    "status": "confirmed",
+                }),
+            )
+            .await,
+        ),
+        "vendor_payment",
+    );
+    let usd_bill = posted_bill(&app, &s, vendor, 30_000, "INV-3001").await;
+
+    assert_eq!(
+        code(
+            app.run(
+                &s.owner,
+                s.company,
+                "vendor_credit.draw_down",
+                json!({ "bill_id": usd_bill })
+            )
+            .await
+        ),
+        "no_change"
+    );
+    let bill = TestApp::ok(
+        app.run(&s.owner, s.company, "bill.get", json!({ "id": usd_bill }))
+            .await,
+    );
+    assert_eq!(bill["bill"]["balance_due_cents"], 30_000);
+
+    let list = TestApp::ok(
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor_credit.list",
+            json!({ "contact_id": vendor }),
+        )
+        .await,
+    );
+    assert_eq!(list["credits"][0]["vendor_payment_id"], json!(eur_payment));
+    assert_eq!(list["credits"][0]["unapplied_cents"], 50_000);
+}
