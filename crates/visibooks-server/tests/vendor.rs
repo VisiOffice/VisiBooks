@@ -620,7 +620,7 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
             s.company,
             "merchant_mapping.create",
             json!({
-                "normalized_merchant_name": "L A DUMPSTER",
+                "normalized_merchant_name": "METRO DUMPSTER",
                 "contact_id": tidewell,
                 "default_account_id": s.expense,
             }),
