@@ -118,10 +118,7 @@ pub trait StripeConnect: Send + Sync {
 
     /// Deauthorizes our platform from the connected account (`POST /oauth/deauthorize`)
     /// without deleting the customer's Stripe account.
-    fn deauthorize<'a>(
-        &'a self,
-        account_id: &'a str,
-    ) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>>;
+    fn deauthorize<'a>(&'a self, account_id: &'a str) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>>;
 }
 
 /// Default [`StripeConnect`] when Stripe Connect is not configured.
@@ -270,17 +267,11 @@ impl HttpStripeConnect {
         let connect_base_url = validate_stripe_url(&config.connect_base_url, "Stripe Connect base URL")?;
         let secret_key = config.secret_key.trim().to_owned();
         if secret_key.is_empty() {
-            return Err(StripeConnectError::Config(
-                "Stripe secret key must not be empty".into(),
-            ));
+            return Err(StripeConnectError::Config("Stripe secret key must not be empty".into()));
         }
-        HeaderValue::from_str(&format!("Bearer {secret_key}")).map_err(|_| {
-            StripeConnectError::Config("Stripe secret key contains invalid header characters".into())
-        })?;
-        let client_id = config
-            .client_id
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty());
+        HeaderValue::from_str(&format!("Bearer {secret_key}"))
+            .map_err(|_| StripeConnectError::Config("Stripe secret key contains invalid header characters".into()))?;
+        let client_id = config.client_id.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
 
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
@@ -434,10 +425,7 @@ impl StripeConnect for HttpStripeConnect {
         })
     }
 
-    fn deauthorize<'a>(
-        &'a self,
-        account_id: &'a str,
-    ) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>> {
+    fn deauthorize<'a>(&'a self, account_id: &'a str) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>> {
         Box::pin(async move {
             let Some(ref client_id) = self.client_id else {
                 return Ok(DeauthorizeOutcome::Skipped);
@@ -669,84 +657,81 @@ pub async fn handle_webhook(State(state): State<AppState>, headers: HeaderMap, b
     }
 
     let mut deauthorized_company_id = None;
-    match event.event_type.as_str() {
-        "account.application.deauthorized" => {
-            if let Some(ref account_id) = event.account {
-                match store_connect::company_for_account_id(&mut tx, account_id).await {
-                    Ok(Some(company_id)) => {
-                        let apply_res: anyhow::Result<()> = async {
-                            sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
-                                .bind(company_id.to_string())
-                                .execute(&mut *tx)
-                                .await?;
-                            store_connect::clear_connection(&mut tx, company_id, now).await?;
-                            events::append(
-                                &mut tx,
-                                NewEvent {
-                                    company_id,
-                                    kind: "stripe_connect.deauthorized",
-                                    entity_id: Some(company_id),
-                                    actor_kind: ActorKind::System,
-                                    actor_id: None,
-                                    command: None,
-                                    mutation_decision_id: None,
-                                    payload: &json!({
-                                        "event_id": event.id,
-                                        "previous_account_id": account_id,
-                                    }),
-                                    at: now,
-                                },
-                            )
-                            .await?;
-                            sqlx::query("SELECT set_config('visibooks.company_id', '', true)")
-                                .execute(&mut *tx)
-                                .await?;
-                            Ok(())
-                        }
-                        .await;
-
-                        if let Err(err) = apply_res {
-                            tx.rollback().await.ok();
-                            tracing::error!(
-                                error = ?err,
-                                event_id = %event.id,
-                                company_id = %company_id,
-                                "failed to apply Stripe Connect deauthorization webhook"
-                            );
-                            return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(json!({ "error": { "code": "internal", "message": "internal error" } })),
-                            )
-                                .into_response();
-                        }
-                        deauthorized_company_id = Some(company_id);
-                        tracing::info!(
-                            company_id = %company_id,
-                            event_id = %event.id,
-                            "Stripe Connect deauthorized via webhook"
-                        );
-                    }
-                    Ok(None) => {
-                        // Already disconnected or unknown connected account; idempotent no-op.
-                    }
-                    Err(err) => {
-                        tx.rollback().await.ok();
-                        tracing::error!(error = ?err, event_id = %event.id, "failed to resolve Stripe Connect account");
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "error": { "code": "internal", "message": "internal error" } })),
-                        )
-                            .into_response();
-                    }
+    if event.event_type == "account.application.deauthorized"
+        && let Some(ref account_id) = event.account
+    {
+        match store_connect::company_for_account_id(&mut tx, account_id).await {
+            Ok(Some(company_id)) => {
+                let apply_res: anyhow::Result<()> = async {
+                    sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+                        .bind(company_id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                    store_connect::clear_connection(&mut tx, company_id, now).await?;
+                    events::append(
+                        &mut tx,
+                        NewEvent {
+                            company_id,
+                            kind: "stripe_connect.deauthorized",
+                            entity_id: Some(company_id),
+                            actor_kind: ActorKind::System,
+                            actor_id: None,
+                            command: None,
+                            mutation_decision_id: None,
+                            payload: &json!({
+                                "event_id": event.id,
+                                "previous_account_id": account_id,
+                            }),
+                            at: now,
+                        },
+                    )
+                    .await?;
+                    sqlx::query("SELECT set_config('visibooks.company_id', '', true)")
+                        .execute(&mut *tx)
+                        .await?;
+                    Ok(())
                 }
+                .await;
+
+                if let Err(err) = apply_res {
+                    tx.rollback().await.ok();
+                    tracing::error!(
+                        error = ?err,
+                        event_id = %event.id,
+                        company_id = %company_id,
+                        "failed to apply Stripe Connect deauthorization webhook"
+                    );
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": { "code": "internal", "message": "internal error" } })),
+                    )
+                        .into_response();
+                }
+                deauthorized_company_id = Some(company_id);
+                tracing::info!(
+                    company_id = %company_id,
+                    event_id = %event.id,
+                    "Stripe Connect deauthorized via webhook"
+                );
+            }
+            Ok(None) => {
+                // Already disconnected or unknown connected account; idempotent no-op.
+            }
+            Err(err) => {
+                tx.rollback().await.ok();
+                tracing::error!(error = ?err, event_id = %event.id, "failed to resolve Stripe Connect account");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": { "code": "internal", "message": "internal error" } })),
+                )
+                    .into_response();
             }
         }
-        // SEAM(#78): `checkout.session.completed`,
-        // `checkout.session.async_payment_succeeded`, and
-        // `checkout.session.async_payment_failed` land with public invoice
-        // checkout (#78).
-        _ => {}
     }
+    // SEAM(#78): `checkout.session.completed`,
+    // `checkout.session.async_payment_succeeded`, and
+    // `checkout.session.async_payment_failed` land with public invoice
+    // checkout (#78).
 
     if let Err(err) = tx.commit().await {
         tracing::error!(error = ?err, event_id = %event.id, "failed to commit Stripe Connect webhook");
@@ -968,10 +953,7 @@ impl StripeConnect for FakeStripeConnect {
         })
     }
 
-    fn deauthorize<'a>(
-        &'a self,
-        account_id: &'a str,
-    ) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>> {
+    fn deauthorize<'a>(&'a self, account_id: &'a str) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>> {
         Box::pin(async move {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.deauthorize_calls.push(account_id.to_owned());

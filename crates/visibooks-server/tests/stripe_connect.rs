@@ -24,9 +24,7 @@ use visibooks_domain::permissions::{Permission, Role};
 use visibooks_domain::stripe_connect::sign_stripe_webhook;
 use visibooks_domain::stripe_payout::{STRIPE_CONNECT_SOURCE, StripeBalanceTransaction, StripePayout};
 use visibooks_server::router;
-use visibooks_server::stripe_connect::{
-    FakeStripeConnect, STRIPE_CONNECT_WEBHOOK_PATH, StripeConnectWebhookConfig,
-};
+use visibooks_server::stripe_connect::{FakeStripeConnect, STRIPE_CONNECT_WEBHOOK_PATH, StripeConnectWebhookConfig};
 use visibooks_server::stripe_payouts::FakeStripePayouts;
 use visibooks_store::accounts::{self, NewAccount};
 use visibooks_store::bank_transactions::{self, NewImportedTransaction};
@@ -409,7 +407,10 @@ async fn toggle_payment_methods_disconnect_and_permissions() {
     assert_eq!(t1["online_payments_enabled"], false);
     assert_eq!(t1["available"], false);
     assert_eq!(
-        code(app.run(&admin, c, "stripe_connect.toggle", json!({ "enabled": false })).await),
+        code(
+            app.run(&admin, c, "stripe_connect.toggle", json!({ "enabled": false }))
+                .await
+        ),
         "no_change"
     );
     let t2 = TestApp::ok(
@@ -891,11 +892,7 @@ async fn ported_stripe_connect_spec_and_per_company_payout_settlement() {
     let je_fee = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": je_fee_id })).await);
     assert_eq!(
         je_lines_map(&je_fee),
-        HashMap::from([
-            (clearing_id, (99_500, 0)),
-            (fee_id, (500, 0)),
-            (ar_id, (0, 100_000)),
-        ])
+        HashMap::from([(clearing_id, (99_500, 0)), (fee_id, (500, 0)), (ar_id, (0, 100_000)),])
     );
 
     // ── Spec 3: #handle_async_payment_succeeded + per-company payout settlement ─
@@ -986,11 +983,7 @@ async fn ported_stripe_connect_spec_and_per_company_payout_settlement() {
     let ach_je = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": ach_je_id })).await);
     assert_eq!(
         je_lines_map(&ach_je),
-        HashMap::from([
-            (clearing_id, (319_350, 0)),
-            (fee_id, (650, 0)),
-            (ar_id, (0, 320_000)),
-        ])
+        HashMap::from([(clearing_id, (319_350, 0)), (fee_id, (650, 0)), (ar_id, (0, 320_000)),])
     );
 
     let inv_after = TestApp::ok(app.run(&owner, c, "invoice.get", json!({ "id": inv_id })).await);

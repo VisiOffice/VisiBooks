@@ -71,9 +71,7 @@ pub fn parse_accepted_payment_methods(raw: &[String]) -> Result<Vec<AcceptedPaym
             Some(AcceptedPaymentMethod::Card) => has_card = true,
             Some(AcceptedPaymentMethod::Ach) => has_ach = true,
             None => {
-                return Err(format!(
-                    "unknown payment method '{entry}'; allowed: card, ach"
-                ));
+                return Err(format!("unknown payment method '{entry}'; allowed: card, ach"));
             }
         }
     }
@@ -218,10 +216,8 @@ pub fn verify_stripe_webhook_signature(
                 }
                 ts_str = Some(val);
             }
-            "v1" => {
-                if !val.is_empty() {
-                    v1_sigs.push(val);
-                }
+            "v1" if !val.is_empty() => {
+                v1_sigs.push(val);
             }
             _ => {
                 // Ignore other Stripe signature scheme versions (e.g. v0).
@@ -317,10 +313,7 @@ pub fn parse_stripe_webhook_event(raw_body: &[u8]) -> Result<StripeWebhookEvent,
     if event_type.is_empty() {
         return Err(StripeWebhookParseError::MissingEventType);
     }
-    let account = raw
-        .account
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let account = raw.account.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     Ok(StripeWebhookEvent {
         id,
         event_type,
@@ -410,7 +403,12 @@ mod tests {
         let prev_v1 = compute_stripe_webhook_v1(previous, &now.timestamp().to_string(), body);
         let multi_header = format!("t={},v0=deadbeef,v1=0000,v1={prev_v1}", now.timestamp());
         assert_eq!(
-            verify_stripe_webhook_signature(&[primary.as_slice(), previous.as_slice()], Some(&multi_header), body, now),
+            verify_stripe_webhook_signature(
+                &[primary.as_slice(), previous.as_slice()],
+                Some(&multi_header),
+                body,
+                now
+            ),
             Ok(())
         );
 

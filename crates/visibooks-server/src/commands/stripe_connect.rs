@@ -275,7 +275,8 @@ async fn status(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
                 }
             };
 
-            current = store_connect::complete_onboarding(&mut cx.tx, cx.company_id, clearing_id, fee_id, cx.now).await?;
+            current =
+                store_connect::complete_onboarding(&mut cx.tx, cx.company_id, clearing_id, fee_id, cx.now).await?;
             newly_onboarded = true;
 
             cx.emit(

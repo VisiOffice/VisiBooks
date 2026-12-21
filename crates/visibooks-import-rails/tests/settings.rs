@@ -573,10 +573,7 @@ async fn imports_stripe_connect_settings_idempotently_and_flags_bad_rows() {
         dup_rep.flagged
     );
     let mut tx = db.store.begin(dup_rep.company_id).await.unwrap();
-    let s_dup = store_settings::get(&mut tx, dup_rep.company_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let s_dup = store_settings::get(&mut tx, dup_rep.company_id).await.unwrap().unwrap();
     assert_eq!(s_dup.stripe_connect_account_id, None);
     assert_eq!(s_dup.stripe_connect_onboarded_at, None);
     assert!(!s_dup.online_payments_enabled);
@@ -614,10 +611,7 @@ async fn imports_stripe_connect_settings_idempotently_and_flags_bad_rows() {
         );
     }
     let mut tx = db.store.begin(bad_rep.company_id).await.unwrap();
-    let s_bad = store_settings::get(&mut tx, bad_rep.company_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let s_bad = store_settings::get(&mut tx, bad_rep.company_id).await.unwrap().unwrap();
     assert_eq!(s_bad.stripe_connect_account_id, None);
     assert_eq!(s_bad.stripe_connect_onboarded_at, None);
     assert!(!s_bad.online_payments_enabled);

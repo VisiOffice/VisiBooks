@@ -740,9 +740,8 @@ fn parse_stripe_connect_webhook(
 
     let mut cfg = StripeConnectWebhookConfig::new(primary.as_bytes())?;
     if let Some(prev_name) = prev_env {
-        let prev_val = read_env(&prev_name).with_context(|| {
-            format!("previous Stripe Connect webhook secret env var {prev_name:?} is not set")
-        })?;
+        let prev_val = read_env(&prev_name)
+            .with_context(|| format!("previous Stripe Connect webhook secret env var {prev_name:?} is not set"))?;
         if prev_val.is_empty() {
             bail!("previous Stripe Connect webhook secret env var {prev_name:?} must not be empty");
         }
