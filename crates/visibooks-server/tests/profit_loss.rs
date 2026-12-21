@@ -1659,31 +1659,30 @@ async fn cash_basis_refusal_validation_permissions_rest_mcp_and_zero_events() {
     )
     .await;
 
-    // Explicit basis="cash" refused for ungrouped, segment-grouped, and contact-grouped!
+    // Explicit basis="cash" succeeds for ungrouped, segment-grouped, and contact-grouped views.
     for payload in [
-        json!({ "basis": "cash" }),
-        json!({ "basis": "cash", "group_by": "segment_type", "group_by_segment_type_id": seg_type }),
-        json!({ "basis": "cash", "group_by": "contact" }),
+        json!({ "from": "2026-02-01", "to": "2026-02-28", "basis": "cash" }),
+        json!({ "from": "2026-02-01", "to": "2026-02-28", "basis": "cash", "group_by": "segment_type", "group_by_segment_type_id": seg_type }),
+        json!({ "from": "2026-02-01", "to": "2026-02-28", "basis": "cash", "group_by": "contact" }),
     ] {
-        let err = app.run(&owner, c, "report.profit_loss", payload).await.unwrap_err();
-        assert_eq!(err.code(), "cash_basis_not_yet_supported");
-        assert!(err.to_string().contains("#39"));
+        let res = TestApp::ok(app.run(&owner, c, "report.profit_loss", payload).await);
+        assert_eq!(res["basis"], "cash");
+        assert_eq!(res["revenue_total"], 50_000);
     }
 
-    // Company default_basis="cash" also refuses ungrouped and grouped views unless basis="accrual"
+    // Company default_basis="cash" honors cash across ungrouped and grouped views, and basis="accrual" overrides.
     TestApp::ok(
         app.run(&owner, c, "settings.update", json!({ "default_basis": "cash" }))
             .await,
     );
     for payload in [
-        empty(),
-        json!({ "group_by": "segment_type", "group_by_segment_type_id": seg_type }),
-        json!({ "group_by": "contact" }),
+        json!({ "from": "2026-02-01", "to": "2026-02-28" }),
+        json!({ "from": "2026-02-01", "to": "2026-02-28", "group_by": "segment_type", "group_by_segment_type_id": seg_type }),
+        json!({ "from": "2026-02-01", "to": "2026-02-28", "group_by": "contact" }),
     ] {
-        assert_eq!(
-            code(app.run(&owner, c, "report.profit_loss", payload).await),
-            "cash_basis_not_yet_supported"
-        );
+        let res = TestApp::ok(app.run(&owner, c, "report.profit_loss", payload).await);
+        assert_eq!(res["basis"], "cash");
+        assert_eq!(res["revenue_total"], 50_000);
     }
     let override_ok = TestApp::ok(
         app.run(

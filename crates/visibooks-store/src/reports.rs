@@ -4,10 +4,15 @@
 //! These queries load raw ledger inputs; all report arithmetic, normal-balance
 //! signing, sorting, and balance checking live in `visibooks-domain`.
 
-use chrono::NaiveDate;
+use std::collections::HashSet;
+
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::cash_basis::{
+    AccrualLine, CashBasisAccountMeta, CashBasisApplication, CashBasisApplicationKind, CashBasisFilter, CashBasisInput,
+};
 use visibooks_domain::cash_flow::CashFlowEntryLine;
 use visibooks_domain::general_ledger::{ActivityCursor, PostedDetailLine};
 use visibooks_domain::ledger::{AccountTotals, EntryStatus, EntryType, PostedLine, Side};
@@ -793,4 +798,224 @@ pub async fn job_transactions_vendor_summaries(
             transaction_count: r.get("transaction_count"),
         })
         .collect())
+}
+
+// ── Cash-basis reporting inputs (issue #39) ───────────────────────────────────
+
+/// Loads accrual ledger lines (using VisiBooks' single report inclusion rule
+/// [`POSTED_LINES_INCLUSION_WHERE`]), invoice/bill posting entry IDs, and
+/// active payment, credit-note, and bill applications dated on or before
+/// `cutoff` (inclusive) into a [`CashBasisInput`] ready for
+/// [`visibooks_domain::cash_basis::transform_to_cash_basis`].
+pub async fn load_cash_basis_inputs(
+    tx: &mut Tx,
+    accounts: Vec<CashBasisAccountMeta>,
+    cutoff: NaiveDate,
+    filter: ReportLineFilter,
+    group_by_segment_type_id: Option<Uuid>,
+) -> anyhow::Result<CashBasisInput> {
+    let invoice_entry_rows: Vec<Uuid> =
+        sqlx::query_scalar("SELECT journal_entry_id FROM invoices WHERE journal_entry_id IS NOT NULL")
+            .fetch_all(&mut **tx)
+            .await?;
+    let invoice_entry_ids: HashSet<Uuid> = invoice_entry_rows.into_iter().collect();
+
+    let bill_entry_rows: Vec<Uuid> =
+        sqlx::query_scalar("SELECT journal_entry_id FROM bills WHERE journal_entry_id IS NOT NULL")
+            .fetch_all(&mut **tx)
+            .await?;
+    let bill_entry_ids: HashSet<Uuid> = bill_entry_rows.into_iter().collect();
+
+    let mut applications: Vec<CashBasisApplication> = Vec::new();
+    let mut app_source_entry_ids: HashSet<Uuid> = HashSet::new();
+
+    // 1. Active customer payment applications (non-void payment, dated on payment.received_at).
+    let pa_rows = sqlx::query(
+        "SELECT pa.id,
+                pa.payment_id,
+                i.journal_entry_id AS source_journal_entry_id,
+                i.total_cents AS source_total_cents,
+                pa.amount_cents AS applied_amount_cents,
+                p.received_at
+         FROM payment_applications pa
+         JOIN payments p ON p.id = pa.payment_id
+         JOIN invoices i ON i.id = pa.invoice_id
+         WHERE pa.status = 'active'
+           AND p.status <> 'void'
+           AND i.journal_entry_id IS NOT NULL
+           AND (p.received_at AT TIME ZONE 'UTC')::date <= $1
+         ORDER BY (p.received_at AT TIME ZONE 'UTC')::date ASC, pa.id ASC",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r in &pa_rows {
+        let source_je_id: Uuid = r.get("source_journal_entry_id");
+        let received_at: DateTime<Utc> = r.get("received_at");
+        app_source_entry_ids.insert(source_je_id);
+        applications.push(CashBasisApplication {
+            kind: CashBasisApplicationKind::PaymentApplication,
+            application_id: r.get("id"),
+            parent_id: r.get("payment_id"),
+            source_journal_entry_id: source_je_id,
+            source_total: Cents(r.get("source_total_cents")),
+            applied_amount: Cents(r.get("applied_amount_cents")),
+            cash_date: received_at.date_naive(),
+        });
+    }
+
+    // 2. Active credit note applications (posted credit note, dated on applied_on — never created_at).
+    let cna_rows = sqlx::query(
+        "SELECT cna.id,
+                cna.credit_note_id,
+                i.journal_entry_id AS source_journal_entry_id,
+                i.total_cents AS source_total_cents,
+                cna.amount_cents AS applied_amount_cents,
+                cna.applied_on
+         FROM credit_note_applications cna
+         JOIN credit_notes cn ON cn.id = cna.credit_note_id
+         JOIN invoices i ON i.id = cna.invoice_id
+         WHERE cna.status = 'active'
+           AND cn.status = 'posted'
+           AND i.journal_entry_id IS NOT NULL
+           AND cna.applied_on <= $1
+         ORDER BY cna.applied_on ASC, cna.id ASC",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r in &cna_rows {
+        let source_je_id: Uuid = r.get("source_journal_entry_id");
+        app_source_entry_ids.insert(source_je_id);
+        applications.push(CashBasisApplication {
+            kind: CashBasisApplicationKind::CreditNoteApplication,
+            application_id: r.get("id"),
+            parent_id: r.get("credit_note_id"),
+            source_journal_entry_id: source_je_id,
+            source_total: Cents(r.get("source_total_cents")),
+            applied_amount: Cents(r.get("applied_amount_cents")),
+            cash_date: r.get("applied_on"),
+        });
+    }
+
+    // 3. Active vendor bill applications (non-void vendor payment, dated on vendor_payment.paid_at).
+    let ba_rows = sqlx::query(
+        "SELECT ba.id,
+                ba.vendor_payment_id,
+                b.journal_entry_id AS source_journal_entry_id,
+                b.total_cents AS source_total_cents,
+                ba.amount_cents AS applied_amount_cents,
+                vp.paid_at
+         FROM bill_applications ba
+         JOIN vendor_payments vp ON vp.id = ba.vendor_payment_id
+         JOIN bills b ON b.id = ba.bill_id
+         WHERE ba.status = 'active'
+           AND vp.status <> 'void'
+           AND b.journal_entry_id IS NOT NULL
+           AND (vp.paid_at AT TIME ZONE 'UTC')::date <= $1
+         ORDER BY (vp.paid_at AT TIME ZONE 'UTC')::date ASC, ba.id ASC",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r in &ba_rows {
+        let source_je_id: Uuid = r.get("source_journal_entry_id");
+        let paid_at: DateTime<Utc> = r.get("paid_at");
+        app_source_entry_ids.insert(source_je_id);
+        applications.push(CashBasisApplication {
+            kind: CashBasisApplicationKind::BillApplication,
+            application_id: r.get("id"),
+            parent_id: r.get("vendor_payment_id"),
+            source_journal_entry_id: source_je_id,
+            source_total: Cents(r.get("source_total_cents")),
+            applied_amount: Cents(r.get("applied_amount_cents")),
+            cash_date: paid_at.date_naive(),
+        });
+    }
+
+    // SEAM(#90): Load active vendor debit_note_applications dated on applied_on <= cutoff
+    // (joined to posted debit_notes and bills with journal_entry_id IS NOT NULL)
+    // once debit notes (#90) land.
+
+    // 4. Load accrual lines using the single report inclusion rule (posted & reversed, all entry types).
+    let extra_source_ids: Vec<Uuid> = app_source_entry_ids.into_iter().collect();
+    let seg_sql = segment_filter_sql(2, 3);
+    let sql = format!(
+        "SELECT
+             jl.id,
+             jl.journal_entry_id,
+             je.reversal_of_id,
+             jl.account_id,
+             jl.side,
+             jl.amount_cents,
+             je.entry_date,
+             je.status,
+             je.entry_type,
+             jl.memo AS line_memo,
+             je.memo AS entry_memo,
+             je.contact_id,
+             jl.position,
+             {seg_sql} AS matches_segment_filter,
+             gls.segment_id AS group_segment_id
+         {POSTED_LINES_FROM}
+         LEFT JOIN line_segments gls
+             ON gls.journal_line_id = jl.id
+            AND gls.segment_type_id = $4
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND (je.entry_date <= $1 OR je.id = ANY($5))
+         ORDER BY je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC"
+    );
+    let line_rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(cutoff)
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .bind(group_by_segment_type_id)
+        .bind(&extra_source_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    let mut lines = Vec::with_capacity(line_rows.len());
+    for r in &line_rows {
+        let raw_side: &str = r.get("side");
+        let side =
+            Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+        let raw_status: &str = r.get("status");
+        let status = EntryStatus::parse(raw_status)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal entry status in db: {raw_status}"))?;
+        let raw_type: &str = r.get("entry_type");
+        let entry_type = EntryType::parse(raw_type)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+        lines.push(AccrualLine {
+            id: r.get("id"),
+            journal_entry_id: r.get("journal_entry_id"),
+            reversal_of_id: r.get("reversal_of_id"),
+            account_id: r.get("account_id"),
+            side,
+            amount: Cents(r.get("amount_cents")),
+            entry_date: r.get("entry_date"),
+            status,
+            entry_type,
+            line_memo: r.get("line_memo"),
+            entry_memo: r.get("entry_memo"),
+            contact_id: r.get("contact_id"),
+            position: r.get("position"),
+            matches_segment_filter: r.get("matches_segment_filter"),
+            group_segment_id: r.get("group_segment_id"),
+        });
+    }
+
+    Ok(CashBasisInput {
+        accounts,
+        lines,
+        invoice_entry_ids,
+        bill_entry_ids,
+        applications,
+        filter: CashBasisFilter {
+            contact_id: filter.contact_id,
+            segment_filtered: filter.segment_type_id.is_some() || filter.segment_id.is_some(),
+        },
+    })
 }

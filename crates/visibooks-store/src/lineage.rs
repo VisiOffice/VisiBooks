@@ -525,3 +525,221 @@ pub async fn get_person_display_name(tx: &mut Tx, person_id: Uuid) -> anyhow::Re
         .await?;
     Ok(row.and_then(|r| display_name(r.get("name"), r.get("email"))))
 }
+
+// ── Document & cash-basis application lineage (issue #39) ─────────────────────
+
+/// A persisted subledger document (`invoice`, `bill`, `credit_note`, `payment`,
+/// or `vendor_payment`) that originated a journal entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentOriginRow {
+    pub record_type: &'static str,
+    pub relationship: &'static str,
+    pub id: Uuid,
+    pub label: Option<String>,
+    pub total_cents: Option<Cents>,
+}
+
+/// One persisted payment, credit-note, or bill application linked to an invoice
+/// or bill journal entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CashBasisApplicationRow {
+    pub application_type: &'static str,
+    pub application_id: Uuid,
+    pub parent_type: &'static str,
+    pub parent_id: Uuid,
+    pub applied_amount: Cents,
+    pub source_total: Cents,
+    pub cash_date: NaiveDate,
+    pub lifecycle_status: String,
+}
+
+/// Looks up any persisted invoice, bill, credit note, customer payment, or
+/// vendor payment whose `journal_entry_id` matches `entry_id`, along with any
+/// persisted cash-basis applications targeting that invoice or bill.
+pub async fn document_origins_and_applications_for_entry(
+    tx: &mut Tx,
+    entry_id: Uuid,
+) -> anyhow::Result<(Vec<DocumentOriginRow>, Vec<CashBasisApplicationRow>)> {
+    let mut origins = Vec::new();
+    let mut applications = Vec::new();
+
+    // Invoices
+    let inv_rows = sqlx::query(
+        "SELECT id, invoice_number, total_cents
+         FROM invoices
+         WHERE journal_entry_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r in &inv_rows {
+        let invoice_id: Uuid = r.get("id");
+        let total = Cents(r.get("total_cents"));
+        origins.push(DocumentOriginRow {
+            record_type: "invoice",
+            relationship: "invoice_posting",
+            id: invoice_id,
+            label: r.get("invoice_number"),
+            total_cents: Some(total),
+        });
+
+        let pa_rows = sqlx::query(
+            "SELECT pa.id, pa.payment_id, pa.amount_cents, pa.status, p.received_at
+             FROM payment_applications pa
+             JOIN payments p ON p.id = pa.payment_id
+             WHERE pa.invoice_id = $1
+             ORDER BY p.received_at ASC, pa.id ASC",
+        )
+        .bind(invoice_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for pa in &pa_rows {
+            let received_at: DateTime<Utc> = pa.get("received_at");
+            applications.push(CashBasisApplicationRow {
+                application_type: "payment_application",
+                application_id: pa.get("id"),
+                parent_type: "payment",
+                parent_id: pa.get("payment_id"),
+                applied_amount: Cents(pa.get("amount_cents")),
+                source_total: total,
+                cash_date: received_at.date_naive(),
+                lifecycle_status: pa.get("status"),
+            });
+        }
+
+        let cna_rows = sqlx::query(
+            "SELECT id, credit_note_id, amount_cents, applied_on, status
+             FROM credit_note_applications
+             WHERE invoice_id = $1
+             ORDER BY applied_on ASC, id ASC",
+        )
+        .bind(invoice_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for cna in &cna_rows {
+            applications.push(CashBasisApplicationRow {
+                application_type: "credit_note_application",
+                application_id: cna.get("id"),
+                parent_type: "credit_note",
+                parent_id: cna.get("credit_note_id"),
+                applied_amount: Cents(cna.get("amount_cents")),
+                source_total: total,
+                cash_date: cna.get("applied_on"),
+                lifecycle_status: cna.get("status"),
+            });
+        }
+    }
+
+    // Bills
+    let bill_rows = sqlx::query(
+        "SELECT id, bill_number, total_cents
+         FROM bills
+         WHERE journal_entry_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r in &bill_rows {
+        let bill_id: Uuid = r.get("id");
+        let total = Cents(r.get("total_cents"));
+        origins.push(DocumentOriginRow {
+            record_type: "bill",
+            relationship: "bill_posting",
+            id: bill_id,
+            label: r.get("bill_number"),
+            total_cents: Some(total),
+        });
+
+        let ba_rows = sqlx::query(
+            "SELECT ba.id, ba.vendor_payment_id, ba.amount_cents, ba.status, vp.paid_at
+             FROM bill_applications ba
+             JOIN vendor_payments vp ON vp.id = ba.vendor_payment_id
+             WHERE ba.bill_id = $1
+             ORDER BY vp.paid_at ASC, ba.id ASC",
+        )
+        .bind(bill_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        for ba in &ba_rows {
+            let paid_at: DateTime<Utc> = ba.get("paid_at");
+            applications.push(CashBasisApplicationRow {
+                application_type: "bill_application",
+                application_id: ba.get("id"),
+                parent_type: "vendor_payment",
+                parent_id: ba.get("vendor_payment_id"),
+                applied_amount: Cents(ba.get("amount_cents")),
+                source_total: total,
+                cash_date: paid_at.date_naive(),
+                lifecycle_status: ba.get("status"),
+            });
+        }
+
+        // SEAM(#90): Load debit_note_applications for bill_id once debit notes (#90) land.
+    }
+
+    // Credit notes
+    let cn_rows = sqlx::query(
+        "SELECT id, credit_note_number, total_cents
+         FROM credit_notes
+         WHERE journal_entry_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for r in &cn_rows {
+        origins.push(DocumentOriginRow {
+            record_type: "credit_note",
+            relationship: "credit_note_posting",
+            id: r.get("id"),
+            label: r.get("credit_note_number"),
+            total_cents: Some(Cents(r.get("total_cents"))),
+        });
+    }
+
+    // Customer payments (clearing JE)
+    let pay_rows = sqlx::query(
+        "SELECT id, payment_reference, amount_cents
+         FROM payments
+         WHERE journal_entry_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for r in &pay_rows {
+        origins.push(DocumentOriginRow {
+            record_type: "payment",
+            relationship: "payment_posting",
+            id: r.get("id"),
+            label: r.get("payment_reference"),
+            total_cents: Some(Cents(r.get("amount_cents"))),
+        });
+    }
+
+    // Vendor payments (clearing JE)
+    let vp_rows = sqlx::query(
+        "SELECT id, payment_reference, amount_cents
+         FROM vendor_payments
+         WHERE journal_entry_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for r in &vp_rows {
+        origins.push(DocumentOriginRow {
+            record_type: "vendor_payment",
+            relationship: "vendor_payment_posting",
+            id: r.get("id"),
+            label: r.get("payment_reference"),
+            total_cents: Some(Cents(r.get("amount_cents"))),
+        });
+    }
+
+    Ok((origins, applications))
+}

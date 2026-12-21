@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType};
+use visibooks_domain::cash_basis::{self, CashBasisAccountMeta};
 use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::invariants::{
     self as domain, AccountBalanceSnapshot, CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER, CHECK_BALANCE_CHECK_UNAVAILABLE,
@@ -229,16 +230,29 @@ async fn run_isolated(
     }
 }
 
-/// `trial_balance_ties` (accrual): verifies posted non-reversing lines balance
-/// using `visibooks_domain::ledger::trial_balance`.
-///
-/// The cash-basis counterpart lands with cash-basis reporting (issue #39).
+/// `trial_balance_ties`: verifies that both the accrual trial balance and the
+/// transformed cash-basis trial balance tie (`sum(debits) == sum(credits)`),
+/// reading through the single report inclusion rule and cash-basis transform.
 pub fn trial_balance_ties<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
         // Every posted or reversed line, as report.trial_balance reads them.
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
-        Ok(domain::check_trial_balance_ties(&lines)?)
+        let accrual_lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+
+        let all_accounts = accounts::list(cx.tx, None, None).await?;
+        let metas: Vec<CashBasisAccountMeta> = all_accounts
+            .into_iter()
+            .map(|a| CashBasisAccountMeta {
+                id: a.id,
+                sub_type: a.sub_type,
+            })
+            .collect();
+        let cb_input =
+            reports::load_cash_basis_inputs(cx.tx, metas, all_time, reports::ReportLineFilter::default(), None).await?;
+        let cb_ledger = cash_basis::transform_to_cash_basis(&cb_input)?;
+        let cash_lines = cb_ledger.to_as_of_posted_lines(all_time)?;
+
+        Ok(domain::check_trial_balance_ties_both(&accrual_lines, &cash_lines)?)
     })
 }
 
