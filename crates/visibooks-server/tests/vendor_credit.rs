@@ -1,6 +1,6 @@
 //! Integration tests for issue #91: vendor credit on account (overpayments
 //! and duplicate payments), draw-down ordering, duplicate_of validation,
-//! `vendors_hold_credit` invariant, AP control tie-out (`SEAM(#91)`), and
+//! `vendors_hold_credit` invariant, AP control tie-out, and
 //! agent surfaces (`contact.get`, `vendor_credit.*`, `vendor_payment.apply`,
 //! and MCP `apply_vendor_payment`).
 //!
@@ -539,7 +539,7 @@ async fn duplicate_of_validation_enforces_same_vendor_not_void_not_self() {
 
 /// Tests `vendors_hold_credit` invariant (warning <= 90 days, critical > 90 days)
 /// and verifies that `subledger_matches_control` sets held vendor credit aside
-/// so it is not reported as a reconciling error (`SEAM(#91)`).
+/// so it is not reported as a reconciling error.
 #[tokio::test]
 async fn vendors_hold_credit_invariant_and_ap_tieout_set_credit_aside() {
     let Some(app) = TestApp::new().await else {
