@@ -178,3 +178,23 @@ pub async fn find_processing_fee_account(tx: &mut Tx) -> anyhow::Result<Option<A
         None => Ok(None),
     }
 }
+
+/// Returns the subset of `payout_ids` already claimed by an active Stripe payout
+/// posting (`transaction_postings.rule_type = 'stripe_payout'`). A payout settles
+/// one deposit at most once, so these are not offered to matching again.
+pub async fn used_payout_ids(tx: &mut Tx, payout_ids: &[String]) -> anyhow::Result<std::collections::HashSet<String>> {
+    if payout_ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let used: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT evidence->>'payout_id'
+         FROM transaction_postings
+         WHERE lifecycle_status = 'active'
+           AND rule_type = 'stripe_payout'
+           AND evidence->>'payout_id' = ANY($1)",
+    )
+    .bind(payout_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(used.into_iter().collect())
+}

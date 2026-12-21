@@ -1365,3 +1365,42 @@ async fn autopilot_populates_stripe_payout_matched_and_handles_two_payments_in_o
     );
     assert_eq!(settlements_for_txn(&app, fx.company_id, row).await.len(), 2);
 }
+
+#[tokio::test]
+async fn payout_already_settled_does_not_make_a_later_same_amount_payout_ambiguous() {
+    let Some(mut app) = TestApp::new().await else {
+        return;
+    };
+    app.set_now(Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap());
+    let owner = app.person("Owner").await;
+    let fx = setup_fixture(&mut app, &owner).await;
+
+    // First payout settles its deposit.
+    stripe_payment(&app, &owner, &fx, fx.customer_a, 100_500, "pi_first", 0, "2026-10-03").await;
+    let first_row = seed_deposit(&app, &fx, "dep-first", 100_000, d(2026, 10, 3), "STRIPE PAYOUT").await;
+    let (po_a, txns_a) = payout_with_txns(
+        "po_first",
+        100_000,
+        d(2026, 10, 3),
+        vec![bt("payment", 100_500, 500, Some("pi_first"))],
+    );
+    fx.fake.add_payout("acct_northwind_test", po_a, txns_a);
+    let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
+    assert_eq!(res["stripe_payout_matched"], 1);
+    assert_eq!(settlements_for_txn(&app, fx.company_id, first_row).await.len(), 1);
+
+    // Two days later an identical-amount payout arrives. The settled one is
+    // within ±5 days of the new deposit but is used, so it must not compete.
+    stripe_payment(&app, &owner, &fx, fx.customer_a, 100_500, "pi_second", 0, "2026-10-05").await;
+    let second_row = seed_deposit(&app, &fx, "dep-second", 100_000, d(2026, 10, 5), "STRIPE PAYOUT").await;
+    let (po_b, txns_b) = payout_with_txns(
+        "po_second",
+        100_000,
+        d(2026, 10, 5),
+        vec![bt("payment", 100_500, 500, Some("pi_second"))],
+    );
+    fx.fake.add_payout("acct_northwind_test", po_b, txns_b);
+    let res2 = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
+    assert_eq!(res2["stripe_payout_matched"], 1);
+    assert_eq!(settlements_for_txn(&app, fx.company_id, second_row).await.len(), 1);
+}

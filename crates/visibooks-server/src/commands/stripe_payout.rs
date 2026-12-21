@@ -184,6 +184,13 @@ pub(crate) async fn settle_in_tx(
         }
     };
 
+    // "Exactly one UNUSED payout": a payout already settled against an earlier
+    // deposit must not compete again, or it would make a later identical-amount
+    // payout look ambiguous forever.
+    let payout_ids: Vec<String> = payouts.iter().map(|p| p.id.clone()).collect();
+    let used = store_stripe::used_payout_ids(&mut cx.tx, &payout_ids).await?;
+    let payouts: Vec<StripePayout> = payouts.into_iter().filter(|p| !used.contains(&p.id)).collect();
+
     let match_outcome = domain::match_rows_to_payouts(&candidates, &payouts);
     for s in match_outcome.skipped {
         let payout_id = s.reason.payout_id().map(str::to_owned);
