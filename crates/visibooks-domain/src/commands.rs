@@ -55,6 +55,7 @@ mod setup;
 mod tax_document;
 mod tax_rate;
 mod transfer;
+mod vendor_credit;
 mod vendor_payment;
 
 /// How much ceremony a command needs before it runs.
@@ -153,6 +154,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     tax_document::COMMANDS,
     tax_rate::COMMANDS,
     transfer::COMMANDS,
+    vendor_credit::COMMANDS,
     vendor_payment::COMMANDS,
 ];
 

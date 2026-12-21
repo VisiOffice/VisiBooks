@@ -18,6 +18,7 @@ use visibooks_domain::invariants::{
     CHECK_DISCONNECTED_FEED, CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
     CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS, CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST,
     CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES,
+    CHECK_VENDORS_HOLD_CREDIT,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::period::{
@@ -145,6 +146,7 @@ async fn clean_open_period_returns_complete_payload_ready_score_100_and_closes()
         json!([
             CHECK_TRIAL_BALANCE_TIES,
             CHECK_SUBLEDGER_MATCHES_CONTROL,
+            CHECK_VENDORS_HOLD_CREDIT,
             CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER,
             CHECK_CLEARING_COMES_BACK_TO_ZERO,
             CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,

@@ -472,7 +472,7 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "apply_vendor_payment",
         phase: Some(4),
         status: VerbStatus::Carried,
-        command: None,
+        command: Some("vendor_payment.apply"),
         variant: None,
         rails_route: "POST /api/v1/books/agent/apply_vendor_payment",
         rails_scope: "agent:settle",

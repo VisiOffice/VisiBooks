@@ -8,10 +8,12 @@ use visibooks_domain::contact::{
     self, ContactJournalLineInput, ContactType, ContactValidationError, DuplicateCandidate, MAX_EMAIL_CHARS,
     MAX_EXTERNAL_CHARS, MAX_PHONE_CHARS, MAX_TAX_ID_CHARS, MergeProfile,
 };
+use visibooks_domain::vendor_credit;
 use visibooks_store::accounts;
 use visibooks_store::contacts::{
     self, Contact, ContactFilter, ContactMatch, DeleteError, NewContact, UpdateContact, WriteError,
 };
+use visibooks_store::vendor_credits;
 
 use super::{CommandError, Cx, parse};
 
@@ -235,10 +237,18 @@ async fn get(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     let summary = contact::summarize_lines(&summary_inputs);
     posted_lines.truncate(MAX_RECENT_LINES);
 
+    // SEAM(#98): Full `get_vendor` (name resolution, open bills, net_due_minor,
+    // recent payments) belongs to issue #98 and reuses these vendor credit helpers.
+    let credit_inputs = vendor_credits::load_credit_inputs(&mut cx.tx, Some(c.id)).await?;
+    let credits = vendor_credit::available_credits(&credit_inputs);
+    let credit_on_account_cents: visibooks_domain::Cents = credits.iter().map(|p| p.unapplied_cents).sum();
+
     Ok(json!({
         "contact": ContactView::from(&c),
         "summary": summary,
         "recent_lines": posted_lines,
+        "credit_on_account_cents": credit_on_account_cents,
+        "vendor_credits": credits,
     }))
 }
 
