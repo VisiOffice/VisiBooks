@@ -21,7 +21,7 @@ use visibooks_store::vendor_payments::{
     self, BillApplication, BillApplicationWithBill, NewBillApplication, NewVendorPayment, UpdateVendorPayment,
     VendorPayment, VendorPaymentFilter, WriteError,
 };
-use visibooks_store::{contacts, journal, periods, settings};
+use visibooks_store::{contacts, debit_notes, journal, periods, settings};
 
 use super::journal as journal_cmd;
 use super::payment as payment_cmd;
@@ -366,16 +366,15 @@ async fn ensure_duplicate_target(
 }
 
 /// Recomputes and persists `amount_paid_cents` and `balance_due_cents` on a
-/// locked posted bill strictly from its active applications (never touching
-/// document totals), returning the updated bill alongside its derived
-/// `payment_queued` / `payment_status`.
-async fn recompute_and_save_bill_balances(
+/// locked posted bill strictly from its active applications (vendor payments +
+/// debit notes, never touching document totals), returning the updated bill
+/// alongside its derived `payment_queued` / `payment_status`.
+pub async fn recompute_and_save_bill_balances(
     cx: &mut Cx<'_>,
     bill: &Bill,
 ) -> Result<(Bill, RecomputedBillPaymentState), CommandError> {
     let active_payments = vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
-    // SEAM(#90): add active debit_applications sum once vendor debit notes (#90) land.
-    let active_debits = Cents::ZERO;
+    let active_debits = debit_notes::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
     let has_pending_payment = vendor_payments::bill_has_pending_payment(&mut cx.tx, bill.id).await?;
 
     let state = vendor_payment::recompute_bill_payment_state(
@@ -399,6 +398,64 @@ async fn recompute_and_save_bill_balances(
     .ok_or_else(|| CommandError::conflict_with("bill_not_payable", "bill is no longer posted", Map::new()))?;
 
     Ok((updated, state))
+}
+
+/// Shared single payable-bill loader for both `vendor_payment.apply` and
+/// `debit_note.apply`:
+/// - Ensures every requested bill exists in `bill_by_id`.
+/// - Loads both active vendor-payment applications (`bill_applications`) and
+///   active debit-note applications (`debit_note_applications`) for each bill.
+/// - Returns [`BillApplicationTarget`]s checked against the single
+///   [`check_bill_payable_for_application`] /
+///   [`vendor_payment::ensure_bill_payable_for_application`] rule.
+pub async fn load_payable_bill_targets(
+    cx: &mut Cx<'_>,
+    bill_by_id: &HashMap<Uuid, &Bill>,
+    items: &[(Uuid, Cents)],
+) -> Result<Vec<BillApplicationTarget>, CommandError> {
+    let mut missing = Vec::new();
+    for &(bill_id, _) in items {
+        if !bill_by_id.contains_key(&bill_id) {
+            missing.push(bill_id.to_string());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(CommandError::refused(
+            "bill_not_found",
+            format!("bill(s) not found: {}", missing.join(", ")),
+        ));
+    }
+
+    let mut targets = Vec::with_capacity(items.len());
+    for &(bill_id, amount) in items {
+        let bill = bill_by_id[&bill_id];
+        let active_bill_payments = vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
+        let active_bill_debits = debit_notes::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
+        targets.push(BillApplicationTarget {
+            bill_id: bill.id,
+            amount,
+            bill_status: bill.status,
+            bill_contact_id: bill.contact_id,
+            bill_total_cents: bill.total_cents,
+            active_payment_applied_cents: active_bill_payments,
+            active_debit_applied_cents: active_bill_debits,
+        });
+    }
+
+    // SEAM(#96, #97): Payvy AP ownership guard (`refuse_payvy_bill!`) belongs to
+    // Payvy; when Payvy AP ownership lands, enforce that Payvy-posted bills only
+    // accept applications made inside the Payvy recording context.
+
+    Ok(targets)
+}
+
+/// Shared single payable-bill rule exposed from `commands/vendor_payment.rs`
+/// so vendor payments and vendor debit notes enforce identical eligibility.
+pub fn check_bill_payable_for_application(
+    target: &BillApplicationTarget,
+    expected_contact_id: Uuid,
+) -> Result<(), CommandError> {
+    vendor_payment::ensure_bill_payable_for_application(target, expected_contact_id).map_err(app_err)
 }
 
 /// Locks every bill referenced by active applications of `vendor_payment_id`
@@ -1360,8 +1417,7 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
                     let bill = by_id[&item.bill_id];
                     let active_bill_payments =
                         vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
-                    // SEAM(#90): query active debit_applications sum once vendor debit notes (#90) land.
-                    let active_bill_debits = Cents::ZERO;
+                    let active_bill_debits = debit_notes::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
                     targets.push(BillApplicationTarget {
                         bill_id: bill.id,
                         amount: item.amount_cents,
@@ -1430,35 +1486,12 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     let bill_by_id: HashMap<Uuid, &Bill> = locked_bills.iter().map(|b| (b.id, b)).collect();
 
     if draws_down_existing {
-        let mut missing = Vec::new();
-        for item in &input.applications {
-            if !bill_by_id.contains_key(&item.bill_id) {
-                missing.push(item.bill_id.to_string());
-            }
-        }
-        if !missing.is_empty() {
-            return Err(CommandError::refused(
-                "bill_not_found",
-                format!("bill(s) not found: {}", missing.join(", ")),
-            ));
-        }
-
-        let mut targets = Vec::with_capacity(input.applications.len());
-        for item in &input.applications {
-            let bill = bill_by_id[&item.bill_id];
-            let active_bill_payments = vendor_payments::active_applied_sum_for_bill(&mut cx.tx, bill.id).await?;
-            // SEAM(#90): query active debit_applications sum once vendor debit notes (#90) land.
-            let active_bill_debits = Cents::ZERO;
-            targets.push(BillApplicationTarget {
-                bill_id: bill.id,
-                amount: item.amount_cents,
-                bill_status: bill.status,
-                bill_contact_id: bill.contact_id,
-                bill_total_cents: bill.total_cents,
-                active_payment_applied_cents: active_bill_payments,
-                active_debit_applied_cents: active_bill_debits,
-            });
-        }
+        let requested_pairs: Vec<(Uuid, Cents)> = input
+            .applications
+            .iter()
+            .map(|item| (item.bill_id, item.amount_cents))
+            .collect();
+        let targets = load_payable_bill_targets(cx, &bill_by_id, &requested_pairs).await?;
 
         vendor_payment::validate_bill_application_batch(
             payment_row.status,
@@ -1485,10 +1518,6 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     }
 
     let batch_applied = requested_sum;
-
-    // SEAM(#96, #97): Payvy AP ownership guard (`refuse_payvy_bill!`) belongs to
-    // Payvy; when Payvy AP ownership lands, enforce that Payvy-posted bills only
-    // accept applications made inside the Payvy recording context.
 
     let applied_on = input.applied_on.unwrap_or_else(|| payment_row.paid_at.date_naive());
     let (actor_kind, actor_id) = actor_identity(cx.actor);

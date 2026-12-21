@@ -23,6 +23,7 @@ mod contact;
 pub(crate) mod contact_statement;
 mod credit_note;
 mod csv_import;
+mod debit_note;
 mod escrow_change;
 mod existing_entry_match;
 mod feed_csv_upload;
@@ -752,6 +753,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "credit_note" => credit_note::run(cx, name, input).await,
         "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
+        "debit_note" => debit_note::run(cx, name, input).await,
         "invoice" => invoice::run(cx, name, input).await,
         "escrow_change" => escrow_change::run(cx, name, input).await,
         "fixed_asset" => fixed_asset::run(cx, name, input).await,

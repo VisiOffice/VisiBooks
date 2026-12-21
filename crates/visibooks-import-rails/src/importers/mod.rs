@@ -16,6 +16,7 @@ pub mod connections;
 pub mod contacts;
 pub mod credit_notes;
 pub mod csv_uploads;
+pub mod debit_notes;
 pub mod events;
 pub mod feed_csv_uploads;
 pub mod feed_overlap_decisions;
@@ -154,6 +155,8 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(inventory::InventoryItemsImporter),
         Box::new(bills::BillsImporter),
         Box::new(bill_sequences::BillSequencesImporter),
+        Box::new(debit_notes::DebitNotesImporter),
+        Box::new(debit_notes::DebitNoteApplicationsImporter),
         Box::new(inventory::InventoryMovementsImporter),
         Box::new(transaction_matches::TransactionMatchesImporter),
         Box::new(reconciliations::ReconciliationsImporter),

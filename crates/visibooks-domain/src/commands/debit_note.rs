@@ -1,0 +1,77 @@
+use super::{CommandSpec, RiskTier};
+use crate::permissions::Permission;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "debit_note.list",
+        summary: "List the company's vendor debit notes newest first, optionally filtered by status, vendor contact, issue date range, unapplied balance, or search query.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["draft","posted","void"]},"contact_id":{"type":"string","format":"uuid"},"from":{"type":"string","format":"date","description":"Inclusive start issue_date (YYYY-MM-DD)."},"to":{"type":"string","format":"date","description":"Inclusive end issue_date (YYYY-MM-DD)."},"unapplied_only":{"type":"boolean","description":"When true, return only posted debit notes with balance_remaining_cents > 0."},"query":{"type":"string","description":"Case-insensitive substring search on debit_note_number or vendor contact name."},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum rows to return (default 100, max 500)."}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.get",
+        summary: "Fetch one vendor debit note with its lines, active bill applications, and voided application history.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.create",
+        summary: "Create a draft vendor debit note with nested lines. Purchase-side tax rates are validated, every line names an account or inventory item, and totals are computed automatically.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["contact_id","issue_date"],"properties":{"contact_id":{"type":"string","format":"uuid"},"issue_date":{"type":"string","format":"date"},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$","description":"3-letter ISO currency code. Defaults to USD."},"tax_cents":{"type":"integer","minimum":0,"description":"Optional header-level tax in integer cents (>= 0). Replaced by the sum of line taxes whenever line tax > 0."},"reason":{"type":["string","null"],"maxLength":200},"notes":{"type":["string","null"],"maxLength":10000},"lines":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["unit_price_cents"],"properties":{"account_id":{"type":["string","null"],"format":"uuid"},"item_id":{"type":["string","null"],"format":"uuid"},"description":{"type":["string","null"],"maxLength":2000},"quantity":{"type":"string","description":"Positive decimal string with at most 4 decimals (e.g. \"1\", \"2.5\"). Defaults to \"1\"."},"unit_price_cents":{"type":"integer","minimum":0},"tax_rate_id":{"type":["string","null"],"format":"uuid"},"tax_amount_cents":{"type":"integer","minimum":0,"description":"Optional unrated line tax in cents (>= 0). Ignored when tax_rate_id is set."},"position":{"type":"integer","minimum":0}}}}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.update",
+        summary: "Update a draft vendor debit note. Refuses posted or void debit notes. When lines is provided, nested lines are replaced as a whole and totals are recomputed.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"contact_id":{"type":"string","format":"uuid"},"issue_date":{"type":"string","format":"date"},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$"},"tax_cents":{"type":"integer","minimum":0},"reason":{"type":["string","null"],"maxLength":200},"notes":{"type":["string","null"],"maxLength":10000},"lines":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["unit_price_cents"],"properties":{"account_id":{"type":["string","null"],"format":"uuid"},"item_id":{"type":["string","null"],"format":"uuid"},"description":{"type":["string","null"],"maxLength":2000},"quantity":{"type":"string","description":"Positive decimal string with at most 4 decimals (e.g. \"1\", \"2.5\"). Defaults to \"1\"."},"unit_price_cents":{"type":"integer","minimum":0},"tax_rate_id":{"type":["string","null"],"format":"uuid"},"tax_amount_cents":{"type":"integer","minimum":0},"position":{"type":"integer","minimum":0}}}}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.delete",
+        summary: "Permanently delete a draft vendor debit note and its lines. Refuses posted or void debit notes. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.post",
+        summary: "Post a draft vendor debit note to Accounts Payable: assigns the next DN- number from the shared bill sequence, snapshots line tax rates, posts the balanced Dr AP / Cr expense, inventory, COGS, and tax journal entry, records outbound stock movements for returned items on hand, and marks the note posted. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.apply",
+        summary: "Apply a posted vendor debit note to one or more posted bills of the same vendor without posting a second journal entry. Enforces total applied <= debit note total and paid + debited <= bill total via the shared payable-bill rule, and updates bill paid/balance only.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","applications"],"properties":{"id":{"type":"string","format":"uuid"},"applications":{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"required":["bill_id","amount_cents"],"properties":{"bill_id":{"type":"string","format":"uuid"},"amount_cents":{"type":"integer","minimum":1}}}},"applied_on":{"type":["string","null"],"format":"date","description":"Accounting date for the application (YYYY-MM-DD). Defaults to today."}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.unapply",
+        summary: "Void a single active debit note application (preserving it as history) and recompute both the bill's paid/balance due and the debit note's applied/remaining amounts.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["application_id"],"properties":{"application_id":{"type":"string","format":"uuid"},"reason":{"type":["string","null"],"maxLength":200,"description":"Reason for voiding the application (defaults to \"unapplied\")."}}}"#,
+    },
+    CommandSpec {
+        name: "debit_note.void",
+        summary: "Void a posted vendor debit note with no active applications, reversing its posted journal entry in place (or void-reversing into today's open period when the original period is closed) and reversing its outbound inventory movements. Person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"reversal_date":{"type":["string","null"],"format":"date","description":"Optional reversal date when the original entry's period is closed (defaults to today)."}}}"#,
+    },
+];

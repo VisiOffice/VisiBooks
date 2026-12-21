@@ -936,9 +936,40 @@ pub async fn load_cash_basis_inputs(
         });
     }
 
-    // SEAM(#90): Load active vendor debit_note_applications dated on applied_on <= cutoff
-    // (joined to posted debit_notes and bills with journal_entry_id IS NOT NULL)
-    // once debit notes (#90) land.
+    // 3b. Active vendor debit note applications (posted debit note, dated on applied_on <= cutoff).
+    let dna_rows = sqlx::query(
+        "SELECT dna.id,
+                dna.debit_note_id,
+                b.journal_entry_id AS source_journal_entry_id,
+                b.total_cents AS source_total_cents,
+                dna.amount_cents AS applied_amount_cents,
+                dna.applied_on
+         FROM debit_note_applications dna
+         JOIN debit_notes dn ON dn.id = dna.debit_note_id
+         JOIN bills b ON b.id = dna.bill_id
+         WHERE dna.status = 'active'
+           AND dn.status = 'posted'
+           AND b.journal_entry_id IS NOT NULL
+           AND dna.applied_on <= $1
+         ORDER BY dna.applied_on ASC, dna.id ASC",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for r in &dna_rows {
+        let source_je_id: Uuid = r.get("source_journal_entry_id");
+        app_source_entry_ids.insert(source_je_id);
+        applications.push(CashBasisApplication {
+            kind: CashBasisApplicationKind::DebitNoteApplication,
+            application_id: r.get("id"),
+            parent_id: r.get("debit_note_id"),
+            source_journal_entry_id: source_je_id,
+            source_total: Cents(r.get("source_total_cents")),
+            applied_amount: Cents(r.get("applied_amount_cents")),
+            cash_date: r.get("applied_on"),
+        });
+    }
 
     // 4. Load accrual lines using the single report inclusion rule (posted & reversed, all entry types).
     let extra_source_ids: Vec<Uuid> = app_source_entry_ids.into_iter().collect();

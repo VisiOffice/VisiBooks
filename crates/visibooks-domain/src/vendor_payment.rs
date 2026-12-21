@@ -474,6 +474,52 @@ impl BillApplicationError {
     }
 }
 
+/// Single payable-bill rule shared by vendor payments and vendor debit notes.
+///
+/// A bill can receive a payment or debit-note application iff:
+/// - `amount > 0`,
+/// - its status is `Posted` (which in VisiBooks covers Rails `posted`,
+///   `matched`, `approved`, and `partially_paid`; `Draft` and `Void` are refused),
+/// - it belongs to `expected_contact_id`, and
+/// - `active_payment_applied_cents + active_debit_applied_cents + amount <= bill_total_cents`.
+pub fn ensure_bill_payable_for_application(
+    t: &BillApplicationTarget,
+    expected_contact_id: Uuid,
+) -> Result<(), BillApplicationError> {
+    if t.amount <= Cents::ZERO {
+        return Err(BillApplicationError::NonPositiveAmount);
+    }
+    match t.bill_status {
+        BillStatus::Void => return Err(BillApplicationError::BillVoid { bill_id: t.bill_id }),
+        BillStatus::Draft => {
+            return Err(BillApplicationError::BillNotPayable {
+                bill_id: t.bill_id,
+                status: t.bill_status,
+            });
+        }
+        BillStatus::Posted => {}
+    }
+    if t.bill_contact_id != expected_contact_id {
+        return Err(BillApplicationError::DifferentVendor { bill_id: t.bill_id });
+    }
+    let already_settled = t
+        .active_payment_applied_cents
+        .checked_add(t.active_debit_applied_cents)
+        .ok_or(BillApplicationError::Overflow)?;
+    let projected = already_settled
+        .checked_add(t.amount)
+        .ok_or(BillApplicationError::Overflow)?;
+    if projected > t.bill_total_cents {
+        let remaining = Cents(t.bill_total_cents.0.saturating_sub(already_settled.0));
+        return Err(BillApplicationError::ExceedsBillBalance {
+            bill_id: t.bill_id,
+            amount: t.amount,
+            remaining_balance: remaining,
+        });
+    }
+    Ok(())
+}
+
 /// Validates a batch of bill applications against payment status, bill payable
 /// state, vendor identity, active-application uniqueness, payment headroom, and
 /// each bill's remaining balance (accounting for both existing active bill
@@ -538,21 +584,7 @@ pub fn validate_bill_application_batch(
     }
 
     for t in targets {
-        let already_settled = t
-            .active_payment_applied_cents
-            .checked_add(t.active_debit_applied_cents)
-            .ok_or(BillApplicationError::Overflow)?;
-        let projected = already_settled
-            .checked_add(t.amount)
-            .ok_or(BillApplicationError::Overflow)?;
-        if projected > t.bill_total_cents {
-            let remaining = Cents(t.bill_total_cents.0.saturating_sub(already_settled.0));
-            return Err(BillApplicationError::ExceedsBillBalance {
-                bill_id: t.bill_id,
-                amount: t.amount,
-                remaining_balance: remaining,
-            });
-        }
+        ensure_bill_payable_for_application(t, payment_contact_id)?;
     }
 
     Ok(batch_total)

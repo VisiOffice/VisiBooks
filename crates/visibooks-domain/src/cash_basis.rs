@@ -11,26 +11,22 @@
 //!    while closing retained earnings on as-of statements).
 //! 3. **Active applications** (customer payment applications dated on
 //!    `payment.received_at`, credit note applications dated on `applied_on`,
-//!    and vendor bill applications dated on `vendor_payment.paid_at`) bring
-//!    back the source invoice's or bill's non-AR/AP lines prorated in exact
-//!    integer cents via largest-remainder allocation (no floats), each
-//!    carrying synthetic lineage to its source journal line and application.
+//!    vendor bill applications dated on `vendor_payment.paid_at`, and vendor
+//!    debit note applications dated on `applied_on`) bring back the source
+//!    invoice's or bill's non-AR/AP lines prorated in exact integer cents via
+//!    largest-remainder allocation (no floats), each carrying synthetic lineage
+//!    to its source journal line and application.
 //! 4. **The orphan rule (non-negotiable):** AR/AP lines on non-invoice/bill
 //!    entries (such as a bank row categorized directly to A/R or A/P, an
-//!    unapplied or partly applied payment, or a credit note) are never dropped
-//!    one-sided. Their net unapplied amount is routed to a synthetic
-//!    `"Unapplied payments (customer)"` liability account (`UNAPPLIED-AR`) or
-//!    `"Unapplied payments (vendor)"` asset account (`UNAPPLIED-AP`), offset by
-//!    each application's balancing entry. Wherever every AR/AP movement has an
-//!    application behind it, the unapplied bucket nets to zero and is omitted;
-//!    wherever unapplied or orphan cash remains, it appears on the synthetic
-//!    unapplied account so cash-basis trial balances and balance sheets always
-//!    tie.
-//!
-//! SEAM(#90): Vendor debit note applications will be accepted as a fourth
-//! [`CashBasisApplicationKind`] variant once debit notes land (dated on
-//! `applied_on`, prorating the bill's non-AP lines with a balancing credit to
-//! [`UNAPPLIED_VENDOR_PREPAYMENTS_ACCOUNT_ID`]).
+//!    unapplied or partly applied payment, a credit note, or a debit note) are
+//!    never dropped one-sided. Their net unapplied amount is routed to a
+//!    synthetic `"Unapplied payments (customer)"` liability account
+//!    (`UNAPPLIED-AR`) or `"Unapplied payments (vendor)"` asset account
+//!    (`UNAPPLIED-AP`), offset by each application's balancing entry. Wherever
+//!    every AR/AP movement has an application behind it, the unapplied bucket
+//!    nets to zero and is omitted; wherever unapplied or orphan cash remains,
+//!    it appears on the synthetic unapplied account so cash-basis trial
+//!    balances and balance sheets always tie.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -168,7 +164,7 @@ pub enum CashBasisApplicationKind {
     PaymentApplication,
     CreditNoteApplication,
     BillApplication,
-    // SEAM(#90): DebitNoteApplication lands with vendor debit notes (#90).
+    DebitNoteApplication,
 }
 
 impl CashBasisApplicationKind {
@@ -177,6 +173,7 @@ impl CashBasisApplicationKind {
             CashBasisApplicationKind::PaymentApplication => "payment_application",
             CashBasisApplicationKind::CreditNoteApplication => "credit_note_application",
             CashBasisApplicationKind::BillApplication => "bill_application",
+            CashBasisApplicationKind::DebitNoteApplication => "debit_note_application",
         }
     }
 
@@ -202,6 +199,8 @@ pub struct CashBasisLineage {
     pub credit_note_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vendor_payment_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debit_note_id: Option<Uuid>,
     pub applied_amount: Cents,
     pub source_total: Cents,
 }
@@ -624,6 +623,7 @@ fn format_synthetic_memo(
         CashBasisApplicationKind::PaymentApplication => format!("cash basis — payment {}", app.parent_id),
         CashBasisApplicationKind::CreditNoteApplication => format!("cash basis — credit note {}", app.parent_id),
         CashBasisApplicationKind::BillApplication => format!("cash basis — vendor payment {}", app.parent_id),
+        CashBasisApplicationKind::DebitNoteApplication => format!("cash basis — debit note {}", app.parent_id),
     };
     match base {
         Some(text) => format!("{text} ({suffix})"),
@@ -860,6 +860,7 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
                 payment_id: (app.kind == CashBasisApplicationKind::PaymentApplication).then_some(app.parent_id),
                 credit_note_id: (app.kind == CashBasisApplicationKind::CreditNoteApplication).then_some(app.parent_id),
                 vendor_payment_id: (app.kind == CashBasisApplicationKind::BillApplication).then_some(app.parent_id),
+                debit_note_id: (app.kind == CashBasisApplicationKind::DebitNoteApplication).then_some(app.parent_id),
                 applied_amount: app.applied_amount,
                 source_total: app.source_total,
             };
@@ -884,10 +885,6 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
             });
         }
     }
-
-    // SEAM(#90): Vendor debit note applications will be processed here using
-    // the exact same prorate_signed_cents + unapplied_ap_by_date path once
-    // debit notes (#90) land.
 
     // Part 4: Emit per-date netted synthetic unapplied lines whenever non-zero.
     // On clean same-day payment + application dates, the net is 0 and nothing

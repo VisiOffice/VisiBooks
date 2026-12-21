@@ -986,7 +986,7 @@ async fn require_accrual_books(cx: &mut Cx<'_>) -> Result<(), CommandError> {
 
 /// Resolves the COGS expense account for `item` without implicitly creating any
 /// account (per issue #119).
-async fn resolve_cogs_account(cx: &mut Cx<'_>, item: &InventoryItem) -> Result<Account, CommandError> {
+pub(crate) async fn resolve_cogs_account(cx: &mut Cx<'_>, item: &InventoryItem) -> Result<Account, CommandError> {
     if let Some(acct_id) = item.cogs_account_id {
         let acct = ensure_cogs_account(cx, acct_id).await?;
         if !acct.active {
