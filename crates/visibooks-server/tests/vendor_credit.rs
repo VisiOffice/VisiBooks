@@ -1021,13 +1021,37 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     let conflict_err: Value = serde_json::from_str(conflict["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(conflict_err["code"], "duplicate_of_conflict");
 
-    //    e) SEAM(#99): non-duplicate new payment creation and notify_vendor=true are refused clearly.
-    let seam_99 = mcp(
+    //    e) Issue #99: non-duplicate new payment creation succeeds atomically, while
+    //       notify_vendor=true is refused clearly (belongs to Payvy).
+    let notify_refused = mcp(
         &app,
         &post_key,
         json!({
             "jsonrpc": "2.0",
             "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_vendor_payment",
+                "arguments": {
+                    "dry_run": false,
+                    "notify_vendor": true,
+                    "applications": [{ "bill_id": bill_1528, "amount_minor": 10_000 }],
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(notify_refused["result"]["isError"], true);
+    let notify_err: Value =
+        serde_json::from_str(notify_refused["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(notify_err["code"], "notify_vendor_unsupported");
+
+    let new_pay_res = mcp(
+        &app,
+        &post_key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 120,
             "method": "tools/call",
             "params": {
                 "name": "apply_vendor_payment",
@@ -1039,9 +1063,13 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
         }),
     )
     .await;
-    assert_eq!(seam_99["result"]["isError"], true);
-    let seam_99_err: Value = serde_json::from_str(seam_99["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(seam_99_err["code"], "payment_required");
+    assert!(new_pay_res["result"]["isError"].is_null());
+    let new_pay_body: Value =
+        serde_json::from_str(new_pay_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(new_pay_body["draws_down_existing"], false);
+    assert!(new_pay_body["duplicate_of_vendor_payment_id"].is_null());
+    assert_eq!(new_pay_body["applied_cents"], 10_000);
+    assert_eq!(new_pay_body["applications"][0]["balance_after_cents"], 310_900);
 
     //    f) Agent key without Permission::Post is refused.
     let forbidden = mcp(
@@ -1178,4 +1206,129 @@ async fn draw_down_only_spends_credit_in_the_bill_currency() {
     );
     assert_eq!(list["credits"][0]["vendor_payment_id"], json!(eur_payment));
     assert_eq!(list["credits"][0]["unapplied_cents"], 50_000);
+}
+
+/// Only confirmed vendor payments count as vendor credit on account.
+/// A pending vendor payment with an unapplied remainder is excluded from
+/// `vendor_credit.list`, `contact.get`, `vendor_credit.draw_down`, and
+/// `vendors_hold_credit` until confirmed.
+#[tokio::test]
+async fn pending_vendor_payment_is_excluded_from_vendor_credit_draw_down_and_invariant() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let s = setup_company(&app).await;
+    app.set_now(Utc.with_ymd_and_hms(2026, 8, 10, 12, 0, 0).unwrap());
+
+    let vendor = create_vendor(&app, &s, "Pending Credit Vendor").await;
+
+    let pending_vp = id_of(
+        &TestApp::ok(
+            app.run(
+                &s.owner,
+                s.company,
+                "vendor_payment.record",
+                json!({
+                    "contact_id": vendor,
+                    "paid_at": "2026-08-01",
+                    "amount_cents": 45_000,
+                    "currency": "USD",
+                    "method": "ach",
+                    "status": "pending",
+                }),
+            )
+            .await,
+        ),
+        "vendor_payment",
+    );
+
+    // 1. `vendor_credit.list` ignores pending payment.
+    let list_before = TestApp::ok(
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor_credit.list",
+            json!({ "contact_id": vendor }),
+        )
+        .await,
+    );
+    assert_eq!(list_before["total_cents"], 0);
+    assert_eq!(list_before["credits"].as_array().unwrap().len(), 0);
+
+    // 2. `contact.get` reports zero credit on account.
+    let contact_before = TestApp::ok(
+        app.run(&s.owner, s.company, "contact.get", json!({ "id": vendor }))
+            .await,
+    );
+    assert_eq!(contact_before["credit_on_account_cents"], 0);
+    assert_eq!(contact_before["vendor_credits"].as_array().unwrap().len(), 0);
+
+    // 3. `vendors_hold_credit` invariant passes (pending payment is not credit).
+    let inv_before = TestApp::ok(app.run(&s.owner, s.company, "ledger.check_invariants", empty()).await);
+    assert!(
+        inv_before["passed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == CHECK_VENDORS_HOLD_CREDIT)
+    );
+
+    // 4. `vendor_credit.draw_down` cannot spend pending payment (`no_change`).
+    let bill = posted_bill(&app, &s, vendor, 60_000, "INV-PEND-1").await;
+    assert_eq!(
+        code(
+            app.run(
+                &s.owner,
+                s.company,
+                "vendor_credit.draw_down",
+                json!({ "bill_id": bill }),
+            )
+            .await
+        ),
+        "no_change"
+    );
+
+    // 5. Confirming the payment immediately makes it available as credit,
+    //    flags `vendors_hold_credit`, and lets `vendor_credit.draw_down` spend it.
+    TestApp::ok(
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor_payment.confirm",
+            json!({ "id": pending_vp }),
+        )
+        .await,
+    );
+
+    let list_after = TestApp::ok(
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor_credit.list",
+            json!({ "contact_id": vendor }),
+        )
+        .await,
+    );
+    assert_eq!(list_after["total_cents"], 45_000);
+
+    let inv_after = TestApp::ok(app.run(&s.owner, s.company, "ledger.check_invariants", empty()).await);
+    assert!(
+        inv_after["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == CHECK_VENDORS_HOLD_CREDIT)
+    );
+
+    let dd = TestApp::ok(
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor_credit.draw_down",
+            json!({ "bill_id": bill }),
+        )
+        .await,
+    );
+    assert_eq!(dd["applied_cents"], 45_000);
+    assert_eq!(dd["balance_after_cents"], 15_000);
 }

@@ -87,7 +87,7 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
             "Record a confirmed customer payment (or apply an existing payment_id) to one or more posted invoices of the same customer, closing them in the subledger. Defaults to receipt_mode=bank_deposit (no GL entry; A/R relief comes from categorizing the bank deposit). Pass receipt_mode=clearing (or post_gl=true) only when this payment is received into clearing before deposit. Dry-run by default: previews balance before/after and flags invoices with no journal entry (gl_recorded=false)."
         }
         "apply_vendor_payment" => {
-            "Draw down an existing vendor payment's unapplied remainder (vendor_payment_id) against posted bills of the same vendor, or record a typed duplicate payment as credit on account (duplicate_of_vendor_payment_id, where applications may be empty). Does NOT post to the ledger by default (posts_to_ledger=false) and never emails the vendor. Dry-run by default: previews unapplied_before_cents, unapplied_cents, and each bill's balance before/after and gl_recorded flag."
+            "Record a new confirmed vendor payment and apply it to one or more posted bills of the same vendor in one transaction, or draw down an existing vendor payment's unapplied remainder (vendor_payment_id), or record a typed duplicate payment as credit on account (duplicate_of_vendor_payment_id, where applications may be empty). Enforces single vendor and matching currency, does NOT post to the ledger by default (posts_to_ledger=false), and defaults notify_vendor to false (notify_vendor=true is refused; remittance emails belong to Payvy). Dry-run by default: previews each bill's number, issue date, total, balance before/after, over_applies, gl_recorded, plus totals, unapplied amount, and count of bills without a ledger entry."
         }
         "get_ar_aging" => {
             "As-of aging of open posted invoices (from posted invoices on or before as_of and active payment applications dated on or before as_of), bucketed current / 1-30 / 31-60 / 61-90 / 91+, grouped by currency, with per-invoice rows, per-customer rollups (including counts of invoices with no journal entry), separate unapplied payments (never netted into buckets), and A/R control account tie-out. Buckets run off due_date by default rather than issue_date; check issue_date_collapsed and issue_date_top_share before trusting date_basis=issue_date. Read-only."
@@ -398,7 +398,7 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "memo": { "type": ["string", "null"], "maxLength": 10000, "description": "Payment notes (Rails alias for notes)." },
                 "notes": { "type": ["string", "null"], "maxLength": 10000 },
                 "post_gl": { "type": ["boolean", "null"], "description": "Defaults to false so bank-feed categorization does not double up." },
-                "notify_vendor": { "type": ["boolean", "null"], "description": "Defaults to false; vendor remittance notifications belong to #99 / Payvy." },
+                "notify_vendor": { "type": ["boolean", "null"], "description": "Defaults to false; notify_vendor=true is refused because vendor remittance emails belong to Payvy." },
                 "evidence": { "type": ["object", "null"] }
             }
         }),
@@ -2687,14 +2687,6 @@ fn adapt_apply_vendor_payment(args: Value) -> Result<Value, CommandError> {
 
     let input: ApplyVendorPaymentArgs = crate::commands::parse(args)?;
 
-    if input.notify_vendor == Some(true) {
-        // SEAM(#99): Vendor remittance notifications belong to #99 / Payvy.
-        return Err(CommandError::refused(
-            "notify_vendor_unsupported",
-            "notify_vendor=true is not supported on vendor credit draw-downs; vendor remittance emails belong to #99 / Payvy",
-        ));
-    }
-
     let mut apps = Vec::with_capacity(input.applications.len());
     for (idx, item) in input.applications.into_iter().enumerate() {
         let amount = match (item.amount_minor, item.amount_cents) {
@@ -2786,6 +2778,9 @@ fn adapt_apply_vendor_payment(args: Value) -> Result<Value, CommandError> {
     if let Some(post_gl) = input.post_gl {
         out.insert("post_gl".into(), json!(post_gl));
     }
+    if let Some(notify) = input.notify_vendor {
+        out.insert("notify_vendor".into(), json!(notify));
+    }
     if let Some(ev) = input.evidence {
         out.insert("evidence".into(), ev);
     }
@@ -2856,7 +2851,27 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
                 args = match adapt_rails_verb_input(&state, company_id, mapping, args, matches!(mode, Mode::Preview))
                     .await
                 {
-                    Ok(adapted) => adapted,
+                    Ok(mut adapted) => {
+                        if mapping.verb == "apply_vendor_payment"
+                            && !id.is_null()
+                            && let Some(obj) = adapted.as_object_mut()
+                        {
+                            let req_id = match &id {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            match obj.get_mut("evidence") {
+                                Some(Value::Object(ev)) => {
+                                    ev.entry("request_id".to_owned()).or_insert_with(|| json!(req_id));
+                                }
+                                None | Some(Value::Null) => {
+                                    obj.insert("evidence".into(), json!({ "request_id": req_id }));
+                                }
+                                _ => {}
+                            }
+                        }
+                        adapted
+                    }
                     Err(e) => {
                         return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response();
                     }

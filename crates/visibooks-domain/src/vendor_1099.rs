@@ -4,9 +4,10 @@
 //!
 //! Implements the conservative 1099 reporting rules:
 //! - Only contacts flagged `is_1099_eligible = true` are included.
-//! - Only active bill applications belonging to non-void, non-card vendor
+//! - Only active bill applications belonging to confirmed, non-card vendor
 //!   payments whose `paid_at` falls within the target UTC calendar year are
-//!   evaluated. Credit card payments are excluded per IRS 1099-K rules.
+//!   evaluated. Pending and void payments are excluded, and credit card
+//!   payments are excluded per IRS 1099-K rules.
 //! - Explicit all-lines rule ([`ALL_LINES_REPORTABLE_RULE`]): a bill is counted
 //!   if and only if it has at least one line AND every line hits an account
 //!   with `is_1099_reportable = true`. A mixed-account bill (with even one
@@ -77,15 +78,18 @@ pub const fn is_payment_method_1099_reportable(method: VendorPaymentMethod) -> b
 }
 
 /// Explicit payment eligibility rule: a vendor payment contributes to `year`
-/// only when it is non-void, paid by a non-card method, and its `paid_at`
-/// timestamp falls in calendar `year` (UTC).
+/// only when it is confirmed, paid by a non-card method, and its `paid_at`
+/// timestamp falls in calendar `year` (UTC). Pending and void payments do not
+/// count.
 pub fn is_payment_eligible_for_1099(
     status: VendorPaymentStatus,
     method: VendorPaymentMethod,
     paid_at: DateTime<Utc>,
     year: i32,
 ) -> bool {
-    !matches!(status, VendorPaymentStatus::Void) && is_payment_method_1099_reportable(method) && paid_at.year() == year
+    matches!(status, VendorPaymentStatus::Confirmed)
+        && is_payment_method_1099_reportable(method)
+        && paid_at.year() == year
 }
 
 /// One line of a vendor bill evaluated by [`evaluate_bill_all_lines_rule`].
@@ -262,7 +266,7 @@ pub struct Vendor1099Row {
     pub excluded_cents: Cents,
 }
 
-/// One bill paid to a 1099-eligible vendor by a non-void, non-card payment in
+/// One bill paid to a 1099-eligible vendor by a confirmed, non-card payment in
 /// the target year that was excluded by [`ALL_LINES_REPORTABLE_RULE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Excluded1099Bill {
@@ -301,8 +305,8 @@ struct BillAccumulator<'a> {
 ///
 /// Every rule is enforced purely here (in addition to store-side SQL filters):
 /// - Non-eligible contacts (`is_1099_eligible == false`) are ignored.
-/// - Voided bill applications, voided payments, card payments, and payments
-///   outside `year` (UTC) are excluded.
+/// - Voided bill applications, pending or voided payments, card payments, and
+///   payments outside `year` (UTC) are excluded.
 /// - Active applications from eligible payments are grouped by `(vendor, bill)`
 ///   and evaluated with [`evaluate_bill_all_lines_rule`]:
 ///   - Reportable bills add their summed applied amount to the vendor's
@@ -660,18 +664,32 @@ mod tests {
                 "BILL-00001",
                 vec![reportable_line(500)],
             ),
-            // Second partial payment in 2025 to the SAME bill 101 ($250): adds amount, keeps bill_count = 1
+            // Second partial payment in 2025 to the SAME bill 101 ($250 confirmed): adds amount, keeps bill_count = 1
             application(
                 2,
                 11,
                 1,
                 utc(2025, 4, 10, 8, 0, 0),
                 VendorPaymentMethod::Check,
-                VendorPaymentStatus::Pending,
+                VendorPaymentStatus::Confirmed,
                 ApplicationStatus::Active,
                 25_000,
                 101,
                 "BILL-00001",
+                vec![reportable_line(500)],
+            ),
+            // Excluded: pending payment in 2025 to Acme ($350) — only confirmed payments count
+            application(
+                10,
+                19,
+                1,
+                utc(2025, 4, 20, 8, 0, 0),
+                VendorPaymentMethod::Check,
+                VendorPaymentStatus::Pending,
+                ApplicationStatus::Active,
+                35_000,
+                108,
+                "BILL-00008",
                 vec![reportable_line(500)],
             ),
             // Excluded: card payment in 2025 to Acme ($500)

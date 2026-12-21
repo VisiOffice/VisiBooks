@@ -2,9 +2,10 @@
 //!
 //! Every query runs inside a company-scoped [`Tx`] protected by forced
 //! row-level security. Loads 1099-eligible contacts, their active bill
-//! applications from non-void, non-card vendor payments paid in the target
-//! calendar year, and the bill lines (with account 1099-reportability) for
-//! those bills in one batch without N+1 queries.
+//! applications from confirmed, non-card vendor payments paid in the target
+//! calendar year (pending and void payments are excluded), and the bill lines
+//! (with account 1099-reportability) for those bills in one batch without N+1
+//! queries.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -74,7 +75,7 @@ pub async fn load_vendor_1099_inputs(tx: &mut Tx, year: i32) -> anyhow::Result<L
          JOIN bills b ON b.id = ba.bill_id
          WHERE c.is_1099_eligible = true
            AND ba.status = 'active'
-           AND vp.status <> 'void'
+           AND vp.status = 'confirmed'
            AND vp.method <> 'card'
            AND vp.paid_at >= $1
            AND vp.paid_at < $2

@@ -95,6 +95,14 @@ pub enum CommandError {
     /// A rule refused it. `code` is stable for callers; `detail` is for people.
     #[error("{detail}")]
     Refused { code: &'static str, detail: String },
+    /// A rule refused it with structured extra fields (e.g. `details` on
+    /// `exceeds_bill_balance`). Maps to HTTP 422 Unprocessable Entity.
+    #[error("{detail}")]
+    RefusedWith {
+        code: &'static str,
+        detail: String,
+        extra: serde_json::Map<String, Value>,
+    },
     #[error("{0}")]
     Conflict(String),
     /// A concurrency or state conflict with a stable `code` and optional
@@ -140,7 +148,7 @@ impl CommandError {
             CommandError::Unknown(_) => "unknown_command",
             CommandError::Invalid(_) => "invalid_input",
             CommandError::NotFound(_) => "not_found",
-            CommandError::Refused { code, .. } => code,
+            CommandError::Refused { code, .. } | CommandError::RefusedWith { code, .. } => code,
             CommandError::Conflict(_) => "conflict",
             CommandError::ConflictWith { code, .. } => code,
             CommandError::NoChange(_) => "no_change",
@@ -159,7 +167,9 @@ impl CommandError {
     pub fn status(&self) -> StatusCode {
         match self {
             CommandError::Unknown(_) | CommandError::NotFound(_) => StatusCode::NOT_FOUND,
-            CommandError::Invalid(_) | CommandError::Refused { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            CommandError::Invalid(_)
+            | CommandError::Refused { .. }
+            | CommandError::RefusedWith { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             CommandError::Conflict(_)
             | CommandError::ConflictWith { .. }
             | CommandError::NoChange(_)
@@ -183,6 +193,14 @@ impl CommandError {
         }
     }
 
+    pub fn refused_with(code: &'static str, detail: impl Into<String>, extra: serde_json::Map<String, Value>) -> Self {
+        CommandError::RefusedWith {
+            code,
+            detail: detail.into(),
+            extra,
+        }
+    }
+
     pub fn conflict_with(code: &'static str, detail: impl Into<String>, extra: serde_json::Map<String, Value>) -> Self {
         CommandError::ConflictWith {
             code,
@@ -193,7 +211,9 @@ impl CommandError {
 
     pub fn extra(&self) -> Option<&serde_json::Map<String, Value>> {
         match self {
-            CommandError::ConflictWith { extra, .. } if !extra.is_empty() => Some(extra),
+            CommandError::RefusedWith { extra, .. } | CommandError::ConflictWith { extra, .. } if !extra.is_empty() => {
+                Some(extra)
+            }
             _ => None,
         }
     }

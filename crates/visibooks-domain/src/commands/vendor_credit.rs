@@ -4,7 +4,7 @@ use crate::permissions::Permission;
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "vendor_credit.list",
-        summary: "List vendor credit on account (non-void vendor payments with unapplied remainders, oldest first), for one vendor or across the whole company.",
+        summary: "List vendor credit on account (confirmed vendor payments with unapplied remainders, oldest first), for one vendor or across the whole company.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,

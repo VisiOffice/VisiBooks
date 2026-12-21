@@ -264,7 +264,7 @@ async fn vendor_1099_fixture_card_void_mixed_two_years_and_ineligible() {
     let ineligible = create_vendor(&app, &owner, fx.company, "Ineligible Corp", Some("55-1112222"), false).await;
 
     // 1. Reportable multi-line bill for Acme ($1,000 across two reportable accounts),
-    //    paid by two non-card payments in 2025: ACH ($600 confirmed) + Check ($400 pending).
+    //    paid by two confirmed non-card payments in 2025: ACH ($600) + Check ($400).
     //    Must sum to $1,000 and count as 1 bill.
     let (acme_bill_reportable, _) = post_bill_with_lines(
         &app,
@@ -299,7 +299,7 @@ async fn vendor_1099_fixture_card_void_mixed_two_years_and_ineligible() {
         "2025-03-01T09:00:00Z",
         40_000,
         "check",
-        "pending",
+        "confirmed",
         json!([{ "bill_id": acme_bill_reportable, "amount_cents": 40_000 }]),
     )
     .await;
@@ -778,4 +778,85 @@ async fn vendor_1099_clock_permissions_rls_validation_and_mcp() {
     assert_eq!(call["result"]["structuredContent"]["grand_total"], 80_000);
     assert_eq!(call["result"]["structuredContent"]["vendors"][0]["tax_id"], "****7665");
     assert!(!call.to_string().contains("99-8877665"));
+}
+
+/// Only confirmed vendor payments count toward Form 1099-NEC. A pending vendor
+/// payment applied to a 1099-reportable bill is excluded until it is confirmed.
+#[tokio::test]
+async fn vendor_1099_excludes_pending_payments_until_confirmed() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 20, 12, 0, 0).unwrap());
+
+    let owner = app.person("Owner").await;
+    let fx = setup_company(&app, &owner).await;
+    let vendor = create_vendor(&app, &owner, fx.company, "Pending Test Vendor", Some("12-3456789"), true).await;
+
+    let (bill_id, _) = post_bill_with_lines(
+        &app,
+        &owner,
+        fx.company,
+        vendor,
+        "2025-06-01",
+        "2025-06-30",
+        json!([{
+            "account_id": fx.reportable_labor,
+            "description": "Consulting",
+            "quantity": "1",
+            "unit_price_cents": 100_000,
+        }]),
+    )
+    .await;
+
+    // Pay $600 confirmed + $400 pending.
+    record_and_apply_payment(
+        &app,
+        &owner,
+        fx.company,
+        vendor,
+        "2025-06-10T10:00:00Z",
+        60_000,
+        "ach",
+        "confirmed",
+        json!([{ "bill_id": bill_id, "amount_cents": 60_000 }]),
+    )
+    .await;
+    let (pending_vp_id, _) = record_and_apply_payment(
+        &app,
+        &owner,
+        fx.company,
+        vendor,
+        "2025-06-15T10:00:00Z",
+        40_000,
+        "check",
+        "pending",
+        json!([{ "bill_id": bill_id, "amount_cents": 40_000 }]),
+    )
+    .await;
+
+    // Before confirmation: only the $600 confirmed payment counts.
+    let before = TestApp::ok(
+        app.run(&owner, fx.company, "report.vendor_1099", json!({ "year": 2025 }))
+            .await,
+    );
+    assert_eq!(before["grand_total"], 60_000);
+    assert_eq!(before["vendors"][0]["total_cents"], 60_000);
+    assert_eq!(before["vendors"][0]["bill_count"], 1);
+
+    // After confirming the pending payment: all $1,000 counts.
+    TestApp::ok(
+        app.run(
+            &owner,
+            fx.company,
+            "vendor_payment.confirm",
+            json!({ "id": pending_vp_id }),
+        )
+        .await,
+    );
+    let after = TestApp::ok(
+        app.run(&owner, fx.company, "report.vendor_1099", json!({ "year": 2025 }))
+            .await,
+    );
+    assert_eq!(after["grand_total"], 100_000);
+    assert_eq!(after["vendors"][0]["total_cents"], 100_000);
+    assert_eq!(after["vendors"][0]["bill_count"], 1);
 }

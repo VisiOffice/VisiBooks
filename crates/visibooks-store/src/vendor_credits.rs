@@ -14,11 +14,11 @@ use visibooks_domain::vendor_payment::{VendorPaymentMethod, VendorPaymentStatus}
 
 use crate::Tx;
 
-/// Loads all non-void vendor payments (optionally filtered to one `contact_id`)
+/// Loads all confirmed vendor payments (optionally filtered to one `contact_id`)
 /// paired with their active applied totals in **two queries**:
 /// 1. Active `bill_applications` summed per `vendor_payment_id`.
-/// 2. Non-void `vendor_payments` joined with `contacts`, ordered oldest first
-///    (`paid_at ASC, id ASC`).
+/// 2. Confirmed `vendor_payments` joined with `contacts`, ordered oldest first
+///    (`paid_at ASC, id ASC`). Pending and void payments are excluded.
 pub async fn load_credit_inputs(
     tx: &mut Tx,
     contact_id: Option<Uuid>,
@@ -40,14 +40,14 @@ pub async fn load_credit_inputs(
         applied_by_payment.insert(vp_id, Cents(applied));
     }
 
-    // Query 2: non-void vendor payments with contact names, oldest first.
+    // Query 2: confirmed vendor payments with contact names, oldest first.
     let payment_rows = sqlx::query(
         "SELECT vp.id, vp.contact_id, c.name AS contact_name, vp.paid_at, vp.amount_cents, \
                 vp.currency, vp.method, vp.status, vp.payment_reference, vp.notes, \
                 vp.duplicate_of_vendor_payment_id \
          FROM vendor_payments vp \
          JOIN contacts c ON c.id = vp.contact_id \
-         WHERE vp.status <> 'void' \
+         WHERE vp.status = 'confirmed' \
            AND ($1::uuid IS NULL OR vp.contact_id = $1) \
          ORDER BY vp.paid_at ASC, vp.id ASC",
     )
@@ -91,12 +91,13 @@ pub async fn total_held_cents(tx: &mut Tx) -> anyhow::Result<Cents> {
     Ok(vendor_credit::total_available(&inputs))
 }
 
-/// Locks a vendor's non-void, unposted vendor payments in ascending `id` order
+/// Locks a vendor's confirmed, unposted vendor payments in ascending `id` order
 /// (respecting the canonical lock order `vendor_payments -> bills` before
 /// `vendor_payment.apply` locks the bill) and returns those eligible to be
 /// drawn down against `bill_id` (excluding payments that already have an active
-/// application to `bill_id`). Only payments in the bill's `currency` are
-/// eligible: credit held in one currency never settles a bill in another.
+/// application to `bill_id`, pending payments, and void payments). Only
+/// payments in the bill's `currency` are eligible: credit held in one currency
+/// never settles a bill in another.
 pub async fn lock_drawable_credits_for_bill(
     tx: &mut Tx,
     contact_id: Uuid,
@@ -111,7 +112,7 @@ pub async fn lock_drawable_credits_for_bill(
          FROM vendor_payments \
          WHERE contact_id = $1 \
            AND currency = $2 \
-           AND status <> 'void' \
+           AND status = 'confirmed' \
            AND journal_entry_id IS NULL \
          ORDER BY id ASC \
          FOR UPDATE",
