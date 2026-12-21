@@ -11,6 +11,7 @@ use visibooks_domain::clearing::PaymentKind;
 use visibooks_import_rails::importers::clearing_settlements::RAILS_TABLE_CLEARING_SETTLEMENTS;
 use visibooks_import_rails::importers::imported_transactions::RAILS_TABLE_IMPORTED_TRANSACTIONS;
 use visibooks_import_rails::importers::payments::RAILS_TABLE_PAYMENTS;
+use visibooks_import_rails::importers::vendor_payments::RAILS_TABLE_VENDOR_PAYMENTS;
 use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
 use visibooks_store::{Store, clearing, import};
 
@@ -219,6 +220,27 @@ async fn create_fake_rails_schema(pool: &PgPool) {
             created_at timestamp NOT NULL,
             updated_at timestamp NOT NULL
         )",
+        "CREATE TABLE IF NOT EXISTS rails.books_vendor_payments (
+            id bigint PRIMARY KEY,
+            owner_type varchar NOT NULL,
+            owner_id bigint NOT NULL,
+            contact_id bigint NOT NULL,
+            paid_at timestamp NOT NULL,
+            amount_cents bigint NOT NULL,
+            currency varchar NOT NULL DEFAULT 'USD',
+            method integer NOT NULL DEFAULT 0,
+            status integer NOT NULL DEFAULT 1,
+            payment_reference varchar,
+            notes text,
+            duplicate_of_vendor_payment_id bigint,
+            journal_entry_id bigint,
+            gl_status varchar,
+            gl_error varchar,
+            external_source varchar,
+            external_id varchar,
+            created_at timestamp NOT NULL,
+            updated_at timestamp NOT NULL
+        )",
         "CREATE TABLE IF NOT EXISTS rails.books_clearing_settlements (
             id bigint PRIMARY KEY,
             owner_type varchar NOT NULL,
@@ -248,11 +270,15 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
     let membership_id = next_id();
     let bank_acct_id = next_id();
     let customer_id = next_id();
+    let vendor_id = next_id();
     let conn_id = next_id();
     let feed_id = next_id();
     let txn_id = next_id();
+    let out_txn_id = next_id();
     let pay1_id = next_id();
     let pay2_id = next_id();
+    let vpay1_id = next_id();
+    let vpay2_id = next_id();
 
     // Seed team, other team, user, membership.
     sqlx::query(
@@ -309,11 +335,13 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
     sqlx::query(
         "INSERT INTO rails.books_contacts
          (id, owner_type, owner_id, name, contact_type, created_at, updated_at)
-         VALUES ($1, 'Team', $2, 'Acme Tenant', 0, $3, $3)",
+         VALUES ($1, 'Team', $2, 'Acme Tenant', 0, $3, $3),
+                ($4, 'Team', $2, 'Acme Supplier', 1, $3, $3)",
     )
     .bind(customer_id)
     .bind(team_id)
     .bind(now)
+    .bind(vendor_id)
     .execute(&db.pool)
     .await
     .unwrap();
@@ -346,7 +374,8 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
     sqlx::query(
         "INSERT INTO rails.books_imported_transactions
          (id, owner_type, owner_id, connection_id, feed_account_id, external_id, posted_on, description, amount_minor, status, created_at, updated_at)
-         VALUES ($1, 'Team', $2, $3, $4, 'txn-clr-1', $5, 'STRIPE PAYOUT', 120000, 0, $6, $6)",
+         VALUES ($1, 'Team', $2, $3, $4, 'txn-clr-1', $5, 'STRIPE PAYOUT', 120000, 0, $6, $6),
+                ($7, 'Team', $2, $3, $4, 'txn-clr-out-1', $5, 'ACH VENDOR PAY', -85000, 0, $6, $6)",
     )
     .bind(txn_id)
     .bind(team_id)
@@ -354,6 +383,7 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
     .bind(feed_id)
     .bind(NaiveDate::from_ymd_opt(2026, 4, 3).unwrap())
     .bind(now)
+    .bind(out_txn_id)
     .execute(&db.pool)
     .await
     .unwrap();
@@ -374,24 +404,46 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
         .unwrap();
     }
 
+    for (vpid, amount) in [(vpay1_id, 35_000i64), (vpay2_id, 50_000i64)] {
+        sqlx::query(
+            "INSERT INTO rails.books_vendor_payments
+             (id, owner_type, owner_id, contact_id, paid_at, amount_cents, status, created_at, updated_at)
+             VALUES ($1, 'Team', $2, $3, $4, $5, 1, $4, $4)",
+        )
+        .bind(vpid)
+        .bind(team_id)
+        .bind(vendor_id)
+        .bind(now)
+        .bind(amount)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
     let s_ok1 = next_id();
     let s_ok2 = next_id();
+    let s_vok1 = next_id();
+    let s_vok2 = next_id();
     let s_dup = next_id();
+    let s_vdup = next_id();
     let s_bad_amt = next_id();
     let s_missing_txn = next_id();
     let s_missing_pay = next_id();
-    let s_vendor = next_id();
+    let s_missing_vendor = next_id();
     let s_unknown = next_id();
     let s_other_team = next_id();
 
     let rows = [
         (s_ok1, team_id, txn_id, "Books::Payment", pay1_id, 50_000i64),
         (s_ok2, team_id, txn_id, "Books::Payment", pay2_id, 70_000i64),
+        (s_vok1, team_id, out_txn_id, "Books::VendorPayment", vpay1_id, 35_000i64),
+        (s_vok2, team_id, out_txn_id, "Books::VendorPayment", vpay2_id, 50_000i64),
         (s_dup, team_id, txn_id, "Books::Payment", pay1_id, 50_000i64),
+        (s_vdup, team_id, out_txn_id, "Books::VendorPayment", vpay1_id, 35_000i64),
         (s_bad_amt, team_id, txn_id, "Books::Payment", pay2_id, 0i64),
         (s_missing_txn, team_id, 999_999i64, "Books::Payment", pay1_id, 10_000i64),
         (s_missing_pay, team_id, txn_id, "Books::Payment", 999_999i64, 10_000i64),
-        (s_vendor, team_id, txn_id, "Books::VendorPayment", 888_888i64, 10_000i64),
+        (s_missing_vendor, team_id, out_txn_id, "Books::VendorPayment", 888_888i64, 10_000i64),
         (s_unknown, team_id, txn_id, "Books::Mystery", 777_777i64, 10_000i64),
         (
             s_other_team,
@@ -438,27 +490,35 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
         .table(RAILS_TABLE_CLEARING_SETTLEMENTS)
         .expect("clearing_settlements outcome present");
 
-    assert_eq!(tbl.imported, 2, "tbl={tbl:?} flagged={:?}", report.flagged);
+    assert_eq!(tbl.imported, 4, "tbl={tbl:?} flagged={:?}", report.flagged);
     assert_eq!(tbl.updated, 0);
-    assert_eq!(tbl.skipped, 6);
-    assert_eq!(tbl.flagged, 6);
+    assert_eq!(tbl.skipped, 7);
+    assert_eq!(tbl.flagged, 7);
     let codes: Vec<&str> = report
         .flagged
         .iter()
         .filter(|f| f.table == RAILS_TABLE_CLEARING_SETTLEMENTS)
         .map(|f| f.code.as_str())
         .collect();
-    assert!(codes.contains(&"duplicate_settlement"), "flags: {codes:?}");
+    assert_eq!(
+        codes.iter().filter(|&&c| c == "duplicate_settlement").count(),
+        2,
+        "flags: {codes:?}"
+    );
     assert!(codes.contains(&"invalid_amount"), "flags: {codes:?}");
     assert!(codes.contains(&"imported_transaction_not_imported"), "flags: {codes:?}");
     assert!(codes.contains(&"payment_not_imported"), "flags: {codes:?}");
     assert!(codes.contains(&"vendor_payment_not_imported"), "flags: {codes:?}");
     assert!(codes.contains(&"unknown_settleable_type"), "flags: {codes:?}");
 
-    // Verify stored rows under RLS.
+    // Verify stored rows under RLS (both customer and vendor settlements).
     let company_id = report.company_id;
     let mut tx = db.store.begin(company_id).await.unwrap();
     let mapped_txn = import::lookup_id(&mut tx, company_id, RAILS_TABLE_IMPORTED_TRANSACTIONS, txn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mapped_out_txn = import::lookup_id(&mut tx, company_id, RAILS_TABLE_IMPORTED_TRANSACTIONS, out_txn_id)
         .await
         .unwrap()
         .unwrap();
@@ -467,6 +527,14 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
         .unwrap()
         .unwrap();
     let mapped_p2 = import::lookup_id(&mut tx, company_id, RAILS_TABLE_PAYMENTS, pay2_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mapped_vp1 = import::lookup_id(&mut tx, company_id, RAILS_TABLE_VENDOR_PAYMENTS, vpay1_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mapped_vp2 = import::lookup_id(&mut tx, company_id, RAILS_TABLE_VENDOR_PAYMENTS, vpay2_id)
         .await
         .unwrap()
         .unwrap();
@@ -479,6 +547,17 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
     assert_eq!(stored[0].amount_cents, Cents(50_000));
     assert_eq!(stored[1].payment_id, Some(mapped_p2));
     assert_eq!(stored[1].amount_cents, Cents(70_000));
+
+    let stored_vendor = clearing::list_for_transaction(&mut tx, mapped_out_txn).await.unwrap();
+    assert_eq!(stored_vendor.len(), 2);
+    assert_eq!(stored_vendor[0].payment_kind, PaymentKind::Vendor);
+    assert_eq!(stored_vendor[0].payment_id, None);
+    assert_eq!(stored_vendor[0].vendor_payment_id, Some(mapped_vp1));
+    assert_eq!(stored_vendor[0].amount_cents, Cents(35_000));
+    assert_eq!(stored_vendor[1].payment_kind, PaymentKind::Vendor);
+    assert_eq!(stored_vendor[1].payment_id, None);
+    assert_eq!(stored_vendor[1].vendor_payment_id, Some(mapped_vp2));
+    assert_eq!(stored_vendor[1].amount_cents, Cents(50_000));
     tx.commit().await.unwrap();
 
     // Second run is idempotent.
@@ -489,9 +568,14 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
     assert_eq!(tbl2.imported, 0);
     assert_eq!(tbl2.updated, 0);
 
-    // Mutate amount on s_ok2 and re-import -> updates cleanly.
+    // Mutate amounts on s_ok2 and s_vok2 and re-import -> updates cleanly.
     sqlx::query("UPDATE rails.books_clearing_settlements SET amount_cents = 69500 WHERE id = $1")
         .bind(s_ok2)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE rails.books_clearing_settlements SET amount_cents = 49500 WHERE id = $1")
+        .bind(s_vok2)
         .execute(&db.pool)
         .await
         .unwrap();
@@ -500,7 +584,7 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
         .expect("run third import");
     let tbl3 = report3.table(RAILS_TABLE_CLEARING_SETTLEMENTS).unwrap();
     assert_eq!(tbl3.imported, 0);
-    assert_eq!(tbl3.updated, 1);
+    assert_eq!(tbl3.updated, 2);
 
     let mut tx = db.store.begin(company_id).await.unwrap();
     let updated_s2 = clearing::find_by_customer_payment(&mut tx, mapped_p2)
@@ -508,5 +592,10 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
         .unwrap()
         .unwrap();
     assert_eq!(updated_s2.amount_cents, Cents(69_500));
+    let updated_vs2 = clearing::find_by_vendor_payment(&mut tx, mapped_vp2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_vs2.amount_cents, Cents(49_500));
     tx.commit().await.unwrap();
 }

@@ -11,6 +11,7 @@ use visibooks_domain::Cents;
 use visibooks_domain::clearing::{AwaitingPayment, BankRowContext, PaymentKind};
 use visibooks_domain::ledger::EntryStatus;
 use visibooks_domain::payment::{GlStatus, PaymentStatus};
+use visibooks_domain::vendor_payment::VendorPaymentStatus;
 
 use crate::events::ActorKind;
 use crate::import::UpsertOutcome;
@@ -66,6 +67,22 @@ pub struct LockedCustomerPaymentForSettle {
     pub contact_name: String,
     pub contact_archived: bool,
     pub status: PaymentStatus,
+    pub gl_status: Option<GlStatus>,
+    pub journal_entry_id: Option<Uuid>,
+    pub journal_entry_status: Option<EntryStatus>,
+    pub clearing_amount_cents: Cents,
+    pub already_settled: bool,
+}
+
+/// Vendor payment locked `FOR UPDATE` with its clearing amount and settlement
+/// status for `clearing.settle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedVendorPaymentForSettle {
+    pub id: Uuid,
+    pub contact_id: Uuid,
+    pub contact_name: String,
+    pub contact_archived: bool,
+    pub status: VendorPaymentStatus,
     pub gl_status: Option<GlStatus>,
     pub journal_entry_id: Option<Uuid>,
     pub journal_entry_status: Option<EntryStatus>,
@@ -210,6 +227,22 @@ pub async fn find_by_customer_payment(tx: &mut Tx, payment_id: Uuid) -> anyhow::
     row.as_ref().map(settlement_from_row).transpose()
 }
 
+pub async fn find_by_vendor_payment(
+    tx: &mut Tx,
+    vendor_payment_id: Uuid,
+) -> anyhow::Result<Option<ClearingSettlement>> {
+    let sql = format!(
+        "SELECT {SETTLEMENT_COLS} \
+         FROM clearing_settlements \
+         WHERE payment_kind = 'vendor' AND vendor_payment_id = $1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(vendor_payment_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(settlement_from_row).transpose()
+}
+
 pub async fn get_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<ClearingSettlement>> {
     let sql = format!("SELECT {SETTLEMENT_COLS} FROM clearing_settlements WHERE id = $1");
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -294,17 +327,66 @@ pub async fn list_awaiting_customer_payments(
         .collect())
 }
 
-/// Lists awaiting vendor payments once `vendor_payments` lands.
+/// Lists all confirmed vendor payments whose posted journal entry touches
+/// `clearing_account_id` and that have no row in `clearing_settlements`.
 ///
-/// SEAM(#88): Query `vendor_payments` (`status = 'confirmed'`, `gl_status = 'posted'`,
-/// posted journal entry touching `clearing_account_id`, no row in
-/// `clearing_settlements` with `payment_kind = 'vendor'`) once #88/#89 lands.
+/// The clearing amount is read directly from the journal entry's lines on
+/// `clearing_account_id` (matching Rails `Clearing.amount_in_clearing`).
 pub async fn list_awaiting_vendor_payments(
-    _tx: &mut Tx,
-    _clearing_account_id: Uuid,
-    _date_range: Option<(NaiveDate, NaiveDate)>,
+    tx: &mut Tx,
+    clearing_account_id: Uuid,
+    date_range: Option<(NaiveDate, NaiveDate)>,
 ) -> anyhow::Result<Vec<AwaitingPayment>> {
-    Ok(Vec::new())
+    let from = date_range.map(|(f, _)| f);
+    let to = date_range.map(|(_, t)| t);
+
+    let rows = sqlx::query(
+        "SELECT
+             vp.id,
+             vp.contact_id,
+             c.name AS contact_name,
+             (vp.paid_at AT TIME ZONE 'UTC')::date AS dated_on,
+             vp.external_source,
+             vp.payment_reference,
+             COALESCE(SUM(jl.amount_cents), 0)::bigint AS clearing_amount_cents
+         FROM vendor_payments vp
+         JOIN contacts c ON c.id = vp.contact_id
+         JOIN journal_entries je ON je.id = vp.journal_entry_id AND je.status = 'posted'
+         JOIN journal_lines jl ON jl.journal_entry_id = je.id AND jl.account_id = $1
+         WHERE vp.status = 'confirmed'
+           AND vp.gl_status = 'posted'
+           AND vp.journal_entry_id IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1
+               FROM clearing_settlements cs
+               WHERE cs.payment_kind = 'vendor'
+                 AND cs.vendor_payment_id = vp.id
+           )
+           AND ($2::date IS NULL OR (vp.paid_at AT TIME ZONE 'UTC')::date >= $2)
+           AND ($3::date IS NULL OR (vp.paid_at AT TIME ZONE 'UTC')::date <= $3)
+         GROUP BY vp.id, vp.contact_id, c.name, vp.paid_at, vp.external_source, vp.payment_reference
+         HAVING COALESCE(SUM(jl.amount_cents), 0) > 0
+         ORDER BY (vp.paid_at AT TIME ZONE 'UTC')::date ASC, vp.id ASC",
+    )
+    .bind(clearing_account_id)
+    .bind(from)
+    .bind(to)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| AwaitingPayment {
+            id: r.get("id"),
+            payment_kind: PaymentKind::Vendor,
+            contact_id: r.get("contact_id"),
+            contact_name: Some(r.get("contact_name")),
+            dated_on: r.get("dated_on"),
+            clearing_amount_cents: Cents(r.get("clearing_amount_cents")),
+            external_source: r.get("external_source"),
+            reference: r.get("payment_reference"),
+        })
+        .collect())
 }
 
 /// Locks the requested customer payments in deterministic UUID order (`FOR UPDATE`)
@@ -408,6 +490,102 @@ pub async fn any_customer_payment_exists(tx: &mut Tx, ids: &[Uuid]) -> anyhow::R
     Ok(found)
 }
 
+/// Locks the requested vendor payments in deterministic UUID order (`FOR UPDATE`)
+/// and loads their clearing amount and settlement state.
+pub async fn lock_vendor_payments_for_settle(
+    tx: &mut Tx,
+    vendor_payment_ids: &[Uuid],
+    clearing_account_id: Uuid,
+) -> anyhow::Result<Vec<LockedVendorPaymentForSettle>> {
+    if vendor_payment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Acquire row locks in deterministic UUID order to prevent deadlocks under
+    // concurrent settlement requests.
+    let _locked: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM vendor_payments WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(vendor_payment_ids)
+            .fetch_all(&mut **tx)
+            .await?;
+
+    let rows = sqlx::query(
+        "SELECT
+             vp.id,
+             vp.contact_id,
+             c.name AS contact_name,
+             (c.archived_at IS NOT NULL) AS contact_archived,
+             vp.status,
+             vp.gl_status,
+             vp.journal_entry_id,
+             je.status AS journal_entry_status,
+             COALESCE((
+                 SELECT SUM(jl.amount_cents)
+                 FROM journal_lines jl
+                 WHERE jl.journal_entry_id = je.id
+                   AND je.status = 'posted'
+                   AND jl.account_id = $2
+             ), 0)::bigint AS clearing_amount_cents,
+             EXISTS (
+                 SELECT 1
+                 FROM clearing_settlements cs
+                 WHERE cs.payment_kind = 'vendor'
+                   AND cs.vendor_payment_id = vp.id
+             ) AS already_settled
+         FROM vendor_payments vp
+         JOIN contacts c ON c.id = vp.contact_id
+         LEFT JOIN journal_entries je ON je.id = vp.journal_entry_id
+         WHERE vp.id = ANY($1)
+         ORDER BY vp.id ASC",
+    )
+    .bind(vendor_payment_ids)
+    .bind(clearing_account_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let raw_status: &str = r.get("status");
+        let status = VendorPaymentStatus::parse(raw_status)
+            .ok_or_else(|| anyhow::anyhow!("invalid vendor_payment status: {raw_status}"))?;
+        let gl_status = match r.get::<Option<&str>, _>("gl_status") {
+            Some(s) => Some(GlStatus::parse(s).ok_or_else(|| anyhow::anyhow!("invalid gl_status: {s}"))?),
+            None => None,
+        };
+        let journal_entry_status = match r.get::<Option<&str>, _>("journal_entry_status") {
+            Some(s) => Some(EntryStatus::parse(s).ok_or_else(|| anyhow::anyhow!("invalid entry status: {s}"))?),
+            None => None,
+        };
+        out.push(LockedVendorPaymentForSettle {
+            id: r.get("id"),
+            contact_id: r.get("contact_id"),
+            contact_name: r.get("contact_name"),
+            contact_archived: r.get("contact_archived"),
+            status,
+            gl_status,
+            journal_entry_id: r.get("journal_entry_id"),
+            journal_entry_status,
+            clearing_amount_cents: Cents(r.get("clearing_amount_cents")),
+            already_settled: r.get("already_settled"),
+        });
+    }
+    Ok(out)
+}
+
+/// Returns `true` if any of `ids` exists in the company's `vendor_payments`
+/// table (used to report `wrong_payment_direction` when vendor payments are
+/// passed against an inflow).
+pub async fn any_vendor_payment_exists(tx: &mut Tx, ids: &[Uuid]) -> anyhow::Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM vendor_payments WHERE id = ANY($1))")
+        .bind(ids)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(found)
+}
+
 /// Lists pending unlinked imported bank transactions eligible for nightly
 /// autopilot clearing settlement, excluding any IDs in `exclude_ids`.
 pub async fn list_pending_rows_for_autopilot(tx: &mut Tx, exclude_ids: &[Uuid]) -> anyhow::Result<Vec<BankRowContext>> {
@@ -434,15 +612,13 @@ pub async fn list_pending_rows_for_autopilot(tx: &mut Tx, exclude_ids: &[Uuid]) 
         .collect())
 }
 
-/// Summarizes awaiting clearing payments for `clearing_comes_back_to_zero`.
-///
-/// SEAM(#88): Include `vendor_payments` awaiting settlement count and oldest
-/// `paid_at` once #88/#89 lands.
+/// Summarizes awaiting clearing payments (both customer and vendor) for
+/// `clearing_comes_back_to_zero`.
 pub async fn awaiting_invariant_summary(
     tx: &mut Tx,
     clearing_account_id: Uuid,
 ) -> anyhow::Result<AwaitingInvariantSummary> {
-    let row = sqlx::query(
+    let customer_row = sqlx::query(
         "SELECT
              COUNT(*)::bigint AS n,
              MIN(sub.received_at) AS oldest_at
@@ -474,10 +650,45 @@ pub async fn awaiting_invariant_summary(
     .fetch_one(&mut **tx)
     .await?;
 
+    let vendor_row = sqlx::query(
+        "SELECT
+             COUNT(*)::bigint AS n,
+             MIN(sub.paid_at) AS oldest_at
+         FROM (
+             SELECT vp.id, vp.paid_at
+             FROM vendor_payments vp
+             JOIN journal_entries je ON je.id = vp.journal_entry_id AND je.status = 'posted'
+             JOIN journal_lines jl ON jl.journal_entry_id = je.id AND jl.account_id = $1
+             WHERE vp.status = 'confirmed'
+               AND vp.gl_status = 'posted'
+               AND vp.journal_entry_id IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM clearing_settlements cs
+                   WHERE cs.payment_kind = 'vendor'
+                     AND cs.vendor_payment_id = vp.id
+               )
+             GROUP BY vp.id, vp.paid_at
+             HAVING COALESCE(SUM(jl.amount_cents), 0) > 0
+         ) sub",
+    )
+    .bind(clearing_account_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let customer_oldest: Option<DateTime<Utc>> = customer_row.get("oldest_at");
+    let vendor_oldest: Option<DateTime<Utc>> = vendor_row.get("oldest_at");
+    let oldest_at = match (customer_oldest, vendor_oldest) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
     Ok(AwaitingInvariantSummary {
-        customer_count: row.get("n"),
-        vendor_count: 0,
-        oldest_at: row.get("oldest_at"),
+        customer_count: customer_row.get("n"),
+        vendor_count: vendor_row.get("n"),
+        oldest_at,
     })
 }
 

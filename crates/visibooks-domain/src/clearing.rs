@@ -23,6 +23,7 @@ use crate::bank_transaction::TransactionStatus;
 use crate::invariants::{CHECK_CLEARING_COMES_BACK_TO_ZERO, CheckFailure, CheckOutcome, Severity, format_dollars};
 use crate::ledger::EntryStatus;
 use crate::payment::{GlStatus, PaymentStatus};
+use crate::vendor_payment::VendorPaymentStatus;
 
 /// Single-payment candidate window: `±14` calendar days around the bank row's
 /// `posted_on` date (inclusive).
@@ -215,6 +216,31 @@ pub struct AwaitingCheck {
     pub journal_entry_status: Option<EntryStatus>,
     pub clearing_amount_cents: Cents,
     pub already_settled: bool,
+}
+
+impl AwaitingCheck {
+    /// Builds an [`AwaitingCheck`] for a vendor payment by mapping its
+    /// [`VendorPaymentStatus`] onto the shared awaiting-settlement lifecycle.
+    pub const fn for_vendor(
+        status: VendorPaymentStatus,
+        gl_status: Option<GlStatus>,
+        journal_entry_status: Option<EntryStatus>,
+        clearing_amount_cents: Cents,
+        already_settled: bool,
+    ) -> Self {
+        let payment_status = match status {
+            VendorPaymentStatus::Pending => PaymentStatus::Pending,
+            VendorPaymentStatus::Confirmed => PaymentStatus::Confirmed,
+            VendorPaymentStatus::Void => PaymentStatus::Void,
+        };
+        Self {
+            payment_status,
+            gl_status,
+            journal_entry_status,
+            clearing_amount_cents,
+            already_settled,
+        }
+    }
 }
 
 /// Returns `true` iff the payment is confirmed, has a posted clearing journal
@@ -1107,6 +1133,105 @@ mod tests {
         };
         assert_eq!(f31[0].severity, Severity::Critical);
         assert_eq!(f31[0].evidence["oldest_age_days"], 31);
+    }
+
+    #[test]
+    fn vendor_awaiting_candidates_settle_autopilot_and_invariant() {
+        // AwaitingCheck::for_vendor maps confirmed/pending/void accurately.
+        let vp_ok = AwaitingCheck::for_vendor(
+            VendorPaymentStatus::Confirmed,
+            Some(GlStatus::Posted),
+            Some(EntryStatus::Posted),
+            Cents(75_000),
+            false,
+        );
+        assert!(is_awaiting_settlement(&vp_ok));
+        assert!(!is_awaiting_settlement(&AwaitingCheck::for_vendor(
+            VendorPaymentStatus::Pending,
+            Some(GlStatus::Posted),
+            Some(EntryStatus::Posted),
+            Cents(75_000),
+            false,
+        )));
+        assert!(!is_awaiting_settlement(&AwaitingCheck::for_vendor(
+            VendorPaymentStatus::Void,
+            Some(GlStatus::Posted),
+            Some(EntryStatus::Posted),
+            Cents(75_000),
+            false,
+        )));
+
+        // Outflow ranks vendor payments only and ignores customer payments.
+        let outflow = BankRowContext {
+            id: uid(500),
+            posted_on: d(2026, 4, 15),
+            amount_cents: Cents(-75_000),
+            contact_id: Some(uid(30)),
+        };
+        let awaiting = vec![
+            awaiting_customer(1, 30, d(2026, 4, 15), 75_000),
+            awaiting_vendor(2, 30, d(2026, 4, 14), 75_000),
+            awaiting_vendor(3, 40, d(2026, 4, 15), 75_000),
+        ];
+        let ranked = rank_candidates(&outflow, &awaiting, DEFAULT_CANDIDATE_LIMIT);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].payment_id, uid(2));
+        assert_eq!(ranked[0].payment_kind, PaymentKind::Vendor);
+        assert_eq!(ranked[0].payment_type, "vendor_payment");
+        assert_eq!(ranked[0].score, 1);
+        assert_eq!(ranked[1].payment_id, uid(3));
+        assert_eq!(ranked[1].score, CONTACT_MISMATCH_PENALTY);
+
+        // validate_settle accepts vendor payments for negative bank rows and rejects for inflows.
+        let vp_input = SettlePaymentInput {
+            id: uid(2),
+            payment_kind: PaymentKind::Vendor,
+            check: vp_ok,
+        };
+        assert_eq!(
+            validate_settle(TransactionStatus::Pending, Cents(-75_000), std::slice::from_ref(&vp_input)),
+            Ok((PaymentKind::Vendor, Cents(75_000)))
+        );
+        assert_eq!(
+            validate_settle(TransactionStatus::Pending, Cents(75_000), std::slice::from_ref(&vp_input)),
+            Err(ClearingError::WrongPaymentDirection {
+                expected: PaymentKind::Customer
+            })
+        );
+        assert_eq!(
+            build_settlement_memo(PaymentKind::Vendor, &[Some("Supply Co")], 1),
+            "Payment settling Supply Co"
+        );
+
+        // Autopilot selects unique vendor outflow match.
+        let chosen = select_autopilot_settlements(&[outflow], &awaiting[..2]);
+        assert_eq!(
+            chosen,
+            vec![AutopilotSettlement {
+                transaction_id: uid(500),
+                payment_kind: PaymentKind::Vendor,
+                payment_id: uid(2),
+                amount_cents: Cents(75_000),
+            }]
+        );
+
+        // Invariant reports negative clearing balance + vendor payment count.
+        let today = d(2026, 5, 20);
+        let vendor_inv = ClearingInvariantInput {
+            account_number: "1150".into(),
+            account_name: "Undeposited Funds".into(),
+            balance_cents: Cents(-75_000),
+            awaiting_customer_count: 0,
+            awaiting_vendor_count: 1,
+            oldest_awaiting_at: Some(Utc.with_ymd_and_hms(2026, 4, 14, 12, 0, 0).unwrap()),
+        };
+        let CheckOutcome::Failed(fv) = check_clearing_comes_back_to_zero(Some(&vendor_inv), today) else {
+            panic!("expected critical failure for 36-day-old vendor clearing balance");
+        };
+        assert_eq!(fv[0].severity, Severity::Critical);
+        assert_eq!(fv[0].evidence["balance_minor"], -75_000);
+        assert_eq!(fv[0].evidence["awaiting_settlement"]["vendor payments"], 1);
+        assert_eq!(fv[0].evidence["oldest_age_days"], 36);
     }
 
     proptest! {

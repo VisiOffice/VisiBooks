@@ -1798,8 +1798,19 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
         ));
     }
 
-    // SEAM(#58): Refuse voiding while a bank clearing settlement references this
-    // vendor payment once `clearing_settlements` (#58) lands.
+    // A vendor payment already settled against a bank outflow cannot be voided
+    // on its own: reversing its entry would leave the bank row's clearing debit
+    // with nothing to offset. Unlink the bank row first (that releases the
+    // settlement), then void.
+    if visibooks_store::clearing::find_by_vendor_payment(&mut cx.tx, before.id)
+        .await?
+        .is_some()
+    {
+        return Err(CommandError::refused(
+            "vendor_payment_settled",
+            "vendor payment is settled against a bank transaction; unlink that bank transaction first",
+        ));
+    }
 
     let active_apps = vendor_payments::list_active_applications_for_payment(&mut cx.tx, before.id).await?;
     let mut bill_ids: Vec<Uuid> = active_apps.iter().map(|a| a.bill_id).collect();
