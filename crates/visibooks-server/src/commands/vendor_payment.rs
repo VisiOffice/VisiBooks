@@ -1431,254 +1431,125 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     }
     let evidence = Value::Object(evidence_map);
 
-    let (payment_row, locked_bills, already_applied, draws_down_existing, unapplied_before) =
-        if let Some(vp_id) = input.vendor_payment_id {
-            // Shape 1: draw down an existing vendor payment's unapplied remainder.
-            // Canonical lock order: lock vendor_payment FIRST, then bills in ascending ID order.
-            let payment_row = vendor_payments::get_for_update(&mut cx.tx, vp_id)
-                .await?
-                .ok_or(CommandError::NotFound("vendor_payment"))?;
+    let (payment_row, locked_bills, already_applied, draws_down_existing, unapplied_before) = if let Some(vp_id) =
+        input.vendor_payment_id
+    {
+        // Shape 1: draw down an existing vendor payment's unapplied remainder.
+        // Canonical lock order: lock vendor_payment FIRST, then bills in ascending ID order.
+        let payment_row = vendor_payments::get_for_update(&mut cx.tx, vp_id)
+            .await?
+            .ok_or(CommandError::NotFound("vendor_payment"))?;
 
-            if payment_row.status == VendorPaymentStatus::Void {
-                return Err(app_err(BillApplicationError::PaymentVoid));
-            }
-            if input.post_gl && payment_row.status == VendorPaymentStatus::Pending {
-                return Err(CommandError::refused(
-                    "vendor_payment_pending",
-                    "pending vendor payments cannot post a clearing GL entry until confirmed",
-                ));
-            }
-            if payment_row.journal_entry_id.is_some() {
-                return Err(CommandError::refused(
-                    "vendor_payment_already_posted",
-                    "this vendor payment has already posted its clearing ledger entry; void and record it again to change its applications",
-                ));
-            }
+        if payment_row.status == VendorPaymentStatus::Void {
+            return Err(app_err(BillApplicationError::PaymentVoid));
+        }
+        if input.post_gl && payment_row.status == VendorPaymentStatus::Pending {
+            return Err(CommandError::refused(
+                "vendor_payment_pending",
+                "pending vendor payments cannot post a clearing GL entry until confirmed",
+            ));
+        }
+        if payment_row.journal_entry_id.is_some() {
+            return Err(CommandError::refused(
+                "vendor_payment_already_posted",
+                "this vendor payment has already posted its clearing ledger entry; void and record it again to change its applications",
+            ));
+        }
 
-            let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
-            let existing_apps =
-                vendor_payments::list_active_applications_for_payment(&mut cx.tx, payment_row.id).await?;
-            let already_applied = Cents(existing_apps.iter().map(|a| a.amount_cents.0).sum());
-            let unapplied_before = vendor_payment::unapplied_cents(payment_row.amount_cents, already_applied);
-            if unapplied_before <= Cents::ZERO {
+        let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
+        let existing_apps = vendor_payments::list_active_applications_for_payment(&mut cx.tx, payment_row.id).await?;
+        let already_applied = Cents(existing_apps.iter().map(|a| a.amount_cents.0).sum());
+        let unapplied_before = vendor_payment::unapplied_cents(payment_row.amount_cents, already_applied);
+        if unapplied_before <= Cents::ZERO {
+            return Err(CommandError::refused(
+                "no_credit",
+                format!("vendor payment {} has no unapplied balance", payment_row.id),
+            ));
+        }
+        let existing_bill_ids: HashSet<Uuid> = existing_apps.into_iter().map(|a| a.bill_id).collect();
+
+        validate_apply_batch(
+            cx,
+            payment_row.status,
+            payment_row.contact_id,
+            &payment_row.currency,
+            payment_row.amount_cents,
+            already_applied,
+            &existing_bill_ids,
+            true,
+            &locked_bills,
+            &input.applications,
+        )
+        .await?;
+
+        (payment_row, locked_bills, already_applied, true, Some(unapplied_before))
+    } else if let Some(twin_id) = input.duplicate_of_vendor_payment_id {
+        // Shape 2: typed duplicate payment recorded as credit on account
+        // (and optionally applied to bills in the same transaction — never a compensating delete).
+        let Some(twin_found) = vendor_payments::get_by_id(&mut cx.tx, twin_id).await? else {
+            return Err(CommandError::refused(
+                "duplicate_of_not_found",
+                "duplicate_of_vendor_payment_id does not exist in this company",
+            ));
+        };
+        let twin = twin_found.payment;
+        if twin.status == VendorPaymentStatus::Void {
+            return Err(CommandError::refused(
+                "duplicate_of_void",
+                "duplicate_of_vendor_payment_id cannot reference a void vendor payment",
+            ));
+        }
+        if let Some(cid) = input.contact_id
+            && cid != twin.contact_id
+        {
+            return Err(CommandError::refused(
+                "different_vendor",
+                format!(
+                    "vendor payment {} belongs to contact {}, not {}",
+                    twin.id, twin.contact_id, cid
+                ),
+            ));
+        }
+        let contact_id = twin.contact_id;
+        let _contact_name = ensure_contact(cx, contact_id, false).await?;
+
+        let amount_cents = match input.amount_cents {
+            Some(a) if a <= Cents::ZERO => {
                 return Err(CommandError::refused(
-                    "no_credit",
-                    format!("vendor payment {} has no unapplied balance", payment_row.id),
+                    "invalid_amount",
+                    "amount_cents must be greater than zero",
                 ));
             }
-            let existing_bill_ids: HashSet<Uuid> = existing_apps.into_iter().map(|a| a.bill_id).collect();
-
-            validate_apply_batch(
-                cx,
-                payment_row.status,
-                payment_row.contact_id,
-                &payment_row.currency,
-                payment_row.amount_cents,
-                already_applied,
-                &existing_bill_ids,
-                true,
-                &locked_bills,
-                &input.applications,
-            )
-            .await?;
-
-            (payment_row, locked_bills, already_applied, true, Some(unapplied_before))
-        } else if let Some(twin_id) = input.duplicate_of_vendor_payment_id {
-            // Shape 2: typed duplicate payment recorded as credit on account
-            // (and optionally applied to bills in the same transaction — never a compensating delete).
-            let Some(twin_found) = vendor_payments::get_by_id(&mut cx.tx, twin_id).await? else {
+            Some(a) => a,
+            None if requested_sum > Cents::ZERO => requested_sum,
+            None => {
                 return Err(CommandError::refused(
-                    "duplicate_of_not_found",
-                    "duplicate_of_vendor_payment_id does not exist in this company",
-                ));
-            };
-            let twin = twin_found.payment;
-            if twin.status == VendorPaymentStatus::Void {
-                return Err(CommandError::refused(
-                    "duplicate_of_void",
-                    "duplicate_of_vendor_payment_id cannot reference a void vendor payment",
+                    "invalid_amount",
+                    "amount_cents must be greater than zero",
                 ));
             }
-            if let Some(cid) = input.contact_id
-                && cid != twin.contact_id
-            {
-                return Err(CommandError::refused(
-                    "different_vendor",
-                    format!(
-                        "vendor payment {} belongs to contact {}, not {}",
-                        twin.id, twin.contact_id, cid
-                    ),
-                ));
-            }
-            let contact_id = twin.contact_id;
-            let _contact_name = ensure_contact(cx, contact_id, false).await?;
-
-            let amount_cents = match input.amount_cents {
-                Some(a) if a <= Cents::ZERO => {
-                    return Err(CommandError::refused(
-                        "invalid_amount",
-                        "amount_cents must be greater than zero",
-                    ));
-                }
-                Some(a) => a,
-                None if requested_sum > Cents::ZERO => requested_sum,
-                None => {
-                    return Err(CommandError::refused(
-                        "invalid_amount",
-                        "amount_cents must be greater than zero",
-                    ));
-                }
-            };
-            let paid_at = match input.paid_at {
-                Some(ref raw) => parse_paid_at(raw)?,
-                None => cx.now,
-            };
-            let currency = vendor_payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
-            let method = input.method.unwrap_or_default();
-            let payment_reference = vendor_payment::normalize_optional_text(
-                input.payment_reference.as_deref(),
-                "payment_reference",
-                MAX_REFERENCE_CHARS,
-            )
+        };
+        let paid_at = match input.paid_at {
+            Some(ref raw) => parse_paid_at(raw)?,
+            None => cx.now,
+        };
+        let currency = vendor_payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
+        let method = input.method.unwrap_or_default();
+        let payment_reference = vendor_payment::normalize_optional_text(
+            input.payment_reference.as_deref(),
+            "payment_reference",
+            MAX_REFERENCE_CHARS,
+        )
+        .map_err(validation_err)?;
+        let caller_notes = vendor_payment::normalize_optional_text(input.notes.as_deref(), "notes", MAX_NOTES_CHARS)
             .map_err(validation_err)?;
-            let caller_notes =
-                vendor_payment::normalize_optional_text(input.notes.as_deref(), "notes", MAX_NOTES_CHARS)
-                    .map_err(validation_err)?;
-            let notes = build_new_payment_notes(caller_notes, Some(twin.id), input.imported_transaction_id)?;
+        let notes = build_new_payment_notes(caller_notes, Some(twin.id), input.imported_transaction_id)?;
 
-            // Lock and validate any bills BEFORE inserting the new duplicate payment.
-            let locked_bills = if unique_bill_ids.is_empty() {
-                Vec::new()
-            } else {
-                let locked = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
-                validate_apply_batch(
-                    cx,
-                    VendorPaymentStatus::Confirmed,
-                    contact_id,
-                    &currency,
-                    amount_cents,
-                    Cents::ZERO,
-                    &HashSet::new(),
-                    false,
-                    &locked,
-                    &input.applications,
-                )
-                .await?;
-                locked
-            };
-
-            let created = vendor_payments::create(
-                &mut cx.tx,
-                cx.company_id,
-                NewVendorPayment {
-                    contact_id,
-                    paid_at,
-                    amount_cents,
-                    currency: &currency,
-                    method,
-                    status: VendorPaymentStatus::Confirmed,
-                    payment_reference: payment_reference.as_deref(),
-                    notes: notes.as_deref(),
-                    duplicate_of_vendor_payment_id: Some(twin.id),
-                    originated_from: None,
-                    external_source: None,
-                    external_id: None,
-                },
-                cx.now,
-            )
-            .await
-            .map_err(write_err)?;
-
-            cx.emit(
-                "vendor_payment.recorded",
-                Some(created.id),
-                json!({
-                    "payment_id": created.id,
-                    "vendor_payment_id": created.id,
-                    "contact_id": created.contact_id,
-                    "amount_cents": created.amount_cents,
-                    "currency": created.currency,
-                    "method": created.method,
-                    "status": created.status,
-                    "duplicate_of_vendor_payment_id": created.duplicate_of_vendor_payment_id,
-                    "paid_on": created.paid_at.date_naive().to_string(),
-                    "paid_at": created.paid_at.to_rfc3339(),
-                }),
-            )
-            .await?;
-
-            (created, locked_bills, Cents::ZERO, false, None)
+        // Lock and validate any bills BEFORE inserting the new duplicate payment.
+        let locked_bills = if unique_bill_ids.is_empty() {
+            Vec::new()
         } else {
-            // Shape 3 (issue #99): record a brand-new non-duplicate confirmed
-            // vendor payment and apply it to bills in ONE transaction (no
-            // create-then-delete compensation).
-            let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
-            let bill_by_id: HashMap<Uuid, &Bill> = locked_bills.iter().map(|b| (b.id, b)).collect();
-
-            let mut missing = Vec::new();
-            for item in &input.applications {
-                if !bill_by_id.contains_key(&item.bill_id) {
-                    missing.push(item.bill_id.to_string());
-                }
-            }
-            if !missing.is_empty() {
-                return Err(CommandError::refused(
-                    "bill_not_found",
-                    format!("bill(s) not found: {}", missing.join(", ")),
-                ));
-            }
-
-            let vendors: HashSet<Uuid> = locked_bills.iter().map(|b| b.contact_id).collect();
-            if vendors.len() > 1 {
-                return Err(CommandError::refused(
-                    "mixed_vendors",
-                    format!(
-                        "bills belong to {} different vendors; one payment settles one vendor",
-                        vendors.len()
-                    ),
-                ));
-            }
-            let bill_vendor_id = *vendors.iter().next().expect("non-empty locked bills");
-            if let Some(cid) = input.contact_id
-                && cid != bill_vendor_id
-            {
-                return Err(CommandError::refused(
-                    "different_vendor",
-                    format!("the bills belong to contact {bill_vendor_id}, not {cid}"),
-                ));
-            }
-            let contact_id = bill_vendor_id;
-            let _contact_name = ensure_contact(cx, contact_id, true).await?;
-
-            let amount_cents = match input.amount_cents {
-                Some(a) if a <= Cents::ZERO => {
-                    return Err(CommandError::refused(
-                        "invalid_amount",
-                        "amount_cents must be greater than zero",
-                    ));
-                }
-                Some(a) => a,
-                None => requested_sum,
-            };
-            let paid_at = match input.paid_at {
-                Some(ref raw) => parse_paid_at(raw)?,
-                None => cx.now,
-            };
-            let currency = vendor_payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
-            let method = input.method.unwrap_or_default();
-            let payment_reference = vendor_payment::normalize_optional_text(
-                input.payment_reference.as_deref(),
-                "payment_reference",
-                MAX_REFERENCE_CHARS,
-            )
-            .map_err(validation_err)?;
-            let caller_notes =
-                vendor_payment::normalize_optional_text(input.notes.as_deref(), "notes", MAX_NOTES_CHARS)
-                    .map_err(validation_err)?;
-            let notes = build_new_payment_notes(caller_notes, None, input.imported_transaction_id)?;
-
-            // Validate everything BEFORE inserting the payment so no half-made
-            // payment row is ever written on refusal.
+            let locked = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
             validate_apply_batch(
                 cx,
                 VendorPaymentStatus::Confirmed,
@@ -1688,52 +1559,179 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
                 Cents::ZERO,
                 &HashSet::new(),
                 false,
-                &locked_bills,
+                &locked,
                 &input.applications,
             )
             .await?;
-
-            let created = vendor_payments::create(
-                &mut cx.tx,
-                cx.company_id,
-                NewVendorPayment {
-                    contact_id,
-                    paid_at,
-                    amount_cents,
-                    currency: &currency,
-                    method,
-                    status: VendorPaymentStatus::Confirmed,
-                    payment_reference: payment_reference.as_deref(),
-                    notes: notes.as_deref(),
-                    duplicate_of_vendor_payment_id: None,
-                    originated_from: None,
-                    external_source: None,
-                    external_id: None,
-                },
-                cx.now,
-            )
-            .await
-            .map_err(write_err)?;
-
-            cx.emit(
-                "vendor_payment.recorded",
-                Some(created.id),
-                json!({
-                    "payment_id": created.id,
-                    "vendor_payment_id": created.id,
-                    "contact_id": created.contact_id,
-                    "amount_cents": created.amount_cents,
-                    "currency": created.currency,
-                    "method": created.method,
-                    "status": created.status,
-                    "paid_on": created.paid_at.date_naive().to_string(),
-                    "paid_at": created.paid_at.to_rfc3339(),
-                }),
-            )
-            .await?;
-
-            (created, locked_bills, Cents::ZERO, false, None)
+            locked
         };
+
+        let created = vendor_payments::create(
+            &mut cx.tx,
+            cx.company_id,
+            NewVendorPayment {
+                contact_id,
+                paid_at,
+                amount_cents,
+                currency: &currency,
+                method,
+                status: VendorPaymentStatus::Confirmed,
+                payment_reference: payment_reference.as_deref(),
+                notes: notes.as_deref(),
+                duplicate_of_vendor_payment_id: Some(twin.id),
+                originated_from: None,
+                external_source: None,
+                external_id: None,
+            },
+            cx.now,
+        )
+        .await
+        .map_err(write_err)?;
+
+        cx.emit(
+            "vendor_payment.recorded",
+            Some(created.id),
+            json!({
+                "payment_id": created.id,
+                "vendor_payment_id": created.id,
+                "contact_id": created.contact_id,
+                "amount_cents": created.amount_cents,
+                "currency": created.currency,
+                "method": created.method,
+                "status": created.status,
+                "duplicate_of_vendor_payment_id": created.duplicate_of_vendor_payment_id,
+                "paid_on": created.paid_at.date_naive().to_string(),
+                "paid_at": created.paid_at.to_rfc3339(),
+            }),
+        )
+        .await?;
+
+        (created, locked_bills, Cents::ZERO, false, None)
+    } else {
+        // Shape 3 (issue #99): record a brand-new non-duplicate confirmed
+        // vendor payment and apply it to bills in ONE transaction (no
+        // create-then-delete compensation).
+        let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
+        let bill_by_id: HashMap<Uuid, &Bill> = locked_bills.iter().map(|b| (b.id, b)).collect();
+
+        let mut missing = Vec::new();
+        for item in &input.applications {
+            if !bill_by_id.contains_key(&item.bill_id) {
+                missing.push(item.bill_id.to_string());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(CommandError::refused(
+                "bill_not_found",
+                format!("bill(s) not found: {}", missing.join(", ")),
+            ));
+        }
+
+        let vendors: HashSet<Uuid> = locked_bills.iter().map(|b| b.contact_id).collect();
+        if vendors.len() > 1 {
+            return Err(CommandError::refused(
+                "mixed_vendors",
+                format!(
+                    "bills belong to {} different vendors; one payment settles one vendor",
+                    vendors.len()
+                ),
+            ));
+        }
+        let bill_vendor_id = *vendors.iter().next().expect("non-empty locked bills");
+        if let Some(cid) = input.contact_id
+            && cid != bill_vendor_id
+        {
+            return Err(CommandError::refused(
+                "different_vendor",
+                format!("the bills belong to contact {bill_vendor_id}, not {cid}"),
+            ));
+        }
+        let contact_id = bill_vendor_id;
+        let _contact_name = ensure_contact(cx, contact_id, true).await?;
+
+        let amount_cents = match input.amount_cents {
+            Some(a) if a <= Cents::ZERO => {
+                return Err(CommandError::refused(
+                    "invalid_amount",
+                    "amount_cents must be greater than zero",
+                ));
+            }
+            Some(a) => a,
+            None => requested_sum,
+        };
+        let paid_at = match input.paid_at {
+            Some(ref raw) => parse_paid_at(raw)?,
+            None => cx.now,
+        };
+        let currency = vendor_payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
+        let method = input.method.unwrap_or_default();
+        let payment_reference = vendor_payment::normalize_optional_text(
+            input.payment_reference.as_deref(),
+            "payment_reference",
+            MAX_REFERENCE_CHARS,
+        )
+        .map_err(validation_err)?;
+        let caller_notes = vendor_payment::normalize_optional_text(input.notes.as_deref(), "notes", MAX_NOTES_CHARS)
+            .map_err(validation_err)?;
+        let notes = build_new_payment_notes(caller_notes, None, input.imported_transaction_id)?;
+
+        // Validate everything BEFORE inserting the payment so no half-made
+        // payment row is ever written on refusal.
+        validate_apply_batch(
+            cx,
+            VendorPaymentStatus::Confirmed,
+            contact_id,
+            &currency,
+            amount_cents,
+            Cents::ZERO,
+            &HashSet::new(),
+            false,
+            &locked_bills,
+            &input.applications,
+        )
+        .await?;
+
+        let created = vendor_payments::create(
+            &mut cx.tx,
+            cx.company_id,
+            NewVendorPayment {
+                contact_id,
+                paid_at,
+                amount_cents,
+                currency: &currency,
+                method,
+                status: VendorPaymentStatus::Confirmed,
+                payment_reference: payment_reference.as_deref(),
+                notes: notes.as_deref(),
+                duplicate_of_vendor_payment_id: None,
+                originated_from: None,
+                external_source: None,
+                external_id: None,
+            },
+            cx.now,
+        )
+        .await
+        .map_err(write_err)?;
+
+        cx.emit(
+            "vendor_payment.recorded",
+            Some(created.id),
+            json!({
+                "payment_id": created.id,
+                "vendor_payment_id": created.id,
+                "contact_id": created.contact_id,
+                "amount_cents": created.amount_cents,
+                "currency": created.currency,
+                "method": created.method,
+                "status": created.status,
+                "paid_on": created.paid_at.date_naive().to_string(),
+                "paid_at": created.paid_at.to_rfc3339(),
+            }),
+        )
+        .await?;
+
+        (created, locked_bills, Cents::ZERO, false, None)
+    };
 
     let bill_by_id: HashMap<Uuid, &Bill> = locked_bills.iter().map(|b| (b.id, b)).collect();
     let batch_applied = requested_sum;

@@ -789,7 +789,15 @@ async fn vendor_1099_excludes_pending_payments_until_confirmed() {
 
     let owner = app.person("Owner").await;
     let fx = setup_company(&app, &owner).await;
-    let vendor = create_vendor(&app, &owner, fx.company, "Pending Test Vendor", Some("12-3456789"), true).await;
+    let vendor = create_vendor(
+        &app,
+        &owner,
+        fx.company,
+        "Pending Test Vendor",
+        Some("12-3456789"),
+        true,
+    )
+    .await;
 
     let (bill_id, _) = post_bill_with_lines(
         &app,

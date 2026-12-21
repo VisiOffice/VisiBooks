@@ -417,10 +417,10 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
         )
         .await;
 
-    let (bill_a, bill_a_num) = posted_bill(&app, &s, vendor, 100_00, "INV-A").await;
-    let (bill_b, bill_b_num) = posted_bill(&app, &s, vendor, 80_00, "INV-B").await;
-    let (bill_c, _) = posted_bill(&app, &s, vendor, 50_00, "INV-C").await;
-    let (other_bill, _) = posted_bill(&app, &s, other_vendor, 100_00, "INV-O").await;
+    let (bill_a, bill_a_num) = posted_bill(&app, &s, vendor, 10_000, "INV-A").await;
+    let (bill_b, bill_b_num) = posted_bill(&app, &s, vendor, 8_000, "INV-B").await;
+    let (bill_c, _) = posted_bill(&app, &s, vendor, 5_000, "INV-C").await;
+    let (other_bill, _) = posted_bill(&app, &s, other_vendor, 10_000, "INV-O").await;
 
     // 1. Over-applying two of three bills returns `exceeds_bill_balance` with BOTH
     //    offending rows (and excludes the valid third bill) and creates 0 payments.
@@ -436,9 +436,9 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                 "arguments": {
                     "dry_run": false,
                     "applications": [
-                        { "bill_id": bill_a, "amount_minor": 150_00 },
-                        { "bill_id": bill_b, "amount_minor": 95_00 },
-                        { "bill_id": bill_c, "amount_minor": 50_00 },
+                        { "bill_id": bill_a, "amount_minor": 15_000 },
+                        { "bill_id": bill_b, "amount_minor": 9_500 },
+                        { "bill_id": bill_c, "amount_minor": 5_000 },
                     ],
                 }
             }
@@ -453,18 +453,18 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
     assert_eq!(offending[0]["bill_id"], bill_a.to_string());
     assert_eq!(offending[0]["bill_number"], bill_a_num);
     assert_eq!(offending[0]["issue_date"], "2026-02-01");
-    assert_eq!(offending[0]["balance_before_cents"], 100_00);
-    assert_eq!(offending[0]["applying_cents"], 150_00);
-    assert_eq!(offending[0]["balance_after_cents"], -50_00);
+    assert_eq!(offending[0]["balance_before_cents"], 10_000);
+    assert_eq!(offending[0]["applying_cents"], 15_000);
+    assert_eq!(offending[0]["balance_after_cents"], -5_000);
     assert_eq!(offending[0]["over_applies"], true);
     assert_eq!(offending[0]["gl_recorded"], true);
     assert_eq!(offending[1]["bill_id"], bill_b.to_string());
     assert_eq!(offending[1]["bill_number"], bill_b_num);
-    assert_eq!(offending[1]["balance_after_cents"], -15_00);
+    assert_eq!(offending[1]["balance_after_cents"], -1_500);
     assert_eq!(offending[1]["over_applies"], true);
     assert_eq!(vendor_payment_count(&app, &s).await, 0);
     let bill_a_still = TestApp::ok(app.run(&s.owner, s.company, "bill.get", json!({ "id": bill_a })).await);
-    assert_eq!(bill_a_still["bill"]["balance_due_cents"], 100_00);
+    assert_eq!(bill_a_still["bill"]["balance_due_cents"], 10_000);
 
     // Also verify HTTP 422 status on REST for `exceeds_bill_balance` with offending rows.
     let rest_req = Request::post(format!("/api/companies/{}/commands/vendor_payment.apply", s.company))
@@ -473,7 +473,7 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
         .body(Body::from(
             json!({
                 "input": {
-                    "applications": [{ "bill_id": bill_a, "amount_cents": 150_00 }],
+                    "applications": [{ "bill_id": bill_a, "amount_cents": 15_000 }],
                 }
             })
             .to_string(),
@@ -486,7 +486,10 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
     assert_eq!(rest_res.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     let rest_json: Value = serde_json::from_slice(&rest_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(rest_json["error"]["code"], "exceeds_bill_balance");
-    assert_eq!(rest_json["error"]["details"]["applications"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rest_json["error"]["details"]["applications"].as_array().unwrap().len(),
+        1
+    );
 
     // 2. Mixed vendors refused (`mixed_vendors`).
     let mixed = mcp(
@@ -501,8 +504,8 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                 "arguments": {
                     "dry_run": false,
                     "applications": [
-                        { "bill_id": bill_a, "amount_minor": 100_00 },
-                        { "bill_id": other_bill, "amount_minor": 100_00 },
+                        { "bill_id": bill_a, "amount_minor": 10_000 },
+                        { "bill_id": other_bill, "amount_minor": 10_000 },
                     ],
                 }
             }
@@ -525,7 +528,7 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                 "arguments": {
                     "dry_run": false,
                     "contact_id": other_vendor,
-                    "applications": [{ "bill_id": bill_a, "amount_minor": 100_00 }],
+                    "applications": [{ "bill_id": bill_a, "amount_minor": 10_000 }],
                 }
             }
         }),
@@ -546,8 +549,8 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                 "name": "apply_vendor_payment",
                 "arguments": {
                     "dry_run": false,
-                    "amount_minor": 50_00,
-                    "applications": [{ "bill_id": bill_a, "amount_minor": 100_00 }],
+                    "amount_minor": 5_000,
+                    "applications": [{ "bill_id": bill_a, "amount_minor": 10_000 }],
                 }
             }
         }),
@@ -570,7 +573,7 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                     "arguments": {
                         "dry_run": false,
                         "amount_minor": bad_amount,
-                        "applications": [{ "bill_id": bill_a, "amount_minor": 100_00 }],
+                        "applications": [{ "bill_id": bill_a, "amount_minor": 10_000 }],
                     }
                 }
             }),
@@ -614,7 +617,7 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                 "arguments": {
                     "dry_run": false,
                     "notify_vendor": true,
-                    "applications": [{ "bill_id": bill_a, "amount_minor": 100_00 }],
+                    "applications": [{ "bill_id": bill_a, "amount_minor": 10_000 }],
                 }
             }
         }),
@@ -630,7 +633,7 @@ async fn error_codes_offending_rows_and_single_transaction_atomicity() {
                 "vendor_payment.apply",
                 json!({
                     "notify_vendor": true,
-                    "applications": [{ "bill_id": bill_a, "amount_cents": 100_00 }],
+                    "applications": [{ "bill_id": bill_a, "amount_cents": 10_000 }],
                 }),
             )
             .await
@@ -690,7 +693,7 @@ async fn partial_payment_unposted_bill_flag_and_scope_enforcement() {
     assert_eq!(bill1_after["bill"]["payment_status"], "partially_paid");
 
     // 2. Opening-balance / imported posted bill with no journal_entry_id flags gl_recorded=false.
-    let (no_je_bill, _) = posted_bill(&app, &s, vendor, 100_00, "INV-NOJE").await;
+    let (no_je_bill, _) = posted_bill(&app, &s, vendor, 10_000, "INV-NOJE").await;
     {
         let mut tx = app.store.begin(s.company).await.unwrap();
         sqlx::query("UPDATE bills SET journal_entry_id = NULL WHERE id = $1")
@@ -710,7 +713,7 @@ async fn partial_payment_unposted_bill_flag_and_scope_enforcement() {
             "params": {
                 "name": "apply_vendor_payment",
                 "arguments": {
-                    "applications": [{ "bill_id": no_je_bill, "amount_minor": 100_00 }],
+                    "applications": [{ "bill_id": no_je_bill, "amount_minor": 10_000 }],
                 }
             }
         }),
@@ -733,7 +736,7 @@ async fn partial_payment_unposted_bill_flag_and_scope_enforcement() {
                 "name": "apply_vendor_payment",
                 "arguments": {
                     "dry_run": false,
-                    "applications": [{ "bill_id": no_je_bill, "amount_minor": 100_00 }],
+                    "applications": [{ "bill_id": no_je_bill, "amount_minor": 10_000 }],
                 }
             }
         }),

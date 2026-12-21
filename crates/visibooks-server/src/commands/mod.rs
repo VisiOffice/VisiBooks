@@ -167,9 +167,9 @@ impl CommandError {
     pub fn status(&self) -> StatusCode {
         match self {
             CommandError::Unknown(_) | CommandError::NotFound(_) => StatusCode::NOT_FOUND,
-            CommandError::Invalid(_)
-            | CommandError::Refused { .. }
-            | CommandError::RefusedWith { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            CommandError::Invalid(_) | CommandError::Refused { .. } | CommandError::RefusedWith { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             CommandError::Conflict(_)
             | CommandError::ConflictWith { .. }
             | CommandError::NoChange(_)
