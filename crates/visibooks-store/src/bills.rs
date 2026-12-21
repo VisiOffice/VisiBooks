@@ -1435,3 +1435,21 @@ pub async fn ap_subledger_summary(tx: &mut Tx) -> anyhow::Result<ApSubledgerSumm
         unposted_bills_count: usize::try_from(unposted_count).unwrap_or(0),
     })
 }
+
+/// Lists all non-void bills with positive `balance_due_cents` for one vendor
+/// contact, ordered oldest first (`issue_date ASC, id ASC`), powering `vendor.get` (#98).
+pub async fn list_open_for_contact(tx: &mut Tx, contact_id: Uuid) -> anyhow::Result<Vec<Bill>> {
+    let sql = format!(
+        "SELECT {BILL_COLS} \
+         FROM bills \
+         WHERE contact_id = $1 \
+           AND status <> 'void' \
+           AND balance_due_cents > 0 \
+         ORDER BY issue_date ASC, id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(contact_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(bill_from_row).collect()
+}

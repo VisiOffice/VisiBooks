@@ -69,6 +69,7 @@ pub mod transfer;
 pub mod vendor_1099;
 pub mod vendor_credit;
 pub mod vendor_payment;
+pub mod vendor_resolver;
 pub mod verb_map;
 
 pub use money::Cents;

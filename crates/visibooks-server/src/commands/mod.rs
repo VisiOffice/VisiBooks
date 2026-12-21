@@ -59,6 +59,7 @@ mod stripe_payout;
 mod tax_document;
 mod tax_rate;
 pub mod transfer;
+mod vendor;
 mod vendor_credit;
 mod vendor_payment;
 
@@ -812,6 +813,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "tax_document" => tax_document::run(cx, name, input).await,
         "tax_rate" => tax_rate::run(cx, name, input).await,
         "transfer" => transfer::run(cx, name, input).await,
+        "vendor" => vendor::run(cx, name, input).await,
         "vendor_credit" => vendor_credit::run(cx, name, input).await,
         "vendor_payment" => vendor_payment::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
