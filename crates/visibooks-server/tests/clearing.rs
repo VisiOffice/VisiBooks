@@ -1071,10 +1071,14 @@ async fn post_bill(
         .await,
     );
     let bill_id = Uuid::parse_str(created["bill"]["id"].as_str().unwrap()).unwrap();
-    TestApp::ok(app.confirm(owner, company_id, "bill.post", json!({ "id": bill_id })).await);
+    TestApp::ok(
+        app.confirm(owner, company_id, "bill.post", json!({ "id": bill_id }))
+            .await,
+    );
     bill_id
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn synced_vendor_payment(
     app: &TestApp,
     owner: &Actor,
@@ -1280,7 +1284,16 @@ async fn vendor_outflow_settles_single_multi_and_partial_payments_and_balances_b
     let vp2 = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 45_000, 45_000, "2026-04-05", true).await;
     assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -75_000);
 
-    let batch_outflow = insert_bank_row(&app, &fx.base, "ach-out-batch", -75_000, d(2026, 4, 6), "BATCH ACH", None).await;
+    let batch_outflow = insert_bank_row(
+        &app,
+        &fx.base,
+        "ach-out-batch",
+        -75_000,
+        d(2026, 4, 6),
+        "BATCH ACH",
+        None,
+    )
+    .await;
     let batch_res = TestApp::ok(
         app.run(
             &owner,
@@ -1682,8 +1695,14 @@ async fn invariant_and_close_readiness_count_awaiting_vendor_payments_and_oldest
         .iter()
         .find(|b| b["category"] == format!("invariant_{CHECK_CLEARING_COMES_BACK_TO_ZERO}"))
         .unwrap_or_else(|| panic!("close readiness should block on critical vendor clearing: {readiness}"));
-    assert_eq!(clearing_blocker["evidence"]["awaiting_settlement"]["vendor payments"], 1);
-    assert_eq!(clearing_blocker["evidence"]["awaiting_settlement"]["customer payments"], 1);
+    assert_eq!(
+        clearing_blocker["evidence"]["awaiting_settlement"]["vendor payments"],
+        1
+    );
+    assert_eq!(
+        clearing_blocker["evidence"]["awaiting_settlement"]["customer payments"],
+        1
+    );
     assert_eq!(clearing_blocker["evidence"]["oldest_age_days"], 35);
 
     // Settling both payments clears the invariant back to passing.

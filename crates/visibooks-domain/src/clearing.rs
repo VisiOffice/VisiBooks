@@ -1189,11 +1189,19 @@ mod tests {
             check: vp_ok,
         };
         assert_eq!(
-            validate_settle(TransactionStatus::Pending, Cents(-75_000), std::slice::from_ref(&vp_input)),
+            validate_settle(
+                TransactionStatus::Pending,
+                Cents(-75_000),
+                std::slice::from_ref(&vp_input)
+            ),
             Ok((PaymentKind::Vendor, Cents(75_000)))
         );
         assert_eq!(
-            validate_settle(TransactionStatus::Pending, Cents(75_000), std::slice::from_ref(&vp_input)),
+            validate_settle(
+                TransactionStatus::Pending,
+                Cents(75_000),
+                std::slice::from_ref(&vp_input)
+            ),
             Err(ClearingError::WrongPaymentDirection {
                 expected: PaymentKind::Customer
             })

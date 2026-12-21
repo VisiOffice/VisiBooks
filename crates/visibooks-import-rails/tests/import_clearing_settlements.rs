@@ -443,7 +443,14 @@ async fn imports_clearing_settlements_idempotently_and_flags_bad_rows() {
         (s_bad_amt, team_id, txn_id, "Books::Payment", pay2_id, 0i64),
         (s_missing_txn, team_id, 999_999i64, "Books::Payment", pay1_id, 10_000i64),
         (s_missing_pay, team_id, txn_id, "Books::Payment", 999_999i64, 10_000i64),
-        (s_missing_vendor, team_id, out_txn_id, "Books::VendorPayment", 888_888i64, 10_000i64),
+        (
+            s_missing_vendor,
+            team_id,
+            out_txn_id,
+            "Books::VendorPayment",
+            888_888i64,
+            10_000i64,
+        ),
         (s_unknown, team_id, txn_id, "Books::Mystery", 777_777i64, 10_000i64),
         (
             s_other_team,
