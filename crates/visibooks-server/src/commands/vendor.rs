@@ -277,7 +277,35 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
             .checked_add(bill.balance_due_cents)
             .ok_or_else(|| CommandError::refused("amount_overflow", "open bills balance overflow"))?;
     }
-    let net_due_cents = vendor_credit::net_due_cents(balance_due_cents, credit_on_account_cents);
+    // Credit only offsets bills in its own currency: net due is floored per
+    // currency, then summed, so a credit in one currency never hides a balance
+    // owed in another. With a single currency this equals
+    // `max(balance_due - credit, 0)`, as in Rails.
+    let mut per_currency: std::collections::BTreeMap<String, (Cents, Cents)> = std::collections::BTreeMap::new();
+    for bill in &open_bills {
+        let e = per_currency
+            .entry(bill.currency.to_ascii_uppercase())
+            .or_insert((Cents::ZERO, Cents::ZERO));
+        e.0 = Cents(e.0.0 + bill.balance_due_cents.0);
+    }
+    for c in &available_credits {
+        let e = per_currency
+            .entry(c.currency.to_ascii_uppercase())
+            .or_insert((Cents::ZERO, Cents::ZERO));
+        e.1 = Cents(e.1.0 + c.unapplied_cents.0);
+    }
+    let mut net_due_cents = Cents::ZERO;
+    let mut by_currency = Vec::with_capacity(per_currency.len());
+    for (currency, (balance, credit)) in &per_currency {
+        let net = vendor_credit::net_due_cents(*balance, *credit);
+        net_due_cents = Cents(net_due_cents.0 + net.0);
+        by_currency.push(json!({
+            "currency": currency,
+            "balance_due_cents": balance,
+            "credit_on_account_cents": credit,
+            "net_due_cents": net,
+        }));
+    }
 
     let recent_payments =
         vendor_payments::list_recent_non_void_for_contact(&mut cx.tx, contact.id, payments_limit).await?;
@@ -344,6 +372,7 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
             "count": bill_rows.len(),
             "balance_due_cents": balance_due_cents,
             "net_due_cents": net_due_cents,
+            "by_currency": by_currency,
             "bills": bill_rows,
         },
         "payments": payment_rows,

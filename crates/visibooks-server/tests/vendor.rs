@@ -212,23 +212,23 @@ async fn record_and_apply_payment(
 }
 
 /// Port of Rails `spec/requests/api/v1/books/agent_vendor_spec.rb`:
-/// Invoice 1525 paid twice; the second payment settled 1527 and $380 is left.
-/// 1528 is open for $3,589. The vendor owes $380 against it, so net due is $3,209.
+/// Invoice 9101 paid twice; the second payment settled 9103 and $380 is left.
+/// 9104 is open for $3,100. The vendor owes $380 against it, so net due is $2,720.
 #[tokio::test]
 async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
     let Some(app) = TestApp::new().await else { return };
     let s = setup_company(&app).await;
 
-    let rws = create_vendor(
+    let ngh = create_vendor(
         &app,
         &s,
         json!({
-            "name": "Rapid Waste Solutions (RWS)",
+            "name": "Northgate Hauling (NGH)",
             "contact_type": "vendor",
-            "email": "ar@rws.example",
+            "email": "ar@ngh.example",
             "default_expense_account_id": s.expense,
             "source": "quarry",
-            "external_id": "rws-42",
+            "external_id": "ngh-42",
         }),
     )
     .await;
@@ -236,52 +236,52 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
         &app,
         &s,
         json!({
-            "name": "Porta Stor",
+            "name": "Harbor Storage",
             "contact_type": "vendor",
         }),
     )
     .await;
 
-    let paid_bill = create_posted_bill(&app, &s, rws, 304_000, "Invoice 1525", "2026-07-02", "2026-08-01").await;
+    let paid_bill = create_posted_bill(&app, &s, ngh, 250_000, "Invoice 9101", "2026-07-02", "2026-08-01").await;
     let orig_vp = record_and_apply_payment(
         &app,
         &s,
-        rws,
-        304_000,
+        ngh,
+        250_000,
         "2026-07-10",
-        "Invoice 1525",
+        "Invoice 9101",
         None,
-        json!([{ "bill_id": paid_bill, "amount_cents": 304_000 }]),
+        json!([{ "bill_id": paid_bill, "amount_cents": 250_000 }]),
     )
     .await;
 
-    let settled_bill = create_posted_bill(&app, &s, rws, 266_000, "1527", "2026-07-05", "2026-08-04").await;
+    let settled_bill = create_posted_bill(&app, &s, ngh, 212_000, "9103", "2026-07-05", "2026-08-04").await;
     let dup_vp = record_and_apply_payment(
         &app,
         &s,
-        rws,
-        304_000,
+        ngh,
+        250_000,
         "2026-08-06",
-        "Invoice 1525 (RTP) — duplicate",
+        "Invoice 9101 (RTP) — duplicate",
         Some(orig_vp),
-        json!([{ "bill_id": settled_bill, "amount_cents": 266_000 }]),
+        json!([{ "bill_id": settled_bill, "amount_cents": 212_000 }]),
     )
     .await;
 
-    create_posted_bill(&app, &s, rws, 358_900, "1528", "2026-07-15", "2026-08-14").await;
+    create_posted_bill(&app, &s, ngh, 310_000, "9104", "2026-07-15", "2026-08-14").await;
     create_posted_bill(&app, &s, other, 350_000, "PS-1", "2026-07-15", "2026-08-14").await;
 
     // 1. Answers by contact_id with what is owed, what is held, and the net.
     let res = TestApp::ok(
-        app.run(&s.owner, s.company, "vendor.get", json!({ "contact_id": rws }))
+        app.run(&s.owner, s.company, "vendor.get", json!({ "contact_id": ngh }))
             .await,
     );
-    assert_eq!(res["vendor"]["id"], rws.to_string());
-    assert_eq!(res["vendor"]["name"], "Rapid Waste Solutions (RWS)");
-    assert_eq!(res["vendor"]["email"], "ar@rws.example");
+    assert_eq!(res["vendor"]["id"], ngh.to_string());
+    assert_eq!(res["vendor"]["name"], "Northgate Hauling (NGH)");
+    assert_eq!(res["vendor"]["email"], "ar@ngh.example");
     assert_eq!(res["vendor"]["contact_type"], "vendor");
     assert_eq!(res["vendor"]["external_source"], "quarry");
-    assert_eq!(res["vendor"]["external_id"], "rws-42");
+    assert_eq!(res["vendor"]["external_id"], "ngh-42");
     assert_eq!(res["vendor"]["archived"], false);
     assert_eq!(res["vendor"]["default_expense_account"]["id"], s.expense.to_string());
     assert_eq!(res["vendor"]["default_expense_account"]["number"], "5100");
@@ -293,14 +293,14 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
     assert_eq!(credits[0]["id"], dup_vp.to_string());
     assert_eq!(credits[0]["unapplied_cents"], 38_000);
     assert_eq!(credits[0]["duplicate_of_vendor_payment_id"], orig_vp.to_string());
-    assert_eq!(credits[0]["applied_to"][0]["vendor_invoice_number"], "1527");
+    assert_eq!(credits[0]["applied_to"][0]["vendor_invoice_number"], "9103");
 
     assert_eq!(res["open_bills"]["count"], 1);
-    assert_eq!(res["open_bills"]["balance_due_cents"], 358_900);
-    assert_eq!(res["open_bills"]["net_due_cents"], 320_900);
+    assert_eq!(res["open_bills"]["balance_due_cents"], 310_000);
+    assert_eq!(res["open_bills"]["net_due_cents"], 272_000);
     let open_bills = res["open_bills"]["bills"].as_array().unwrap();
     assert_eq!(open_bills.len(), 1);
-    assert_eq!(open_bills[0]["vendor_invoice_number"], "1528");
+    assert_eq!(open_bills[0]["vendor_invoice_number"], "9104");
     assert_eq!(open_bills[0]["gl_recorded"], true);
 
     // 2. Shows each payment with what it settled.
@@ -310,11 +310,11 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
         .iter()
         .find(|p| p["reference"].as_str().unwrap().contains("duplicate"))
         .expect("duplicate payment row");
-    assert_eq!(dup["amount_cents"], 304_000);
-    assert_eq!(dup["applied_cents"], 266_000);
+    assert_eq!(dup["amount_cents"], 250_000);
+    assert_eq!(dup["applied_cents"], 212_000);
     assert_eq!(dup["unapplied_cents"], 38_000);
-    assert_eq!(dup["applied_to"][0]["vendor_invoice_number"], "1527");
-    assert_eq!(dup["applied_to"][0]["amount_cents"], 266_000);
+    assert_eq!(dup["applied_to"][0]["vendor_invoice_number"], "9103");
+    assert_eq!(dup["applied_to"][0]["amount_cents"], 212_000);
 
     // 3. Does not leak another vendor's bills.
     let invoice_numbers: Vec<&str> = open_bills
@@ -323,19 +323,24 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
         .collect();
     assert!(!invoice_numbers.contains(&"PS-1"));
 
-    // 4. Resolves a name the way the inbox does ("RWS" -> "Rapid Waste Solutions (RWS)").
+    // 4. Resolves a name the way the inbox does ("NGH" -> "Northgate Hauling (NGH)").
     let by_name = TestApp::ok(
-        app.run(&s.owner, s.company, "vendor.get", json!({ "name": "RWS" }))
+        app.run(&s.owner, s.company, "vendor.get", json!({ "name": "NGH" }))
             .await,
     );
-    assert_eq!(by_name["vendor"]["id"], rws.to_string());
-    assert_eq!(by_name["open_bills"]["net_due_cents"], 320_900);
+    assert_eq!(by_name["vendor"]["id"], ngh.to_string());
+    assert_eq!(by_name["open_bills"]["net_due_cents"], 272_000);
 
     // 5. Refuses with vendor_not_found when name matches nothing, naming near-miss candidates.
     assert_eq!(
         code(
-            app.run(&s.owner, s.company, "vendor.get", json!({ "name": "Rapidly Wasteful" }))
-                .await
+            app.run(
+                &s.owner,
+                s.company,
+                "vendor.get",
+                json!({ "name": "Northgates Wasteful" })
+            )
+            .await
         ),
         "vendor_not_found"
     );
@@ -344,13 +349,13 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
             &s.owner,
             s.company,
             "vendor.get",
-            json!({ "name": "Rapid Delivery Services" }),
+            json!({ "name": "Northgate Delivery Services" }),
         )
         .await
         .unwrap_err();
     assert_eq!(near_err.code(), "vendor_not_found");
     assert!(
-        near_err.to_string().contains("Rapid Waste Solutions (RWS)"),
+        near_err.to_string().contains("Northgate Hauling (NGH)"),
         "expected near-miss candidate in error message, got: {near_err}"
     );
 
@@ -527,20 +532,20 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
         }),
     )
     .await;
-    let sunp = create_vendor(
+    let tide = create_vendor(
         &app,
         &s,
         json!({
-            "name": "Sunp",
+            "name": "Tide",
             "contact_type": "vendor",
         }),
     )
     .await;
-    let sunpac = create_vendor(
+    let tidewell = create_vendor(
         &app,
         &s,
         json!({
-            "name": "Sunpac",
+            "name": "Tidewell",
             "contact_type": "vendor",
         }),
     )
@@ -556,27 +561,27 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
     )
     .await;
 
-    // 1. Normalized containment: "Sun Pac Storage Containers, Inc." -> "Sunpac" (longest wins over "Sunp").
+    // 1. Normalized containment: "Tide Well Storage Containers, Inc." -> "Tidewell" (longest wins over "Tide").
     let contained = TestApp::ok(
         app.run(
             &s.owner,
             s.company,
             "vendor.get",
-            json!({ "name": "Sun Pac Storage Containers, Inc." }),
+            json!({ "name": "Tide Well Storage Containers, Inc." }),
         )
         .await,
     );
-    assert_eq!(contained["vendor"]["id"], sunpac.to_string());
-    assert_ne!(contained["vendor"]["id"], sunp.to_string());
+    assert_eq!(contained["vendor"]["id"], tidewell.to_string());
+    assert_ne!(contained["vendor"]["id"], tide.to_string());
 
-    // 2. Sender address outranks containment guess ("Dumpster" would otherwise match "L.A. Dumpster Co").
+    // 2. Sender address outranks containment guess ("Dumpster" would otherwise match "Metro Dumpster Co").
     let by_sender_over_containment = TestApp::ok(
         app.run(
             &s.owner,
             s.company,
             "vendor.get",
             json!({
-                "name": "L.A. Dumpster Co",
+                "name": "Metro Dumpster Co",
                 "email_from": "Sam Rivera <Billing@SmallBins.example>",
             }),
         )
@@ -584,10 +589,15 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
     );
     assert_eq!(by_sender_over_containment["vendor"]["id"], small_bins.to_string());
 
-    // Without email_from, "L.A. Dumpster Co" falls through to containment -> "Dumpster".
+    // Without email_from, "Metro Dumpster Co" falls through to containment -> "Dumpster".
     let by_containment = TestApp::ok(
-        app.run(&s.owner, s.company, "vendor.get", json!({ "name": "L.A. Dumpster Co" }))
-            .await,
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor.get",
+            json!({ "name": "Metro Dumpster Co" }),
+        )
+        .await,
     );
     assert_eq!(by_containment["vendor"]["id"], dumpster.to_string());
 
@@ -611,7 +621,7 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
             "merchant_mapping.create",
             json!({
                 "normalized_merchant_name": "L A DUMPSTER",
-                "contact_id": sunpac,
+                "contact_id": tidewell,
                 "default_account_id": s.expense,
             }),
         )
@@ -623,13 +633,13 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
             s.company,
             "vendor.get",
             json!({
-                "name": "L.A. Dumpster Co",
+                "name": "Metro Dumpster Co",
                 "email_from": "billing@smallbins.example",
             }),
         )
         .await,
     );
-    assert_eq!(by_mapping["vendor"]["id"], sunpac.to_string());
+    assert_eq!(by_mapping["vendor"]["id"], tidewell.to_string());
 
     // 5. Customer-only contacts do not resolve via vendor name or sender lookup.
     assert_eq!(
@@ -651,18 +661,18 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
     let Some(app) = TestApp::new().await else { return };
     let s = setup_company(&app).await;
 
-    let rws = create_vendor(
+    let ngh = create_vendor(
         &app,
         &s,
         json!({
-            "name": "Rapid Waste Solutions (RWS)",
+            "name": "Northgate Hauling (NGH)",
             "contact_type": "vendor",
-            "email": "ar@rws.example",
+            "email": "ar@ngh.example",
         }),
     )
     .await;
-    create_posted_bill(&app, &s, rws, 200_000, "INV-1", "2026-07-01", "2026-08-01").await;
-    record_and_apply_payment(&app, &s, rws, 50_000, "2026-07-10", "OVERPAY", None, json!([])).await;
+    create_posted_bill(&app, &s, ngh, 200_000, "INV-1", "2026-07-01", "2026-08-01").await;
+    record_and_apply_payment(&app, &s, ngh, 50_000, "2026-07-10", "OVERPAY", None, json!([])).await;
 
     let (_, read_key) = app.agent(s.company, &s.owner, &[Permission::Read]).await;
 
@@ -693,7 +703,7 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
                 "name": "get_vendor",
                 "arguments": {
                     "entity": "Legacy Co",
-                    "name": "RWS",
+                    "name": "NGH",
                     "payments_limit": 5,
                     "documents_limit": 10,
                 }
@@ -702,7 +712,7 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
     )
     .await;
     let body = parse_tool_body(&call_res);
-    assert_eq!(body["vendor"]["id"], rws.to_string());
+    assert_eq!(body["vendor"]["id"], ngh.to_string());
     assert_eq!(body["credit_on_account_cents"], 50_000);
     assert_eq!(body["open_bills"]["balance_due_cents"], 200_000);
     assert_eq!(body["open_bills"]["net_due_cents"], 150_000);
@@ -720,13 +730,13 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
                 "method": "tools/call",
                 "params": {
                     "name": "vendor_get",
-                    "arguments": { "contact_id": rws }
+                    "arguments": { "contact_id": ngh }
                 }
             }),
         )
         .await,
     );
-    assert_eq!(by_generated["vendor"]["id"], rws.to_string());
+    assert_eq!(by_generated["vendor"]["id"], ngh.to_string());
 
     let by_id_alias = parse_tool_body(
         &mcp(
@@ -738,13 +748,13 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
                 "method": "tools/call",
                 "params": {
                     "name": "get_vendor",
-                    "arguments": { "id": rws }
+                    "arguments": { "id": ngh }
                 }
             }),
         )
         .await,
     );
-    assert_eq!(by_id_alias["vendor"]["id"], rws.to_string());
+    assert_eq!(by_id_alias["vendor"]["id"], ngh.to_string());
 
     // Conflicting `contact_id` and `id` rejected.
     let conflict = parse_tool_error(
@@ -757,7 +767,7 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
                 "method": "tools/call",
                 "params": {
                     "name": "get_vendor",
-                    "arguments": { "contact_id": rws, "id": Uuid::now_v7() }
+                    "arguments": { "contact_id": ngh, "id": Uuid::now_v7() }
                 }
             }),
         )
@@ -769,17 +779,63 @@ async fn mcp_get_vendor_surface_legacy_params_tenant_isolation_and_contact_get_p
     let bob = app.person("Bob").await;
     let c2 = app.company(&bob).await;
     assert_eq!(
-        code(app.run(&bob, c2, "vendor.get", json!({ "contact_id": rws })).await),
+        code(app.run(&bob, c2, "vendor.get", json!({ "contact_id": ngh })).await),
         "not_found"
     );
     assert_eq!(
-        code(app.run(&bob, c2, "vendor.get", json!({ "name": "RWS" })).await),
+        code(app.run(&bob, c2, "vendor.get", json!({ "name": "NGH" })).await),
         "vendor_not_found"
     );
 
     // 5. Existing `contact.get` response fields remain intact.
-    let contact_res = TestApp::ok(app.run(&s.owner, s.company, "contact.get", json!({ "id": rws })).await);
-    assert_eq!(contact_res["contact"]["id"], rws.to_string());
+    let contact_res = TestApp::ok(app.run(&s.owner, s.company, "contact.get", json!({ "id": ngh })).await);
+    assert_eq!(contact_res["contact"]["id"], ngh.to_string());
     assert_eq!(contact_res["credit_on_account_cents"], 50_000);
     assert_eq!(contact_res["vendor_credits"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn vendor_get_credit_in_another_currency_does_not_reduce_net_due() {
+    let Some(app) = TestApp::new().await else { return };
+    let s = setup_company(&app).await;
+    let vendor = create_vendor(
+        &app,
+        &s,
+        json!({ "name": "Harbor Freight Lines", "contact_type": "vendor" }),
+    )
+    .await;
+
+    create_posted_bill(&app, &s, vendor, 10_000, "INV-USD", "2026-07-01", "2026-08-01").await;
+    // An unapplied EUR payment is credit on account, but only against EUR bills.
+    TestApp::ok(
+        app.run(
+            &s.owner,
+            s.company,
+            "vendor_payment.record",
+            json!({
+                "contact_id": vendor,
+                "paid_at": "2026-07-05T12:00:00Z",
+                "amount_cents": 4_000,
+                "currency": "EUR",
+                "method": "other",
+                "status": "confirmed",
+                "payment_reference": "EUR-PAY",
+            }),
+        )
+        .await,
+    );
+
+    let res = TestApp::ok(
+        app.run(&s.owner, s.company, "vendor.get", json!({ "contact_id": vendor }))
+            .await,
+    );
+    assert_eq!(res["credit_on_account_cents"], 4_000);
+    assert_eq!(res["open_bills"]["balance_due_cents"], 10_000);
+    assert_eq!(res["open_bills"]["net_due_cents"], 10_000);
+    let by_currency = res["open_bills"]["by_currency"].as_array().expect("by_currency");
+    assert_eq!(by_currency.len(), 2);
+    assert_eq!(by_currency[0]["currency"], "EUR");
+    assert_eq!(by_currency[0]["net_due_cents"], 0);
+    assert_eq!(by_currency[1]["currency"], "USD");
+    assert_eq!(by_currency[1]["net_due_cents"], 10_000);
 }

@@ -364,7 +364,7 @@ mod tests {
     fn falls_back_to_sending_address_when_page_names_nobody() {
         let candidates = vec![small_bins()];
         let res = resolve_vendor(
-            Some("Customer information not provided   L.A. Dumpster"),
+            Some("Customer information not provided   Metro Dumpster"),
             Some("billing@smallbins.example"),
             &[],
             &candidates,
@@ -400,10 +400,10 @@ mod tests {
 
     #[test]
     fn prefers_name_on_the_page_when_it_resolves() {
-        let zippy = vendor(2, "Zippy Dumpster");
-        let candidates = vec![small_bins(), zippy];
+        let quickhaul = vendor(2, "Quickhaul Dumpster");
+        let candidates = vec![small_bins(), quickhaul];
         let res = resolve_vendor(
-            Some("Zippy Dumpster"),
+            Some("Quickhaul Dumpster"),
             Some("billing@smallbins.example"),
             &[],
             &candidates,
@@ -425,7 +425,7 @@ mod tests {
         let dumpster = vendor(3, "Dumpster");
         let candidates = vec![small_bins(), dumpster];
         let res = resolve_vendor(
-            Some("L.A. Dumpster Co"),
+            Some("Metro Dumpster Co"),
             Some("billing@smallbins.example"),
             &[],
             &candidates,
@@ -443,7 +443,13 @@ mod tests {
     #[test]
     fn returns_none_when_neither_name_nor_address_is_known() {
         let candidates = vec![small_bins()];
-        let res = resolve_vendor(Some("L.A. Dumpster"), Some("nobody@example.com"), &[], &candidates, &[]);
+        let res = resolve_vendor(
+            Some("Metro Dumpster"),
+            Some("nobody@example.com"),
+            &[],
+            &candidates,
+            &[],
+        );
         assert_eq!(res, None);
     }
 
@@ -471,14 +477,14 @@ mod tests {
 
     #[test]
     fn normalized_containment_matches_short_contact_to_legal_invoice_name_and_longest_wins() {
-        // "Sunpac" reaches "Sun Pac Storage Containers, Inc." across spacing and suffixes.
-        // Between "Sunp" (4 chars) and "Sunpac" (6 chars), longest name wins.
-        let short = vendor(1, "Sunp");
-        let specific = vendor(2, "Sunpac");
-        let tiny = vendor(3, "Sun"); // < MIN_TOKEN (4), ignored
+        // "Tidewell" reaches "Tide Well Storage Containers, Inc." across spacing and suffixes.
+        // Between "Tide" (4 chars) and "Tidewell" (8 chars), longest name wins.
+        let short = vendor(1, "Tide");
+        let specific = vendor(2, "Tidewell");
+        let tiny = vendor(3, "Tid"); // < MIN_TOKEN (4), ignored
         let candidates = vec![short, specific, tiny];
 
-        let res = resolve_vendor(Some("Sun Pac Storage Containers, Inc."), None, &[], &candidates, &[]);
+        let res = resolve_vendor(Some("Tide Well Storage Containers, Inc."), None, &[], &candidates, &[]);
         assert_eq!(
             res,
             Some(ResolvedVendor {
@@ -490,13 +496,13 @@ mod tests {
 
     #[test]
     fn short_query_under_min_token_still_resolves_literally_but_never_via_containment() {
-        let rws = vendor(1, "Rapid Waste Solutions (RWS)");
-        let sun = vendor(2, "Sunpac");
-        let candidates = vec![rws, sun];
+        let ngh = vendor(1, "Northgate Hauling (NGH)");
+        let tid = vendor(2, "Tidewell");
+        let candidates = vec![ngh, tid];
 
-        // "RWS" is 3 chars (< MIN_TOKEN), resolves via literal substring match.
+        // "NGH" is 3 chars (< MIN_TOKEN), resolves via literal substring match.
         assert_eq!(
-            resolve_vendor(Some("RWS"), None, &[], &candidates, &[]),
+            resolve_vendor(Some("NGH"), None, &[], &candidates, &[]),
             Some(ResolvedVendor {
                 contact_id: id(1),
                 match_kind: VendorMatchKind::LiteralName,
@@ -600,18 +606,18 @@ mod tests {
 
     #[test]
     fn near_miss_candidates_matches_first_word_case_insensitively() {
-        let c1 = vendor(1, "Rapid Waste Solutions (RWS)");
-        let c2 = vendor(2, "Rapid Freight Co");
-        let c3 = vendor(3, "Porta Stor");
+        let c1 = vendor(1, "Northgate Hauling (NGH)");
+        let c2 = vendor(2, "Northgate Freight Co");
+        let c3 = vendor(3, "Harbor Storage");
         let candidates = vec![c1, c2, c3];
 
-        let near = near_miss_candidates("Rapid Delivery Services", &candidates, 10);
+        let near = near_miss_candidates("Northgate Delivery Services", &candidates, 10);
         assert_eq!(
             near,
-            vec![(id(2), "Rapid Freight Co"), (id(1), "Rapid Waste Solutions (RWS)")]
+            vec![(id(2), "Northgate Freight Co"), (id(1), "Northgate Hauling (NGH)")]
         );
 
-        assert!(near_miss_candidates("Rapidly Wasteful", &candidates, 10).is_empty());
+        assert!(near_miss_candidates("Northgates Wasteful", &candidates, 10).is_empty());
     }
 
     proptest! {
