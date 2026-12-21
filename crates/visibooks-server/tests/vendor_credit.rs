@@ -546,7 +546,7 @@ async fn vendors_hold_credit_invariant_and_ap_tieout_set_credit_aside() {
         return;
     };
     let s = setup_company(&app).await;
-    let rws = create_vendor(&app, &s, "Rapid Waste").await;
+    let hauler = create_vendor(&app, &s, "Northwind").await;
     let other = create_vendor(&app, &s, "Porta Stor").await;
 
     // 1. Clean books: vendors_hold_credit passes.
@@ -564,9 +564,9 @@ async fn vendors_hold_credit_invariant_and_ap_tieout_set_credit_aside() {
     //    Ledger side: bill credited AP $3,040; two bank payments debited AP $3,040 each -> AP GL = -$3,040.
     //    Subledger side: open bills = $0, vendor credit held = $3,040 -> sub = 0 - 3040 = -$3,040.
     //    AP tie-out MUST PASS because held vendor credit is set aside!
-    let bill1 = posted_bill(&app, &s, rws, 304_000, "1525").await;
+    let bill1 = posted_bill(&app, &s, hauler, 304_000, "2101").await;
     post_je(&app, &s, "2026-07-10", s.ap, s.bank, 304_000).await;
-    let orig = record_payment(&app, &s, rws, 304_000, "2026-07-10", Some("Invoice 1525"), None).await;
+    let orig = record_payment(&app, &s, hauler, 304_000, "2026-07-10", Some("Invoice 2101"), None).await;
     TestApp::ok(
         app.run(
             &s.owner,
@@ -585,10 +585,10 @@ async fn vendors_hold_credit_invariant_and_ap_tieout_set_credit_aside() {
     let dup = record_payment(
         &app,
         &s,
-        rws,
+        hauler,
         304_000,
         "2026-08-06",
-        Some("Invoice 1525 (RTP)"),
+        Some("Invoice 2101 (RTP)"),
         Some(orig),
     )
     .await;
@@ -622,11 +622,11 @@ async fn vendors_hold_credit_invariant_and_ap_tieout_set_credit_aside() {
     assert_eq!(vhc["evidence"]["total_minor"], 354_000);
     let vendors = vhc["evidence"]["vendors"].as_array().unwrap();
     assert_eq!(vendors.len(), 2);
-    assert_eq!(vendors[0]["contact_id"], rws.to_string());
+    assert_eq!(vendors[0]["contact_id"], hauler.to_string());
     assert_eq!(vendors[0]["credit_minor"], 304_000);
     assert_eq!(vendors[0]["oldest_paid_at"], "2026-08-06");
     assert_eq!(vendors[0]["payments"][0]["vendor_payment_id"], dup.to_string());
-    assert_eq!(vendors[0]["payments"][0]["reference"], "Invoice 1525 (RTP)");
+    assert_eq!(vendors[0]["payments"][0]["reference"], "Invoice 2101 (RTP)");
     assert_eq!(vendors[0]["payments"][0]["amount_minor"], 304_000);
     assert_eq!(vendors[0]["payments"][0]["unapplied_minor"], 304_000);
     assert_eq!(
@@ -674,7 +674,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
         return;
     };
     let s = setup_company(&app).await;
-    let rws = create_vendor(&app, &s, "Rapid Waste Solutions").await;
+    let hauler = create_vendor(&app, &s, "Northwind Haulage").await;
     let other = create_vendor(&app, &s, "Porta Stor").await;
 
     let (_, post_key) = app
@@ -703,10 +703,10 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
         .expect("apply_vendor_payment missing from tools/list");
     assert_eq!(apply_tool["inputSchema"]["properties"]["dry_run"]["default"], true);
 
-    // 2. Setup: bill 1525 ($3,040) paid in full, bill 1527 ($2,660) settled by a
-    //    $3,040 duplicate payment leaving $380 unapplied credit; bill 1528 ($3,589) open.
-    let bill_1525 = posted_bill(&app, &s, rws, 304_000, "Invoice 1525").await;
-    let orig = record_payment(&app, &s, rws, 304_000, "2026-07-10", Some("Invoice 1525"), None).await;
+    // 2. Setup: bill 2101 ($3,040) paid in full, bill 2103 ($2,660) settled by a
+    //    $3,040 duplicate payment leaving $380 unapplied credit; bill 2104 ($3,589) open.
+    let bill_2101 = posted_bill(&app, &s, hauler, 304_000, "Invoice 2101").await;
+    let orig = record_payment(&app, &s, hauler, 304_000, "2026-07-10", Some("Invoice 2101"), None).await;
     TestApp::ok(
         app.run(
             &s.owner,
@@ -714,16 +714,16 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
             "vendor_payment.apply",
             json!({
                 "vendor_payment_id": orig,
-                "applications": [{ "bill_id": bill_1525, "amount_cents": 304_000 }],
+                "applications": [{ "bill_id": bill_2101, "amount_cents": 304_000 }],
             }),
         )
         .await,
     );
 
-    let bill_1527 = posted_bill(&app, &s, rws, 266_000, "1527").await;
-    let bill_1528 = posted_bill(&app, &s, rws, 358_900, "1528").await;
+    let bill_2103 = posted_bill(&app, &s, hauler, 266_000, "2103").await;
+    let bill_2104 = posted_bill(&app, &s, hauler, 358_900, "2104").await;
 
-    // Record duplicate payment via MCP `apply_vendor_payment` (dry_run=false) settling 1527 -> $380 credit left.
+    // Record duplicate payment via MCP `apply_vendor_payment` (dry_run=false) settling 2103 -> $380 credit left.
     let dup_res = mcp(
         &app,
         &post_key,
@@ -738,8 +738,8 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                     "duplicate_of_vendor_payment_id": orig,
                     "amount_minor": 304_000,
                     "paid_at": "2026-08-06",
-                    "reference": "Invoice 1525 (RTP)",
-                    "applications": [{ "bill_id": bill_1527, "amount_minor": 266_000 }],
+                    "reference": "Invoice 2101 (RTP)",
+                    "applications": [{ "bill_id": bill_2103, "amount_minor": 266_000 }],
                 }
             }
         }),
@@ -754,10 +754,13 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     let dup_id = Uuid::parse_str(dup_body["vendor_payment_id"].as_str().unwrap()).unwrap();
 
     // Verify `contact.get` exposes `credit_on_account_cents` and does not leak other vendors.
-    let rws_contact = TestApp::ok(app.run(&s.owner, s.company, "contact.get", json!({ "id": rws })).await);
-    assert_eq!(rws_contact["credit_on_account_cents"], 38_000);
-    assert_eq!(rws_contact["vendor_credits"].as_array().unwrap().len(), 1);
-    assert_eq!(rws_contact["vendor_credits"][0]["unapplied_cents"], 38_000);
+    let hauler_contact = TestApp::ok(
+        app.run(&s.owner, s.company, "contact.get", json!({ "id": hauler }))
+            .await,
+    );
+    assert_eq!(hauler_contact["credit_on_account_cents"], 38_000);
+    assert_eq!(hauler_contact["vendor_credits"].as_array().unwrap().len(), 1);
+    assert_eq!(hauler_contact["vendor_credits"][0]["unapplied_cents"], 38_000);
 
     let other_contact = TestApp::ok(
         app.run(&s.owner, s.company, "contact.get", json!({ "id": other }))
@@ -779,7 +782,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "name": "apply_vendor_payment",
                 "arguments": {
                     "vendor_payment_id": dup_id,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 38_000 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 38_000 }],
                 }
             }
         }),
@@ -815,7 +818,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "arguments": {
                     "dry_run": false,
                     "vendor_payment_id": dup_id,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 50_000 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 50_000 }],
                 }
             }
         }),
@@ -872,7 +875,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "arguments": {
                     "dry_run": false,
                     "vendor_payment_id": dup_id,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 38_000 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 38_000 }],
                 }
             }
         }),
@@ -903,7 +906,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "arguments": {
                     "dry_run": false,
                     "vendor_payment_id": dup_id,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 1 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 1 }],
                 }
             }
         }),
@@ -928,7 +931,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                     "dry_run": false,
                     "amount_minor": 304_000,
                     "paid_at": "2026-08-10",
-                    "reference": "Invoice 1525 (RTP 2)",
+                    "reference": "Invoice 2101 (RTP 2)",
                     "duplicate_of_vendor_payment_id": orig,
                     "applications": [],
                 }
@@ -939,7 +942,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
     let dup_empty_body: Value =
         serde_json::from_str(dup_empty["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(dup_empty_body["duplicate_of_vendor_payment_id"], orig.to_string());
-    assert_eq!(dup_empty_body["contact_id"], rws.to_string());
+    assert_eq!(dup_empty_body["contact_id"], hauler.to_string());
     assert_eq!(dup_empty_body["unapplied_cents"], 304_000);
     assert!(
         dup_empty_body["vendor_payment"]["notes"]
@@ -960,7 +963,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "name": "apply_vendor_payment",
                 "arguments": {
                     "dry_run": false,
-                    "contact_id": rws,
+                    "contact_id": hauler,
                     "amount_minor": 304_000,
                     "applications": [],
                 }
@@ -1011,7 +1014,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                     "dry_run": false,
                     "vendor_payment_id": orig,
                     "duplicate_of_vendor_payment_id": orig,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 1 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 1 }],
                 }
             }
         }),
@@ -1035,7 +1038,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "arguments": {
                     "dry_run": false,
                     "notify_vendor": true,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 10_000 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 10_000 }],
                 }
             }
         }),
@@ -1057,7 +1060,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "name": "apply_vendor_payment",
                 "arguments": {
                     "dry_run": false,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 10_000 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 10_000 }],
                 }
             }
         }),
@@ -1083,7 +1086,7 @@ async fn mcp_apply_vendor_payment_and_contact_get_credit_match_rails_specs() {
                 "name": "apply_vendor_payment",
                 "arguments": {
                     "vendor_payment_id": orig,
-                    "applications": [{ "bill_id": bill_1528, "amount_minor": 10_000 }],
+                    "applications": [{ "bill_id": bill_2104, "amount_minor": 10_000 }],
                 }
             }
         }),

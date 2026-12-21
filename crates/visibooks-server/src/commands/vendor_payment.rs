@@ -1533,7 +1533,20 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
             Some(ref raw) => parse_paid_at(raw)?,
             None => cx.now,
         };
-        let currency = vendor_payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
+        // A duplicate repeats the twin's money: it defaults to the twin's currency
+        // (never silently to USD), and an explicit different currency is refused.
+        let currency =
+            vendor_payment::normalize_currency(Some(input.currency.as_deref().unwrap_or(twin.currency.as_str())))
+                .map_err(validation_err)?;
+        if !currency.eq_ignore_ascii_case(&twin.currency) {
+            return Err(CommandError::refused(
+                "currency_mismatch",
+                format!(
+                    "a duplicate of vendor payment {} must be in its currency {}, not {}",
+                    twin.id, twin.currency, currency
+                ),
+            ));
+        }
         let method = input.method.unwrap_or_default();
         let payment_reference = vendor_payment::normalize_optional_text(
             input.payment_reference.as_deref(),
