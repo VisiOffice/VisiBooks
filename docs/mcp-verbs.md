@@ -19,11 +19,11 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 0 | 1 | 1 | yes |
 | Phase 1 | 8 | 8 | yes |
 | Phase 2 | 21 | 11 | no |
-| Phase 3 | 8 | 6 | no |
+| Phase 3 | 8 | 8 | no |
 | Phase 4 | 2 | 0 | no |
 | Phase 5 | 15 | 13 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **61** | **39** | |
+| **Total** | **61** | **41** | |
 
 ## Verb table
 
@@ -62,8 +62,8 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `check_invariants` | 1 | `carried` | `ledger.check_invariants` | `read` |  | `agent:read` | `GET /api/v1/books/agent/check_invariants` |
 | `apply_vendor_payment` | 4 | `carried` | — | `direct` | yes | `agent:settle` | `POST /api/v1/books/agent/apply_vendor_payment` |
 | `list_customer_invoices` | 3 | `carried` | `invoice.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/customer_invoices` |
-| `get_contact_statement` | 3 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/contact_statement` |
-| `send_contact_statement` | 3 | `carried` | — | `direct` | yes | `agent:settle` | `POST /api/v1/books/agent/send_contact_statement` |
+| `get_contact_statement` | 3 | `carried` | `report.contact_statement` | `read` |  | `agent:read` | `GET /api/v1/books/agent/contact_statement` |
+| `send_contact_statement` | 3 | `carried` | `contact_statement.send` | `direct` | yes | `agent:settle` | `POST /api/v1/books/agent/send_contact_statement` |
 | `post_invoice` | 3 | `carried` | `proposal.create` (`invoice_post`) | `direct` | yes | `agent:journal` | `POST /api/v1/books/agent/post_invoice` |
 | `apply_customer_payment` | 3 | `carried` | `payment.apply` | `direct` | yes | `agent:settle` | `POST /api/v1/books/agent/apply_customer_payment` |
 | `get_ar_aging` | 3 | `carried` | `report.ar_aging` | `read` |  | `agent:read` | `GET /api/v1/books/agent/ar_aging` |

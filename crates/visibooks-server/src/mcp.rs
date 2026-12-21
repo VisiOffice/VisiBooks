@@ -95,6 +95,12 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "settle_clearing" => {
             "Record that this pending bank transaction is the money for payments already sitting in payment clearing: Dr bank / Cr clearing for inflows, or the reverse for outflows. The selected payments must total |transaction amount| exactly — clearing exists to come back to zero. Do NOT use when the bank row is the first anyone has heard of the money: that is apply_customer_payment."
         }
+        "get_contact_statement" => {
+            "Customer statement of account: opening balance, application-based in-range lines with running balance (unapplied payment remainders appear as their own unapplied_payment lines), closing balance (= balance_due_cents, one number everywhere), and as-of aging. Pass contact_id for one customer or contact_ids for a group (returns per-contact statements plus total_balance_due_cents and total_overdue_cents). from defaults to the oldest open invoice's issue date (or first of month); to defaults to today. AP section is omitted unless include_ap=true. Read-only."
+        }
+        "send_contact_statement" => {
+            "Email one customer's statement PDF (AR only; never includes AP) with merge-tag subject/message rendering, writing email_outbox and a contact_statement_email_sent event and counting against the company's daily email cap. Recipients default to the contact's email. Show the preview to the owner and pass dry_run=false only on their explicit go-ahead."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -812,6 +818,48 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                     "enum": ["customer", "vendor", null],
                     "description": "Optional explicit payment kind; defaults to customer for inflows and vendor for outflows."
                 }
+            }
+        }),
+        "get_contact_statement" => json!({
+            "type": "object",
+            "properties": {
+                "contact_id": { "type": "string", "format": "uuid", "description": "Single contact UUID. Provide either contact_id or contact_ids." },
+                "contact_ids": {
+                    "oneOf": [
+                        { "type": "array", "minItems": 1, "maxItems": 200, "items": { "type": "string", "format": "uuid" } },
+                        { "type": "string", "description": "Comma-separated contact UUIDs (Rails compatibility)." }
+                    ],
+                    "description": "One or more contact UUIDs for combined totals. Provide either contact_id or contact_ids."
+                },
+                "from": { "type": "string", "format": "date", "description": "Inclusive start date (YYYY-MM-DD). Defaults to oldest open invoice issue date (or first of month)." },
+                "to": { "type": "string", "format": "date", "description": "Inclusive end/as-of date (YYYY-MM-DD). Defaults to today." },
+                "currency": { "type": "string", "pattern": "^[A-Za-z]{3}$", "description": "3-letter ISO currency code (default USD)." },
+                "include_ap": { "type": "boolean", "description": "Include Accounts Payable section for vendor/both contacts (default false)." }
+            }
+        }),
+        "send_contact_statement" => json!({
+            "type": "object",
+            "required": ["contact_id"],
+            "properties": {
+                "contact_id": { "type": "string", "format": "uuid" },
+                "recipients": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string" },
+                    "description": "Recipient email addresses (Rails alias for `to` array; defaults to the contact's email)."
+                },
+                "to": {
+                    "oneOf": [
+                        { "type": "array", "items": { "type": "string" }, "description": "Recipient email addresses (native style)." },
+                        { "type": "string", "format": "date", "description": "Inclusive statement end/as-of date YYYY-MM-DD (Rails style alias for as_of)." },
+                        { "type": "null" }
+                    ]
+                },
+                "cc": { "type": ["array", "null"], "items": { "type": "string" } },
+                "subject": { "type": ["string", "null"], "maxLength": 500 },
+                "message": { "type": ["string", "null"], "maxLength": 20000 },
+                "from": { "type": ["string", "null"], "format": "date" },
+                "as_of": { "type": ["string", "null"], "format": "date" },
+                "currency": { "type": ["string", "null"], "pattern": "^[A-Za-z]{3}$" }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -2415,8 +2463,135 @@ async fn adapt_rails_verb_input(
         "acknowledge_transactions" => adapt_acknowledge_transactions(args),
         "get_clearing_candidates" | "settle_clearing" => adapt_record_loan_payment(args),
         "get_ar_aging" => adapt_get_ar_aging(args),
+        "get_contact_statement" => adapt_get_contact_statement(args),
+        "send_contact_statement" => adapt_send_contact_statement(args),
         _ => Ok(args),
     }
+}
+
+fn adapt_get_contact_statement(args: Value) -> Result<Value, CommandError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ContactIdsArg {
+        List(Vec<Uuid>),
+        Csv(String),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GetContactStatementArgs {
+        contact_id: Option<Uuid>,
+        contact_ids: Option<ContactIdsArg>,
+        from: Option<String>,
+        to: Option<String>,
+        currency: Option<String>,
+        include_ap: Option<bool>,
+    }
+
+    let input: GetContactStatementArgs =
+        serde_json::from_value(args).map_err(|e| CommandError::Invalid(format!("invalid input: {e}")))?;
+
+    let mut out = Map::new();
+    if let Some(cid) = input.contact_id {
+        out.insert("contact_id".into(), json!(cid));
+    }
+    if let Some(cids) = input.contact_ids {
+        let parsed: Vec<Uuid> = match cids {
+            ContactIdsArg::List(v) => v,
+            ContactIdsArg::Csv(s) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    Uuid::parse_str(p)
+                        .map_err(|e| CommandError::Invalid(format!("invalid UUID in contact_ids ({p:?}): {e}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        out.insert("contact_ids".into(), json!(parsed));
+    }
+    if let Some(from) = input.from {
+        out.insert("from".into(), json!(from));
+    }
+    if let Some(to) = input.to {
+        out.insert("to".into(), json!(to));
+    }
+    if let Some(cur) = input.currency {
+        out.insert("currency".into(), json!(cur));
+    }
+    if let Some(inc) = input.include_ap {
+        out.insert("include_ap".into(), json!(inc));
+    }
+    Ok(Value::Object(out))
+}
+
+fn adapt_send_contact_statement(args: Value) -> Result<Value, CommandError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ToArg {
+        Emails(Vec<String>),
+        Date(String),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SendContactStatementArgs {
+        contact_id: Uuid,
+        recipients: Option<Vec<String>>,
+        to: Option<ToArg>,
+        cc: Option<Vec<String>>,
+        subject: Option<String>,
+        message: Option<String>,
+        from: Option<String>,
+        as_of: Option<String>,
+        currency: Option<String>,
+    }
+
+    let input: SendContactStatementArgs =
+        serde_json::from_value(args).map_err(|e| CommandError::Invalid(format!("invalid input: {e}")))?;
+
+    let (resolved_to, resolved_as_of) = match (input.recipients, input.to, input.as_of) {
+        (Some(_), Some(ToArg::Emails(_)), _) => {
+            return Err(CommandError::Invalid(
+                "provide either recipients or to (email array), not both".into(),
+            ));
+        }
+        (_, Some(ToArg::Date(_)), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either to (date) or as_of, not both".into(),
+            ));
+        }
+        (Some(r), Some(ToArg::Date(d)), None) => (Some(r), Some(d)),
+        (Some(r), None, as_of) => (Some(r), as_of),
+        (None, Some(ToArg::Emails(e)), as_of) => (Some(e), as_of),
+        (None, Some(ToArg::Date(d)), None) => (None, Some(d)),
+        (None, None, as_of) => (None, as_of),
+    };
+
+    let mut out = Map::new();
+    out.insert("contact_id".into(), json!(input.contact_id));
+    if let Some(to) = resolved_to {
+        out.insert("to".into(), json!(to));
+    }
+    if let Some(cc) = input.cc {
+        out.insert("cc".into(), json!(cc));
+    }
+    if let Some(subject) = input.subject {
+        out.insert("subject".into(), json!(subject));
+    }
+    if let Some(message) = input.message {
+        out.insert("message".into(), json!(message));
+    }
+    if let Some(from) = input.from {
+        out.insert("from".into(), json!(from));
+    }
+    if let Some(as_of) = resolved_as_of {
+        out.insert("as_of".into(), json!(as_of));
+    }
+    if let Some(cur) = input.currency {
+        out.insert("currency".into(), json!(cur));
+    }
+    Ok(Value::Object(out))
 }
 
 fn tool_error(e: &CommandError) -> Value {
