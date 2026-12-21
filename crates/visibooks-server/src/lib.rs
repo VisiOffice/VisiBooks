@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod organisations;
 pub mod provider;
 pub mod storage;
+pub mod stripe_payouts;
 pub mod suite_membership;
 
 use std::collections::HashMap;
@@ -70,6 +71,8 @@ pub struct AppState {
     /// Public origin (`scheme://host[:port]`) of this VisiBooks server, used to
     /// build `open_url` for suite organisation invitations when HTTPS.
     pub public_origin: Option<String>,
+    /// Stripe Connect payout reader (defaults to [`stripe_payouts::UnconfiguredStripePayouts`]).
+    pub stripe_payouts: Arc<dyn stripe_payouts::StripePayouts>,
 }
 
 impl AppState {
@@ -94,6 +97,7 @@ impl AppState {
             organisations: None,
             membership_webhook: None,
             public_origin: None,
+            stripe_payouts: Arc::new(stripe_payouts::UnconfiguredStripePayouts),
         }
     }
 

@@ -64,6 +64,9 @@ impl TableImporter for SettingsImporter {
             let has_auto_send_on_post = cx
                 .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "auto_send_on_post")
                 .await?;
+            let has_processing_fee = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "processing_fee_account_id")
+                .await?;
             let gain_loss_expr = if has_default_gain_loss {
                 "default_gain_loss_account_id"
             } else {
@@ -78,6 +81,11 @@ impl TableImporter for SettingsImporter {
                 "COALESCE(auto_send_on_post, false) AS auto_send_on_post"
             } else {
                 "false AS auto_send_on_post"
+            };
+            let processing_fee_expr = if has_processing_fee {
+                "processing_fee_account_id"
+            } else {
+                "NULL::bigint AS processing_fee_account_id"
             };
             let select_sql = format!(
                 "SELECT id,
@@ -94,6 +102,7 @@ impl TableImporter for SettingsImporter {
                         {gain_loss_expr},
                         {clearing_expr},
                         {auto_send_expr},
+                        {processing_fee_expr},
                         inbox_token,
                         created_at::timestamptz AS created_at,
                         updated_at::timestamptz AS updated_at
@@ -142,6 +151,7 @@ impl TableImporter for SettingsImporter {
             let rails_default_gain_loss_account_id: Option<i64> = row.get("default_gain_loss_account_id");
             let rails_payment_clearing_account_id: Option<i64> = row.get("payment_clearing_account_id");
             let auto_send_on_post: bool = row.get("auto_send_on_post");
+            let rails_processing_fee_account_id: Option<i64> = row.get("processing_fee_account_id");
             let raw_inbox_token: Option<String> = row.get("inbox_token");
             let created_at: DateTime<Utc> = row.get("created_at");
             let updated_at: DateTime<Utc> = row.get("updated_at");
@@ -224,6 +234,24 @@ impl TableImporter for SettingsImporter {
                 },
             };
 
+            let processing_fee_account_id = match rails_processing_fee_account_id {
+                None => None,
+                Some(rails_acct_id) => match cx.lookup_id(RAILS_TABLE_ACCOUNTS, rails_acct_id).await? {
+                    Some(account_id) => Some(account_id),
+                    None => {
+                        outcome.flag(
+                            rails_id,
+                            "missing_processing_fee_account",
+                            format!(
+                                "Rails books_settings {rails_id} has processing_fee_account_id={rails_acct_id} \
+                                 which was not found in imported accounts; cleared"
+                            ),
+                        );
+                        None
+                    }
+                },
+            };
+
             let imported = ImportSettings {
                 default_basis,
                 books_kept_elsewhere,
@@ -239,6 +267,7 @@ impl TableImporter for SettingsImporter {
                 default_gain_loss_account_id,
                 payment_clearing_account_id,
                 auto_send_on_post,
+                processing_fee_account_id,
                 created_at,
                 updated_at,
             };

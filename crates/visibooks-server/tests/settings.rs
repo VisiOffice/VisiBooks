@@ -61,6 +61,7 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "ap_account_id": null,
                 "payment_clearing_account_id": null,
                 "auto_send_on_post": false,
+                "processing_fee_account_id": null,
             })
         );
     }
@@ -748,4 +749,70 @@ async fn mcp_exposes_read_settings_commands_and_hides_person_only_writes() {
             "conditional_journal_edits": true,
         })
     );
+}
+
+#[tokio::test]
+async fn settings_update_validates_processing_fee_account_id() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let expense = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "account.create",
+            json!({ "number": "6150", "name": "Merchant Fees", "account_type": "expense" }),
+        )
+        .await,
+    );
+    let expense_id = expense["account"]["id"].as_str().unwrap().to_owned();
+
+    let asset = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "account.create",
+            json!({ "number": "1010", "name": "Checking", "account_type": "asset" }),
+        )
+        .await,
+    );
+    let asset_id = asset["account"]["id"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "settings.update",
+                json!({ "processing_fee_account_id": asset_id }),
+            )
+            .await
+        ),
+        "invalid_processing_fee_account"
+    );
+
+    let updated = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "settings.update",
+            json!({ "processing_fee_account_id": expense_id }),
+        )
+        .await,
+    );
+    assert_eq!(updated["settings"]["processing_fee_account_id"], expense_id);
+
+    let cleared = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "settings.update",
+            json!({ "processing_fee_account_id": null }),
+        )
+        .await,
+    );
+    assert_eq!(cleared["settings"]["processing_fee_account_id"], Value::Null);
 }

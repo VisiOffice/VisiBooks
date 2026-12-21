@@ -8,6 +8,9 @@ use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
+use visibooks_server::stripe_payouts::{
+    DEFAULT_STRIPE_API_BASE_URL, HttpStripePayouts, StripeHttpConfig, StripePayouts, UnconfiguredStripePayouts,
+};
 use visibooks_server::suite_membership::{MembershipReconciler, WebhookConfig};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::Store;
@@ -16,6 +19,8 @@ const DEFAULT_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET";
 const DEFAULT_S3_SECRET_ENV: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
 const DEFAULT_SES_SECRET_ENV: &str = "VISIBOOKS_SES_SECRET_ACCESS_KEY";
 const DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET";
+const DEFAULT_STRIPE_SECRET_KEY_ENV: &str = "VISIBOOKS_STRIPE_SECRET_KEY";
+const DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -161,6 +166,22 @@ struct Args {
     /// secret during zero-downtime webhook secret rotation. Never logged.
     #[arg(long, env = "VISIBOOKS_MEMBERSHIP_WEBHOOK_PREVIOUS_SECRET_ENV")]
     membership_webhook_previous_secret_env: Option<String>,
+
+    /// Optional base URL for the Stripe REST API (defaults to `https://api.stripe.com`
+    /// when Stripe payout settlement is enabled).
+    #[arg(long, env = "VISIBOOKS_STRIPE_API_BASE_URL")]
+    stripe_api_base_url: Option<String>,
+    /// Name of the env var holding the Stripe platform secret key (defaults to
+    /// `VISIBOOKS_STRIPE_SECRET_KEY` when Stripe payout settlement is configured).
+    /// Never logged.
+    #[arg(long, env = "VISIBOOKS_STRIPE_SECRET_KEY_ENV")]
+    stripe_secret_key_env: Option<String>,
+    /// Name of the env var holding the Stripe Connect account ID (`acct_...`).
+    /// Defaults to `VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID` when Stripe payout
+    /// settlement is configured. Never logged. SEAM(#77): temporary single-account
+    /// configuration until Stripe Connect onboarding stores per-company accounts.
+    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID_ENV")]
+    stripe_connect_account_id_env: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -378,11 +399,14 @@ async fn main() -> anyhow::Result<()> {
     let (blob_store, blob_summary) = parse_blob_store(&args, &confirm, |name| std::env::var(name))?;
     let production = args.auth_production || suite_cfg.as_ref().is_some_and(|c| c.production);
     let (mailer, mail_summary) = parse_mailer(&args, production, |name| std::env::var(name))?;
+    let (stripe_payouts, stripe_summary) = parse_stripe_payouts(&args, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
+    state.stripe_payouts = stripe_payouts;
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
+    tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
     state.dev_auth = args.dev_auth;
     let inbox_domain = args.inbox_domain.trim();
     if !inbox_domain.is_empty() {
@@ -517,6 +541,44 @@ fn parse_membership_webhook(
     Ok(Some(cfg))
 }
 
+fn parse_stripe_payouts(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn StripePayouts>, String)> {
+    let api_base_url = non_empty(args.stripe_api_base_url.as_deref());
+    let secret_key_env = non_empty(args.stripe_secret_key_env.as_deref());
+    let account_id_env = non_empty(args.stripe_connect_account_id_env.as_deref());
+
+    if api_base_url.is_none() && secret_key_env.is_none() && account_id_env.is_none() {
+        return Ok((Arc::new(UnconfiguredStripePayouts), "disabled".to_owned()));
+    }
+
+    let secret_env_name = secret_key_env.as_deref().unwrap_or(DEFAULT_STRIPE_SECRET_KEY_ENV);
+    let secret_key = read_env(secret_env_name)
+        .with_context(|| format!("Stripe secret key env var {secret_env_name:?} is not set"))?;
+    if secret_key.trim().is_empty() {
+        bail!("Stripe secret key env var {secret_env_name:?} must not be empty");
+    }
+
+    let account_env_name = account_id_env
+        .as_deref()
+        .unwrap_or(DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV);
+    let connected_account_id = read_env(account_env_name)
+        .with_context(|| format!("Stripe Connect account ID env var {account_env_name:?} is not set"))?;
+    if connected_account_id.trim().is_empty() {
+        bail!("Stripe Connect account ID env var {account_env_name:?} must not be empty");
+    }
+
+    let base_url = api_base_url.unwrap_or_else(|| DEFAULT_STRIPE_API_BASE_URL.to_owned());
+    let client = HttpStripePayouts::new(StripeHttpConfig {
+        api_base_url: base_url,
+        secret_key,
+        connected_account_id,
+    })?;
+    let summary = format!("http (base_url={}, SEAM(#77) single account)", client.base_url());
+    Ok((Arc::new(client), summary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +622,9 @@ mod tests {
             organisations_url: None,
             membership_webhook_secret_env: None,
             membership_webhook_previous_secret_env: None,
+            stripe_api_base_url: None,
+            stripe_secret_key_env: None,
+            stripe_connect_account_id_env: None,
         }
     }
 
@@ -826,5 +891,37 @@ mod tests {
         assert!(!debug_str.contains(prev));
         assert!(debug_str.contains("[REDACTED]"));
         assert_eq!(wh.secret_slices().len(), 2);
+    }
+
+    #[test]
+    fn stripe_payouts_config_uses_secret_env_indirection_and_never_logs_values() {
+        let (unconfigured, summary) =
+            parse_stripe_payouts(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(summary, "disabled");
+        assert!(unconfigured.connected_account_for(uuid::Uuid::now_v7()).is_none());
+
+        let mut missing_secret = base_args();
+        missing_secret.stripe_secret_key_env = Some("MY_STRIPE_KEY".into());
+        missing_secret.stripe_connect_account_id_env = Some("MY_STRIPE_ACCT".into());
+        let err = parse_stripe_payouts(&missing_secret, |_| Err(std::env::VarError::NotPresent))
+            .err()
+            .expect("missing secret key env must fail");
+        assert!(err.to_string().contains("MY_STRIPE_KEY"));
+
+        let secret = "sk_live_never_appear_in_logs";
+        let acct = "acct_never_appear_in_logs";
+        let (configured, summary) = parse_stripe_payouts(&missing_secret, |name| match name {
+            "MY_STRIPE_KEY" => Ok(secret.into()),
+            "MY_STRIPE_ACCT" => Ok(acct.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(summary.contains("https://api.stripe.com"));
+        assert!(!summary.contains(secret));
+        assert!(!summary.contains(acct));
+        assert_eq!(
+            configured.connected_account_for(uuid::Uuid::now_v7()).as_deref(),
+            Some(acct)
+        );
     }
 }

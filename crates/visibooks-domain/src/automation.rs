@@ -22,7 +22,7 @@ pub enum PipelineStep {
     PrintedCheckMatch,
     /// Step 3: Active loan scheduled payment exact-tie auto-match.
     LoanPaymentMatch,
-    /// Step 4 (Rails step 5): Stripe Connect payout settlement. Seam for #59.
+    /// Step 4 (Rails step 5): Stripe Connect payout settlement (issue #59).
     StripePayoutSettle,
     /// Step 5 (Rails step 6): Active `auto_apply` categorization rules, oldest first.
     AutoApplyRules,
@@ -50,7 +50,10 @@ impl PipelineStep {
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            PipelineStep::LoanPaymentMatch | PipelineStep::AutoApplyRules | PipelineStep::MerchantMappings
+            PipelineStep::LoanPaymentMatch
+                | PipelineStep::StripePayoutSettle
+                | PipelineStep::AutoApplyRules
+                | PipelineStep::MerchantMappings
         )
     }
 }
