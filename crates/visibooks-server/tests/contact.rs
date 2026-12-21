@@ -306,7 +306,7 @@ async fn external_id_uniqueness_is_scoped_by_company_and_source_and_blanks_are_n
         &app,
         &owner,
         c1,
-        json!({ "name": "Quarry 100", "contact_type": "vendor", "source": "sync_erp", "external_id": "100" }),
+        json!({ "name": "Lakeside 100", "contact_type": "vendor", "source": "sync_erp", "external_id": "100" }),
     )
     .await;
 
@@ -1773,14 +1773,14 @@ async fn duplicates_and_fuzzy_list_match_rails_rules_and_include_reference_count
     .await;
     let inbox_id: Uuid = inbox_copy["id"].as_str().unwrap().parse().unwrap();
 
-    let porta_1 = create_contact(
+    let cedar_1 = create_contact(
         &app,
         &owner,
         c,
         json!({ "name": "Cedar Storage", "contact_type": "vendor" }),
     )
     .await;
-    let porta_2 = create_contact(
+    let cedar_2 = create_contact(
         &app,
         &owner,
         c,
@@ -1801,16 +1801,16 @@ async fn duplicates_and_fuzzy_list_match_rails_rules_and_include_reference_count
     .await;
 
     // Archived duplicate is excluded unless include_archived = true.
-    let archived_porta = create_contact(
+    let archived_cedar = create_contact(
         &app,
         &owner,
         c,
         json!({ "name": "CedarStorage", "contact_type": "vendor" }),
     )
     .await;
-    let archived_porta_id: Uuid = archived_porta["id"].as_str().unwrap().parse().unwrap();
+    let archived_cedar_id: Uuid = archived_cedar["id"].as_str().unwrap().parse().unwrap();
     TestApp::ok(
-        app.run(&owner, c, "contact.archive", json!({ "id": archived_porta_id }))
+        app.run(&owner, c, "contact.archive", json!({ "id": archived_cedar_id }))
             .await,
     );
 
@@ -1895,19 +1895,19 @@ async fn duplicates_and_fuzzy_list_match_rails_rules_and_include_reference_count
     assert_eq!(aaa_group[1]["counts"]["journal_lines"], 2);
     assert_eq!(aaa_group[1]["counts"]["recurring_entry_lines"], 0);
 
-    // include_archived brings the archived PortaStor into the exact Porta group (size 3).
+    // include_archived brings the archived Cedar Storage into the exact Cedar group (size 3).
     let with_arch = TestApp::ok(
         app.run(&owner, c, "contact.duplicates", json!({ "include_archived": true }))
             .await,
     );
-    let porta_group = with_arch["duplicate_groups"][0].as_array().unwrap();
-    assert_eq!(porta_group.len(), 3);
-    assert!(porta_group.iter().any(|r| r["id"] == porta_1["id"]));
-    assert!(porta_group.iter().any(|r| r["id"] == porta_2["id"]));
+    let cedar_group = with_arch["duplicate_groups"][0].as_array().unwrap();
+    assert_eq!(cedar_group.len(), 3);
+    assert!(cedar_group.iter().any(|r| r["id"] == cedar_1["id"]));
+    assert!(cedar_group.iter().any(|r| r["id"] == cedar_2["id"]));
     assert!(
-        porta_group
+        cedar_group
             .iter()
-            .any(|r| r["id"] == archived_porta_id.to_string() && r["archived"] == true)
+            .any(|r| r["id"] == archived_cedar_id.to_string() && r["archived"] == true)
     );
 
     // Filter by type: customer has no duplicate groups (Acme vs Acme Optical is < 6 chars).

@@ -227,7 +227,7 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
             "contact_type": "vendor",
             "email": "ar@ngh.example",
             "default_expense_account_id": s.expense,
-            "source": "quarry",
+            "source": "erp_sync",
             "external_id": "ngh-42",
         }),
     )
@@ -280,7 +280,7 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
     assert_eq!(res["vendor"]["name"], "Northgate Hauling (NGH)");
     assert_eq!(res["vendor"]["email"], "ar@ngh.example");
     assert_eq!(res["vendor"]["contact_type"], "vendor");
-    assert_eq!(res["vendor"]["external_source"], "quarry");
+    assert_eq!(res["vendor"]["external_source"], "erp_sync");
     assert_eq!(res["vendor"]["external_id"], "ngh-42");
     assert_eq!(res["vendor"]["archived"], false);
     assert_eq!(res["vendor"]["default_expense_account"]["id"], s.expense.to_string());
