@@ -180,8 +180,7 @@ pub async fn apply_member_left_in_tx(
             }
         }
 
-        let flagged =
-            access::flag_other_agent_keys_for_review(tx, company.id, &person_ids, "member_left", now).await?;
+        let flagged = access::flag_other_agent_keys_for_review(tx, company.id, &person_ids, "member_left", now).await?;
         for key in flagged {
             summary.keys_flagged += 1;
             events::append(
@@ -1004,7 +1003,10 @@ pub async fn claim_invitation(
     for (company, pending) in &matches {
         if checked_orgs.insert(pending.organisation_id) {
             org_client.invalidate_member(&person.subject, pending.organisation_id);
-            match org_client.membership(&person.subject, pending.organisation_id, now).await {
+            match org_client
+                .membership(&person.subject, pending.organisation_id, now)
+                .await
+            {
                 Ok(Some(m)) if m.app_enabled => {
                     confirmed_orgs.insert(pending.organisation_id);
                 }

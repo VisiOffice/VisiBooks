@@ -484,13 +484,15 @@ fn parse_membership_webhook(
         }
         None => match read_env(DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV) {
             Ok(val) if !val.is_empty() => Some(val),
-            Ok(_) => bail!(
-                "membership webhook secret env var {DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV:?} must not be empty"
-            ),
+            Ok(_) => {
+                bail!("membership webhook secret env var {DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV:?} must not be empty")
+            }
             Err(std::env::VarError::NotPresent) => None,
             Err(err) => {
                 return Err(err).with_context(|| {
-                    format!("failed to read membership webhook secret env var {DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV:?}")
+                    format!(
+                        "failed to read membership webhook secret env var {DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV:?}"
+                    )
                 });
             }
         },
@@ -498,9 +500,7 @@ fn parse_membership_webhook(
 
     let Some(primary) = primary_secret else {
         if prev_env.is_some() {
-            bail!(
-                "--membership-webhook-previous-secret-env requires a primary membership webhook secret"
-            );
+            bail!("--membership-webhook-previous-secret-env requires a primary membership webhook secret");
         }
         return Ok(None);
     };
@@ -807,8 +807,7 @@ mod tests {
         // Missing explicitly named secret env fails naming the env var.
         let mut missing = base_args();
         missing.membership_webhook_secret_env = Some("MY_WEBHOOK_SECRET".into());
-        let err = parse_membership_webhook(&missing, Some(&cfg), |_| Err(std::env::VarError::NotPresent))
-            .unwrap_err();
+        let err = parse_membership_webhook(&missing, Some(&cfg), |_| Err(std::env::VarError::NotPresent)).unwrap_err();
         assert!(err.to_string().contains("MY_WEBHOOK_SECRET"));
 
         // Configured secret loads via env indirection and never appears in Debug.

@@ -653,10 +653,7 @@ impl OrganisationsClient {
                     })
                 }
             }
-            StatusCode::FORBIDDEN
-            | StatusCode::NOT_FOUND
-            | StatusCode::CONFLICT
-            | StatusCode::UNPROCESSABLE_ENTITY => {
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
                 let err_code = parse_error_code(resp).await;
                 Ok(AddSeatOutcome::Refused {
                     status: status.as_u16(),

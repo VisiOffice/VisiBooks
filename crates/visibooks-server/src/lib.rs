@@ -154,7 +154,10 @@ pub fn router(state: AppState) -> Router {
     }
     if hosted {
         app = app
-            .route("/invitations/accept", get(suite_membership::handle_invitation_accept_query))
+            .route(
+                "/invitations/accept",
+                get(suite_membership::handle_invitation_accept_query),
+            )
             .route(
                 "/invitations/{invitation_id}",
                 get(suite_membership::handle_invitation_link),

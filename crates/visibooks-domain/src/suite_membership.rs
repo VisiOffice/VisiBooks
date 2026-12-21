@@ -222,10 +222,7 @@ impl WebhookPayloadError {
 }
 
 /// Parses and validates a verified raw webhook body.
-pub fn parse_webhook_event(
-    header_id: Option<&str>,
-    raw_body: &[u8],
-) -> Result<WebhookEvent, WebhookPayloadError> {
+pub fn parse_webhook_event(header_id: Option<&str>, raw_body: &[u8]) -> Result<WebhookEvent, WebhookPayloadError> {
     let raw: RawWebhookEvent =
         serde_json::from_slice(raw_body).map_err(|e| WebhookPayloadError::InvalidJson(e.to_string()))?;
 
@@ -415,10 +412,7 @@ pub fn invitation_refusal(suite_code: Option<&str>) -> (&'static str, &'static s
             "inviter_not_admin",
             "Only an organisation owner or admin can invite new people to this organisation.",
         ),
-        Some("app_not_enabled") => (
-            "app_not_enabled",
-            "VisiBooks is not switched on for this organisation.",
-        ),
+        Some("app_not_enabled") => ("app_not_enabled", "VisiBooks is not switched on for this organisation."),
         Some("not_found") => (
             "suite_not_found",
             "The organisation or inviter account could not be found in the suite.",

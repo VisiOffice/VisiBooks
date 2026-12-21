@@ -54,9 +54,20 @@ struct FakeOrg {
 
 #[derive(Clone)]
 enum SeatBehavior {
-    Covered { seat_count: i64, seats_used: i64, max_seats: i64 },
-    Added { seat_count: i64, seats_used: i64, max_seats: i64 },
-    Refused { status: u16, error: String },
+    Covered {
+        seat_count: i64,
+        seats_used: i64,
+        max_seats: i64,
+    },
+    Added {
+        seat_count: i64,
+        seats_used: i64,
+        max_seats: i64,
+    },
+    Refused {
+        status: u16,
+        error: String,
+    },
 }
 
 #[derive(Clone)]
@@ -333,11 +344,7 @@ async fn fake_post_org_invitation(
             .into_response();
     }
     if !org.app_enabled {
-        return (
-            StatusCode::FORBIDDEN,
-            axum::Json(json!({ "error": "app_not_enabled" })),
-        )
-            .into_response();
+        return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "app_not_enabled" }))).into_response();
     }
 
     let norm_email = normalize_email(&req.email);
@@ -545,7 +552,8 @@ async fn self_hosted_does_not_mount_webhook_or_invitation_routes_and_refuses_inv
         "occurred_at": app.now(),
         "organisation_id": Uuid::new_v4(),
     });
-    let (status, _) = post_signed_webhook(&app, TEST_WEBHOOK_SECRET.as_bytes(), app.now().timestamp(), None, &body).await;
+    let (status, _) =
+        post_signed_webhook(&app, TEST_WEBHOOK_SECRET.as_bytes(), app.now().timestamp(), None, &body).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, _, _) = send(
@@ -1207,7 +1215,10 @@ async fn invitations_grant_current_members_store_pending_grants_and_refuse_every
     let (s, err) = send_accept(&app, &other_org_a, invitation_id, Some(c_a), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(err["error"]["code"], "invitation_email_mismatch");
-    assert_eq!(code(app.run(&other_org_a, c_a, "company.get", empty()).await), "not_found");
+    assert_eq!(
+        code(app.run(&other_org_a, c_a, "company.get", empty()).await),
+        "not_found"
+    );
 
     // Now worker accepts the suite org invitation and becomes a member of Org A!
     fake.set_member(org_a, &worker_sub, "Worker", "worker@example.test", OrgRole::Member);
@@ -1275,10 +1286,12 @@ async fn invitations_grant_current_members_store_pending_grants_and_refuse_every
     app.set_now(Utc::now() + Duration::days(30));
     let (s, headers, err) = send(
         &app,
-        Request::get(format!("/invitations/accept?invitation_id={exp_inv_id}&company_id={c_a}"))
-            .header("x-dev-person", person_id(&late).to_string())
-            .body(Body::empty())
-            .unwrap(),
+        Request::get(format!(
+            "/invitations/accept?invitation_id={exp_inv_id}&company_id={c_a}"
+        ))
+        .header("x-dev-person", person_id(&late).to_string())
+        .body(Body::empty())
+        .unwrap(),
     )
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
@@ -1431,7 +1444,10 @@ async fn seat_refusals_return_plain_sentences_and_preserve_membership() {
         assert_eq!(res["seat"]["added"], false);
         assert_eq!(res["seat"]["code"], *err_code);
         let msg = res["seat"]["message"].as_str().unwrap();
-        assert!(msg.contains(expected_phrase), "unexpected message for {err_code}: {msg}");
+        assert!(
+            msg.contains(expected_phrase),
+            "unexpected message for {err_code}: {msg}"
+        );
         assert!(msg.ends_with('.'));
 
         // 2. Invited non-member accepting pending grant: grant succeeds, plain-sentence seat refusal returned.
@@ -1445,11 +1461,7 @@ async fn seat_refusals_return_plain_sentences_and_preserve_membership() {
             )
             .await,
         );
-        let inv_id: Uuid = inv["pending_grant"]["invitation_id"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
+        let inv_id: Uuid = inv["pending_grant"]["invitation_id"].as_str().unwrap().parse().unwrap();
 
         let invited_sub = format!("sub-seat-invited-{idx}-{}", Uuid::new_v4());
         fake.set_member(org_id, &invited_sub, "Invited", &invited_email, OrgRole::Member);

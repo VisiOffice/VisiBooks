@@ -143,7 +143,8 @@ async fn invite_grant(cx: &mut Cx<'_>, input: InviteGrant) -> Result<Value, Comm
             "company_id does not match the target company".into(),
         ));
     }
-    let normalized_email = suite_membership::validate_email(&input.email).map_err(|e| CommandError::Invalid(e.into()))?;
+    let normalized_email =
+        suite_membership::validate_email(&input.email).map_err(|e| CommandError::Invalid(e.into()))?;
 
     if !access::lock_company(&mut cx.tx, cx.company_id).await? {
         return Err(CommandError::NotFound("company"));
