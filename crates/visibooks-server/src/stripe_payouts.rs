@@ -619,8 +619,8 @@ mod tests {
 
     #[test]
     fn http_config_validates_and_redacts_secrets_and_account_id() {
-        let secret = "sk_live_super_secret_never_log";
-        let acct = "acct_1SecretConnectAccount";
+        let secret = "sk_test_super_secret_never_log";
+        let acct = "acct_test_secret_connect_account";
         let cfg = StripeHttpConfig {
             api_base_url: "https://api.stripe.com/".into(),
             secret_key: secret.into(),

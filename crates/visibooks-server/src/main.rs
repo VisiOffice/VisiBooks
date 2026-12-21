@@ -908,7 +908,7 @@ mod tests {
             .expect("missing secret key env must fail");
         assert!(err.to_string().contains("MY_STRIPE_KEY"));
 
-        let secret = "sk_live_never_appear_in_logs";
+        let secret = "sk_test_never_appear_in_logs";
         let acct = "acct_never_appear_in_logs";
         let (configured, summary) = parse_stripe_payouts(&missing_secret, |name| match name {
             "MY_STRIPE_KEY" => Ok(secret.into()),
