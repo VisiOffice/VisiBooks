@@ -55,6 +55,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 mod segment;
 mod setup;
+mod stripe_payout;
 mod tax_document;
 mod tax_rate;
 pub mod transfer;
@@ -80,6 +81,7 @@ use crate::mailer::Mailer;
 use crate::organisations::OrganisationsClient;
 use crate::provider::ProviderRegistry;
 use crate::storage::BlobStore;
+use crate::stripe_payouts::StripePayouts;
 use crate::{Actor, AppState};
 
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +243,7 @@ pub struct Cx<'a> {
     pub hosted: bool,
     /// Public origin (`scheme://host[:port]`) of this server, if configured.
     pub public_origin: Option<&'a str>,
+    pub stripe_payouts: &'a Arc<dyn StripePayouts>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -649,6 +652,7 @@ where
         organisations: &state.organisations,
         hosted: state.is_hosted(),
         public_origin: state.public_origin.as_deref(),
+        stripe_payouts: &state.stripe_payouts,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),

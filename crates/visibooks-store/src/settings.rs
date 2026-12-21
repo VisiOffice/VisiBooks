@@ -38,6 +38,7 @@ pub struct CompanySettings {
     pub ap_account_id: Option<Uuid>,
     pub payment_clearing_account_id: Option<Uuid>,
     pub auto_send_on_post: bool,
+    pub processing_fee_account_id: Option<Uuid>,
 }
 
 impl Default for CompanySettings {
@@ -64,6 +65,7 @@ impl Default for CompanySettings {
             ap_account_id: None,
             payment_clearing_account_id: None,
             auto_send_on_post: false,
+            processing_fee_account_id: None,
         }
     }
 }
@@ -87,6 +89,7 @@ pub struct SettingsValues {
     pub ap_account_id: Option<Uuid>,
     pub payment_clearing_account_id: Option<Uuid>,
     pub auto_send_on_post: bool,
+    pub processing_fee_account_id: Option<Uuid>,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -108,6 +111,7 @@ impl From<&CompanySettings> for SettingsValues {
             ap_account_id: s.ap_account_id,
             payment_clearing_account_id: s.payment_clearing_account_id,
             auto_send_on_post: s.auto_send_on_post,
+            processing_fee_account_id: s.processing_fee_account_id,
         }
     }
 }
@@ -129,6 +133,7 @@ pub struct ImportSettings {
     pub default_gain_loss_account_id: Option<Uuid>,
     pub payment_clearing_account_id: Option<Uuid>,
     pub auto_send_on_post: bool,
+    pub processing_fee_account_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -164,6 +169,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         ap_account_id: r.get("ap_account_id"),
         payment_clearing_account_id: r.get("payment_clearing_account_id"),
         auto_send_on_post: r.get("auto_send_on_post"),
+        processing_fee_account_id: r.get("processing_fee_account_id"),
     })
 }
 
@@ -189,7 +195,8 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.default_gain_loss_account_id,
            cs.ap_account_id,
            cs.payment_clearing_account_id,
-           cs.auto_send_on_post
+           cs.auto_send_on_post,
+           cs.processing_fee_account_id
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -245,10 +252,11 @@ pub async fn upsert_settings(
              ap_account_id,
              payment_clearing_account_id,
              auto_send_on_post,
+             processing_fee_account_id,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -266,6 +274,7 @@ pub async fn upsert_settings(
              ap_account_id = EXCLUDED.ap_account_id,
              payment_clearing_account_id = EXCLUDED.payment_clearing_account_id,
              auto_send_on_post = EXCLUDED.auto_send_on_post,
+             processing_fee_account_id = EXCLUDED.processing_fee_account_id,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -285,6 +294,7 @@ pub async fn upsert_settings(
     .bind(values.ap_account_id)
     .bind(values.payment_clearing_account_id)
     .bind(values.auto_send_on_post)
+    .bind(values.processing_fee_account_id)
     .bind(now)
     .execute(&mut **tx)
     .await?;
@@ -383,7 +393,8 @@ pub async fn upsert_imported_settings(
             && existing.ledger_start_date == input.ledger_start_date
             && existing.default_gain_loss_account_id == input.default_gain_loss_account_id
             && existing.payment_clearing_account_id == input.payment_clearing_account_id
-            && existing.auto_send_on_post == input.auto_send_on_post;
+            && existing.auto_send_on_post == input.auto_send_on_post
+            && existing.processing_fee_account_id == input.processing_fee_account_id;
         if same {
             return Ok(UpsertOutcome::Unchanged);
         }
@@ -404,7 +415,8 @@ pub async fn upsert_imported_settings(
                  default_gain_loss_account_id = $13,
                  payment_clearing_account_id = $14,
                  auto_send_on_post = $15,
-                 updated_at = $16
+                 processing_fee_account_id = $16,
+                 updated_at = $17
              WHERE company_id = $1",
         )
         .bind(company_id)
@@ -422,6 +434,7 @@ pub async fn upsert_imported_settings(
         .bind(input.default_gain_loss_account_id)
         .bind(input.payment_clearing_account_id)
         .bind(input.auto_send_on_post)
+        .bind(input.processing_fee_account_id)
         .bind(input.updated_at)
         .execute(&mut **tx)
         .await?;
@@ -445,10 +458,11 @@ pub async fn upsert_imported_settings(
              default_gain_loss_account_id,
              payment_clearing_account_id,
              auto_send_on_post,
+             processing_fee_account_id,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
     )
     .bind(company_id)
     .bind(input.default_basis.as_str())
@@ -465,6 +479,7 @@ pub async fn upsert_imported_settings(
     .bind(input.default_gain_loss_account_id)
     .bind(input.payment_clearing_account_id)
     .bind(input.auto_send_on_post)
+    .bind(input.processing_fee_account_id)
     .bind(input.created_at)
     .bind(input.updated_at)
     .execute(&mut **tx)

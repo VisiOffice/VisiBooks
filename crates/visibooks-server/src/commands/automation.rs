@@ -26,7 +26,7 @@ use visibooks_store::{
     automation as store_auto, bank_transactions, merchant_mappings, new_id, rules, settings, transfers,
 };
 
-use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, clearing, loan, parse, rule, transfer};
+use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, clearing, loan, parse, rule, stripe_payout, transfer};
 use crate::Actor;
 
 static SYSTEM_ACTOR: Actor = Actor::System;
@@ -196,7 +196,7 @@ async fn run_post_import_as_system(
     let mut transfer_matches: usize = 0;
     let check_matched: usize = 0;
     let mut loan_matched: usize = 0;
-    let stripe_payout_matched: usize = 0;
+    let mut stripe_payout_matched: usize = 0;
     let mut auto_applied: usize = 0;
     let mut merchant_applied: usize = 0;
     let mut ai_eligible_pending: i64 = 0;
@@ -242,8 +242,17 @@ async fn run_post_import_as_system(
             // Note: legacy Rails step 4 (single-customer Rentvine payment-gateway
             // deposit explanation) is intentionally not carried over.
             PipelineStep::StripePayoutSettle => {
-                // SEAM(#59): run Stripe Connect payout settlement (skipping
-                // `skip_ids`) and add claimed transaction IDs to `skip_ids`.
+                let outcome = stripe_payout::settle_in_tx(cx, &skip_ids, only_ids_set.as_ref()).await?;
+                stripe_payout_matched = outcome.claimed_ids.len();
+                skip_ids.extend(outcome.claimed_ids);
+                for skip in outcome.skipped {
+                    failures.push(AutomationRowFailure {
+                        step,
+                        transaction_id: skip.transaction_id,
+                        code: skip.code,
+                        error: skip.reason,
+                    });
+                }
             }
             PipelineStep::AutoApplyRules => {
                 let auto_rules = rules::list_auto_apply(&mut cx.tx).await?;

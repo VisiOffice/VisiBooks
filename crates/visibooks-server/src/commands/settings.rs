@@ -118,6 +118,8 @@ struct UpdateSettings {
     #[serde(default, deserialize_with = "deserialize_patch")]
     payment_clearing_account_id: Option<Option<Uuid>>,
     auto_send_on_post: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    processing_fee_account_id: Option<Option<Uuid>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -336,6 +338,25 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             json!({ "from": before.auto_send_on_post, "to": v }),
         );
         next.auto_send_on_post = v;
+    }
+    if let Some(v) = input.processing_fee_account_id {
+        if let Some(id) = v {
+            validate_settings_account(
+                cx,
+                id,
+                AccountType::Expense,
+                "invalid_processing_fee_account",
+                "processing fee",
+            )
+            .await?;
+        }
+        if v != before.processing_fee_account_id {
+            changes.insert(
+                "processing_fee_account_id".into(),
+                json!({ "from": before.processing_fee_account_id, "to": v }),
+            );
+            next.processing_fee_account_id = v;
+        }
     }
 
     if changes.is_empty() {

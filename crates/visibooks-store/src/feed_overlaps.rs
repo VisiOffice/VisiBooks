@@ -467,7 +467,9 @@ pub async fn list_exclusion_blockers(tx: &mut Tx, incoming_id: Uuid) -> anyhow::
     // SEAM(#74/#86): check `payment_matches` ("payment match") once customer/vendor payment matching lands.
     // SEAM(payroll): check `payroll_cash_matches` ("payroll match") once payroll matching lands.
     // SEAM(allocations): check `transaction_allocations` ("allocation") once owner allocations land.
-    // SEAM(#59): check `payouts` ("payout") once Stripe Connect payouts land.
+    // Issue #59 intentionally does not add a `payouts` table: settled Stripe
+    // Connect payouts are already protected above by `has_clearing_settlement`
+    // and `has_posting_history`.
 
     Ok(blockers)
 }
