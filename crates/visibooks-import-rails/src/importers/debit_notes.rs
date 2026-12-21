@@ -450,12 +450,9 @@ impl TableImporter for DebitNotesImporter {
                 }
 
                 // Flag totals mismatch without rewriting legacy Rails figures.
-                if let Ok(recomputed) = debit_note::calculate_debit_note_totals(
-                    &calc_inputs,
-                    Cents(raw_tax),
-                    Cents(raw_applied),
-                    status,
-                ) {
+                if let Ok(recomputed) =
+                    debit_note::calculate_debit_note_totals(&calc_inputs, Cents(raw_tax), Cents(raw_applied), status)
+                {
                     let line_diff = prepared_lines
                         .iter()
                         .zip(recomputed.lines.iter())

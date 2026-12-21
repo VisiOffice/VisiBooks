@@ -808,7 +808,11 @@ pub fn build_posting_entry(input: &DebitNotePostingInput<'_>) -> Result<BuiltDeb
     })
 }
 
-fn add_tax_bucket(buckets: &mut Vec<(Uuid, Cents)>, account_id: Uuid, amount: Cents) -> Result<(), DebitNotePostingError> {
+fn add_tax_bucket(
+    buckets: &mut Vec<(Uuid, Cents)>,
+    account_id: Uuid,
+    amount: Cents,
+) -> Result<(), DebitNotePostingError> {
     if let Some((_, existing)) = buckets.iter_mut().find(|(id, _)| *id == account_id) {
         *existing = existing.checked_add(amount).ok_or(DebitNotePostingError::Overflow)?;
     } else {

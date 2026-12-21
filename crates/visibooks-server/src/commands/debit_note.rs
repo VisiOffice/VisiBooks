@@ -570,12 +570,9 @@ async fn resolve_and_compute_lines(
         let line_no = idx + 1;
         debit_note::validate_line_account_or_item(line.account_id, line.item_id).map_err(validation_err)?;
 
-        let description = debit_note::normalize_optional_text(
-            line.description.as_deref(),
-            "description",
-            MAX_DESCRIPTION_CHARS,
-        )
-        .map_err(|e| CommandError::Invalid(format!("line {line_no}: {e}")))?;
+        let description =
+            debit_note::normalize_optional_text(line.description.as_deref(), "description", MAX_DESCRIPTION_CHARS)
+                .map_err(|e| CommandError::Invalid(format!("line {line_no}: {e}")))?;
 
         let quantity = match line.quantity {
             Some(ref raw) => raw
@@ -588,8 +585,9 @@ async fn resolve_and_compute_lines(
         let existing_tax_amount = debit_note::validate_non_negative_tax(line.tax_amount_cents)
             .map_err(|e| CommandError::Invalid(format!("line {line_no}: {e}")))?;
         let position = match line.position {
-            Some(p) => debit_note::validate_position(p)
-                .map_err(|e| CommandError::Invalid(format!("line {line_no}: {e}")))?,
+            Some(p) => {
+                debit_note::validate_position(p).map_err(|e| CommandError::Invalid(format!("line {line_no}: {e}")))?
+            }
             None => i32::try_from(idx).map_err(|_| CommandError::Invalid("too many debit note lines".into()))?,
         };
 
@@ -855,13 +853,15 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         None => before.tax_cents,
     };
     let reason = match input.reason {
-        Some(raw) => debit_note::normalize_optional_text(raw.as_deref(), "reason", MAX_REASON_CHARS)
-            .map_err(validation_err)?,
+        Some(raw) => {
+            debit_note::normalize_optional_text(raw.as_deref(), "reason", MAX_REASON_CHARS).map_err(validation_err)?
+        }
         None => before.reason.clone(),
     };
     let notes = match input.notes {
-        Some(raw) => debit_note::normalize_optional_text(raw.as_deref(), "notes", MAX_NOTES_CHARS)
-            .map_err(validation_err)?,
+        Some(raw) => {
+            debit_note::normalize_optional_text(raw.as_deref(), "notes", MAX_NOTES_CHARS).map_err(validation_err)?
+        }
         None => before.notes.clone(),
     };
 
@@ -891,13 +891,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
                     existing_tax_amount: line.tax_amount_cents,
                 });
             }
-            let totals = debit_note::calculate_debit_note_totals(
-                &calc_inputs,
-                header_tax,
-                Cents::ZERO,
-                DebitNoteStatus::Draft,
-            )
-            .map_err(calc_err)?;
+            let totals =
+                debit_note::calculate_debit_note_totals(&calc_inputs, header_tax, Cents::ZERO, DebitNoteStatus::Draft)
+                    .map_err(calc_err)?;
 
             let drifted = existing_lines
                 .iter()
@@ -992,7 +988,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     )
     .await
     .map_err(write_err)?
-    .ok_or_else(|| CommandError::conflict_with("debit_note_not_draft", "debit note is no longer a draft", Map::new()))?;
+    .ok_or_else(|| {
+        CommandError::conflict_with("debit_note_not_draft", "debit note is no longer a draft", Map::new())
+    })?;
 
     let detail = SerializedDebitNoteDetail {
         debit_note: serialize_debit_note(updated.clone(), contact_name),
@@ -1123,7 +1121,8 @@ async fn post(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
                 "inventory item not found in this company",
             ));
         };
-        if let Some(latest_outbound_on) = inventory::latest_outbound_after(&mut cx.tx, item.id, before.issue_date).await?
+        if let Some(latest_outbound_on) =
+            inventory::latest_outbound_after(&mut cx.tx, item.id, before.issue_date).await?
         {
             return Err(CommandError::refused(
                 "backdated_outbound",
@@ -1408,7 +1407,9 @@ async fn post(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     )
     .await
     .map_err(write_err)?
-    .ok_or_else(|| CommandError::conflict_with("debit_note_not_draft", "debit note is no longer a draft", Map::new()))?;
+    .ok_or_else(|| {
+        CommandError::conflict_with("debit_note_not_draft", "debit note is no longer a draft", Map::new())
+    })?;
 
     let je_summary = json!({
         "id": posted_je.id,
@@ -1480,9 +1481,7 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     let mut seen_req = HashSet::with_capacity(input.applications.len());
     for item in &input.applications {
         if !seen_req.insert(item.bill_id) {
-            return Err(app_err(DebitApplicationError::DuplicateBill {
-                bill_id: item.bill_id,
-            }));
+            return Err(app_err(DebitApplicationError::DuplicateBill { bill_id: item.bill_id }));
         }
         if item.amount_cents <= Cents::ZERO {
             return Err(app_err(DebitApplicationError::Bill(
@@ -1499,9 +1498,7 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         .ok_or(CommandError::NotFound("debit_note"))?;
 
     if !dn.status.is_posted() {
-        return Err(app_err(DebitApplicationError::DebitNoteNotPosted {
-            status: dn.status,
-        }));
+        return Err(app_err(DebitApplicationError::DebitNoteNotPosted { status: dn.status }));
     }
 
     let locked_bills = bills::get_many_for_update(&mut cx.tx, &unique_bill_ids).await?;
@@ -1617,7 +1614,9 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     )
     .await
     .map_err(write_err)?
-    .ok_or_else(|| CommandError::conflict_with("debit_note_not_posted", "debit note is no longer posted", Map::new()))?;
+    .ok_or_else(|| {
+        CommandError::conflict_with("debit_note_not_posted", "debit note is no longer posted", Map::new())
+    })?;
 
     // Applying posts NO journal entry: A/P was already debited on post.
     // The transactional event carries `paid_bills` so outbound webhooks are
@@ -1720,7 +1719,9 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
     )
     .await
     .map_err(write_err)?
-    .ok_or_else(|| CommandError::conflict_with("debit_note_not_posted", "debit note is no longer posted", Map::new()))?;
+    .ok_or_else(|| {
+        CommandError::conflict_with("debit_note_not_posted", "debit note is no longer posted", Map::new())
+    })?;
 
     cx.emit(
         "debit_note.unapplied",

@@ -593,8 +593,8 @@ pub async fn next_debit_note_number(tx: &mut Tx, company_id: Uuid, now: DateTime
 
     let prefix: String = row.get("dn_prefix");
     let current: i32 = row.get("dn_next_number");
-    let formatted = debit_note::format_debit_note_number(&prefix, current)
-        .map_err(|e| WriteError::Db(anyhow::anyhow!(e)))?;
+    let formatted =
+        debit_note::format_debit_note_number(&prefix, current).map_err(|e| WriteError::Db(anyhow::anyhow!(e)))?;
     let next = current
         .checked_add(1)
         .ok_or_else(|| WriteError::Db(anyhow::anyhow!("debit note sequence overflow")))?;

@@ -337,11 +337,17 @@ async fn debit_note_crud_sequence_permissions_and_rls() {
 
     // Agent cannot post or delete.
     assert_eq!(
-        code(app.preview(&agent, fx.company, "debit_note.post", json!({ "id": dn_id })).await),
+        code(
+            app.preview(&agent, fx.company, "debit_note.post", json!({ "id": dn_id }))
+                .await
+        ),
         "person_only"
     );
     assert_eq!(
-        code(app.preview(&agent, fx.company, "debit_note.delete", json!({ "id": dn_id })).await),
+        code(
+            app.preview(&agent, fx.company, "debit_note.delete", json!({ "id": dn_id }))
+                .await
+        ),
         "person_only"
     );
 
@@ -388,13 +394,19 @@ async fn debit_note_crud_sequence_permissions_and_rls() {
         "debit_note_not_draft"
     );
     assert_eq!(
-        code(app.confirm(&owner, fx.company, "debit_note.delete", json!({ "id": dn_id })).await),
+        code(
+            app.confirm(&owner, fx.company, "debit_note.delete", json!({ "id": dn_id }))
+                .await
+        ),
         "debit_note_not_draft"
     );
 
     // RLS isolation: other company cannot read or see this debit note.
     assert_eq!(
-        code(app.run(&other_owner, fx2.company, "debit_note.get", json!({ "id": dn_id })).await),
+        code(
+            app.run(&other_owner, fx2.company, "debit_note.get", json!({ "id": dn_id }))
+                .await
+        ),
         "not_found"
     );
     let other_list = TestApp::ok(app.run(&other_owner, fx2.company, "debit_note.list", empty()).await);
@@ -662,8 +674,13 @@ async fn post_inventory_returns_shelf_valuation_cogs_tax_chronology_and_reversal
         )
         .await;
         TestApp::ok(
-            app.confirm(&owner, fx.company, "debit_note.post", json!({ "id": id_of(&dn1, "debit_note") }))
-                .await,
+            app.confirm(
+                &owner,
+                fx.company,
+                "debit_note.post",
+                json!({ "id": id_of(&dn1, "debit_note") }),
+            )
+            .await,
         );
 
         assert_eq!(
@@ -690,8 +707,13 @@ async fn post_inventory_returns_shelf_valuation_cogs_tax_chronology_and_reversal
         )
         .await;
         TestApp::ok(
-            app.confirm(&owner, fx.company, "debit_note.post", json!({ "id": id_of(&dn2, "debit_note") }))
-                .await,
+            app.confirm(
+                &owner,
+                fx.company,
+                "debit_note.post",
+                json!({ "id": id_of(&dn2, "debit_note") }),
+            )
+            .await,
         );
         assert_eq!(
             account_debit_minus_credit(&app, &owner, fx.company, fx.inventory, "2026-04-30").await,
@@ -717,8 +739,13 @@ async fn post_inventory_returns_shelf_valuation_cogs_tax_chronology_and_reversal
         )
         .await;
         TestApp::ok(
-            app.confirm(&owner, fx.company, "debit_note.post", json!({ "id": id_of(&dn3, "debit_note") }))
-                .await,
+            app.confirm(
+                &owner,
+                fx.company,
+                "debit_note.post",
+                json!({ "id": id_of(&dn3, "debit_note") }),
+            )
+            .await,
         );
 
         let oh = TestApp::ok(
@@ -786,7 +813,10 @@ async fn post_inventory_returns_shelf_valuation_cogs_tax_chronology_and_reversal
         .await;
         let backdated_id = id_of(&backdated, "debit_note");
         assert_eq!(
-            code(app.preview(&owner, fx.company, "debit_note.post", json!({ "id": backdated_id })).await),
+            code(
+                app.preview(&owner, fx.company, "debit_note.post", json!({ "id": backdated_id }))
+                    .await
+            ),
             "backdated_outbound"
         );
 
@@ -801,8 +831,13 @@ async fn post_inventory_returns_shelf_valuation_cogs_tax_chronology_and_reversal
         )
         .await;
         TestApp::ok(
-            app.confirm(&owner, fx.company, "debit_note.post", json!({ "id": id_of(&split, "debit_note") }))
-                .await,
+            app.confirm(
+                &owner,
+                fx.company,
+                "debit_note.post",
+                json!({ "id": id_of(&split, "debit_note") }),
+            )
+            .await,
         );
         assert_eq!(
             account_debit_minus_credit(&app, &owner, fx.company, fx.inventory, "2026-04-30").await,
@@ -1031,8 +1066,13 @@ async fn post_inventory_returns_shelf_valuation_cogs_tax_chronology_and_reversal
         )
         .await;
         TestApp::ok(
-            app.confirm(&owner, fx.company, "debit_note.post", json!({ "id": id_of(&dn_rec, "debit_note") }))
-                .await,
+            app.confirm(
+                &owner,
+                fx.company,
+                "debit_note.post",
+                json!({ "id": id_of(&dn_rec, "debit_note") }),
+            )
+            .await,
         );
         assert_eq!(
             account_debit_minus_credit(&app, &owner, fx.company, fx.input_tax, "2026-04-30").await,
@@ -1307,13 +1347,19 @@ async fn apply_unapply_ap_tieout_cash_basis_statement_and_contact_merge() {
 
     // Voiding bill2 while debit note is applied is refused with `bill_has_debit_notes`.
     assert_eq!(
-        code(app.preview(&owner, fx.company, "bill.void", json!({ "id": bill2_id })).await),
+        code(
+            app.preview(&owner, fx.company, "bill.void", json!({ "id": bill2_id }))
+                .await
+        ),
         "bill_has_debit_notes"
     );
 
     // Voiding debit note while applied is refused with `debit_note_has_applications`.
     assert_eq!(
-        code(app.preview(&owner, fx.company, "debit_note.void", json!({ "id": dn_id })).await),
+        code(
+            app.preview(&owner, fx.company, "debit_note.void", json!({ "id": dn_id }))
+                .await
+        ),
         "debit_note_has_applications"
     );
 

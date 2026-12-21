@@ -388,15 +388,17 @@ async fn imports_debit_notes_lines_applications_and_links_inventory_movements_id
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO rails.users (id, email, name, slug, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)")
-        .bind(user_id)
-        .bind(format!("dn-{user_id}@example.test"))
-        .bind("Owner")
-        .bind(format!("owner-{user_id}"))
-        .bind(now)
-        .execute(&db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO rails.users (id, email, name, slug, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)",
+    )
+    .bind(user_id)
+    .bind(format!("dn-{user_id}@example.test"))
+    .bind("Owner")
+    .bind(format!("owner-{user_id}"))
+    .bind(now)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO rails.memberships (id, team_id, user_id, role, created_at, updated_at) VALUES ($1, $2, $3, 0, $4, $4)")
         .bind(mem_id)
         .bind(team_id)
@@ -714,9 +716,7 @@ async fn imports_debit_notes_lines_applications_and_links_inventory_movements_id
         .await
         .expect("first import succeeds");
 
-    let dn_out = report
-        .table(RAILS_TABLE_DEBIT_NOTES)
-        .expect("debit_notes outcome");
+    let dn_out = report.table(RAILS_TABLE_DEBIT_NOTES).expect("debit_notes outcome");
     assert_eq!(dn_out.imported, 3, "outcome: {dn_out:?}");
     assert_eq!(dn_out.skipped, 2, "outcome: {dn_out:?}");
     assert!(

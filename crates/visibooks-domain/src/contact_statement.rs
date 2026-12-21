@@ -1210,11 +1210,7 @@ fn build_ap_section(
                 .checked_sub(dn.total_cents)
                 .ok_or(ContactStatementError::Overflow("AP opening debit notes"))?;
         } else {
-            let num = dn
-                .debit_note_number
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let num = dn.debit_note_number.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let description = match num {
                 Some(n) => format!("Debit Note {n}"),
                 None => "Debit Note".to_owned(),
