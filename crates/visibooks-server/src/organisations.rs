@@ -492,7 +492,9 @@ impl OrganisationsClient {
                 }
                 StatusCode::NOT_FOUND => {
                     let err_code = parse_error_code(resp).await;
-                    if matches!(err_code.as_deref(), None | Some("not_found")) {
+                    // Only the suite's explicit `not_found` means the organisation is gone.
+                    // A bare 404 (wrong base URL, a proxy) must not suspend every key.
+                    if err_code.as_deref() == Some("not_found") {
                         return Ok(ListMembersResult::NotFound);
                     }
                     return Err(OrganisationsError::UnexpectedStatus {
