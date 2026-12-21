@@ -28,6 +28,7 @@ use visibooks_store::{
     vendor_1099 as store_vendor_1099,
 };
 
+use super::contact_statement as contact_statement_cmd;
 use super::period as period_cmd;
 use super::{CommandError, Cx, parse};
 
@@ -48,6 +49,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.ar_aging" => ar_aging(cx, parse(input)?).await,
         "report.ap_aging" => ap_aging_command(cx, parse(input)?).await,
         "report.vendor_1099" => vendor_1099_command(cx, parse(input)?).await,
+        "report.contact_statement" => contact_statement_report(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1710,4 +1712,129 @@ async fn vendor_1099_command(cx: &mut Cx<'_>, input: Vendor1099Input) -> Result<
             },
         },
     }))
+}
+
+// ── Contact statement report (issue #80) ──────────────────────────────────────
+
+const MAX_STATEMENT_CONTACTS: usize = 200;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactStatementReportInput {
+    contact_id: Option<Uuid>,
+    contact_ids: Option<Vec<Uuid>>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    currency: Option<String>,
+    #[serde(default)]
+    include_ap: bool,
+}
+
+async fn contact_statement_report(cx: &mut Cx<'_>, input: ContactStatementReportInput) -> Result<Value, CommandError> {
+    let (single_mode, requested_ids): (bool, Vec<Uuid>) = match (input.contact_id, input.contact_ids) {
+        (Some(_), Some(_)) => {
+            return Err(CommandError::Invalid(
+                "provide either contact_id or contact_ids, not both".into(),
+            ));
+        }
+        (Some(id), None) => (true, vec![id]),
+        (None, Some(ids)) => {
+            if ids.is_empty() {
+                return Err(CommandError::Invalid("contact_id or contact_ids is required".into()));
+            }
+            if ids.len() > MAX_STATEMENT_CONTACTS {
+                return Err(CommandError::Invalid(format!(
+                    "contact_ids cannot exceed {MAX_STATEMENT_CONTACTS} contacts"
+                )));
+            }
+            let mut seen = HashSet::with_capacity(ids.len());
+            let deduped: Vec<Uuid> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+            (false, deduped)
+        }
+        (None, None) => {
+            return Err(CommandError::Invalid("contact_id or contact_ids is required".into()));
+        }
+    };
+
+    let to = input.to.unwrap_or_else(|| cx.now.date_naive());
+    if let Some(from) = input.from
+        && from > to
+    {
+        return Err(CommandError::Invalid(format!(
+            "from date ({from}) must be on or before to date ({to})"
+        )));
+    }
+    let currency = visibooks_domain::invoice::normalize_currency(input.currency.as_deref())
+        .map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    let mut statements = Vec::with_capacity(requested_ids.len());
+    let mut total_balance_due_cents = visibooks_domain::Cents::ZERO;
+    let mut total_overdue_cents = visibooks_domain::Cents::ZERO;
+
+    for cid in &requested_ids {
+        let contact = contacts::get_by_id(&mut cx.tx, *cid)
+            .await?
+            .ok_or(CommandError::NotFound("contact"))?;
+        let stmt = contact_statement_cmd::compute_statement_for_contact(
+            cx,
+            &contact,
+            input.from,
+            to,
+            &currency,
+            input.include_ap,
+        )
+        .await?;
+        total_balance_due_cents = total_balance_due_cents
+            .checked_add(stmt.balance_due_cents)
+            .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("statement combined balance overflow")))?;
+        total_overdue_cents = total_overdue_cents
+            .checked_add(stmt.overdue_cents)
+            .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("statement combined overdue overflow")))?;
+        statements.push(stmt);
+    }
+
+    let mut params = Map::new();
+    if single_mode {
+        params.insert("contact_id".into(), json!(requested_ids[0]));
+    } else {
+        params.insert("contact_ids".into(), json!(requested_ids));
+    }
+    if let Some(from) = input.from {
+        params.insert("from".into(), json!(from));
+    }
+    params.insert("to".into(), json!(to));
+    params.insert("currency".into(), json!(currency));
+    params.insert("include_ap".into(), json!(input.include_ap));
+
+    let mut resp = Map::new();
+    resp.insert("count".into(), json!(statements.len()));
+    resp.insert("currency".into(), json!(currency));
+    resp.insert("to".into(), json!(to));
+    resp.insert("total_balance_due_cents".into(), json!(total_balance_due_cents));
+    resp.insert("total_overdue_cents".into(), json!(total_overdue_cents));
+
+    if single_mode && let Some(first) = statements.first() {
+        resp.insert("contact".into(), json!(first.contact));
+        resp.insert("from".into(), json!(first.from));
+        resp.insert("balance_due_cents".into(), json!(first.balance_due_cents));
+        resp.insert("overdue_cents".into(), json!(first.overdue_cents));
+        if let Some(ar) = &first.ar {
+            resp.insert("ar".into(), json!(ar));
+        }
+        if let Some(ap) = &first.ap {
+            resp.insert("ap".into(), json!(ap));
+        }
+    }
+
+    resp.insert("statements".into(), json!(statements));
+    resp.insert(
+        "meta".into(),
+        json!({
+            "generated_at": cx.now,
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "params": Value::Object(params),
+        }),
+    );
+
+    Ok(Value::Object(resp))
 }

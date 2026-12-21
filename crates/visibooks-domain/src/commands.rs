@@ -22,6 +22,7 @@ mod clearing;
 mod company;
 mod connection;
 mod contact;
+mod contact_statement;
 mod credit_note;
 mod csv_import;
 mod escrow_change;
@@ -119,6 +120,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     company::COMMANDS,
     connection::COMMANDS,
     contact::COMMANDS,
+    contact_statement::COMMANDS,
     credit_note::COMMANDS,
     csv_import::COMMANDS,
     escrow_change::COMMANDS,

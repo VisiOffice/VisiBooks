@@ -201,12 +201,84 @@ pub async fn load_ar_aging_inputs(
         });
     }
 
-    // 4. SEAM(#73): Credit notes and credit note applications are being built
-    //    in parallel under #73. Once #73 lands, load posted credit notes
-    //    (issue_date <= as_of) and active credit note applications
-    //    (applied_on <= as_of) here.
-    let credit_notes = Vec::new();
-    let credit_note_applications = Vec::new();
+    // 4. Posted credit notes (issue_date <= as_of) and active credit note
+    //    applications (applied_on <= as_of).
+    //
+    //    A concession refund (#75) unapplies the payment and applies its own
+    //    credit note (`refunded_payment_id`) instead, while the payment's
+    //    amount above is net of the refund, so the money is counted once.
+    let cn_rows = sqlx::query(
+        "SELECT
+             cn.id,
+             cn.contact_id,
+             c.name AS contact_name,
+             cn.credit_note_number,
+             cn.issue_date,
+             cn.currency,
+             cn.total_cents,
+             cn.journal_entry_id
+         FROM credit_notes cn
+         JOIN contacts c ON c.id = cn.contact_id
+         WHERE cn.status = 'posted'
+           AND cn.issue_date <= $1
+           AND ($2::uuid IS NULL OR cn.contact_id = $2)
+           AND ($3::text IS NULL OR cn.currency = $3)
+         ORDER BY cn.issue_date ASC, cn.id ASC",
+    )
+    .bind(as_of)
+    .bind(filter.contact_id)
+    .bind(currency_filter)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut credit_notes = Vec::with_capacity(cn_rows.len());
+    for r in &cn_rows {
+        credit_notes.push(ArAgingCreditNote {
+            id: r.get("id"),
+            contact_id: r.get("contact_id"),
+            contact_name: r.get("contact_name"),
+            credit_note_number: r.get("credit_note_number"),
+            issue_date: r.get("issue_date"),
+            currency: r.get("currency"),
+            total_cents: Cents(r.get("total_cents")),
+            posted: true,
+            journal_entry_id: r.get("journal_entry_id"),
+        });
+    }
+
+    let cna_rows = sqlx::query(
+        "SELECT
+             cna.id,
+             cna.credit_note_id,
+             cna.invoice_id,
+             cna.amount_cents,
+             cna.applied_on
+         FROM credit_note_applications cna
+         JOIN credit_notes cn ON cn.id = cna.credit_note_id
+         WHERE cna.status = 'active'
+           AND cna.applied_on <= $1
+           AND cn.status = 'posted'
+           AND ($2::uuid IS NULL OR cn.contact_id = $2)
+           AND ($3::text IS NULL OR cn.currency = $3)
+         ORDER BY cna.applied_on ASC, cna.id ASC",
+    )
+    .bind(as_of)
+    .bind(filter.contact_id)
+    .bind(currency_filter)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut credit_note_applications = Vec::with_capacity(cna_rows.len());
+    for r in &cna_rows {
+        credit_note_applications.push(ArAgingCreditNoteApplication {
+            id: r.get("id"),
+            credit_note_id: r.get("credit_note_id"),
+            invoice_id: r.get("invoice_id"),
+            amount_cents: Cents(r.get("amount_cents")),
+            applied_on: r.get("applied_on"),
+            active: true,
+        });
+    }
 
     // 5. A/R GL control account tie-out (company-wide reports covering the
     //    company's functional currency). Uses VisiBooks' single report

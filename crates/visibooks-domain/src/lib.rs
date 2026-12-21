@@ -20,6 +20,8 @@ pub mod closing_entry;
 pub mod commands;
 pub mod connection;
 pub mod contact;
+pub mod contact_statement;
+pub mod contact_statement_pdf;
 pub mod credit_note;
 pub mod csv_import;
 pub mod existing_entry_match;

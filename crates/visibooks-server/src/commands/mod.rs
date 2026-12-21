@@ -20,6 +20,7 @@ mod clearing;
 mod company;
 mod connection;
 mod contact;
+pub(crate) mod contact_statement;
 mod credit_note;
 mod csv_import;
 mod escrow_change;
@@ -743,6 +744,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "clearing" => clearing::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,
         "contact" => contact::run(cx, name, input).await,
+        "contact_statement" => contact_statement::run(cx, name, input).await,
         "credit_note" => credit_note::run(cx, name, input).await,
         "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,

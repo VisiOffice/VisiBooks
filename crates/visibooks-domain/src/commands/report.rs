@@ -106,4 +106,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"year":{"type":"integer","minimum":1900,"maximum":2100,"description":"Calendar year (UTC) to report on. Defaults to the current year."}}}"#,
     },
+    CommandSpec {
+        name: "report.contact_statement",
+        summary: "Compute a contact statement (opening balance, application-based period activity with running balance, closing balance / balance due, and as-of aging) for one contact_id or several contact_ids (with combined totals). `from` defaults to the oldest open invoice's issue date (or first of month); `to` defaults to today. AP section is included only when `include_ap` is true.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"contact_id":{"type":"string","format":"uuid","description":"Single contact UUID. Provide either contact_id or contact_ids."},"contact_ids":{"type":"array","minItems":1,"maxItems":200,"items":{"type":"string","format":"uuid"},"description":"One or more contact UUIDs to return per-contact statements plus combined totals. Provide either contact_id or contact_ids."},"from":{"type":"string","format":"date","description":"Inclusive start date (YYYY-MM-DD). Defaults to the earliest of the first of the month and the oldest open invoice's issue date as of `to`."},"to":{"type":"string","format":"date","description":"Inclusive end/as-of date (YYYY-MM-DD). Defaults to today."},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$","description":"3-letter ISO currency code. Defaults to USD."},"include_ap":{"type":"boolean","description":"Include Accounts Payable section for vendor/both contacts (default false)."}}}"#,
+    },
 ];
