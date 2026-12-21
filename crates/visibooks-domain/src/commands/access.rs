@@ -27,6 +27,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["person_id"],"properties":{"person_id":{"type":"string","format":"uuid"}}}"#,
     },
     CommandSpec {
+        name: "grant.invite",
+        summary: "Grant a current organisation member access immediately, or invite a new person by email through the Visi suite and store a pending grant.",
+        tier: RiskTier::Routine,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["email","role"],"properties":{"company_id":{"type":"string","format":"uuid"},"email":{"type":"string","minLength":3,"maxLength":254},"role":{"type":"string","enum":["viewer","accountant","admin","owner"]}}}"#,
+    },
+    CommandSpec {
         name: "agent_key.list",
         summary: "List this company's agent keys without returning key secrets.",
         tier: RiskTier::Read,
@@ -44,11 +52,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "agent_key.update",
-        summary: "Update an agent API key's name, expiration, read-only mode, or scopes.",
+        summary: "Update an agent API key's name, expiration, read-only mode, scopes, or review flag.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Admin,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["key_id"],"properties":{"key_id":{"type":"string","format":"uuid"},"name":{"type":"string","minLength":1,"maxLength":120},"expires_at":{"type":["string","null"],"format":"date-time"},"read_only":{"type":"boolean"},"scopes":{"type":"array","minItems":1,"items":{"type":"string","enum":["read","prepare","post"]}}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["key_id"],"properties":{"key_id":{"type":"string","format":"uuid"},"name":{"type":"string","minLength":1,"maxLength":120},"expires_at":{"type":["string","null"],"format":"date-time"},"read_only":{"type":"boolean"},"scopes":{"type":"array","minItems":1,"items":{"type":"string","enum":["read","prepare","post"]}},"clear_review":{"type":"boolean"}}}"#,
     },
     CommandSpec {
         name: "agent_key.pause",

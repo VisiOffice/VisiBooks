@@ -6,10 +6,12 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::organisation;
 use visibooks_domain::permissions::{self, GrantPolicyError, Role};
+use visibooks_domain::suite_membership::{self, SeatOutcomeSummary};
 use visibooks_store::access::{self, NewAgentKey, UpdateAgentKey};
+use visibooks_store::suite_membership::{self as store_membership, NewPendingGrant};
 
 use super::{CommandError, Cx, parse};
-use crate::organisations::OrganisationsClient;
+use crate::organisations::{OrgInvitationOutcome, OrganisationsClient};
 use crate::{Actor, AppState, auth};
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -20,6 +22,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         }
         "grant.set" => set_grant(cx, parse(input)?).await,
         "grant.remove" => remove_grant(cx, parse(input)?).await,
+        "grant.invite" => invite_grant(cx, parse(input)?).await,
         "agent_key.list" => list_agent_keys(cx, parse(input)?).await,
         "agent_key.create" => create_agent_key(cx, parse(input)?).await,
         "agent_key.update" => update_agent_key(cx, parse(input)?).await,
@@ -36,7 +39,8 @@ struct Empty {}
 
 async fn list_grants(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let grants = access::list_grants(&mut cx.tx, cx.company_id).await?;
-    Ok(json!({ "grants": grants }))
+    let pending_grants = store_membership::list_pending_grants(&mut cx.tx, cx.company_id).await?;
+    Ok(json!({ "grants": grants, "pending_grants": pending_grants }))
 }
 
 #[derive(Deserialize)]
@@ -64,8 +68,6 @@ async fn set_grant(cx: &mut Cx<'_>, input: SetGrant) -> Result<Value, CommandErr
         }
         GrantPolicyError::LastOwner => CommandError::refused("last_owner", "cannot demote the last owner"),
     })?;
-    // SEAM(#231): inviting people who are not yet in the organisation, pending
-    // grants keyed by invitation id, and adding paid seats live in #231.
     if current == Some(input.role) {
         return Err(CommandError::NoChange("grant.set"));
     }
@@ -117,6 +119,207 @@ async fn remove_grant(cx: &mut Cx<'_>, input: RemoveGrant) -> Result<Value, Comm
     )
     .await?;
     Ok(json!({ "removed": { "person_id": input.person_id, "role": current.as_str() } }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteGrant {
+    company_id: Option<Uuid>,
+    email: String,
+    role: Role,
+}
+
+async fn invite_grant(cx: &mut Cx<'_>, input: InviteGrant) -> Result<Value, CommandError> {
+    let Actor::Person { person_id } = *cx.actor else {
+        return Err(CommandError::PersonOnly("grant.invite"));
+    };
+    let actor_role = cx
+        .role
+        .ok_or_else(|| CommandError::Forbidden("person role required".into()))?;
+    if let Some(cid) = input.company_id
+        && cid != cx.company_id
+    {
+        return Err(CommandError::Invalid(
+            "company_id does not match the target company".into(),
+        ));
+    }
+    let normalized_email =
+        suite_membership::validate_email(&input.email).map_err(|e| CommandError::Invalid(e.into()))?;
+
+    if !access::lock_company(&mut cx.tx, cx.company_id).await? {
+        return Err(CommandError::NotFound("company"));
+    }
+    let company = access::get_company(&mut cx.tx, cx.company_id)
+        .await?
+        .ok_or(CommandError::NotFound("company"))?;
+    let (Some(org_id), Some(org_client)) = (company.organisation_id, cx.organisations.as_ref()) else {
+        return Err(CommandError::refused(
+            "invitations_unavailable",
+            "Organisation invitations are only available for companies linked to a Visi suite organisation.",
+        ));
+    };
+    if !cx.hosted {
+        return Err(CommandError::refused(
+            "invitations_unavailable",
+            "Organisation invitations are only available on hosted suite installations.",
+        ));
+    }
+
+    let owners = effective_owner_count(&mut cx.tx, cx.company_id).await?;
+    permissions::check_grant_set(actor_role, None, input.role, owners).map_err(|e| match e {
+        GrantPolicyError::OwnerRequired => {
+            CommandError::refused("owner_required", "only an owner can assign an owner grant")
+        }
+        GrantPolicyError::LastOwner => CommandError::refused("last_owner", "cannot demote the last owner"),
+    })?;
+
+    let inviter = access::get_person(&mut cx.tx, person_id)
+        .await?
+        .ok_or_else(|| CommandError::Forbidden("inviter person not found".into()))?;
+
+    if cx.preview {
+        cx.emit(
+            "grant.invite_previewed",
+            None,
+            json!({
+                "email": normalized_email,
+                "role": input.role.as_str(),
+                "organisation_id": org_id,
+            }),
+        )
+        .await?;
+        return Ok(json!({
+            "status": "preview",
+            "company_id": cx.company_id,
+            "organisation_id": org_id,
+            "email": normalized_email,
+            "role": input.role,
+        }));
+    }
+
+    let open_url = cx
+        .public_origin
+        .map(str::trim)
+        .filter(|origin| origin.starts_with("https://"))
+        .map(|origin| {
+            format!(
+                "{}/invitations/accept?company_id={}",
+                origin.trim_end_matches('/'),
+                cx.company_id
+            )
+        });
+
+    let outcome = org_client
+        .invite_to_organisation(org_id, &inviter.subject, &normalized_email, open_url.as_deref())
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, organisation_id = %org_id, "suite organisation invitation failed");
+            CommandError::OrganisationsUnavailable
+        })?;
+
+    match outcome {
+        OrgInvitationOutcome::Refused { error, .. } => {
+            let (code, message) = suite_membership::invitation_refusal(error.as_deref());
+            Err(CommandError::refused(code, message))
+        }
+        OrgInvitationOutcome::AlreadyMember { sub } => {
+            let target = access::find_or_create_person_by_subject(
+                &mut cx.tx,
+                &inviter.issuer,
+                &sub,
+                &normalized_email,
+                "",
+                cx.now,
+            )
+            .await?;
+            let current = access::role_of(&mut cx.tx, cx.company_id, target.id).await?;
+            permissions::check_grant_set(actor_role, current, input.role, owners).map_err(|e| match e {
+                GrantPolicyError::OwnerRequired => {
+                    CommandError::refused("owner_required", "only an owner can assign or change an owner grant")
+                }
+                GrantPolicyError::LastOwner => CommandError::refused("last_owner", "cannot demote the last owner"),
+            })?;
+            if current == Some(input.role) {
+                return Err(CommandError::NoChange("grant.invite"));
+            }
+            access::set_grant(&mut cx.tx, cx.company_id, target.id, input.role, cx.now).await?;
+            let grant = access::get_grant(&mut cx.tx, cx.company_id, target.id)
+                .await?
+                .ok_or(CommandError::NotFound("grant"))?;
+            let seat = crate::suite_membership::request_seat_for_member(org_client, org_id, &sub).await;
+            cx.emit(
+                "grant.set",
+                Some(target.id),
+                json!({
+                    "person_id": target.id,
+                    "subject": sub,
+                    "from": current.map(Role::as_str),
+                    "to": input.role.as_str(),
+                    "via": "grant.invite",
+                }),
+            )
+            .await?;
+            if let SeatOutcomeSummary::Refused { code, message, .. } = &seat {
+                cx.emit(
+                    "grant.seat_refused",
+                    Some(target.id),
+                    json!({
+                        "person_id": target.id,
+                        "subject": sub,
+                        "organisation_id": org_id,
+                        "code": code,
+                        "message": message,
+                    }),
+                )
+                .await?;
+            }
+            Ok(json!({
+                "status": "granted",
+                "grant": grant,
+                "seat": seat,
+            }))
+        }
+        OrgInvitationOutcome::Invited {
+            invitation_id,
+            expires_at,
+            email_sent,
+            ..
+        } => {
+            let pending = store_membership::upsert_pending_grant(
+                &mut cx.tx,
+                NewPendingGrant {
+                    company_id: cx.company_id,
+                    organisation_id: org_id,
+                    invitation_id,
+                    email: &normalized_email,
+                    role: input.role,
+                    invited_by: person_id,
+                    expires_at,
+                    now: cx.now,
+                },
+            )
+            .await?;
+            cx.emit(
+                "grant.invited",
+                Some(pending.id),
+                json!({
+                    "invitation_id": invitation_id,
+                    "organisation_id": org_id,
+                    "email": normalized_email,
+                    "role": input.role.as_str(),
+                    "expires_at": expires_at,
+                    "email_sent": email_sent,
+                }),
+            )
+            .await?;
+            Ok(json!({
+                "status": "invited",
+                "pending_grant": pending,
+                "email_sent": email_sent,
+                "invitation_path": format!("/invitations/{invitation_id}?company_id={}", cx.company_id),
+            }))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -203,6 +406,8 @@ struct UpdateAgentKeyInput {
     expires_at: Option<Option<DateTime<Utc>>>,
     read_only: Option<bool>,
     scopes: Option<Vec<String>>,
+    #[serde(default)]
+    clear_review: bool,
 }
 
 async fn update_agent_key(cx: &mut Cx<'_>, input: UpdateAgentKeyInput) -> Result<Value, CommandError> {
@@ -265,6 +470,12 @@ async fn update_agent_key(cx: &mut Cx<'_>, input: UpdateAgentKeyInput) -> Result
         }
     }
 
+    let mut clear_review = false;
+    if input.clear_review && existing.review_flagged_at.is_some() {
+        changes.insert("review_cleared".into(), json!(true));
+        clear_review = true;
+    }
+
     if changes.is_empty() {
         return Err(CommandError::NoChange("agent_key.update"));
     }
@@ -278,6 +489,7 @@ async fn update_agent_key(cx: &mut Cx<'_>, input: UpdateAgentKeyInput) -> Result
             scopes: &next_scopes,
             read_only: next_read_only,
             expires_at: next_expires_at,
+            clear_review,
             now: cx.now,
         },
     )

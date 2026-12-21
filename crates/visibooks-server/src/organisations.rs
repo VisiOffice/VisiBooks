@@ -1,4 +1,7 @@
-//! Suite organisations HTTP client (`GET /api/apps/organisations`).
+//! Suite organisations HTTP client (`GET /api/apps/organisations`,
+//! `GET /api/apps/organisations/{id}/members`,
+//! `POST /api/apps/organisation-invitations`,
+//! `POST /api/apps/organisation-seats`).
 //!
 //! Authenticates as a trusted suite app using HTTP Basic (`client_id` and
 //! `client_secret`, where the secret is read from an environment variable and
@@ -13,13 +16,15 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use reqwest::header::ACCEPT;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use visibooks_domain::organisation::{OrgMembership, OrgRole};
+use visibooks_domain::organisation::{OrgMember, OrgMembership, OrgRole};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CACHE_TTL_SECS: i64 = 300;
 const MAX_CACHE_ENTRIES: usize = 4096;
+const MEMBERS_PAGE_LIMIT: usize = 200;
+const MAX_MEMBER_PAGES: usize = 1000;
 /// `GET /api/apps/organisations` answers at most this many organisations per
 /// person; a full page means the list may be truncated.
 pub const ORGANISATIONS_LIST_CAP: usize = 20;
@@ -83,6 +88,110 @@ struct RawOrgMembership {
 struct ErrorBody {
     #[serde(default)]
     error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MembersPageResponse {
+    members: Vec<RawOrgMember>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawOrgMember {
+    sub: String,
+    #[serde(default)]
+    name: String,
+    email: String,
+    role: String,
+    #[serde(default)]
+    joined_at: Option<DateTime<Utc>>,
+}
+
+/// Result of listing an organisation's members via
+/// `GET /api/apps/organisations/{organisation_id}/members`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListMembersResult {
+    Members(Vec<OrgMember>),
+    AppNotEnabled,
+    NotFound,
+}
+
+#[derive(Serialize)]
+struct OrgInvitationRequest<'a> {
+    organisation_id: Uuid,
+    inviter_sub: &'a str,
+    email: &'a str,
+    role: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_url: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct RawOrgInvitationResponse {
+    status: String,
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    invitation_id: Option<Uuid>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    email_sent: Option<bool>,
+}
+
+/// Outcome of `POST /api/apps/organisation-invitations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrgInvitationOutcome {
+    AlreadyMember {
+        sub: String,
+    },
+    Invited {
+        invitation_id: Uuid,
+        role: String,
+        expires_at: Option<DateTime<Utc>>,
+        email_sent: bool,
+    },
+    Refused {
+        status: u16,
+        error: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct AddSeatRequest<'a> {
+    organisation_id: Uuid,
+    sub: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RawAddSeatResponse {
+    added: bool,
+    seat_count: i64,
+    seats_used: i64,
+    #[serde(default)]
+    max_seats: Option<i64>,
+}
+
+/// Outcome of `POST /api/apps/organisation-seats`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddSeatOutcome {
+    Added {
+        seat_count: i64,
+        seats_used: i64,
+        max_seats: Option<i64>,
+    },
+    AlreadyCovered {
+        seat_count: i64,
+        seats_used: i64,
+        max_seats: Option<i64>,
+    },
+    Refused {
+        status: u16,
+        error: Option<String>,
+    },
 }
 
 impl OrganisationsClient {
@@ -305,10 +414,6 @@ impl OrganisationsClient {
         }
     }
 
-    // SEAM(#231): the membership webhook (`member.left`, `member.role_changed`,
-    // `app.disabled`) calls `invalidate_member` / `invalidate_organisation` to
-    // drop cached memberships immediately rather than waiting for cache expiry.
-
     /// Drops one cached `(subject, organisation_id)` entry.
     pub fn invalidate_member(&self, subject: &str, organisation_id: Uuid) {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
@@ -319,6 +424,268 @@ impl OrganisationsClient {
     pub fn invalidate_organisation(&self, organisation_id: Uuid) {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|(_, org_id), _| *org_id != organisation_id);
+    }
+
+    /// Pages through `GET /api/apps/organisations/{organisation_id}/members` to
+    /// list every live verified-email member of `organisation_id`.
+    pub async fn list_members(&self, organisation_id: Uuid) -> Result<ListMembersResult, OrganisationsError> {
+        let url = format!("{}/api/apps/organisations/{organisation_id}/members", self.base_url);
+        let limit_str = MEMBERS_PAGE_LIMIT.to_string();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut members = Vec::new();
+
+        for _ in 0..MAX_MEMBER_PAGES {
+            let mut req = self
+                .http
+                .get(&url)
+                .query(&[("limit", limit_str.as_str())])
+                .header(ACCEPT, "application/json")
+                .basic_auth(&self.client_id, Some(&self.client_secret));
+            if let Some(ref c) = cursor {
+                req = req.query(&[("cursor", c.as_str())]);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| OrganisationsError::Transport(e.to_string()))?;
+            let status = resp.status();
+            match status {
+                StatusCode::OK => {
+                    let page: MembersPageResponse = resp
+                        .json()
+                        .await
+                        .map_err(|e| OrganisationsError::InvalidResponse(e.to_string()))?;
+                    for raw in page.members {
+                        let role = OrgRole::parse(&raw.role).ok_or_else(|| {
+                            OrganisationsError::InvalidResponse(format!("unknown organisation role {:?}", raw.role))
+                        })?;
+                        members.push(OrgMember {
+                            sub: raw.sub,
+                            name: raw.name,
+                            email: raw.email,
+                            role,
+                            joined_at: raw.joined_at,
+                        });
+                    }
+                    match page.next_cursor.filter(|c| !c.is_empty()) {
+                        Some(next) => {
+                            if !seen_cursors.insert(next.clone()) {
+                                return Err(OrganisationsError::InvalidResponse(
+                                    "organisation members pagination cursor repeated".into(),
+                                ));
+                            }
+                            cursor = Some(next);
+                        }
+                        None => return Ok(ListMembersResult::Members(members)),
+                    }
+                }
+                StatusCode::FORBIDDEN => {
+                    let err_code = parse_error_code(resp).await;
+                    if err_code.as_deref() == Some("app_not_enabled") {
+                        return Ok(ListMembersResult::AppNotEnabled);
+                    }
+                    return Err(OrganisationsError::UnexpectedStatus {
+                        status: status.as_u16(),
+                        error: err_code,
+                    });
+                }
+                StatusCode::NOT_FOUND => {
+                    let err_code = parse_error_code(resp).await;
+                    // Only the suite's explicit `not_found` means the organisation is gone.
+                    // A bare 404 (wrong base URL, a proxy) must not suspend every key.
+                    if err_code.as_deref() == Some("not_found") {
+                        return Ok(ListMembersResult::NotFound);
+                    }
+                    return Err(OrganisationsError::UnexpectedStatus {
+                        status: status.as_u16(),
+                        error: err_code,
+                    });
+                }
+                other => {
+                    let err_code = parse_error_code(resp).await;
+                    return Err(OrganisationsError::UnexpectedStatus {
+                        status: other.as_u16(),
+                        error: err_code,
+                    });
+                }
+            }
+        }
+
+        Err(OrganisationsError::InvalidResponse(format!(
+            "organisation members pagination exceeded {MAX_MEMBER_PAGES} pages"
+        )))
+    }
+
+    /// Asks the suite to invite `email` into `organisation_id` as `"member"`
+    /// on behalf of `inviter_sub` via `POST /api/apps/organisation-invitations`.
+    pub async fn invite_to_organisation(
+        &self,
+        organisation_id: Uuid,
+        inviter_sub: &str,
+        email: &str,
+        open_url: Option<&str>,
+    ) -> Result<OrgInvitationOutcome, OrganisationsError> {
+        let url = format!("{}/api/apps/organisation-invitations", self.base_url);
+        let req_body = OrgInvitationRequest {
+            organisation_id,
+            inviter_sub,
+            email,
+            role: "member",
+            open_url,
+        };
+        let resp = self
+            .http
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .basic_auth(&self.client_id, Some(&self.client_secret))
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| OrganisationsError::Transport(e.to_string()))?;
+
+        let status = resp.status();
+        match status {
+            StatusCode::OK => {
+                let body: RawOrgInvitationResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| OrganisationsError::InvalidResponse(e.to_string()))?;
+                match body.status.as_str() {
+                    "already_member" => {
+                        let sub = body
+                            .sub
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                OrganisationsError::InvalidResponse("already_member response missing sub".into())
+                            })?;
+                        Ok(OrgInvitationOutcome::AlreadyMember { sub })
+                    }
+                    "invited" => {
+                        let invitation_id = body.invitation_id.ok_or_else(|| {
+                            OrganisationsError::InvalidResponse("invited response missing invitation_id".into())
+                        })?;
+                        Ok(OrgInvitationOutcome::Invited {
+                            invitation_id,
+                            role: body.role.unwrap_or_else(|| "member".to_owned()),
+                            expires_at: body.expires_at,
+                            email_sent: body.email_sent.unwrap_or(false),
+                        })
+                    }
+                    other => Err(OrganisationsError::InvalidResponse(format!(
+                        "unexpected organisation invitation status {other:?}"
+                    ))),
+                }
+            }
+            StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::TOO_MANY_REQUESTS => {
+                let err_code = parse_error_code(resp).await;
+                Ok(OrgInvitationOutcome::Refused {
+                    status: status.as_u16(),
+                    error: err_code,
+                })
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                let err_code = parse_error_code(resp).await;
+                if err_code.as_deref() == Some("mail_unavailable") {
+                    return Ok(OrgInvitationOutcome::Refused {
+                        status: status.as_u16(),
+                        error: err_code,
+                    });
+                }
+                Err(OrganisationsError::UnexpectedStatus {
+                    status: status.as_u16(),
+                    error: err_code,
+                })
+            }
+            other => {
+                let err_code = parse_error_code(resp).await;
+                Err(OrganisationsError::UnexpectedStatus {
+                    status: other.as_u16(),
+                    error: err_code,
+                })
+            }
+        }
+    }
+
+    /// Asks the suite to ensure a paid seat covers `subject` in
+    /// `organisation_id` via `POST /api/apps/organisation-seats`.
+    pub async fn add_organisation_seat(
+        &self,
+        organisation_id: Uuid,
+        subject: &str,
+    ) -> Result<AddSeatOutcome, OrganisationsError> {
+        let url = format!("{}/api/apps/organisation-seats", self.base_url);
+        let req_body = AddSeatRequest {
+            organisation_id,
+            sub: subject,
+        };
+        let resp = self
+            .http
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .basic_auth(&self.client_id, Some(&self.client_secret))
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| OrganisationsError::Transport(e.to_string()))?;
+
+        let status = resp.status();
+        match status {
+            StatusCode::OK => {
+                let body: RawAddSeatResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| OrganisationsError::InvalidResponse(e.to_string()))?;
+                if body.added {
+                    Ok(AddSeatOutcome::Added {
+                        seat_count: body.seat_count,
+                        seats_used: body.seats_used,
+                        max_seats: body.max_seats,
+                    })
+                } else {
+                    Ok(AddSeatOutcome::AlreadyCovered {
+                        seat_count: body.seat_count,
+                        seats_used: body.seats_used,
+                        max_seats: body.max_seats,
+                    })
+                }
+            }
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY => {
+                let err_code = parse_error_code(resp).await;
+                Ok(AddSeatOutcome::Refused {
+                    status: status.as_u16(),
+                    error: err_code,
+                })
+            }
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => {
+                let err_code = parse_error_code(resp).await;
+                if matches!(
+                    err_code.as_deref(),
+                    Some("billing_provider_unavailable" | "billing_unavailable")
+                ) {
+                    return Ok(AddSeatOutcome::Refused {
+                        status: status.as_u16(),
+                        error: err_code,
+                    });
+                }
+                Err(OrganisationsError::UnexpectedStatus {
+                    status: status.as_u16(),
+                    error: err_code,
+                })
+            }
+            other => {
+                let err_code = parse_error_code(resp).await;
+                Err(OrganisationsError::UnexpectedStatus {
+                    status: other.as_u16(),
+                    error: err_code,
+                })
+            }
+        }
     }
 
     fn remove_cached(&self, key: &(String, Uuid)) {

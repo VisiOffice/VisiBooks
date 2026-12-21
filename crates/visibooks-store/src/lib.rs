@@ -51,6 +51,7 @@ pub mod search;
 pub mod segments;
 pub mod services;
 pub mod settings;
+pub mod suite_membership;
 pub mod tax_documents;
 pub mod tax_rates;
 pub mod transfers;

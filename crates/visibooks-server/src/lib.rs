@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod organisations;
 pub mod provider;
 pub mod storage;
+pub mod suite_membership;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -63,6 +64,12 @@ pub struct AppState {
     /// Suite organisations client for hosted installs. `None` on self-hosted
     /// installs.
     pub organisations: Option<Arc<organisations::OrganisationsClient>>,
+    /// Inbound suite membership webhook configuration (hosted installs only).
+    /// When `None` (or self-hosted), the webhook route is not mounted.
+    pub membership_webhook: Option<Arc<suite_membership::WebhookConfig>>,
+    /// Public origin (`scheme://host[:port]`) of this VisiBooks server, used to
+    /// build `open_url` for suite organisation invitations when HTTPS.
+    pub public_origin: Option<String>,
 }
 
 impl AppState {
@@ -85,6 +92,8 @@ impl AppState {
             providers: Arc::new(provider::ProviderRegistry::default()),
             mailer: Arc::new(mailer::RecordingMailer::default()),
             organisations: None,
+            membership_webhook: None,
+            public_origin: None,
         }
     }
 
@@ -117,12 +126,12 @@ const MAX_COMMAND_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
     let webauth_router = state.webauth.as_ref().map(webauth::Auth::router);
+    let hosted = state.is_hosted();
+    let mount_membership_webhook = hosted && state.membership_webhook.is_some();
     // SEAM(#78): Unauthenticated public invoice routes
     // (`/public/invoices/{token}/view`, `/public/invoices/{token}/pdf`,
     // `/public/pay/{token}`) and the AWS SES delivery webhook
     // (`/webhooks/ses`) land in #78.
-    // SEAM(#231): Suite membership webhook route, invitations, and paid seats
-    // land in #231.
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
@@ -135,8 +144,30 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/mcp",
             post(mcp::handle).layer(DefaultBodyLimit::max(MAX_COMMAND_BODY_BYTES)),
-        )
-        .with_state(state);
+        );
+    if mount_membership_webhook {
+        app = app.route(
+            suite_membership::MEMBERSHIP_WEBHOOK_PATH,
+            post(suite_membership::handle_webhook)
+                .layer(DefaultBodyLimit::max(suite_membership::MAX_WEBHOOK_BODY_BYTES)),
+        );
+    }
+    if hosted {
+        app = app
+            .route(
+                "/invitations/accept",
+                get(suite_membership::handle_invitation_accept_query),
+            )
+            .route(
+                "/invitations/{invitation_id}",
+                get(suite_membership::handle_invitation_link),
+            )
+            .route(
+                "/api/invitations/{invitation_id}/accept",
+                post(suite_membership::handle_invitation_accept_post),
+            );
+    }
+    let mut app = app.with_state(state);
     if let Some(auth_routes) = webauth_router {
         app = app.merge(auth_routes);
     }
