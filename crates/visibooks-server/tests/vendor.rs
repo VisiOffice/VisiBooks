@@ -163,6 +163,7 @@ async fn create_posted_bill(
     bill_id
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_and_apply_payment(
     app: &TestApp,
     s: &Setup,
@@ -333,13 +334,8 @@ async fn agent_vendor_spec_by_contact_id_payments_name_resolution_and_errors() {
     // 5. Refuses with vendor_not_found when name matches nothing, naming near-miss candidates.
     assert_eq!(
         code(
-            app.run(
-                &s.owner,
-                s.company,
-                "vendor.get",
-                json!({ "name": "Rapidly Wasteful" })
-            )
-            .await
+            app.run(&s.owner, s.company, "vendor.get", json!({ "name": "Rapidly Wasteful" }))
+                .await
         ),
         "vendor_not_found"
     );
@@ -590,13 +586,8 @@ async fn vendor_get_name_resolution_precedence_merchant_mapping_sender_and_conta
 
     // Without email_from, "L.A. Dumpster Co" falls through to containment -> "Dumpster".
     let by_containment = TestApp::ok(
-        app.run(
-            &s.owner,
-            s.company,
-            "vendor.get",
-            json!({ "name": "L.A. Dumpster Co" }),
-        )
-        .await,
+        app.run(&s.owner, s.company, "vendor.get", json!({ "name": "L.A. Dumpster Co" }))
+            .await,
     );
     assert_eq!(by_containment["vendor"]["id"], dumpster.to_string());
 

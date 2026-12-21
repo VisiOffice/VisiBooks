@@ -172,12 +172,7 @@ pub fn resolve_by_sender(
         if !c.contact_type.is_vendor() || c.archived {
             continue;
         }
-        let matches_email = c
-            .email
-            .as_deref()
-            .and_then(normalize_sender_address)
-            .as_deref()
-            == Some(addr.as_str());
+        let matches_email = c.email.as_deref().and_then(normalize_sender_address).as_deref() == Some(addr.as_str());
         let matches_learned = c
             .sender_addresses
             .iter()
@@ -296,11 +291,7 @@ pub fn resolve_vendor(
 
 /// Finds up to `limit` near-miss vendor contacts matching the first word of
 /// `query` (case-insensitive substring), for `vendor_not_found` error hints.
-pub fn near_miss_candidates<'a>(
-    query: &str,
-    candidates: &'a [VendorCandidate],
-    limit: usize,
-) -> Vec<(Uuid, &'a str)> {
+pub fn near_miss_candidates<'a>(query: &str, candidates: &'a [VendorCandidate], limit: usize) -> Vec<(Uuid, &'a str)> {
     let Some(first_word) = query.split_whitespace().next() else {
         return Vec::new();
     };
@@ -452,13 +443,7 @@ mod tests {
     #[test]
     fn returns_none_when_neither_name_nor_address_is_known() {
         let candidates = vec![small_bins()];
-        let res = resolve_vendor(
-            Some("L.A. Dumpster"),
-            Some("nobody@example.com"),
-            &[],
-            &candidates,
-            &[],
-        );
+        let res = resolve_vendor(Some("L.A. Dumpster"), Some("nobody@example.com"), &[], &candidates, &[]);
         assert_eq!(res, None);
     }
 
@@ -493,13 +478,7 @@ mod tests {
         let tiny = vendor(3, "Sun"); // < MIN_TOKEN (4), ignored
         let candidates = vec![short, specific, tiny];
 
-        let res = resolve_vendor(
-            Some("Sun Pac Storage Containers, Inc."),
-            None,
-            &[],
-            &candidates,
-            &[],
-        );
+        let res = resolve_vendor(Some("Sun Pac Storage Containers, Inc."), None, &[], &candidates, &[]);
         assert_eq!(
             res,
             Some(ResolvedVendor {
@@ -585,7 +564,10 @@ mod tests {
             Some(id(1))
         );
         // Contact's own email.
-        assert_eq!(resolve_by_sender("orders@company.example", &candidates, &[]), Some(id(1)));
+        assert_eq!(
+            resolve_by_sender("orders@company.example", &candidates, &[]),
+            Some(id(1))
+        );
         // Unknown address.
         assert_eq!(resolve_by_sender("nobody@example.com", &candidates, &[]), None);
         // Address on more than one vendor -> None (shared mailbox).
@@ -624,7 +606,10 @@ mod tests {
         let candidates = vec![c1, c2, c3];
 
         let near = near_miss_candidates("Rapid Delivery Services", &candidates, 10);
-        assert_eq!(near, vec![(id(2), "Rapid Freight Co"), (id(1), "Rapid Waste Solutions (RWS)")]);
+        assert_eq!(
+            near,
+            vec![(id(2), "Rapid Freight Co"), (id(1), "Rapid Waste Solutions (RWS)")]
+        );
 
         assert!(near_miss_candidates("Rapidly Wasteful", &candidates, 10).is_empty());
     }

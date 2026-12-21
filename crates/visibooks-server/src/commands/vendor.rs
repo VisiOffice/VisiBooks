@@ -124,10 +124,7 @@ fn serialize_applied_to(apps: &[BillApplicationWithBill]) -> Vec<VendorPaymentAp
         .collect()
 }
 
-fn serialize_credit_row(
-    item: &vendor_credit::VendorCreditItem,
-    apps: &[BillApplicationWithBill],
-) -> VendorPaymentRow {
+fn serialize_credit_row(item: &vendor_credit::VendorCreditItem, apps: &[BillApplicationWithBill]) -> VendorPaymentRow {
     VendorPaymentRow {
         id: item.vendor_payment_id,
         paid_at: item.paid_at,
