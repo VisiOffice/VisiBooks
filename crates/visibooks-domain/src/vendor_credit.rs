@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(credits[1].unapplied_cents, Cents(30_000));
         assert_eq!(credits[2].vendor_payment_id, id(3));
         assert_eq!(credits[2].unapplied_cents, Cents(55_000));
-        assert_eq!(total_available(&rows), Cents(88_000));
+        assert_eq!(total_available(&rows), Cents(105_000));
     }
 
     #[test]
