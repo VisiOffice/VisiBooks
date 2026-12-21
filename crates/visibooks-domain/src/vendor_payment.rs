@@ -441,6 +441,14 @@ pub enum BillApplicationError {
     BillNotPayable { bill_id: Uuid, status: BillStatus },
     #[error("bill {bill_id} belongs to a different vendor")]
     DifferentVendor { bill_id: Uuid },
+    #[error(
+        "vendor payment is in {payment_currency} but bill {bill_id} is in {bill_currency}; apply it only to bills in the same currency"
+    )]
+    CurrencyMismatch {
+        bill_id: Uuid,
+        payment_currency: String,
+        bill_currency: String,
+    },
     #[error("applications total {requested_total} exceeds vendor payment amount {payment_amount}")]
     ExceedsPaymentAmount {
         requested_total: Cents,
@@ -467,6 +475,7 @@ impl BillApplicationError {
             BillApplicationError::BillVoid { .. } => "bill_void",
             BillApplicationError::BillNotPayable { .. } => "bill_not_payable",
             BillApplicationError::DifferentVendor { .. } => "different_vendor",
+            BillApplicationError::CurrencyMismatch { .. } => "currency_mismatch",
             BillApplicationError::ExceedsPaymentAmount { .. } => "exceeds_payment_amount",
             BillApplicationError::ExceedsBillBalance { .. } => "exceeds_bill_balance",
             BillApplicationError::Overflow => "amount_overflow",
@@ -515,6 +524,24 @@ pub fn ensure_bill_payable_for_application(
             bill_id: t.bill_id,
             amount: t.amount,
             remaining_balance: remaining,
+        });
+    }
+    Ok(())
+}
+
+/// Ensures a vendor payment and target bill share the same 3-letter ISO
+/// currency (case-insensitive). Amounts are cents of one currency and are
+/// never silently cross-applied across currencies.
+pub fn ensure_bill_currency_matches(
+    payment_currency: &str,
+    bill_id: Uuid,
+    bill_currency: &str,
+) -> Result<(), BillApplicationError> {
+    if !payment_currency.eq_ignore_ascii_case(bill_currency) {
+        return Err(BillApplicationError::CurrencyMismatch {
+            bill_id,
+            payment_currency: payment_currency.to_ascii_uppercase(),
+            bill_currency: bill_currency.to_ascii_uppercase(),
         });
     }
     Ok(())
@@ -1025,6 +1052,22 @@ mod tests {
         );
         assert_eq!(with_ext["external_id"], "ext_129");
         assert_eq!(with_ext["external_source"], "sync");
+    }
+
+    #[test]
+    fn currency_match_accepts_same_case_insensitively_and_refuses_mismatch() {
+        assert_eq!(ensure_bill_currency_matches("USD", id(1), "USD"), Ok(()));
+        assert_eq!(ensure_bill_currency_matches("usd", id(1), "USD"), Ok(()));
+        let err = ensure_bill_currency_matches("EUR", id(1), "USD").unwrap_err();
+        assert_eq!(err.code(), "currency_mismatch");
+        assert_eq!(
+            err,
+            BillApplicationError::CurrencyMismatch {
+                bill_id: id(1),
+                payment_currency: "EUR".to_owned(),
+                bill_currency: "USD".to_owned(),
+            }
+        );
     }
 
     proptest! {

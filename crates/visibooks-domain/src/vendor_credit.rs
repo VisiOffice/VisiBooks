@@ -2,9 +2,10 @@
 //!
 //! Money a vendor is holding that has not been spent against a bill: an
 //! overpayment or duplicate payment. This is NOT a debit note (it overstates
-//! no expense and posts nothing new to the ledger); it stays as a non-void
+//! no expense and posts nothing new to the ledger); it stays as a confirmed
 //! vendor payment with an unapplied remainder (`amount_cents - applied_cents > 0`),
 //! drawn down oldest-first (`paid_at`, then `id`) against future bills.
+//! Pending and void vendor payments never count as credit on account.
 //!
 //! No I/O, no clock, no database.
 
@@ -26,7 +27,7 @@ pub const CRITICAL_CREDIT_AGE_DAYS: i64 = 90;
 /// Maximum number of vendors included in `vendors_hold_credit` failure evidence.
 pub const MAX_EVIDENCE_VENDORS: usize = 25;
 
-/// Raw non-void (or unfiltered) vendor payment row paired with its active
+/// Raw confirmed (or unfiltered) vendor payment row paired with its active
 /// applied total, loaded from storage in at most two queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VendorCreditPaymentInput {
@@ -97,12 +98,13 @@ pub struct DrawDownPlan {
     pub allocations: Vec<DrawDownAllocation>,
 }
 
-/// Filters to non-void vendor payments with positive unapplied remainders,
+/// Filters to confirmed vendor payments with positive unapplied remainders,
 /// ordered oldest first (`paid_at ASC`, then `vendor_payment_id ASC`).
+/// Pending and void vendor payments are excluded.
 pub fn available_credits(payments: &[VendorCreditPaymentInput]) -> Vec<VendorCreditItem> {
     let mut items: Vec<VendorCreditItem> = payments
         .iter()
-        .filter(|p| p.status != VendorPaymentStatus::Void)
+        .filter(|p| p.status == VendorPaymentStatus::Confirmed)
         .filter_map(|p| {
             let unapplied = vendor_payment::unapplied_cents(p.amount_cents, p.applied_cents);
             if unapplied <= Cents::ZERO {
@@ -131,7 +133,7 @@ pub fn available_credits(payments: &[VendorCreditPaymentInput]) -> Vec<VendorCre
     items
 }
 
-/// Total unapplied credit across all non-void payments in `payments`.
+/// Total unapplied credit across all confirmed payments in `payments`.
 pub fn total_available(payments: &[VendorCreditPaymentInput]) -> Cents {
     available_credits(payments).iter().map(|i| i.unapplied_cents).sum()
 }
@@ -345,24 +347,49 @@ mod tests {
     }
 
     #[test]
-    fn available_credits_filters_void_and_fully_applied_and_orders_oldest_first() {
+    fn available_credits_filters_pending_void_and_fully_applied_and_orders_oldest_first() {
         let rows = vec![
             payment(
                 3,
                 10,
-                "RWS",
+                "Northwind",
                 dt(2026, 8, 6),
-                304_000,
-                266_000,
+                310_000,
+                255_000,
                 VendorPaymentStatus::Confirmed,
             ),
-            payment(2, 10, "RWS", dt(2026, 5, 1), 30_000, 0, VendorPaymentStatus::Confirmed),
-            payment(1, 10, "RWS", dt(2026, 5, 1), 20_000, 0, VendorPaymentStatus::Pending),
-            payment(4, 10, "RWS", dt(2026, 4, 1), 50_000, 0, VendorPaymentStatus::Void),
+            payment(
+                2,
+                10,
+                "Northwind",
+                dt(2026, 5, 1),
+                30_000,
+                0,
+                VendorPaymentStatus::Confirmed,
+            ),
+            payment(
+                1,
+                10,
+                "Northwind",
+                dt(2026, 5, 1),
+                20_000,
+                0,
+                VendorPaymentStatus::Confirmed,
+            ),
+            payment(
+                6,
+                10,
+                "Northwind",
+                dt(2026, 4, 15),
+                25_000,
+                0,
+                VendorPaymentStatus::Pending,
+            ),
+            payment(4, 10, "Northwind", dt(2026, 4, 1), 50_000, 0, VendorPaymentStatus::Void),
             payment(
                 5,
                 10,
-                "RWS",
+                "Northwind",
                 dt(2026, 4, 2),
                 100_000,
                 100_000,
@@ -372,21 +399,37 @@ mod tests {
 
         let credits = available_credits(&rows);
         assert_eq!(credits.len(), 3);
-        // Same paid_at breaks ties by vendor_payment_id ascending.
+        // Pending (id 6) and void (id 4) are excluded; same paid_at breaks ties by vendor_payment_id ascending.
         assert_eq!(credits[0].vendor_payment_id, id(1));
         assert_eq!(credits[0].unapplied_cents, Cents(20_000));
         assert_eq!(credits[1].vendor_payment_id, id(2));
         assert_eq!(credits[1].unapplied_cents, Cents(30_000));
         assert_eq!(credits[2].vendor_payment_id, id(3));
-        assert_eq!(credits[2].unapplied_cents, Cents(38_000));
-        assert_eq!(total_available(&rows), Cents(88_000));
+        assert_eq!(credits[2].unapplied_cents, Cents(55_000));
+        assert_eq!(total_available(&rows), Cents(105_000));
     }
 
     #[test]
     fn plan_draw_down_spends_oldest_first_and_respects_balance_and_limit() {
         let rows = vec![
-            payment(2, 10, "RWS", dt(2026, 6, 1), 20_000, 0, VendorPaymentStatus::Confirmed),
-            payment(1, 10, "RWS", dt(2026, 5, 1), 20_000, 0, VendorPaymentStatus::Confirmed),
+            payment(
+                2,
+                10,
+                "Northwind",
+                dt(2026, 6, 1),
+                20_000,
+                0,
+                VendorPaymentStatus::Confirmed,
+            ),
+            payment(
+                1,
+                10,
+                "Northwind",
+                dt(2026, 5, 1),
+                20_000,
+                0,
+                VendorPaymentStatus::Confirmed,
+            ),
         ];
         let available = available_credits(&rows);
 
@@ -420,10 +463,10 @@ mod tests {
         let mut p1 = payment(
             101,
             10,
-            "RWS",
+            "Northwind",
             dt(2026, 6, 3),
-            304_000,
-            266_000,
+            310_000,
+            255_000,
             VendorPaymentStatus::Confirmed,
         );
         p1.duplicate_of_vendor_payment_id = Some(id(100));
@@ -439,8 +482,8 @@ mod tests {
 
         // Exactly 90 days old (2026-06-03 -> 2026-09-01 = 90 days): WARNING.
         let at_90 = summarize_by_vendor(&[p1.clone(), p2.clone()], date(2026, 9, 1));
-        assert_eq!(at_90.vendors[0].vendor, "Acme"); // $1,000 > $380
-        assert_eq!(at_90.vendors[1].vendor, "RWS");
+        assert_eq!(at_90.vendors[0].vendor, "Acme"); // $1,000 > $550
+        assert_eq!(at_90.vendors[1].vendor, "Northwind");
         assert_eq!(at_90.vendors[1].age_days, 90);
         let CheckOutcome::Failed(failures) = check_vendors_hold_credit(&at_90) else {
             panic!("expected warning at 90 days");
@@ -450,9 +493,9 @@ mod tests {
         assert_eq!(failures[0].severity, Severity::Warning);
         assert_eq!(
             failures[0].summary,
-            "2 vendor(s) are holding $1380.00 of this entity's money"
+            "2 vendor(s) are holding $1550.00 of this entity's money"
         );
-        assert_eq!(failures[0].evidence["total_minor"], 138_000);
+        assert_eq!(failures[0].evidence["total_minor"], 155_000);
         assert_eq!(
             failures[0].evidence["vendors"][1]["payments"][0]["duplicate_of_vendor_payment_id"],
             id(100).to_string()
@@ -468,7 +511,7 @@ mod tests {
 
     #[test]
     fn net_due_never_goes_negative() {
-        assert_eq!(net_due_cents(Cents(358_900), Cents(38_000)), Cents(320_900));
+        assert_eq!(net_due_cents(Cents(358_900), Cents(55_000)), Cents(303_900));
         assert_eq!(net_due_cents(Cents(10_000), Cents(50_000)), Cents::ZERO);
     }
 
