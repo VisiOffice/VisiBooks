@@ -104,6 +104,9 @@ fn verb_description(spec: &CommandSpec, mapping: &VerbMapping) -> String {
         "send_contact_statement" => {
             "Email one customer's statement PDF (AR only; never includes AP) with merge-tag subject/message rendering, writing email_outbox and a contact_statement_email_sent event and counting against the company's daily email cap. Recipients default to the contact's email. Show the preview to the owner and pass dry_run=false only on their explicit go-ahead."
         }
+        "get_vendor" => {
+            "One vendor, whole: what is owed (open non-void bills oldest first with balances and gl_recorded flag), what has been paid recently and against which bills, what the vendor is holding (credit_on_account_cents and each source payment with its unapplied remainder), and net_due_cents = max(balance_due_cents - credit_on_account_cents, 0). Address by contact_id or by name (resolved via explicit merchant mapping, literal match, optional email_from sender address, and normalized containment). Commitments and bill-inbox documents move to Payvy and are omitted. Read-only."
+        }
         _ => spec.summary,
     };
     base.to_owned()
@@ -898,6 +901,17 @@ fn verb_base_schema(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
                 "from": { "type": ["string", "null"], "format": "date" },
                 "as_of": { "type": ["string", "null"], "format": "date" },
                 "currency": { "type": ["string", "null"], "pattern": "^[A-Za-z]{3}$" }
+            }
+        }),
+        "get_vendor" => json!({
+            "type": "object",
+            "properties": {
+                "contact_id": { "type": ["string", "null"], "format": "uuid", "description": "Vendor contact UUID. Provide contact_id or name." },
+                "id": { "type": ["string", "null"], "format": "uuid", "description": "Alias for contact_id." },
+                "name": { "type": ["string", "null"], "description": "Vendor name as printed on an invoice; resolved via merchant mapping, literal match, optional email_from, and normalized containment." },
+                "email_from": { "type": ["string", "null"], "description": "Optional sender email address or From header consulted after literal match and before fuzzy containment." },
+                "payments_limit": { "type": ["integer", "null"], "minimum": 1, "maximum": 50, "default": 12, "description": "Recent non-void payments to include. Default 12, max 50." },
+                "documents_limit": { "type": ["integer", "null"], "description": "Optional legacy Rails parameter; accepted and ignored because bill-inbox documents moved to Payvy." }
             }
         }),
         _ => serde_json::from_str(spec.input_schema).expect("registry schemas are tested"),
@@ -2504,6 +2518,7 @@ async fn adapt_rails_verb_input(
         "get_ar_aging" => adapt_get_ar_aging(args),
         "get_contact_statement" => adapt_get_contact_statement(args),
         "send_contact_statement" => adapt_send_contact_statement(args),
+        "get_vendor" => adapt_get_vendor(args),
         _ => Ok(args),
     }
 }
@@ -2783,6 +2798,53 @@ fn adapt_apply_vendor_payment(args: Value) -> Result<Value, CommandError> {
     }
     if let Some(ev) = input.evidence {
         out.insert("evidence".into(), ev);
+    }
+    Ok(Value::Object(out))
+}
+
+fn adapt_get_vendor(args: Value) -> Result<Value, CommandError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GetVendorArgs {
+        #[serde(default)]
+        contact_id: Option<Uuid>,
+        #[serde(default)]
+        id: Option<Uuid>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        email_from: Option<String>,
+        #[serde(default)]
+        payments_limit: Option<i64>,
+        #[serde(default)]
+        documents_limit: Option<i64>,
+    }
+
+    let input: GetVendorArgs = crate::commands::parse(args)?;
+    let contact_id = match (input.contact_id, input.id) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(CommandError::Invalid(
+                "provide either contact_id or id, not two different values".into(),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let _ = input.documents_limit;
+
+    let mut out = Map::new();
+    if let Some(cid) = contact_id {
+        out.insert("contact_id".into(), json!(cid));
+    }
+    if let Some(name) = input.name {
+        out.insert("name".into(), json!(name));
+    }
+    if let Some(email_from) = input.email_from {
+        out.insert("email_from".into(), json!(email_from));
+    }
+    if let Some(limit) = input.payments_limit {
+        out.insert("payments_limit".into(), json!(limit));
     }
     Ok(Value::Object(out))
 }

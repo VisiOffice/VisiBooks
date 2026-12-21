@@ -56,6 +56,7 @@ mod setup;
 mod tax_document;
 mod tax_rate;
 mod transfer;
+mod vendor;
 mod vendor_credit;
 mod vendor_payment;
 
@@ -156,6 +157,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     tax_document::COMMANDS,
     tax_rate::COMMANDS,
     transfer::COMMANDS,
+    vendor::COMMANDS,
     vendor_credit::COMMANDS,
     vendor_payment::COMMANDS,
 ];

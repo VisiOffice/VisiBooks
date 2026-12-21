@@ -652,7 +652,7 @@ pub const VERB_MAP: &[VerbMapping] = &[
         verb: "get_vendor",
         phase: Some(4),
         status: VerbStatus::Carried,
-        command: None,
+        command: Some("vendor.get"),
         variant: None,
         rails_route: "GET /api/v1/books/agent/vendor",
         rails_scope: "agent:read",

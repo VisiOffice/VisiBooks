@@ -20,10 +20,10 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | Phase 1 | 8 | 8 | yes |
 | Phase 2 | 21 | 11 | no |
 | Phase 3 | 8 | 8 | no |
-| Phase 4 | 2 | 1 | no |
+| Phase 4 | 2 | 2 | no |
 | Phase 5 | 15 | 13 | no |
 | Not carried (Payvy) | 6 | 0 | n/a |
-| **Total** | **61** | **42** | |
+| **Total** | **61** | **43** | |
 
 ## Verb table
 
@@ -75,7 +75,7 @@ Every legacy Rails `tools.ts` MCP verb mapped to its VisiBooks rebuild command b
 | `list_proposals` | 5 | `carried` | `proposal.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/proposals` |
 | `get_agent_activity` | 5 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/activity` |
 | `list_loans` | 5 | `carried` | `loan.list` | `read` |  | `agent:read` | `GET /api/v1/books/agent/loans` |
-| `get_vendor` | 4 | `carried` | — | `read` |  | `agent:read` | `GET /api/v1/books/agent/vendor` |
+| `get_vendor` | 4 | `carried` | `vendor.get` | `read` |  | `agent:read` | `GET /api/v1/books/agent/vendor` |
 | `find_contacts` | 3 | `carried` | `contact.duplicates` | `read` |  | `agent:read` | `GET /api/v1/books/agent/contacts` |
 | `merge_contacts` | 3 | `carried` | `contact.merge` | `direct` | yes | `agent:configure` | `POST /api/v1/books/agent/merge_contacts` |
 | `acknowledge_transactions` | 2 | `carried` | `bank_transaction.acknowledge_provider` | `direct` | yes | `agent:categorize` | `POST /api/v1/books/agent/acknowledge_transactions` |

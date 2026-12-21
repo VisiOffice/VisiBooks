@@ -237,8 +237,9 @@ async fn get(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     let summary = contact::summarize_lines(&summary_inputs);
     posted_lines.truncate(MAX_RECENT_LINES);
 
-    // SEAM(#98): Full `get_vendor` (name resolution, open bills, net_due_minor,
-    // recent payments) belongs to issue #98 and reuses these vendor credit helpers.
+    // Keep vendor credit fields on `contact.get` for existing callers; full
+    // vendor payables detail (name resolution, open bills, net_due_cents,
+    // recent payments) lives in `vendor.get` (MCP `get_vendor`).
     let credit_inputs = vendor_credits::load_credit_inputs(&mut cx.tx, Some(c.id)).await?;
     let credits = vendor_credit::available_credits(&credit_inputs);
     let credit_on_account_cents: visibooks_domain::Cents = credits.iter().map(|p| p.unapplied_cents).sum();

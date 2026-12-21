@@ -1214,3 +1214,27 @@ pub async fn import_upsert_bill_application_in_savepoint(
         }
     }
 }
+
+/// Lists recent non-void vendor payments for one contact, ordered newest first
+/// (`paid_at DESC, id DESC`), powering `vendor.get` (#98).
+pub async fn list_recent_non_void_for_contact(
+    tx: &mut Tx,
+    contact_id: Uuid,
+    limit: i64,
+) -> anyhow::Result<Vec<VendorPayment>> {
+    let limit = limit.clamp(1, 50);
+    let sql = format!(
+        "SELECT {VP_COLS} \
+         FROM vendor_payments \
+         WHERE contact_id = $1 \
+           AND status <> 'void' \
+         ORDER BY paid_at DESC, id DESC \
+         LIMIT $2"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(contact_id)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(vendor_payment_from_row).collect()
+}
