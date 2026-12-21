@@ -322,7 +322,7 @@ async fn imports_contacts_before_journal_entries_flags_bad_rows_and_is_idempoten
     .unwrap();
 
     // 2. Vendor (1) with tax_id, 1099, default_expense_account_id, vendor_settings/insurance/ap_owner (dropped),
-    //    and SAME external_id="101" under a DIFFERENT external_source="quarry" (allowed!).
+    //    and SAME external_id="101" under a DIFFERENT external_source="erp_sync" (allowed!).
     let c_vendor = next_id();
     sqlx::query(
         "INSERT INTO rails.books_contacts (
@@ -330,7 +330,7 @@ async fn imports_contacts_before_journal_entries_flags_bad_rows_and_is_idempoten
              default_expense_account_id, external_source, external_id,
              vendor_settings, ap_owner, insurance_required, insurance_status, created_at, updated_at
          ) VALUES ($1, 'Team', $2, 'Supply House', 1, 'ap@supply.test', '12-3456789', true,
-                   $3, 'quarry', '101', $4, 'payvy', true, 3, $5, $5)",
+                   $3, 'erp_sync', '101', $4, 'payvy', true, 3, $5, $5)",
     )
     .bind(c_vendor)
     .bind(team_id)
@@ -531,7 +531,7 @@ async fn imports_contacts_before_journal_entries_flags_bad_rows_and_is_idempoten
         assert_eq!(vend.tax_id.as_deref(), Some("12-3456789"));
         assert!(vend.is_1099_eligible);
         assert_eq!(vend.default_expense_account_id, Some(exp_uuid));
-        assert_eq!(vend.source.as_deref(), Some("quarry"));
+        assert_eq!(vend.source.as_deref(), Some("erp_sync"));
         assert_eq!(vend.external_id.as_deref(), Some("101"));
 
         let both = contacts::get_by_id(&mut tx, both_id).await.unwrap().unwrap();

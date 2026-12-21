@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn net_due_never_goes_negative() {
-        assert_eq!(net_due_cents(Cents(358_900), Cents(55_000)), Cents(303_900));
+        assert_eq!(net_due_cents(Cents(251_200), Cents(55_000)), Cents(196_200));
         assert_eq!(net_due_cents(Cents(10_000), Cents(50_000)), Cents::ZERO);
     }
 
