@@ -8,12 +8,14 @@ use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
+use visibooks_server::suite_membership::{MembershipReconciler, WebhookConfig};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::Store;
 
 const DEFAULT_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET";
 const DEFAULT_S3_SECRET_ENV: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
 const DEFAULT_SES_SECRET_ENV: &str = "VISIBOOKS_SES_SECRET_ACCESS_KEY";
+const DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -150,6 +152,15 @@ struct Args {
     /// Defaults to `--auth-issuer` when suite browser sign-in is configured.
     #[arg(long, env = "VISIBOOKS_ORGANISATIONS_URL")]
     organisations_url: Option<String>,
+    /// Name of the environment variable holding the HMAC-SHA256 signing secret
+    /// for inbound suite membership webhooks (`POST /hooks/visi`). Never logged.
+    /// Defaults to `VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET` when set in hosted mode.
+    #[arg(long, env = "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET_ENV")]
+    membership_webhook_secret_env: Option<String>,
+    /// Optional name of the environment variable holding the previous signing
+    /// secret during zero-downtime webhook secret rotation. Never logged.
+    #[arg(long, env = "VISIBOOKS_MEMBERSHIP_WEBHOOK_PREVIOUS_SECRET_ENV")]
+    membership_webhook_previous_secret_env: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -357,6 +368,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let suite_entitlement = parse_entitlement(&args, |name| std::env::var(name))?;
     let suite_organisations = parse_organisations(&args, suite_cfg.as_ref())?;
+    let membership_webhook = parse_membership_webhook(&args, suite_cfg.as_ref(), |name| std::env::var(name))?;
 
     let store = Store::connect(&args.database_url).await?;
     let confirm = match args.confirm_key.as_deref() {
@@ -386,6 +398,7 @@ async fn main() -> anyhow::Result<()> {
             production = cfg.production,
             "suite OIDC browser sign-in enabled"
         );
+        state.public_origin = Some(cfg.public_origin.clone());
         let auth = auth::init_suite_auth(cfg, store, state.clock.clone()).await?;
         state.webauth = Some(auth);
     } else {
@@ -399,8 +412,19 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(url = %orgs.base_url(), "suite organisations client enabled");
         state.organisations = Some(Arc::new(orgs));
     }
+    if let Some(wh) = membership_webhook {
+        tracing::info!(
+            path = visibooks_server::suite_membership::MEMBERSHIP_WEBHOOK_PATH,
+            "suite membership webhook endpoint enabled"
+        );
+        state.membership_webhook = Some(Arc::new(wh));
+    }
 
     let auth_for_shutdown = state.webauth.clone();
+    let reconciler = state
+        .organisations
+        .is_some()
+        .then(|| MembershipReconciler::start(state.clone()));
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -408,6 +432,9 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    if let Some(rec) = reconciler {
+        rec.close().await;
+    }
     if let Some(auth) = auth_for_shutdown {
         auth.close().await;
     }
@@ -428,6 +455,66 @@ fn parse_organisations(
     let base_url = explicit_url.unwrap_or_else(|| cfg.issuer.clone());
     let client = OrganisationsClient::new(base_url, &cfg.client_id, &cfg.client_secret)?;
     Ok(Some(client))
+}
+
+fn parse_membership_webhook(
+    args: &Args,
+    suite_cfg: Option<&SuiteAuthConfig>,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<WebhookConfig>> {
+    let explicit_env = non_empty(args.membership_webhook_secret_env.as_deref());
+    let prev_env = non_empty(args.membership_webhook_previous_secret_env.as_deref());
+    if suite_cfg.is_none() {
+        if explicit_env.is_some() || prev_env.is_some() {
+            bail!(
+                "--membership-webhook-secret-env requires suite OIDC auth configuration (--auth-issuer, --auth-client-id)"
+            );
+        }
+        return Ok(None);
+    }
+
+    let primary_secret = match explicit_env {
+        Some(env_name) => {
+            let val = read_env(&env_name)
+                .with_context(|| format!("membership webhook secret env var {env_name:?} is not set"))?;
+            if val.is_empty() {
+                bail!("membership webhook secret env var {env_name:?} must not be empty");
+            }
+            Some(val)
+        }
+        None => match read_env(DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV) {
+            Ok(val) if !val.is_empty() => Some(val),
+            Ok(_) => bail!(
+                "membership webhook secret env var {DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV:?} must not be empty"
+            ),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to read membership webhook secret env var {DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV:?}")
+                });
+            }
+        },
+    };
+
+    let Some(primary) = primary_secret else {
+        if prev_env.is_some() {
+            bail!(
+                "--membership-webhook-previous-secret-env requires a primary membership webhook secret"
+            );
+        }
+        return Ok(None);
+    };
+
+    let mut cfg = WebhookConfig::new(primary.as_bytes())?;
+    if let Some(prev_name) = prev_env {
+        let prev_val = read_env(&prev_name)
+            .with_context(|| format!("previous membership webhook secret env var {prev_name:?} is not set"))?;
+        if prev_val.is_empty() {
+            bail!("previous membership webhook secret env var {prev_name:?} must not be empty");
+        }
+        cfg = cfg.with_previous(prev_val.as_bytes())?;
+    }
+    Ok(Some(cfg))
 }
 
 #[cfg(test)]
@@ -471,6 +558,8 @@ mod tests {
             ses_configuration_set: visibooks_domain::mail::DEFAULT_SES_CONFIGURATION_SET.into(),
             ses_endpoint: None,
             organisations_url: None,
+            membership_webhook_secret_env: None,
+            membership_webhook_previous_secret_env: None,
         }
     }
 
@@ -689,5 +778,54 @@ mod tests {
         override_args.organisations_url = Some("http://127.0.0.1:9001/".into());
         let override_client = parse_organisations(&override_args, Some(&cfg)).unwrap().unwrap();
         assert_eq!(override_client.base_url(), "http://127.0.0.1:9001");
+    }
+
+    #[test]
+    fn membership_webhook_config_uses_secret_env_indirection_and_redacts_debug() {
+        assert!(
+            parse_membership_webhook(&base_args(), None, |_| Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut without_issuer = base_args();
+        without_issuer.membership_webhook_secret_env = Some("WH_SECRET".into());
+        assert!(parse_membership_webhook(&without_issuer, None, |_| Ok("sec".into())).is_err());
+
+        let cfg = SuiteAuthConfig {
+            issuer: "https://accounts.example".into(),
+            client_id: "cid-1".into(),
+            client_secret: "oidc-secret".into(),
+            public_origin: "https://books.example".into(),
+            production: true,
+            suite_sign_out: false,
+            app_access_claim: visibooks_server::auth::DEFAULT_APP_ACCESS_CLAIM.into(),
+            app_key: visibooks_server::auth::DEFAULT_APP_KEY.into(),
+            admin_console_url: Some("https://accounts.example/admin/apps".into()),
+        };
+
+        // Missing explicitly named secret env fails naming the env var.
+        let mut missing = base_args();
+        missing.membership_webhook_secret_env = Some("MY_WEBHOOK_SECRET".into());
+        let err = parse_membership_webhook(&missing, Some(&cfg), |_| Err(std::env::VarError::NotPresent))
+            .unwrap_err();
+        assert!(err.to_string().contains("MY_WEBHOOK_SECRET"));
+
+        // Configured secret loads via env indirection and never appears in Debug.
+        let secret = "super-secret-hmac-signing-key";
+        let prev = "previous-secret-hmac-signing-key";
+        missing.membership_webhook_previous_secret_env = Some("MY_PREV_WEBHOOK_SECRET".into());
+        let wh = parse_membership_webhook(&missing, Some(&cfg), |name| match name {
+            "MY_WEBHOOK_SECRET" => Ok(secret.into()),
+            "MY_PREV_WEBHOOK_SECRET" => Ok(prev.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap()
+        .expect("configured");
+        let debug_str = format!("{wh:?}");
+        assert!(!debug_str.contains(secret));
+        assert!(!debug_str.contains(prev));
+        assert!(debug_str.contains("[REDACTED]"));
+        assert_eq!(wh.secret_slices().len(), 2);
     }
 }

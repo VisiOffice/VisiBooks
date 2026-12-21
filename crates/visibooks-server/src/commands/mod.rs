@@ -237,6 +237,8 @@ pub struct Cx<'a> {
     pub organisations: &'a Option<Arc<OrganisationsClient>>,
     /// Whether the server is running in hosted suite mode.
     pub hosted: bool,
+    /// Public origin (`scheme://host[:port]`) of this server, if configured.
+    pub public_origin: Option<&'a str>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -644,6 +646,7 @@ where
         entitlement_plan,
         organisations: &state.organisations,
         hosted: state.is_hosted(),
+        public_origin: state.public_origin.as_deref(),
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
