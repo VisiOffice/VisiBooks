@@ -979,3 +979,762 @@ async fn settled_payment_refuses_void_and_unlinking_the_deposit_releases_it() {
     );
     assert_eq!(account_net_debit(&app, fx.company_id, fx.clearing_id).await, 0);
 }
+
+// ── Vendor payment clearing settlement (Part of #88) ─────────────────────────
+
+struct VendorClearingFixture {
+    base: ClearingFixture,
+    vendor_id: Uuid,
+    ap_id: Uuid,
+    expense_id: Uuid,
+}
+
+async fn setup_vendor_fixture(app: &TestApp, owner: &Actor) -> VendorClearingFixture {
+    let base = setup_fixture(app, owner).await;
+
+    let ap = TestApp::ok(
+        app.run(
+            owner,
+            base.company_id,
+            "account.create",
+            json!({ "number": "2000", "name": "Accounts Payable", "account_type": "liability", "sub_type": "accounts_payable" }),
+        )
+        .await,
+    );
+    let ap_id = Uuid::parse_str(ap["account"]["id"].as_str().unwrap()).unwrap();
+
+    let expense = TestApp::ok(
+        app.run(
+            owner,
+            base.company_id,
+            "account.create",
+            json!({ "number": "5100", "name": "Contractor Expense", "account_type": "expense", "sub_type": "other_expense" }),
+        )
+        .await,
+    );
+    let expense_id = Uuid::parse_str(expense["account"]["id"].as_str().unwrap()).unwrap();
+
+    TestApp::ok(
+        app.run(
+            owner,
+            base.company_id,
+            "settings.update",
+            json!({ "ap_account_id": ap_id }),
+        )
+        .await,
+    );
+
+    let vendor = TestApp::ok(
+        app.run(
+            owner,
+            base.company_id,
+            "contact.create",
+            json!({ "name": "Acme Vendor", "contact_type": "vendor" }),
+        )
+        .await,
+    );
+    let vendor_id = Uuid::parse_str(vendor["contact"]["id"].as_str().unwrap()).unwrap();
+
+    VendorClearingFixture {
+        base,
+        vendor_id,
+        ap_id,
+        expense_id,
+    }
+}
+
+async fn post_bill(
+    app: &TestApp,
+    owner: &Actor,
+    company_id: Uuid,
+    vendor_id: Uuid,
+    expense_id: Uuid,
+    amount_cents: i64,
+    issue_date: &str,
+) -> Uuid {
+    let created = TestApp::ok(
+        app.run(
+            owner,
+            company_id,
+            "bill.create",
+            json!({
+                "contact_id": vendor_id,
+                "issue_date": issue_date,
+                "due_date": "2026-04-30",
+                "lines": [{
+                    "account_id": expense_id,
+                    "description": "Vendor services",
+                    "unit_price_cents": amount_cents,
+                }]
+            }),
+        )
+        .await,
+    );
+    let bill_id = Uuid::parse_str(created["bill"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.confirm(owner, company_id, "bill.post", json!({ "id": bill_id }))
+            .await,
+    );
+    bill_id
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn synced_vendor_payment(
+    app: &TestApp,
+    owner: &Actor,
+    fx: &VendorClearingFixture,
+    vendor_id: Uuid,
+    payment_amount_cents: i64,
+    applied_amount_cents: i64,
+    paid_at: &str,
+    post_gl: bool,
+) -> Uuid {
+    let bill_id = post_bill(
+        app,
+        owner,
+        fx.base.company_id,
+        vendor_id,
+        fx.expense_id,
+        applied_amount_cents,
+        "2026-03-20",
+    )
+    .await;
+
+    let rec = TestApp::ok(
+        app.run(
+            owner,
+            fx.base.company_id,
+            "vendor_payment.record",
+            json!({
+                "contact_id": vendor_id,
+                "paid_at": paid_at,
+                "amount_cents": payment_amount_cents,
+                "status": "confirmed",
+            }),
+        )
+        .await,
+    );
+    let vp_id = Uuid::parse_str(rec["vendor_payment"]["id"].as_str().unwrap()).unwrap();
+
+    let applied = TestApp::ok(
+        app.run(
+            owner,
+            fx.base.company_id,
+            "vendor_payment.apply",
+            json!({
+                "vendor_payment_id": vp_id,
+                "post_gl": post_gl,
+                "applications": [{ "bill_id": bill_id, "amount_cents": applied_amount_cents }],
+            }),
+        )
+        .await,
+    );
+    if post_gl {
+        assert_eq!(applied["gl_status"], "posted", "{applied}");
+    }
+    vp_id
+}
+
+async fn assert_trial_balance_ties(app: &TestApp, owner: &Actor, company_id: Uuid) {
+    let tb = TestApp::ok(
+        app.run(
+            owner,
+            company_id,
+            "report.trial_balance",
+            json!({ "as_of": "2026-12-31" }),
+        )
+        .await,
+    );
+    assert_eq!(tb["in_balance"], true, "trial balance should tie: {tb}");
+    assert_eq!(tb["total_debits"], tb["total_credits"], "{tb}");
+    assert_eq!(tb["difference"], 0, "{tb}");
+}
+
+#[tokio::test]
+async fn vendor_outflow_settles_single_multi_and_partial_payments_and_balances_books() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let fx = setup_vendor_fixture(&app, &owner).await;
+    let cid = fx.base.company_id;
+
+    // 1. Single vendor payment through clearing: Dr AP 50_000 / Cr clearing 50_000.
+    let vp = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 50_000, 50_000, "2026-04-01", true).await;
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -50_000);
+    assert_eq!(account_net_debit(&app, cid, fx.ap_id).await, 0);
+
+    let outflow = insert_bank_row(
+        &app,
+        &fx.base,
+        "ach-out-1",
+        -50_000,
+        d(2026, 4, 3),
+        "ACH DEBIT ACME VENDOR",
+        Some(fx.vendor_id),
+    )
+    .await;
+
+    // Listed as awaiting in clearing.candidates and inbox clearing_match.
+    let cands = TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.candidates",
+            json!({ "imported_transaction_id": outflow }),
+        )
+        .await,
+    );
+    assert_eq!(cands["expected_payment_kind"], "vendor");
+    let list = cands["candidates"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["payment_id"], vp.to_string());
+    assert_eq!(list[0]["payment_kind"], "vendor");
+    assert_eq!(list[0]["payment_type"], "vendor_payment");
+    assert_eq!(list[0]["clearing_amount_cents"], 50_000);
+
+    let sugg = TestApp::ok(
+        app.run(&owner, cid, "bank_transaction.suggestions", json!({ "ids": [outflow] }))
+            .await,
+    );
+    let cm = &sugg["suggestions"][outflow.to_string()]["clearing_match"];
+    assert_eq!(cm["payment_id"], vp.to_string());
+    assert_eq!(cm["payment_kind"], "vendor");
+    assert_eq!(cm["payment_type"], "vendor_payment");
+    assert_eq!(cm["amount_cents"], 50_000);
+
+    // Preview rolls back cleanly without changing clearing balance.
+    let preview = TestApp::ok(
+        app.preview(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": outflow, "payment_ids": [vp] }),
+        )
+        .await,
+    );
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["settled"], true);
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -50_000);
+
+    // Commit settles it: Cr bank 50_000 / Dr clearing 50_000.
+    let settled = TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": outflow, "payment_ids": [vp] }),
+        )
+        .await,
+    );
+    assert_eq!(settled["settled"], true);
+    assert_eq!(settled["transaction"]["status"], "categorized");
+    assert_eq!(settled["journal_entry"]["memo"], "Payment settling Acme Vendor");
+    assert_eq!(settled["payments"][0]["payment_kind"], "vendor");
+    assert_eq!(settled["payments"][0]["payment_type"], "vendor_payment");
+
+    let je_lines = settled["journal_entry"]["lines"].as_array().unwrap();
+    assert_eq!(je_lines.len(), 2);
+    let bank_line = je_lines
+        .iter()
+        .find(|l| l["account_id"] == fx.base.bank_id.to_string())
+        .expect("bank line present");
+    let clearing_line = je_lines
+        .iter()
+        .find(|l| l["account_id"] == fx.base.clearing_id.to_string())
+        .expect("clearing line present");
+    assert_eq!(bank_line["side"], "credit");
+    assert_eq!(bank_line["amount"], 50_000);
+    assert_eq!(clearing_line["side"], "debit");
+    assert_eq!(clearing_line["amount"], 50_000);
+
+    // Clearing nets to zero, bank reflects the outflow, trial balance balances.
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+    assert_eq!(account_net_debit(&app, cid, fx.base.bank_id).await, -50_000);
+    assert_trial_balance_ties(&app, &owner, cid).await;
+
+    // Settlement row stored with payment_kind = vendor and vendor_payment_id populated.
+    let mut tx = app.store.begin(cid).await.unwrap();
+    let row = store_clearing::find_by_vendor_payment(&mut tx, vp)
+        .await
+        .unwrap()
+        .expect("vendor settlement row present");
+    assert_eq!(row.payment_id, None);
+    assert_eq!(row.vendor_payment_id, Some(vp));
+    assert_eq!(row.amount_cents, Cents(50_000));
+    tx.commit().await.unwrap();
+
+    // Double-settle refused.
+    let dup_outflow = insert_bank_row(&app, &fx.base, "ach-out-dup", -50_000, d(2026, 4, 4), "ACH", None).await;
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                cid,
+                "clearing.settle",
+                json!({ "imported_transaction_id": dup_outflow, "payment_ids": [vp] }),
+            )
+            .await
+        ),
+        "payment_already_settled"
+    );
+
+    // 2. Multiple vendor payments settled together by one bank outflow.
+    let vp1 = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 30_000, 30_000, "2026-04-05", true).await;
+    let vp2 = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 45_000, 45_000, "2026-04-05", true).await;
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -75_000);
+
+    let batch_outflow = insert_bank_row(
+        &app,
+        &fx.base,
+        "ach-out-batch",
+        -75_000,
+        d(2026, 4, 6),
+        "BATCH ACH",
+        None,
+    )
+    .await;
+    let batch_res = TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": batch_outflow, "payment_ids": [vp1, vp2] }),
+        )
+        .await,
+    );
+    assert_eq!(batch_res["settlements"].as_array().unwrap().len(), 2);
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+    assert_eq!(account_net_debit(&app, cid, fx.base.bank_id).await, -125_000);
+
+    // 3. Clearing amount comes from the journal entry lines (applied portion), not total payment amount.
+    let vp_partial = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 100_000, 60_000, "2026-04-07", true).await;
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -60_000);
+    let partial_outflow = insert_bank_row(&app, &fx.base, "ach-out-partial", -60_000, d(2026, 4, 8), "ACH", None).await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": partial_outflow, "payment_ids": [vp_partial] }),
+        )
+        .await,
+    );
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+    assert_trial_balance_ties(&app, &owner, cid).await;
+}
+
+#[tokio::test]
+async fn vendor_settle_refusals_direction_amount_non_clearing_and_cross_company() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let fx = setup_vendor_fixture(&app, &owner).await;
+    let cid = fx.base.company_id;
+
+    let vp = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 50_000, 50_000, "2026-04-01", true).await;
+    let cust_pay = synced_receipt(&app, &owner, &fx.base, fx.base.customer_id, 50_000, "2026-04-01", 0).await;
+
+    // 1. Amount mismatch refused.
+    let wrong_amt = insert_bank_row(&app, &fx.base, "v-wrong-amt", -40_000, d(2026, 4, 2), "ACH", None).await;
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                cid,
+                "clearing.settle",
+                json!({ "imported_transaction_id": wrong_amt, "payment_ids": [vp] }),
+            )
+            .await
+        ),
+        "amount_mismatch"
+    );
+
+    // 2. Vendor payment that never posted through clearing is refused.
+    let no_gl_vp = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 40_000, 40_000, "2026-04-01", false).await;
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                cid,
+                "clearing.settle",
+                json!({ "imported_transaction_id": wrong_amt, "payment_ids": [no_gl_vp] }),
+            )
+            .await
+        ),
+        "payment_not_in_clearing"
+    );
+
+    // 3. Wrong direction: vendor payment against inflow -> wrong_payment_direction.
+    let inflow = insert_bank_row(&app, &fx.base, "v-inflow", 50_000, d(2026, 4, 2), "ACH IN", None).await;
+    let err_in = app
+        .run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": inflow, "payment_ids": [vp] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_in.code(), "wrong_payment_direction");
+    assert!(err_in.to_string().contains("money arriving settles customer payments"));
+
+    // 4. Wrong direction: customer payment against outflow, and explicit customer kind against outflow.
+    let outflow = insert_bank_row(&app, &fx.base, "v-outflow", -50_000, d(2026, 4, 2), "ACH OUT", None).await;
+    let err_out = app
+        .run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": outflow, "payment_ids": [cust_pay] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_out.code(), "wrong_payment_direction");
+    assert!(err_out.to_string().contains("money leaving settles vendor payments"));
+
+    let err_explicit = app
+        .run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({
+                "imported_transaction_id": outflow,
+                "payment_ids": [vp],
+                "payment_kind": "customer",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_explicit.code(), "wrong_payment_direction");
+
+    // 5. Cross-company vendor payment hidden by RLS -> not_found.
+    let stranger = app.person("Stranger").await;
+    let other_fx = setup_vendor_fixture(&app, &stranger).await;
+    let other_vp = synced_vendor_payment(
+        &app,
+        &stranger,
+        &other_fx,
+        other_fx.vendor_id,
+        50_000,
+        50_000,
+        "2026-04-01",
+        true,
+    )
+    .await;
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                cid,
+                "clearing.settle",
+                json!({ "imported_transaction_id": outflow, "payment_ids": [other_vp] }),
+            )
+            .await
+        ),
+        "not_found"
+    );
+}
+
+#[tokio::test]
+async fn vendor_clearing_groups_mcp_and_autopilot() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let fx = setup_vendor_fixture(&app, &owner).await;
+    let cid = fx.base.company_id;
+    let (_agent, key) = app.agent(cid, &owner, &[Permission::Read, Permission::Post]).await;
+
+    // 1. Same-vendor same-day group settled via MCP (92 days later, within 180-day lookback).
+    let vp1 = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 22_000, 22_000, "2026-05-21", true).await;
+    let vp2 = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 33_000, 33_000, "2026-05-21", true).await;
+    let chk_out = insert_bank_row(&app, &fx.base, "v-chk-out", -55_000, d(2026, 8, 21), "CHECK #201", None).await;
+
+    let grp_res = mcp_call(
+        &app,
+        &key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_clearing_candidates",
+                "arguments": { "transaction_id": chk_out }
+            }
+        }),
+    )
+    .await;
+    let group = &grp_res["result"]["structuredContent"]["groups"][0];
+    assert_eq!(group["payment_kind"], "vendor");
+    assert_eq!(group["payment_type"], "vendor_payment");
+    assert_eq!(group["total_minor"], 55_000);
+    assert_eq!(group["days_apart"], 92);
+    let mut got: Vec<String> = group["payment_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    got.sort();
+    let mut expected = vec![vp1.to_string(), vp2.to_string()];
+    expected.sort();
+    assert_eq!(got, expected);
+
+    let settle_res = mcp_call(
+        &app,
+        &key,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "settle_clearing",
+                "arguments": { "transaction_id": chk_out, "payment_ids": group["payment_ids"] }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(settle_res["result"]["structuredContent"]["settled"], true);
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+
+    // 2. Autopilot settles unique vendor outflow match and skips ambiguous.
+    let vp_auto = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 64_000, 64_000, "2026-10-08", true).await;
+    let auto_out = insert_bank_row(&app, &fx.base, "v-auto-1", -64_000, d(2026, 10, 9), "ACH VENDOR", None).await;
+
+    let run = TestApp::ok(app.run(&owner, cid, "automation.autopilot", empty()).await);
+    assert_eq!(run["clearing_settled"], 1);
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+
+    let mut tx = app.store.begin(cid).await.unwrap();
+    let s = store_clearing::find_by_vendor_payment(&mut tx, vp_auto)
+        .await
+        .unwrap()
+        .expect("autopilot settled vendor payment");
+    assert_eq!(s.imported_transaction_id, auto_out);
+    assert_eq!(s.amount_cents, Cents(64_000));
+    tx.commit().await.unwrap();
+
+    // Ambiguous vendor outflow (two matching outflows for one vendor payment) -> skipped.
+    let vp_ambig = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 91_000, 91_000, "2026-10-12", true).await;
+    let _o1 = insert_bank_row(&app, &fx.base, "v-ambig-a", -91_000, d(2026, 10, 12), "ACH A", None).await;
+    let _o2 = insert_bank_row(&app, &fx.base, "v-ambig-b", -91_000, d(2026, 10, 13), "ACH B", None).await;
+
+    let run2 = TestApp::ok(app.run(&owner, cid, "automation.autopilot", empty()).await);
+    assert_eq!(run2["clearing_settled"], 0);
+    let mut tx = app.store.begin(cid).await.unwrap();
+    assert!(
+        store_clearing::find_by_vendor_payment(&mut tx, vp_ambig)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn settled_vendor_payment_refuses_void_and_unlinking_or_reversing_restores_it() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let fx = setup_vendor_fixture(&app, &owner).await;
+    let cid = fx.base.company_id;
+
+    let vp = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 80_000, 80_000, "2026-04-01", true).await;
+    let outflow = insert_bank_row(&app, &fx.base, "v-rel-out", -80_000, d(2026, 4, 2), "ACH DEBIT", None).await;
+
+    TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": outflow, "payment_ids": [vp] }),
+        )
+        .await,
+    );
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+
+    // Settled vendor payment cannot be voided until the bank row is unlinked.
+    let void_refused = app
+        .confirm(&owner, cid, "vendor_payment.void", json!({ "id": vp }))
+        .await;
+    assert_eq!(code(void_refused), "vendor_payment_settled");
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+
+    // Unlinking the bank outflow releases the settlement and restores the clearing credit balance.
+    TestApp::ok(
+        app.confirm(&owner, cid, "bank_transaction.unlink", json!({ "id": outflow }))
+            .await,
+    );
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -80_000);
+    let cands = TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.candidates",
+            json!({ "imported_transaction_id": outflow }),
+        )
+        .await,
+    );
+    let ids: Vec<&str> = cands["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["payment_id"].as_str())
+        .collect();
+    assert!(ids.contains(&vp.to_string().as_str()), "{cands}");
+
+    // Re-settle, then reverse the settlement journal entry directly -> also releases the settlement.
+    let resettled = TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": outflow, "payment_ids": [vp] }),
+        )
+        .await,
+    );
+    let settle_je_id = Uuid::parse_str(resettled["journal_entry_id"].as_str().unwrap()).unwrap();
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+
+    TestApp::ok(
+        app.confirm(&owner, cid, "journal.reverse", json!({ "id": settle_je_id }))
+            .await,
+    );
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, -80_000);
+
+    // Once released, voiding the vendor payment reverses its clearing entry and brings clearing back to zero.
+    TestApp::ok(
+        app.confirm(&owner, cid, "vendor_payment.void", json!({ "id": vp }))
+            .await,
+    );
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+    assert_trial_balance_ties(&app, &owner, cid).await;
+}
+
+#[tokio::test]
+async fn invariant_and_close_readiness_count_awaiting_vendor_payments_and_oldest() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let fx = setup_vendor_fixture(&app, &owner).await;
+    let cid = fx.base.company_id;
+
+    let vp = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 50_000, 50_000, "2026-04-01", true).await;
+
+    // 10 days after vendor payment -> warning with vendor count = 1, negative balance_minor.
+    app.set_now(Utc.with_ymd_and_hms(2026, 4, 11, 12, 0, 0).unwrap());
+    let inv_warn = TestApp::ok(app.run(&owner, cid, "ledger.check_invariants", empty()).await);
+    let f = inv_warn["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == CHECK_CLEARING_COMES_BACK_TO_ZERO)
+        .expect("clearing invariant should report unsettled vendor clearing");
+    assert_eq!(f["severity"], "warning");
+    assert_eq!(f["evidence"]["balance_minor"], -50_000);
+    assert_eq!(f["evidence"]["awaiting_settlement"]["customer payments"], 0);
+    assert_eq!(f["evidence"]["awaiting_settlement"]["vendor payments"], 1);
+    assert_eq!(f["evidence"]["oldest_age_days"], 10);
+
+    // Add a newer customer payment (April 6 -> 5 days old): oldest_age_days still comes from the April 1 vendor payment.
+    let cp = synced_receipt(&app, &owner, &fx.base, fx.base.customer_id, 20_000, "2026-04-06", 0).await;
+    let inv_both = TestApp::ok(app.run(&owner, cid, "ledger.check_invariants", empty()).await);
+    let fb = inv_both["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == CHECK_CLEARING_COMES_BACK_TO_ZERO)
+        .expect("clearing invariant should report combined awaiting counts");
+    assert_eq!(fb["severity"], "warning");
+    assert_eq!(fb["evidence"]["balance_minor"], -30_000);
+    assert_eq!(fb["evidence"]["awaiting_settlement"]["customer payments"], 1);
+    assert_eq!(fb["evidence"]["awaiting_settlement"]["vendor payments"], 1);
+    assert_eq!(fb["evidence"]["oldest_age_days"], 10);
+
+    // 35 days after vendor payment (May 6) -> escalates to critical and blocks close readiness.
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 6, 12, 0, 0).unwrap());
+    let inv_crit = TestApp::ok(app.run(&owner, cid, "ledger.check_invariants", empty()).await);
+    let fc = inv_crit["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == CHECK_CLEARING_COMES_BACK_TO_ZERO)
+        .expect("clearing invariant should escalate to critical after 30 days");
+    assert_eq!(fc["severity"], "critical");
+    assert_eq!(fc["evidence"]["oldest_age_days"], 35);
+    assert_eq!(inv_crit["ok"], false);
+
+    // Close readiness surfaces the critical clearing_comes_back_to_zero blocker.
+    let periods = TestApp::ok(app.run(&owner, cid, "period.list", empty()).await);
+    let april_period_id = periods["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["start_date"] == "2026-04-01")
+        .expect("April 2026 period exists")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let readiness = TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "report.close_readiness",
+            json!({ "period_id": april_period_id }),
+        )
+        .await,
+    );
+    assert_eq!(readiness["ready"], false);
+    let clearing_blocker = readiness["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["category"] == format!("invariant_{CHECK_CLEARING_COMES_BACK_TO_ZERO}"))
+        .unwrap_or_else(|| panic!("close readiness should block on critical vendor clearing: {readiness}"));
+    assert_eq!(
+        clearing_blocker["evidence"]["awaiting_settlement"]["vendor payments"],
+        1
+    );
+    assert_eq!(
+        clearing_blocker["evidence"]["awaiting_settlement"]["customer payments"],
+        1
+    );
+    assert_eq!(clearing_blocker["evidence"]["oldest_age_days"], 35);
+
+    // Settling both payments clears the invariant back to passing.
+    let out_row = insert_bank_row(&app, &fx.base, "inv-out", -50_000, d(2026, 4, 3), "ACH OUT", None).await;
+    let in_row = insert_bank_row(&app, &fx.base, "inv-in", 20_000, d(2026, 4, 7), "ACH IN", None).await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": out_row, "payment_ids": [vp] }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            cid,
+            "clearing.settle",
+            json!({ "imported_transaction_id": in_row, "payment_ids": [cp] }),
+        )
+        .await,
+    );
+    assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);
+
+    let inv_clean = TestApp::ok(app.run(&owner, cid, "ledger.check_invariants", empty()).await);
+    assert!(
+        inv_clean["passed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CHECK_CLEARING_COMES_BACK_TO_ZERO)),
+        "{inv_clean}"
+    );
+    assert_trial_balance_ties(&app, &owner, cid).await;
+}

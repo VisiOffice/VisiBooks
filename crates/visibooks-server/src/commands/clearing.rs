@@ -68,8 +68,8 @@ pub(crate) async fn resolve_active_clearing_account_optional(cx: &mut Cx<'_>) ->
     }
 }
 
-/// Loads all awaiting clearing payments (customer + vendor via `SEAM(#88)`)
-/// touching `clearing_account_id`, optionally constrained to `date_range`.
+/// Loads all awaiting clearing payments (customer and vendor) touching
+/// `clearing_account_id`, optionally constrained to `date_range`.
 pub(crate) async fn load_awaiting_payments(
     cx: &mut Cx<'_>,
     clearing_account_id: Uuid,
@@ -83,7 +83,6 @@ pub(crate) async fn load_awaiting_payments(
         out.append(&mut customer);
     }
     if kind_filter.is_none() || kind_filter == Some(PaymentKind::Vendor) {
-        // SEAM(#88): populated once vendor_payments lands.
         let mut vendor =
             store_clearing::list_awaiting_vendor_payments(&mut cx.tx, clearing_account_id, date_range).await?;
         out.append(&mut vendor);
@@ -230,9 +229,16 @@ pub(crate) async fn settle_in_tx(
                 store_clearing::lock_customer_payments_for_settle(&mut cx.tx, &payment_ids, clearing_acct.id).await?;
             let by_id: HashMap<Uuid, _> = locked.into_iter().map(|p| (p.id, p)).collect();
             if by_id.len() != payment_ids.len() {
-                // SEAM(#88): once vendor_payments lands, check whether any
-                // missing ID belongs to `vendor_payments` and return
-                // `WrongPaymentDirection { expected: PaymentKind::Customer }`.
+                let missing: Vec<Uuid> = payment_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !by_id.contains_key(id))
+                    .collect();
+                if store_clearing::any_vendor_payment_exists(&mut cx.tx, &missing).await? {
+                    return Err(domain_err(ClearingError::WrongPaymentDirection {
+                        expected: PaymentKind::Customer,
+                    }));
+                }
                 return Err(CommandError::NotFound("payment"));
             }
 
@@ -270,14 +276,55 @@ pub(crate) async fn settle_in_tx(
                 .collect()
         }
         PaymentKind::Vendor => {
-            if store_clearing::any_customer_payment_exists(&mut cx.tx, &payment_ids).await? {
-                return Err(domain_err(ClearingError::WrongPaymentDirection {
-                    expected: PaymentKind::Vendor,
-                }));
+            let locked =
+                store_clearing::lock_vendor_payments_for_settle(&mut cx.tx, &payment_ids, clearing_acct.id).await?;
+            let by_id: HashMap<Uuid, _> = locked.into_iter().map(|p| (p.id, p)).collect();
+            if by_id.len() != payment_ids.len() {
+                let missing: Vec<Uuid> = payment_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !by_id.contains_key(id))
+                    .collect();
+                if store_clearing::any_customer_payment_exists(&mut cx.tx, &missing).await? {
+                    return Err(domain_err(ClearingError::WrongPaymentDirection {
+                        expected: PaymentKind::Vendor,
+                    }));
+                }
+                return Err(CommandError::NotFound("vendor_payment"));
             }
-            // SEAM(#88): lock vendor_payments, verify awaiting settlement and
-            // exact sum via `domain::validate_settle`, and build `ready_payments`.
-            return Err(CommandError::NotFound("vendor_payment"));
+
+            let ordered: Vec<_> = payment_ids
+                .iter()
+                .map(|id| by_id.get(id).expect("verified all ids present"))
+                .collect();
+
+            let domain_inputs: Vec<SettlePaymentInput> = ordered
+                .iter()
+                .map(|p| SettlePaymentInput {
+                    id: p.id,
+                    payment_kind: PaymentKind::Vendor,
+                    check: AwaitingCheck::for_vendor(
+                        p.status,
+                        p.gl_status,
+                        p.journal_entry_status,
+                        p.clearing_amount_cents,
+                        p.already_settled,
+                    ),
+                })
+                .collect();
+
+            domain::validate_settle(row.status, row.amount_cents, &domain_inputs).map_err(domain_err)?;
+
+            ordered
+                .into_iter()
+                .map(|p| ReadyPayment {
+                    id: p.id,
+                    contact_id: p.contact_id,
+                    contact_name: p.contact_name.clone(),
+                    contact_archived: p.contact_archived,
+                    clearing_amount_cents: p.clearing_amount_cents,
+                })
+                .collect()
         }
     };
 

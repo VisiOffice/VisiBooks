@@ -2,11 +2,9 @@
 //! `clearing_settlements`, recording ID mappings in `import_id_map` under
 //! `"books_clearing_settlements"`.
 //!
-//! - Runs after `imported_transactions` and `payments` (and `vendor_payments`
-//!   once #88 lands).
+//! - Runs after `imported_transactions`, `payments`, and `vendor_payments`.
 //! - Maps `imported_transaction_id` through `books_imported_transactions` and
-//!   `settleable_id` through `books_payments` (or `books_vendor_payments` via
-//!   `SEAM(#88)`).
+//!   `settleable_id` through `books_payments` or `books_vendor_payments`.
 //! - Flags invalid amounts, unknown `settleable_type`, missing references, or
 //!   duplicate payment settlements without aborting the batch.
 
@@ -19,12 +17,11 @@ use visibooks_store::clearing::{self as store_clearing, ImportClearingSettlement
 use crate::ImportContext;
 use crate::importers::imported_transactions::RAILS_TABLE_IMPORTED_TRANSACTIONS;
 use crate::importers::payments::RAILS_TABLE_PAYMENTS;
+use crate::importers::vendor_payments::RAILS_TABLE_VENDOR_PAYMENTS;
 use crate::importers::{BoxFuture, TableImporter};
 use crate::report::TableOutcome;
 
 pub const RAILS_TABLE_CLEARING_SETTLEMENTS: &str = "books_clearing_settlements";
-// SEAM(#88): Matches the Rails table name that VendorPaymentsImporter will use.
-const RAILS_TABLE_VENDOR_PAYMENTS: &str = "books_vendor_payments";
 
 pub struct ClearingSettlementsImporter;
 
@@ -118,8 +115,6 @@ impl TableImporter for ClearingSettlementsImporter {
                     "Books::VendorPayment" => match vendor_payment_map.get(&rails_settleable_id) {
                         Some(&vpid) => (PaymentKind::Vendor, None, Some(vpid)),
                         None => {
-                            // SEAM(#88): Once VendorPaymentsImporter lands, mapped
-                            // vendor payment rows will import cleanly automatically.
                             outcome.record_skipped();
                             outcome.flag(
                                 rails_id,
