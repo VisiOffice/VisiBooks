@@ -55,6 +55,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 mod segment;
 mod setup;
+mod stripe_connect;
 mod stripe_payout;
 mod tax_document;
 mod tax_rate;
@@ -82,6 +83,7 @@ use crate::mailer::Mailer;
 use crate::organisations::OrganisationsClient;
 use crate::provider::ProviderRegistry;
 use crate::storage::BlobStore;
+use crate::stripe_connect::StripeConnect;
 use crate::stripe_payouts::StripePayouts;
 use crate::{Actor, AppState};
 
@@ -265,6 +267,8 @@ pub struct Cx<'a> {
     /// Public origin (`scheme://host[:port]`) of this server, if configured.
     pub public_origin: Option<&'a str>,
     pub stripe_payouts: &'a Arc<dyn StripePayouts>,
+    pub stripe_connect: &'a Arc<dyn StripeConnect>,
+    pub stripe_connect_return_url: Option<&'a str>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -674,6 +678,8 @@ where
         hosted: state.is_hosted(),
         public_origin: state.public_origin.as_deref(),
         stripe_payouts: &state.stripe_payouts,
+        stripe_connect: &state.stripe_connect,
+        stripe_connect_return_url: state.stripe_connect_return_url.as_deref(),
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
@@ -810,6 +816,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         "setup" => setup::run(cx, name, input).await,
+        "stripe_connect" => stripe_connect::run(cx, name, input).await,
         "tax_document" => tax_document::run(cx, name, input).await,
         "tax_rate" => tax_rate::run(cx, name, input).await,
         "transfer" => transfer::run(cx, name, input).await,

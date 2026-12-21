@@ -53,6 +53,7 @@ mod segment;
 mod service;
 mod settings;
 mod setup;
+mod stripe_connect;
 mod tax_document;
 mod tax_rate;
 mod transfer;
@@ -154,6 +155,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     service::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
+    stripe_connect::COMMANDS,
     tax_document::COMMANDS,
     tax_rate::COMMANDS,
     transfer::COMMANDS,

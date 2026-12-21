@@ -8,6 +8,10 @@ use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
+use visibooks_server::stripe_connect::{
+    DEFAULT_STRIPE_CONNECT_BASE_URL, HttpStripeConnect, StripeConnect, StripeConnectHttpConfig,
+    StripeConnectWebhookConfig, UnconfiguredStripeConnect, validate_return_url,
+};
 use visibooks_server::stripe_payouts::{
     DEFAULT_STRIPE_API_BASE_URL, HttpStripePayouts, StripeHttpConfig, StripePayouts, UnconfiguredStripePayouts,
 };
@@ -21,6 +25,7 @@ const DEFAULT_SES_SECRET_ENV: &str = "VISIBOOKS_SES_SECRET_ACCESS_KEY";
 const DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET";
 const DEFAULT_STRIPE_SECRET_KEY_ENV: &str = "VISIBOOKS_STRIPE_SECRET_KEY";
 const DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID";
+const DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -176,12 +181,34 @@ struct Args {
     /// Never logged.
     #[arg(long, env = "VISIBOOKS_STRIPE_SECRET_KEY_ENV")]
     stripe_secret_key_env: Option<String>,
-    /// Name of the env var holding the Stripe Connect account ID (`acct_...`).
-    /// Defaults to `VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID` when Stripe payout
-    /// settlement is configured. Never logged. SEAM(#77): temporary single-account
-    /// configuration until Stripe Connect onboarding stores per-company accounts.
+    /// Optional name of the env var holding a server-wide fallback Stripe Connect
+    /// account ID (`acct_...`) for single-tenant hosts whose companies have not
+    /// onboarded via Stripe Connect. Per-company accounts in `company_settings`
+    /// always take precedence. Never logged.
     #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID_ENV")]
     stripe_connect_account_id_env: Option<String>,
+    /// Optional base URL for Stripe Connect OAuth endpoints (defaults to
+    /// `https://connect.stripe.com`, used for `/oauth/deauthorize`).
+    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_BASE_URL")]
+    stripe_connect_base_url: Option<String>,
+    /// Optional name of the env var holding the Stripe Connect OAuth client ID
+    /// (`ca_...`) used to revoke our OAuth connection on disconnect. Never logged.
+    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_CLIENT_ID_ENV")]
+    stripe_connect_client_id_env: Option<String>,
+    /// Return/refresh URL for Stripe Connect Account Link onboarding (e.g.
+    /// `https://books.example/settings/payments`). Falls back to
+    /// `<--auth-public-origin>/settings/payments` when unset; never hard-coded.
+    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_RETURN_URL")]
+    stripe_connect_return_url: Option<String>,
+    /// Optional name of the env var holding the Stripe Connect webhook signing
+    /// secret (`whsec_...`) for `POST /webhooks/stripe_connect`. Defaults to
+    /// `VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET` when present. Never logged.
+    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET_ENV")]
+    stripe_connect_webhook_secret_env: Option<String>,
+    /// Optional name of the env var holding a previous Stripe Connect webhook
+    /// signing secret during zero-downtime secret rotation. Never logged.
+    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_PREVIOUS_SECRET_ENV")]
+    stripe_connect_webhook_previous_secret_env: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -400,13 +427,25 @@ async fn main() -> anyhow::Result<()> {
     let production = args.auth_production || suite_cfg.as_ref().is_some_and(|c| c.production);
     let (mailer, mail_summary) = parse_mailer(&args, production, |name| std::env::var(name))?;
     let (stripe_payouts, stripe_summary) = parse_stripe_payouts(&args, |name| std::env::var(name))?;
+    let (stripe_connect, stripe_connect_summary) = parse_stripe_connect(&args, |name| std::env::var(name))?;
+    let stripe_connect_return_url = parse_stripe_connect_return_url(&args)?;
+    let stripe_connect_webhook = parse_stripe_connect_webhook(&args, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
     state.stripe_payouts = stripe_payouts;
+    state.stripe_connect = stripe_connect;
+    state.stripe_connect_return_url = stripe_connect_return_url;
+    state.stripe_connect_webhook = stripe_connect_webhook.map(Arc::new);
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
+    tracing::info!(
+        stripe_connect = %stripe_connect_summary,
+        return_url_configured = state.stripe_connect_return_url.is_some(),
+        webhook_configured = state.stripe_connect_webhook.is_some(),
+        "stripe connect configured"
+    );
     state.dev_auth = args.dev_auth;
     let inbox_domain = args.inbox_domain.trim();
     if !inbox_domain.is_empty() {
@@ -560,23 +599,156 @@ fn parse_stripe_payouts(
         bail!("Stripe secret key env var {secret_env_name:?} must not be empty");
     }
 
-    let account_env_name = account_id_env
-        .as_deref()
-        .unwrap_or(DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV);
-    let connected_account_id = read_env(account_env_name)
-        .with_context(|| format!("Stripe Connect account ID env var {account_env_name:?} is not set"))?;
-    if connected_account_id.trim().is_empty() {
-        bail!("Stripe Connect account ID env var {account_env_name:?} must not be empty");
-    }
+    let fallback_account_id = match account_id_env {
+        Some(env_name) => {
+            let val = read_env(&env_name)
+                .with_context(|| format!("Stripe Connect account ID env var {env_name:?} is not set"))?;
+            if val.trim().is_empty() {
+                bail!("Stripe Connect account ID env var {env_name:?} must not be empty");
+            }
+            Some(val)
+        }
+        None => match read_env(DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV) {
+            Ok(val) if !val.trim().is_empty() => Some(val),
+            Ok(_) => {
+                bail!("Stripe Connect account ID env var {DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV:?} must not be empty")
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to read Stripe Connect account ID env var {DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV:?}"
+                    )
+                });
+            }
+        },
+    };
 
+    let has_fallback = fallback_account_id.is_some();
     let base_url = api_base_url.unwrap_or_else(|| DEFAULT_STRIPE_API_BASE_URL.to_owned());
     let client = HttpStripePayouts::new(StripeHttpConfig {
         api_base_url: base_url,
         secret_key,
-        connected_account_id,
+        connected_account_id: fallback_account_id,
     })?;
-    let summary = format!("http (base_url={}, SEAM(#77) single account)", client.base_url());
+    let summary = if has_fallback {
+        format!(
+            "http (base_url={}, per-company Connect accounts with fallback)",
+            client.base_url()
+        )
+    } else {
+        format!("http (base_url={}, per-company Connect accounts)", client.base_url())
+    };
     Ok((Arc::new(client), summary))
+}
+
+fn parse_stripe_connect(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn StripeConnect>, String)> {
+    let api_base_url = non_empty(args.stripe_api_base_url.as_deref());
+    let connect_base_url = non_empty(args.stripe_connect_base_url.as_deref());
+    let secret_key_env = non_empty(args.stripe_secret_key_env.as_deref());
+    let client_id_env = non_empty(args.stripe_connect_client_id_env.as_deref());
+
+    if api_base_url.is_none() && connect_base_url.is_none() && secret_key_env.is_none() && client_id_env.is_none() {
+        return Ok((Arc::new(UnconfiguredStripeConnect), "disabled".to_owned()));
+    }
+
+    let secret_env_name = secret_key_env.as_deref().unwrap_or(DEFAULT_STRIPE_SECRET_KEY_ENV);
+    let secret_key = read_env(secret_env_name)
+        .with_context(|| format!("Stripe secret key env var {secret_env_name:?} is not set"))?;
+    if secret_key.trim().is_empty() {
+        bail!("Stripe secret key env var {secret_env_name:?} must not be empty");
+    }
+
+    let client_id = match client_id_env {
+        Some(env_name) => {
+            let val = read_env(&env_name)
+                .with_context(|| format!("Stripe Connect client ID env var {env_name:?} is not set"))?;
+            if val.trim().is_empty() {
+                bail!("Stripe Connect client ID env var {env_name:?} must not be empty");
+            }
+            Some(val)
+        }
+        None => None,
+    };
+
+    let client = HttpStripeConnect::new(StripeConnectHttpConfig {
+        api_base_url: api_base_url.unwrap_or_else(|| DEFAULT_STRIPE_API_BASE_URL.to_owned()),
+        connect_base_url: connect_base_url.unwrap_or_else(|| DEFAULT_STRIPE_CONNECT_BASE_URL.to_owned()),
+        secret_key,
+        client_id,
+    })?;
+    let summary = format!(
+        "http (api_base_url={}, deauthorize_oauth={})",
+        client.api_base_url(),
+        client.has_client_id()
+    );
+    Ok((Arc::new(client), summary))
+}
+
+fn parse_stripe_connect_return_url(args: &Args) -> anyhow::Result<Option<String>> {
+    let raw = non_empty(args.stripe_connect_return_url.as_deref()).or_else(|| {
+        non_empty(args.auth_public_origin.as_deref())
+            .map(|origin| format!("{}/settings/payments", origin.trim_end_matches('/')))
+    });
+    match raw {
+        Some(url) => Ok(Some(validate_return_url(&url)?)),
+        None => Ok(None),
+    }
+}
+
+fn parse_stripe_connect_webhook(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<StripeConnectWebhookConfig>> {
+    let explicit_env = non_empty(args.stripe_connect_webhook_secret_env.as_deref());
+    let prev_env = non_empty(args.stripe_connect_webhook_previous_secret_env.as_deref());
+
+    let primary_secret = match explicit_env {
+        Some(env_name) => {
+            let val = read_env(&env_name)
+                .with_context(|| format!("Stripe Connect webhook secret env var {env_name:?} is not set"))?;
+            if val.is_empty() {
+                bail!("Stripe Connect webhook secret env var {env_name:?} must not be empty");
+            }
+            Some(val)
+        }
+        None => match read_env(DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV) {
+            Ok(val) if !val.is_empty() => Some(val),
+            Ok(_) => bail!(
+                "Stripe Connect webhook secret env var {DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV:?} must not be empty"
+            ),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to read Stripe Connect webhook secret env var {DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV:?}"
+                    )
+                });
+            }
+        },
+    };
+
+    let Some(primary) = primary_secret else {
+        if prev_env.is_some() {
+            bail!("--stripe-connect-webhook-previous-secret-env requires a primary Stripe Connect webhook secret");
+        }
+        return Ok(None);
+    };
+
+    let mut cfg = StripeConnectWebhookConfig::new(primary.as_bytes())?;
+    if let Some(prev_name) = prev_env {
+        let prev_val = read_env(&prev_name).with_context(|| {
+            format!("previous Stripe Connect webhook secret env var {prev_name:?} is not set")
+        })?;
+        if prev_val.is_empty() {
+            bail!("previous Stripe Connect webhook secret env var {prev_name:?} must not be empty");
+        }
+        cfg = cfg.with_previous(prev_val.as_bytes())?;
+    }
+    Ok(Some(cfg))
 }
 
 #[cfg(test)]
@@ -625,6 +797,11 @@ mod tests {
             stripe_api_base_url: None,
             stripe_secret_key_env: None,
             stripe_connect_account_id_env: None,
+            stripe_connect_base_url: None,
+            stripe_connect_client_id_env: None,
+            stripe_connect_return_url: None,
+            stripe_connect_webhook_secret_env: None,
+            stripe_connect_webhook_previous_secret_env: None,
         }
     }
 
@@ -908,8 +1085,8 @@ mod tests {
             .expect("missing secret key env must fail");
         assert!(err.to_string().contains("MY_STRIPE_KEY"));
 
-        let secret = "sk_test_never_appear_in_logs";
-        let acct = "acct_never_appear_in_logs";
+        let secret = "sk_test_fake_never_appear_in_logs";
+        let acct = "acct_fake_never_appear_in_logs";
         let (configured, summary) = parse_stripe_payouts(&missing_secret, |name| match name {
             "MY_STRIPE_KEY" => Ok(secret.into()),
             "MY_STRIPE_ACCT" => Ok(acct.into()),
@@ -919,9 +1096,83 @@ mod tests {
         assert!(summary.contains("https://api.stripe.com"));
         assert!(!summary.contains(secret));
         assert!(!summary.contains(acct));
+        assert!(configured.is_configured());
         assert_eq!(
             configured.connected_account_for(uuid::Uuid::now_v7()).as_deref(),
             Some(acct)
         );
+
+        // Per-company mode works without a server-wide fallback connected account ID.
+        let mut per_company_args = base_args();
+        per_company_args.stripe_secret_key_env = Some("MY_STRIPE_KEY".into());
+        let (per_company, pc_summary) = parse_stripe_payouts(&per_company_args, |name| match name {
+            "MY_STRIPE_KEY" => Ok(secret.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(per_company.is_configured());
+        assert!(per_company.connected_account_for(uuid::Uuid::now_v7()).is_none());
+        assert!(pc_summary.contains("per-company Connect accounts"));
+    }
+
+    #[test]
+    fn stripe_connect_config_return_url_and_webhook_redaction() {
+        // Unconfigured by default.
+        let (_, summary) = parse_stripe_connect(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(summary, "disabled");
+        assert!(parse_stripe_connect_return_url(&base_args()).unwrap().is_none());
+        assert!(
+            parse_stripe_connect_webhook(&base_args(), |_| Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
+
+        // Return URL derives from auth_public_origin or explicit flag.
+        let mut derived = base_args();
+        derived.auth_public_origin = Some("https://books.example.test/".into());
+        assert_eq!(
+            parse_stripe_connect_return_url(&derived).unwrap().as_deref(),
+            Some("https://books.example.test/settings/payments")
+        );
+        derived.stripe_connect_return_url = Some("https://custom.example.test/payments".into());
+        assert_eq!(
+            parse_stripe_connect_return_url(&derived).unwrap().as_deref(),
+            Some("https://custom.example.test/payments")
+        );
+
+        // Connect client and webhook secrets never appear in summaries or Debug.
+        let secret = "sk_test_fake_connect_secret";
+        let client_id = "ca_fake_connect_client_id";
+        let wh_secret = "whsec_fake_connect_primary";
+        let wh_prev = "whsec_fake_connect_previous";
+
+        let mut args = base_args();
+        args.stripe_secret_key_env = Some("STRIPE_KEY_TEST".into());
+        args.stripe_connect_client_id_env = Some("STRIPE_CID_TEST".into());
+        args.stripe_connect_webhook_secret_env = Some("STRIPE_WH_TEST".into());
+        args.stripe_connect_webhook_previous_secret_env = Some("STRIPE_WH_PREV_TEST".into());
+
+        let (_, connect_summary) = parse_stripe_connect(&args, |name| match name {
+            "STRIPE_KEY_TEST" => Ok(secret.into()),
+            "STRIPE_CID_TEST" => Ok(client_id.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(connect_summary.contains("deauthorize_oauth=true"));
+        assert!(!connect_summary.contains(secret));
+        assert!(!connect_summary.contains(client_id));
+
+        let wh = parse_stripe_connect_webhook(&args, |name| match name {
+            "STRIPE_WH_TEST" => Ok(wh_secret.into()),
+            "STRIPE_WH_PREV_TEST" => Ok(wh_prev.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap()
+        .expect("webhook configured");
+        let wh_dbg = format!("{wh:?}");
+        assert!(!wh_dbg.contains(wh_secret));
+        assert!(!wh_dbg.contains(wh_prev));
+        assert!(wh_dbg.contains("[REDACTED]"));
+        assert_eq!(wh.secret_slices().len(), 2);
     }
 }

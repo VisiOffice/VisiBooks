@@ -139,10 +139,18 @@ pub(crate) async fn settle_in_tx(
     exclude_ids: &HashSet<Uuid>,
     only_ids: Option<&HashSet<Uuid>>,
 ) -> Result<StripePayoutSettleOutcome, CommandError> {
-    // SEAM(#77): Once Stripe Connect onboarding (#77) stores each company's
-    // connected account ID in Postgres, read it here from the company's DB
-    // record instead of `cx.stripe_payouts.connected_account_for(cx.company_id)`.
-    let Some(connected_account_id) = cx.stripe_payouts.connected_account_for(cx.company_id) else {
+    if !cx.stripe_payouts.is_configured() {
+        return Ok(StripePayoutSettleOutcome::default());
+    }
+
+    // Prefer each company's own onboarded Stripe Connect account from
+    // `company_settings`, falling back to any server-wide configured account
+    // only for hosts that have not onboarded via Stripe Connect.
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    let Some(connected_account_id) = company_settings
+        .stripe_connect_account_id
+        .or_else(|| cx.stripe_payouts.connected_account_for(cx.company_id))
+    else {
         return Ok(StripePayoutSettleOutcome::default());
     };
 

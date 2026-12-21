@@ -62,6 +62,10 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "payment_clearing_account_id": null,
                 "auto_send_on_post": false,
                 "processing_fee_account_id": null,
+                "stripe_connect_account_id": null,
+                "stripe_connect_onboarded_at": null,
+                "online_payments_enabled": false,
+                "accepted_payment_methods": ["card"],
             })
         );
     }

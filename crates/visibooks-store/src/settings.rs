@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{Acquire, Row};
 use uuid::Uuid;
 use visibooks_domain::settings::{AccountingBasis, DEFAULT_TRANSFER_MATCH_WINDOW_DAYS};
+use visibooks_domain::stripe_connect::{
+    AcceptedPaymentMethod, default_accepted_payment_methods, parse_accepted_payment_methods,
+};
 
 use crate::import::UpsertOutcome;
 use crate::{Tx, new_id};
@@ -39,6 +42,10 @@ pub struct CompanySettings {
     pub payment_clearing_account_id: Option<Uuid>,
     pub auto_send_on_post: bool,
     pub processing_fee_account_id: Option<Uuid>,
+    pub stripe_connect_account_id: Option<String>,
+    pub stripe_connect_onboarded_at: Option<DateTime<Utc>>,
+    pub online_payments_enabled: bool,
+    pub accepted_payment_methods: Vec<AcceptedPaymentMethod>,
 }
 
 impl Default for CompanySettings {
@@ -66,6 +73,10 @@ impl Default for CompanySettings {
             payment_clearing_account_id: None,
             auto_send_on_post: false,
             processing_fee_account_id: None,
+            stripe_connect_account_id: None,
+            stripe_connect_onboarded_at: None,
+            online_payments_enabled: false,
+            accepted_payment_methods: default_accepted_payment_methods(),
         }
     }
 }
@@ -134,6 +145,10 @@ pub struct ImportSettings {
     pub payment_clearing_account_id: Option<Uuid>,
     pub auto_send_on_post: bool,
     pub processing_fee_account_id: Option<Uuid>,
+    pub stripe_connect_account_id: Option<String>,
+    pub stripe_connect_onboarded_at: Option<DateTime<Utc>>,
+    pub online_payments_enabled: bool,
+    pub accepted_payment_methods: Vec<AcceptedPaymentMethod>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -147,6 +162,9 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
     let agents_paused_by_name = paused_by_name
         .filter(|n| !n.trim().is_empty())
         .or_else(|| paused_by_email.filter(|e| !e.trim().is_empty()));
+    let raw_methods: Vec<String> = r.get("accepted_payment_methods");
+    let accepted_payment_methods = parse_accepted_payment_methods(&raw_methods)
+        .map_err(|e| anyhow::anyhow!("invalid accepted_payment_methods in database: {e}"))?;
     Ok(CompanySettings {
         default_basis,
         books_kept_elsewhere: r.get("books_kept_elsewhere"),
@@ -170,6 +188,10 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         payment_clearing_account_id: r.get("payment_clearing_account_id"),
         auto_send_on_post: r.get("auto_send_on_post"),
         processing_fee_account_id: r.get("processing_fee_account_id"),
+        stripe_connect_account_id: r.get("stripe_connect_account_id"),
+        stripe_connect_onboarded_at: r.get("stripe_connect_onboarded_at"),
+        online_payments_enabled: r.get("online_payments_enabled"),
+        accepted_payment_methods,
     })
 }
 
@@ -196,7 +218,11 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.ap_account_id,
            cs.payment_clearing_account_id,
            cs.auto_send_on_post,
-           cs.processing_fee_account_id
+           cs.processing_fee_account_id,
+           cs.stripe_connect_account_id,
+           cs.stripe_connect_onboarded_at,
+           cs.online_payments_enabled,
+           cs.accepted_payment_methods
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -379,6 +405,7 @@ pub async fn upsert_imported_settings(
     company_id: Uuid,
     input: &ImportSettings,
 ) -> anyhow::Result<UpsertOutcome> {
+    let methods: Vec<&str> = input.accepted_payment_methods.iter().map(|m| m.as_str()).collect();
     if let Some(existing) = get(tx, company_id).await? {
         let same = existing.default_basis == input.default_basis
             && existing.books_kept_elsewhere == input.books_kept_elsewhere
@@ -394,7 +421,11 @@ pub async fn upsert_imported_settings(
             && existing.default_gain_loss_account_id == input.default_gain_loss_account_id
             && existing.payment_clearing_account_id == input.payment_clearing_account_id
             && existing.auto_send_on_post == input.auto_send_on_post
-            && existing.processing_fee_account_id == input.processing_fee_account_id;
+            && existing.processing_fee_account_id == input.processing_fee_account_id
+            && existing.stripe_connect_account_id == input.stripe_connect_account_id
+            && existing.stripe_connect_onboarded_at == input.stripe_connect_onboarded_at
+            && existing.online_payments_enabled == input.online_payments_enabled
+            && existing.accepted_payment_methods == input.accepted_payment_methods;
         if same {
             return Ok(UpsertOutcome::Unchanged);
         }
@@ -416,7 +447,11 @@ pub async fn upsert_imported_settings(
                  payment_clearing_account_id = $14,
                  auto_send_on_post = $15,
                  processing_fee_account_id = $16,
-                 updated_at = $17
+                 stripe_connect_account_id = $17,
+                 stripe_connect_onboarded_at = $18,
+                 online_payments_enabled = $19,
+                 accepted_payment_methods = $20,
+                 updated_at = $21
              WHERE company_id = $1",
         )
         .bind(company_id)
@@ -435,6 +470,10 @@ pub async fn upsert_imported_settings(
         .bind(input.payment_clearing_account_id)
         .bind(input.auto_send_on_post)
         .bind(input.processing_fee_account_id)
+        .bind(&input.stripe_connect_account_id)
+        .bind(input.stripe_connect_onboarded_at)
+        .bind(input.online_payments_enabled)
+        .bind(&methods)
         .bind(input.updated_at)
         .execute(&mut **tx)
         .await?;
@@ -459,10 +498,14 @@ pub async fn upsert_imported_settings(
              payment_clearing_account_id,
              auto_send_on_post,
              processing_fee_account_id,
+             stripe_connect_account_id,
+             stripe_connect_onboarded_at,
+             online_payments_enabled,
+             accepted_payment_methods,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
     )
     .bind(company_id)
     .bind(input.default_basis.as_str())
@@ -480,6 +523,10 @@ pub async fn upsert_imported_settings(
     .bind(input.payment_clearing_account_id)
     .bind(input.auto_send_on_post)
     .bind(input.processing_fee_account_id)
+    .bind(&input.stripe_connect_account_id)
+    .bind(input.stripe_connect_onboarded_at)
+    .bind(input.online_payments_enabled)
+    .bind(&methods)
     .bind(input.created_at)
     .bind(input.updated_at)
     .execute(&mut **tx)

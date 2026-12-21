@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod organisations;
 pub mod provider;
 pub mod storage;
+pub mod stripe_connect;
 pub mod stripe_payouts;
 pub mod suite_membership;
 
@@ -73,6 +74,12 @@ pub struct AppState {
     pub public_origin: Option<String>,
     /// Stripe Connect payout reader (defaults to [`stripe_payouts::UnconfiguredStripePayouts`]).
     pub stripe_payouts: Arc<dyn stripe_payouts::StripePayouts>,
+    /// Stripe Connect onboarding client (defaults to [`stripe_connect::UnconfiguredStripeConnect`]).
+    pub stripe_connect: Arc<dyn stripe_connect::StripeConnect>,
+    /// Configured return/refresh URL for Stripe Connect onboarding Account Links.
+    pub stripe_connect_return_url: Option<String>,
+    /// Inbound Stripe Connect webhook signature verification config.
+    pub stripe_connect_webhook: Option<Arc<stripe_connect::StripeConnectWebhookConfig>>,
 }
 
 impl AppState {
@@ -98,6 +105,9 @@ impl AppState {
             membership_webhook: None,
             public_origin: None,
             stripe_payouts: Arc::new(stripe_payouts::UnconfiguredStripePayouts),
+            stripe_connect: Arc::new(stripe_connect::UnconfiguredStripeConnect),
+            stripe_connect_return_url: None,
+            stripe_connect_webhook: None,
         }
     }
 
@@ -148,6 +158,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/mcp",
             post(mcp::handle).layer(DefaultBodyLimit::max(MAX_COMMAND_BODY_BYTES)),
+        )
+        .route(
+            stripe_connect::STRIPE_CONNECT_WEBHOOK_PATH,
+            post(stripe_connect::handle_webhook)
+                .layer(DefaultBodyLimit::max(stripe_connect::MAX_STRIPE_WEBHOOK_BODY_BYTES)),
         );
     if mount_membership_webhook {
         app = app.route(

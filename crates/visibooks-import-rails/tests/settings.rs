@@ -7,8 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use sqlx::PgPool;
 use visibooks_domain::settings::AccountingBasis;
+use visibooks_domain::stripe_connect::AcceptedPaymentMethod;
 use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, run_import};
-use visibooks_store::{Store, import, settings as store_settings};
+use visibooks_store::{Store, import, settings as store_settings, stripe_connect as store_stripe_connect};
 
 static DB_URL: OnceLock<Option<String>> = OnceLock::new();
 static INITIALIZED: Mutex<bool> = Mutex::new(false);
@@ -112,6 +113,10 @@ async fn create_fake_rails_schema(pool: &PgPool) {
             segmentation_enabled boolean NOT NULL DEFAULT false,
             require_full_classification boolean NOT NULL DEFAULT false,
             ledger_start_date date,
+            stripe_connect_account_id varchar,
+            stripe_connect_onboarded_at timestamp,
+            online_payments_enabled boolean NOT NULL DEFAULT false,
+            accepted_payment_methods jsonb NOT NULL DEFAULT '[\"card\"]'::jsonb,
             inbox_token text,
             created_at timestamp NOT NULL,
             updated_at timestamp NOT NULL
@@ -450,4 +455,172 @@ async fn duplicate_inbox_token_across_companies_is_flagged_without_aborting() {
         Some(rep_a.company_id)
     );
     unscoped.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn imports_stripe_connect_settings_idempotently_and_flags_bad_rows() {
+    let Some(db) = setup_db().await else { return };
+
+    let team_ok = next_rails_id();
+    let team_dup = next_rails_id();
+    let team_bad = next_rails_id();
+    for (tid, name) in [
+        (team_ok, "Stripe Import OK Co"),
+        (team_dup, "Stripe Import Dup Co"),
+        (team_bad, "Stripe Import Bad Co"),
+    ] {
+        insert_team_and_admin(&db.pool, tid, next_rails_id(), next_rails_id(), name).await;
+    }
+
+    let onboarded_at = Utc.with_ymd_and_hms(2026, 4, 20, 15, 30, 0).unwrap();
+    let ts = fixed_now().naive_utc();
+    let acct_id = format!("acct_rails_import_{team_ok}");
+
+    // 1. Valid connected company with card + ach enabled.
+    let ok_settings_id = next_rails_id();
+    sqlx::query(
+        "INSERT INTO rails.books_settings (
+             id, owner_type, owner_id, default_basis,
+             stripe_connect_account_id, stripe_connect_onboarded_at,
+             online_payments_enabled, accepted_payment_methods,
+             created_at, updated_at
+         )
+         VALUES ($1, 'Team', $2, 'accrual', $3, $4, true, '[\"ach\", \"card\"]'::jsonb, $5, $5)",
+    )
+    .bind(ok_settings_id)
+    .bind(team_ok)
+    .bind(&acct_id)
+    .bind(onboarded_at.naive_utc())
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let first = run_import(&opts(&db, team_ok, false)).await.unwrap();
+    assert_eq!(first.table("books_settings").unwrap().imported, 1);
+    assert_eq!(first.table("books_settings").unwrap().flagged, 0);
+
+    let mut tx = db.store.begin(first.company_id).await.unwrap();
+    let s = store_settings::get(&mut tx, first.company_id).await.unwrap().unwrap();
+    assert_eq!(s.stripe_connect_account_id.as_deref(), Some(acct_id.as_str()));
+    assert_eq!(s.stripe_connect_onboarded_at, Some(onboarded_at));
+    assert!(s.online_payments_enabled);
+    assert_eq!(
+        s.accepted_payment_methods,
+        vec![AcceptedPaymentMethod::Card, AcceptedPaymentMethod::Ach]
+    );
+    tx.rollback().await.unwrap();
+
+    let mut unscoped = db.store.begin_unscoped().await.unwrap();
+    assert_eq!(
+        store_stripe_connect::company_for_account_id(&mut unscoped, &acct_id)
+            .await
+            .unwrap(),
+        Some(first.company_id)
+    );
+    unscoped.rollback().await.unwrap();
+
+    // Idempotent second run -> skipped (unchanged).
+    let second = run_import(&opts(&db, team_ok, false)).await.unwrap();
+    assert_eq!(second.table("books_settings").unwrap().skipped, 1);
+
+    // Updating online_payments_enabled & methods -> updated on re-import.
+    sqlx::query(
+        "UPDATE rails.books_settings
+         SET online_payments_enabled = false, accepted_payment_methods = '[\"ach\"]'::jsonb
+         WHERE id = $1",
+    )
+    .bind(ok_settings_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let third = run_import(&opts(&db, team_ok, false)).await.unwrap();
+    assert_eq!(third.table("books_settings").unwrap().updated, 1);
+
+    let mut tx = db.store.begin(first.company_id).await.unwrap();
+    let s = store_settings::get(&mut tx, first.company_id).await.unwrap().unwrap();
+    assert!(!s.online_payments_enabled);
+    assert_eq!(s.accepted_payment_methods, vec![AcceptedPaymentMethod::Ach]);
+    tx.rollback().await.unwrap();
+
+    // 2. Duplicate stripe_connect_account_id across companies -> flagged without aborting.
+    sqlx::query(
+        "INSERT INTO rails.books_settings (
+             id, owner_type, owner_id, default_basis,
+             stripe_connect_account_id, stripe_connect_onboarded_at,
+             online_payments_enabled, accepted_payment_methods,
+             created_at, updated_at
+         )
+         VALUES ($1, 'Team', $2, 'cash', $3, $4, true, '[\"card\"]'::jsonb, $5, $5)",
+    )
+    .bind(next_rails_id())
+    .bind(team_dup)
+    .bind(&acct_id)
+    .bind(onboarded_at.naive_utc())
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let dup_rep = run_import(&opts(&db, team_dup, false)).await.unwrap();
+    assert_eq!(dup_rep.table("books_settings").unwrap().imported, 1);
+    assert!(
+        dup_rep
+            .flagged
+            .iter()
+            .any(|f| f.code == "duplicate_stripe_connect_account_id"),
+        "{:?}",
+        dup_rep.flagged
+    );
+    let mut tx = db.store.begin(dup_rep.company_id).await.unwrap();
+    let s_dup = store_settings::get(&mut tx, dup_rep.company_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s_dup.stripe_connect_account_id, None);
+    assert_eq!(s_dup.stripe_connect_onboarded_at, None);
+    assert!(!s_dup.online_payments_enabled);
+    tx.rollback().await.unwrap();
+
+    // 3. Dangling onboarded_at, online_payments_enabled without account, and invalid methods -> flagged & repaired.
+    sqlx::query(
+        "INSERT INTO rails.books_settings (
+             id, owner_type, owner_id, default_basis,
+             stripe_connect_account_id, stripe_connect_onboarded_at,
+             online_payments_enabled, accepted_payment_methods,
+             created_at, updated_at
+         )
+         VALUES ($1, 'Team', $2, 'accrual', NULL, $3, true, '[\"bogus\"]'::jsonb, $4, $4)",
+    )
+    .bind(next_rails_id())
+    .bind(team_bad)
+    .bind(onboarded_at.naive_utc())
+    .bind(ts)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let bad_rep = run_import(&opts(&db, team_bad, false)).await.unwrap();
+    assert_eq!(bad_rep.table("books_settings").unwrap().imported, 1);
+    for expected_code in [
+        "dangling_stripe_connect_onboarded_at",
+        "online_payments_without_stripe_account",
+        "invalid_accepted_payment_methods",
+    ] {
+        assert!(
+            bad_rep.flagged.iter().any(|f| f.code == expected_code),
+            "missing {expected_code} in {:?}",
+            bad_rep.flagged
+        );
+    }
+    let mut tx = db.store.begin(bad_rep.company_id).await.unwrap();
+    let s_bad = store_settings::get(&mut tx, bad_rep.company_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s_bad.stripe_connect_account_id, None);
+    assert_eq!(s_bad.stripe_connect_onboarded_at, None);
+    assert!(!s_bad.online_payments_enabled);
+    assert_eq!(s_bad.accepted_payment_methods, vec![AcceptedPaymentMethod::Card]);
+    tx.rollback().await.unwrap();
 }

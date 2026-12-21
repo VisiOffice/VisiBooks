@@ -5,10 +5,13 @@
 //! rather than silently corrupting data or aborting.
 
 use chrono::{DateTime, NaiveDate, Utc};
+use serde_json::Value;
 use sqlx::Row;
 use visibooks_domain::settings::AccountingBasis;
+use visibooks_domain::stripe_connect::{default_accepted_payment_methods, sanitize_imported_payment_methods};
 use visibooks_store::import::UpsertOutcome;
 use visibooks_store::settings::{self, ImportSettings, InboxTokenError};
+use visibooks_store::stripe_connect as store_stripe_connect;
 
 use crate::ImportContext;
 use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
@@ -67,6 +70,18 @@ impl TableImporter for SettingsImporter {
             let has_processing_fee = cx
                 .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "processing_fee_account_id")
                 .await?;
+            let has_stripe_account_id = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "stripe_connect_account_id")
+                .await?;
+            let has_stripe_onboarded_at = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "stripe_connect_onboarded_at")
+                .await?;
+            let has_online_payments_enabled = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "online_payments_enabled")
+                .await?;
+            let has_accepted_payment_methods = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "accepted_payment_methods")
+                .await?;
             let gain_loss_expr = if has_default_gain_loss {
                 "default_gain_loss_account_id"
             } else {
@@ -87,6 +102,26 @@ impl TableImporter for SettingsImporter {
             } else {
                 "NULL::bigint AS processing_fee_account_id"
             };
+            let stripe_account_expr = if has_stripe_account_id {
+                "stripe_connect_account_id"
+            } else {
+                "NULL::text AS stripe_connect_account_id"
+            };
+            let stripe_onboarded_expr = if has_stripe_onboarded_at {
+                "stripe_connect_onboarded_at::timestamptz AS stripe_connect_onboarded_at"
+            } else {
+                "NULL::timestamptz AS stripe_connect_onboarded_at"
+            };
+            let online_payments_expr = if has_online_payments_enabled {
+                "COALESCE(online_payments_enabled, false) AS online_payments_enabled"
+            } else {
+                "false AS online_payments_enabled"
+            };
+            let accepted_methods_expr = if has_accepted_payment_methods {
+                "accepted_payment_methods"
+            } else {
+                "'[\"card\"]'::jsonb AS accepted_payment_methods"
+            };
             let select_sql = format!(
                 "SELECT id,
                         default_basis,
@@ -103,6 +138,10 @@ impl TableImporter for SettingsImporter {
                         {clearing_expr},
                         {auto_send_expr},
                         {processing_fee_expr},
+                        {stripe_account_expr},
+                        {stripe_onboarded_expr},
+                        {online_payments_expr},
+                        {accepted_methods_expr},
                         inbox_token,
                         created_at::timestamptz AS created_at,
                         updated_at::timestamptz AS updated_at
@@ -152,6 +191,10 @@ impl TableImporter for SettingsImporter {
             let rails_payment_clearing_account_id: Option<i64> = row.get("payment_clearing_account_id");
             let auto_send_on_post: bool = row.get("auto_send_on_post");
             let rails_processing_fee_account_id: Option<i64> = row.get("processing_fee_account_id");
+            let raw_stripe_connect_account_id: Option<String> = row.get("stripe_connect_account_id");
+            let mut stripe_connect_onboarded_at: Option<DateTime<Utc>> = row.get("stripe_connect_onboarded_at");
+            let mut online_payments_enabled: bool = row.get("online_payments_enabled");
+            let raw_accepted_payment_methods: Option<Value> = row.get("accepted_payment_methods");
             let raw_inbox_token: Option<String> = row.get("inbox_token");
             let created_at: DateTime<Utc> = row.get("created_at");
             let updated_at: DateTime<Utc> = row.get("updated_at");
@@ -252,6 +295,92 @@ impl TableImporter for SettingsImporter {
                 },
             };
 
+            let mut stripe_connect_account_id = raw_stripe_connect_account_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+
+            if let Some(ref acct_id) = stripe_connect_account_id
+                && let Some(owner_company_id) =
+                    store_stripe_connect::company_for_account_id(&mut cx.target_tx, acct_id).await?
+                && owner_company_id != cx.company_id
+            {
+                outcome.flag(
+                    rails_id,
+                    "duplicate_stripe_connect_account_id",
+                    format!(
+                        "Rails books_settings {rails_id} has stripe_connect_account_id={acct_id:?} \
+                         which is already linked to another company; cleared Stripe Connect settings"
+                    ),
+                );
+                stripe_connect_account_id = None;
+                stripe_connect_onboarded_at = None;
+                online_payments_enabled = false;
+            }
+
+            if stripe_connect_account_id.is_none() {
+                if stripe_connect_onboarded_at.is_some() {
+                    outcome.flag(
+                        rails_id,
+                        "dangling_stripe_connect_onboarded_at",
+                        format!(
+                            "Rails books_settings {rails_id} has stripe_connect_onboarded_at without \
+                             stripe_connect_account_id; cleared onboarded_at"
+                        ),
+                    );
+                    stripe_connect_onboarded_at = None;
+                }
+                if online_payments_enabled {
+                    outcome.flag(
+                        rails_id,
+                        "online_payments_without_stripe_account",
+                        format!(
+                            "Rails books_settings {rails_id} has online_payments_enabled=true without \
+                             stripe_connect_account_id; defaulted online_payments_enabled to false"
+                        ),
+                    );
+                    online_payments_enabled = false;
+                }
+            }
+
+            let accepted_payment_methods = match raw_accepted_payment_methods {
+                Some(Value::Array(items)) => {
+                    let mut raw_strs = Vec::with_capacity(items.len());
+                    let mut had_non_string = false;
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            raw_strs.push(s.to_owned());
+                        } else {
+                            had_non_string = true;
+                        }
+                    }
+                    let (sanitized, had_invalid) = sanitize_imported_payment_methods(&raw_strs);
+                    if had_non_string || had_invalid {
+                        outcome.flag(
+                            rails_id,
+                            "invalid_accepted_payment_methods",
+                            format!(
+                                "Rails books_settings {rails_id} had invalid or empty accepted_payment_methods; \
+                                 normalized to {:?}",
+                                sanitized.iter().map(|m| m.as_str()).collect::<Vec<_>>()
+                            ),
+                        );
+                    }
+                    sanitized
+                }
+                None => default_accepted_payment_methods(),
+                Some(_) => {
+                    outcome.flag(
+                        rails_id,
+                        "invalid_accepted_payment_methods",
+                        format!(
+                            "Rails books_settings {rails_id} had non-array accepted_payment_methods; \
+                             defaulted to [\"card\"]"
+                        ),
+                    );
+                    default_accepted_payment_methods()
+                }
+            };
+
             let imported = ImportSettings {
                 default_basis,
                 books_kept_elsewhere,
@@ -268,6 +397,10 @@ impl TableImporter for SettingsImporter {
                 payment_clearing_account_id,
                 auto_send_on_post,
                 processing_fee_account_id,
+                stripe_connect_account_id,
+                stripe_connect_onboarded_at,
+                online_payments_enabled,
+                accepted_payment_methods,
                 created_at,
                 updated_at,
             };
