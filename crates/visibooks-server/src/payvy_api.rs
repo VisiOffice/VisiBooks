@@ -356,11 +356,7 @@ async fn post_void_bill_by_external(
     }
 }
 
-async fn post_void_bill_by_id(
-    State(state): State<AppState>,
-    auth: PayvyAuth,
-    Path(raw_id): Path<String>,
-) -> Response {
+async fn post_void_bill_by_id(State(state): State<AppState>, auth: PayvyAuth, Path(raw_id): Path<String>) -> Response {
     let Ok(bill_id) = Uuid::parse_str(&raw_id) else {
         return payvy_code_error(PayvyErrorCode::NotFound, "Record not found");
     };

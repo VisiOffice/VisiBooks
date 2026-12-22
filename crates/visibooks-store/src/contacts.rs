@@ -928,7 +928,10 @@ pub async fn list_page_by_id(
     after: Option<Uuid>,
     limit: i64,
 ) -> anyhow::Result<Vec<Contact>> {
-    let query_pattern = query.map(str::trim).filter(|q| !q.is_empty()).map(like_substring_pattern);
+    let query_pattern = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(like_substring_pattern);
     let email_filter = email.map(str::trim).filter(|e| !e.is_empty());
     let fetch_limit = limit.clamp(1, 100) + 1;
     let sql = format!(

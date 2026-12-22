@@ -176,9 +176,7 @@ impl TableImporter for PayvyReceiptsImporter {
                         outcome.flag(
                             rails_id,
                             "duplicate_key",
-                            format!(
-                                "Rails payvy receipt {rails_id} collides on ({kind}, {external_id:?}); skipped"
-                            ),
+                            format!("Rails payvy receipt {rails_id} collides on ({kind}, {external_id:?}); skipped"),
                         );
                     }
                     Err(PayvyStoreError::DuplicateResource) => {
@@ -186,9 +184,7 @@ impl TableImporter for PayvyReceiptsImporter {
                         outcome.flag(
                             rails_id,
                             "duplicate_resource",
-                            format!(
-                                "Rails payvy receipt {rails_id} collides on ({kind}, resource_id); skipped"
-                            ),
+                            format!("Rails payvy receipt {rails_id} collides on ({kind}, resource_id); skipped"),
                         );
                     }
                     Err(err) => return Err(anyhow::anyhow!(err)),

@@ -60,13 +60,8 @@ async fn setup() -> Option<Fixture> {
     let ap_id = Uuid::parse_str(ap["account"]["id"].as_str().unwrap()).unwrap();
 
     TestApp::ok(
-        app.run(
-            &owner,
-            company,
-            "settings.update",
-            json!({ "ap_account_id": ap_id }),
-        )
-        .await,
+        app.run(&owner, company, "settings.update", json!({ "ap_account_id": ap_id }))
+            .await,
     );
 
     let expense = TestApp::ok(
@@ -116,9 +111,7 @@ async fn setup() -> Option<Fixture> {
     );
     let vendor_id = Uuid::parse_str(vendor["contact"]["id"].as_str().unwrap()).unwrap();
 
-    let (actor, key) = app
-        .agent(company, &owner, &[Permission::Read, Permission::Post])
-        .await;
+    let (actor, key) = app.agent(company, &owner, &[Permission::Read, Permission::Post]).await;
     let Actor::Agent { key_id, .. } = actor else {
         unreachable!()
     };
@@ -184,9 +177,8 @@ impl Fixture {
             .unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            panic!("non-JSON response ({status}): {e}: {}", String::from_utf8_lossy(&bytes))
-        });
+        let parsed: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("non-JSON response ({status}): {e}: {}", String::from_utf8_lossy(&bytes)));
         (status, parsed)
     }
 
@@ -1184,8 +1176,7 @@ async fn auth_scopes_entity_header_editor_role_and_mcp_hiding() {
         .oneshot(mcp_req)
         .await
         .unwrap();
-    let mcp_body: Value =
-        serde_json::from_slice(&mcp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let mcp_body: Value = serde_json::from_slice(&mcp_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let names: Vec<&str> = mcp_body["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1197,7 +1188,12 @@ async fn auth_scopes_entity_header_editor_role_and_mcp_hiding() {
     // Revoking key -> 401 UNAUTHORIZED.
     TestApp::ok(
         fx.app
-            .run(&fx.owner, fx.company, "agent_key.revoke", json!({ "key_id": fx.key_id }))
+            .run(
+                &fx.owner,
+                fx.company,
+                "agent_key.revoke",
+                json!({ "key_id": fx.key_id }),
+            )
             .await,
     );
     let (status, body) = fx.http(Method::GET, "/api/v1/books/accounts", None).await;
@@ -1313,7 +1309,11 @@ async fn cached_catalog_reads_page_by_id_and_isolate_companies() {
     let cursor = p1["page"]["next_cursor"].as_str().unwrap();
 
     let (status, p2) = fx
-        .http(Method::GET, &format!("/api/v1/books/accounts?limit=2&after={cursor}"), None)
+        .http(
+            Method::GET,
+            &format!("/api/v1/books/accounts?limit=2&after={cursor}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(p2["data"].as_array().unwrap().len(), 1);
@@ -1327,10 +1327,7 @@ async fn cached_catalog_reads_page_by_id_and_isolate_companies() {
         .map(|a| Uuid::parse_str(a["id"].as_str().unwrap()).unwrap())
         .collect();
     assert!(ids.windows(2).all(|w| w[0] < w[1]), "IDs must strictly increase");
-    let exp_row = all_accts
-        .iter()
-        .find(|a| a["id"] == fx.expense_id.to_string())
-        .unwrap();
+    let exp_row = all_accts.iter().find(|a| a["id"] == fx.expense_id.to_string()).unwrap();
     assert_eq!(exp_row["required_segment_type_ids"], json!([job_type_id]));
 
     // limit > 100 refused with 422 VALIDATION_ERROR.
@@ -1346,13 +1343,21 @@ async fn cached_catalog_reads_page_by_id_and_isolate_companies() {
 
     // 3. Contacts read filters by contact_type, includes archived & external fields, omits tax_id.
     let (status, vendors) = fx
-        .http(Method::GET, "/api/v1/books/contacts?contact_type=vendor&limit=100", None)
+        .http(
+            Method::GET,
+            "/api/v1/books/contacts?contact_type=vendor&limit=100",
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     let vendor_rows = vendors["data"].as_array().unwrap();
     assert_eq!(vendor_rows.len(), 2);
     assert!(vendor_rows.iter().all(|c| c["name"] != "Foreign Vendor"));
-    assert!(vendor_rows.iter().any(|c| c["id"] == arch_id.to_string() && c["archived"] == true));
+    assert!(
+        vendor_rows
+            .iter()
+            .any(|c| c["id"] == arch_id.to_string() && c["archived"] == true)
+    );
 
     let (status, both) = fx
         .http(Method::GET, "/api/v1/books/contacts?contact_type=both&limit=100", None)
@@ -1400,18 +1405,22 @@ async fn concurrent_identical_and_conflicting_requests_serialize_on_receipt_lock
     // (or using two real concurrent tasks).
     let ext_same = "race-same-1";
     let body = fx.bill_body();
-    let hash = visibooks_domain::payvy::compute_body_hash(
-        PayvyReceiptKind::Bill,
-        body.as_object().unwrap(),
-    );
+    let hash = visibooks_domain::payvy::compute_body_hash(PayvyReceiptKind::Bill, body.as_object().unwrap());
 
     // First, create & post a bill inside a held-open transaction that ALSO
     // claims the receipt, so we can deterministically observe the competing
     // HTTP request blocking on PostgreSQL's unique index lock!
     let mut tx1 = fx.app.store.begin(fx.company).await.unwrap();
-    let claimed = payvy::claim_receipt(&mut tx1, fx.company, PayvyReceiptKind::Bill, ext_same, &hash, fx.app.now())
-        .await
-        .unwrap();
+    let claimed = payvy::claim_receipt(
+        &mut tx1,
+        fx.company,
+        PayvyReceiptKind::Bill,
+        ext_same,
+        &hash,
+        fx.app.now(),
+    )
+    .await
+    .unwrap();
     let payvy::ClaimOutcome::Claimed(receipt) = claimed else {
         panic!("expected claimed")
     };
@@ -1585,7 +1594,10 @@ async fn lock_timeout_maps_to_409_busy() {
     let err = payvy::get_by_external_id_for_update(&mut tx2, PayvyReceiptKind::Bill, "busy-1")
         .await
         .unwrap_err();
-    assert!(matches!(err, payvy::PayvyStoreError::Busy), "expected Busy, got {err:?}");
+    assert!(
+        matches!(err, payvy::PayvyStoreError::Busy),
+        "expected Busy, got {err:?}"
+    );
     tx2.rollback().await.ok();
 
     // Verify `claim_receipt` also returns Busy under lock_timeout.
@@ -1594,14 +1606,21 @@ async fn lock_timeout_maps_to_409_busy() {
         .execute(&mut *tx3)
         .await
         .unwrap();
-    let hash = visibooks_domain::payvy::compute_body_hash(
+    let hash = visibooks_domain::payvy::compute_body_hash(PayvyReceiptKind::Bill, fx.bill_body().as_object().unwrap());
+    let err = payvy::claim_receipt(
+        &mut tx3,
+        fx.company,
         PayvyReceiptKind::Bill,
-        fx.bill_body().as_object().unwrap(),
+        "busy-1",
+        &hash,
+        fx.app.now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, payvy::PayvyStoreError::Busy),
+        "expected Busy, got {err:?}"
     );
-    let err = payvy::claim_receipt(&mut tx3, fx.company, PayvyReceiptKind::Bill, "busy-1", &hash, fx.app.now())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, payvy::PayvyStoreError::Busy), "expected Busy, got {err:?}");
     tx3.rollback().await.ok();
 
     // Verify end-to-end HTTP 409 BUSY when a request hits PostgreSQL lock_timeout
@@ -1627,8 +1646,7 @@ async fn lock_timeout_maps_to_409_busy() {
         .unwrap();
     let resp = visibooks_server::router(short_state).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::CONFLICT);
-    let resp_body: Value =
-        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let resp_body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(resp_body["error"]["code"], "BUSY");
     assert!(resp_body["error"]["details"].is_object());
 

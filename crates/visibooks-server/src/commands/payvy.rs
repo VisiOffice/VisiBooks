@@ -19,9 +19,7 @@ use visibooks_domain::payvy::{
 };
 use visibooks_domain::permissions::{self, Permission};
 use visibooks_store::bills::{self, Bill, NewBillLine, NewDraftBill, WriteError as BillWriteError};
-use visibooks_store::payvy::{
-    self as payvy_store, ClaimOutcome, PayvyStoreError, is_pg_busy_anyhow, is_pg_busy_sqlx,
-};
+use visibooks_store::payvy::{self as payvy_store, ClaimOutcome, PayvyStoreError, is_pg_busy_anyhow, is_pg_busy_sqlx};
 use visibooks_store::{access, accounts, contacts, journal, periods, segments, settings};
 
 use super::access_control;
@@ -292,8 +290,8 @@ async fn post_bill(cx: &mut Cx<'_>, input: PostBillInput) -> Result<Value, Comma
     let vendor = contacts::get_for_update(&mut cx.tx, parsed.contact_id)
         .await
         .map_err(map_anyhow_busy)?;
-    let Some(vendor) = vendor
-        .filter(|c| c.archived_at.is_none() && matches!(c.contact_type, ContactType::Vendor | ContactType::Both))
+    let Some(vendor) =
+        vendor.filter(|c| c.archived_at.is_none() && matches!(c.contact_type, ContactType::Vendor | ContactType::Both))
     else {
         return Err(payvy_err(
             PayvyErrorCode::VendorUnlinked,
@@ -387,8 +385,14 @@ async fn post_bill(cx: &mut Cx<'_>, input: PostBillInput) -> Result<Value, Comma
         evidence.insert("document_url".to_owned(), json!(url));
     }
     if let Some((start, end)) = parsed.service_period {
-        evidence.insert("service_period_start".to_owned(), json!(start.format("%Y-%m-%d").to_string()));
-        evidence.insert("service_period_end".to_owned(), json!(end.format("%Y-%m-%d").to_string()));
+        evidence.insert(
+            "service_period_start".to_owned(),
+            json!(start.format("%Y-%m-%d").to_string()),
+        );
+        evidence.insert(
+            "service_period_end".to_owned(),
+            json!(end.format("%Y-%m-%d").to_string()),
+        );
     }
     let metadata = json!({ "payvy": Value::Object(evidence) });
 
@@ -484,9 +488,7 @@ async fn set_bill_document_link(cx: &mut Cx<'_>, input: SetDocumentLinkInput) ->
         .map_err(map_store_err)?
         .ok_or(CommandError::NotFound("payvy_receipt"))?;
 
-    let resource_id = receipt
-        .resource_id
-        .ok_or(CommandError::NotFound("bill"))?;
+    let resource_id = receipt.resource_id.ok_or(CommandError::NotFound("bill"))?;
 
     let bill = bills::get_for_update(&mut cx.tx, resource_id)
         .await

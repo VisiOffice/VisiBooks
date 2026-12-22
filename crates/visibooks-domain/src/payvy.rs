@@ -254,13 +254,10 @@ pub fn validate_external_id(key: &str) -> Result<&str, PayvyRefusal> {
 /// with a host and no embedded credentials (`userinfo`).
 pub fn validate_document_url(raw: &str) -> Result<String, PayvyRefusal> {
     if raw.len() > MAX_DOCUMENT_URL_BYTES {
-        return Err(PayvyRefusal::new(
-            PayvyErrorCode::ValidationError,
-            "Invalid text field",
-        ));
+        return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid text field"));
     }
-    let parsed = Url::parse(raw)
-        .map_err(|_| PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid document link"))?;
+    let parsed =
+        Url::parse(raw).map_err(|_| PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid document link"))?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -311,10 +308,7 @@ pub fn normalize_service_period(body: &mut Map<String, Value>) -> Result<(), Pay
             ));
         }
     }
-    for (flat_key, nested_key) in [
-        ("service_period_start", "starts_on"),
-        ("service_period_end", "ends_on"),
-    ] {
+    for (flat_key, nested_key) in [("service_period_start", "starts_on"), ("service_period_end", "ends_on")] {
         let nested_val = nested_obj.get(nested_key);
         let flat_val = body.get(flat_key);
         let nested_present = nested_val.is_some_and(|v| !v.is_null());
@@ -349,7 +343,7 @@ fn write_canonical(value: &Value, out: &mut String) {
         Value::Object(map) => {
             out.push('{');
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(a, _)| *a);
             for (idx, (k, v)) in entries.into_iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
@@ -483,12 +477,8 @@ fn parse_uuid_field(val: &Value, label: &str) -> Result<Uuid, PayvyRefusal> {
             format!("{label} must be a UUID"),
         ));
     };
-    Uuid::parse_str(s).map_err(|_| {
-        PayvyRefusal::new(
-            PayvyErrorCode::ValidationError,
-            format!("{label} must be a valid UUID"),
-        )
-    })
+    Uuid::parse_str(s)
+        .map_err(|_| PayvyRefusal::new(PayvyErrorCode::ValidationError, format!("{label} must be a valid UUID")))
 }
 
 fn parse_positive_cents(val: &Value, label: &str) -> Result<Cents, PayvyRefusal> {
@@ -534,16 +524,10 @@ fn parse_iso_date(val: &Value) -> Result<NaiveDate, PayvyRefusal> {
 
 fn parse_text(val: &Value, max_bytes: usize) -> Result<&str, PayvyRefusal> {
     let Some(s) = val.as_str() else {
-        return Err(PayvyRefusal::new(
-            PayvyErrorCode::ValidationError,
-            "Invalid text field",
-        ));
+        return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid text field"));
     };
     if s.len() > max_bytes {
-        return Err(PayvyRefusal::new(
-            PayvyErrorCode::ValidationError,
-            "Invalid text field",
-        ));
+        return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid text field"));
     }
     Ok(s)
 }
@@ -598,28 +582,22 @@ pub fn validate_bill_body(body: &Map<String, Value>) -> Result<ParsedPayvyBill, 
 
     for raw_line in raw_lines {
         let Some(line_obj) = raw_line.as_object() else {
-            return Err(PayvyRefusal::new(
-                PayvyErrorCode::ValidationError,
-                "Expected an object",
-            ));
+            return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Expected an object"));
         };
         check_fields(line_obj, LINE_ALLOWED_FIELDS, LINE_REQUIRED_FIELDS)?;
 
         let account_id = parse_uuid_field(&line_obj["account_id"], "account_id")?;
         let amount_cents = parse_positive_cents(&line_obj["amount_cents"], "amount_cents")?;
-        total = total.checked_add(amount_cents).ok_or_else(|| {
-            PayvyRefusal::new(PayvyErrorCode::ValidationError, "total must be a positive integer")
-        })?;
+        total = total
+            .checked_add(amount_cents)
+            .ok_or_else(|| PayvyRefusal::new(PayvyErrorCode::ValidationError, "total must be a positive integer"))?;
 
         let description = match line_obj.get("description") {
             None | Some(Value::Null) => None,
             Some(v) => {
                 let s = parse_text(v, MAX_DESCRIPTION_BYTES)?;
                 if s.chars().count() > MAX_DESCRIPTION_CHARS {
-                    return Err(PayvyRefusal::new(
-                        PayvyErrorCode::ValidationError,
-                        "Invalid text field",
-                    ));
+                    return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid text field"));
                 }
                 let trimmed = s.trim();
                 if trimmed.is_empty() {

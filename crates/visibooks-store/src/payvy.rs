@@ -62,10 +62,7 @@ pub enum ClaimOutcome {
     /// locked `FOR UPDATE`.
     Replay(PayvyReceipt),
     /// A committed receipt already exists with a different `body_hash`.
-    BodyMismatch {
-        receipt_id: Uuid,
-        existing_hash: String,
-    },
+    BodyMismatch { receipt_id: Uuid, existing_hash: String },
 }
 
 #[derive(Debug)]
