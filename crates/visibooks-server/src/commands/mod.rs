@@ -273,9 +273,19 @@ pub struct Cx<'a> {
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
+    post_commit_outbox: Vec<crate::outbox::PendingOutboxDispatch>,
 }
 
 impl<'a> Cx<'a> {
+    /// Schedules an `email_outbox` row for delivery ONLY after this command's
+    /// database transaction commits. Ignored in preview mode or on rollback so
+    /// a rolled-back transaction can never dispatch an external email.
+    pub fn defer_outbox_delivery_after_commit(&mut self, dispatch: crate::outbox::PendingOutboxDispatch) {
+        if !self.preview {
+            self.post_commit_outbox.push(dispatch);
+        }
+    }
+
     /// Schedules a blob key to be deleted only after this command's transaction
     /// commits. Ignored in preview mode or when the transaction rolls back.
     pub fn defer_blob_delete_after_commit(&mut self, key: String) {
@@ -684,13 +694,15 @@ where
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
+        post_commit_outbox: Vec::new(),
     };
     let result = handler(&mut cx, input).await;
     let Cx {
         tx,
-        events,
+        mut events,
         commit_blob_deletes,
         rollback_blob_deletes,
+        post_commit_outbox,
         ..
     } = cx;
     let mut value = match result {
@@ -723,6 +735,19 @@ where
             return Err(e.into());
         }
         cleanup_blobs(&state.blobs, &commit_blob_deletes).await;
+        if !post_commit_outbox.is_empty() {
+            let delivery_actor = crate::outbox::DeliveryActor::from_actor(actor, spec.name, mutation_decision_id);
+            crate::outbox::dispatch_post_commit_outbox(
+                state,
+                company_id,
+                post_commit_outbox,
+                now,
+                &delivery_actor,
+                &mut value,
+                &mut events,
+            )
+            .await?;
+        }
     }
     if let Value::Object(map) = &mut value {
         if !events.is_empty() && !preview {

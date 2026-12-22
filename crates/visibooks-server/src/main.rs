@@ -7,6 +7,7 @@ use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
+use visibooks_server::outbox::OutboxRetryWorker;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::stripe_connect::{
     DEFAULT_STRIPE_CONNECT_BASE_URL, HttpStripeConnect, StripeConnect, StripeConnectHttpConfig,
@@ -121,7 +122,7 @@ struct Args {
     #[arg(long, env = "VISIBOOKS_S3_PATH_STYLE", default_value_t = true)]
     s3_path_style: bool,
 
-    /// Mail transport backend: `recording` (in-memory dev/test, default) or `ses` (SEAM(#72-ses)).
+    /// Mail transport backend: `recording` (in-memory dev/test, default) or `ses`.
     #[arg(long, env = "VISIBOOKS_MAIL_BACKEND", default_value = "recording")]
     mail_backend: String,
     /// Sender email address used in outbound `From` headers.
@@ -137,10 +138,10 @@ struct Args {
     /// Frontend app origin used in fallback invoice email links.
     #[arg(long, env = "VISIBOOKS_MAIL_APP_ORIGIN", default_value = "http://localhost:5174")]
     mail_app_origin: String,
-    /// AWS SES region (`--mail-backend=ses`, SEAM(#72-ses)).
+    /// AWS SES region (`--mail-backend=ses`).
     #[arg(long, env = "VISIBOOKS_SES_REGION")]
     ses_region: Option<String>,
-    /// AWS SES access key ID (`--mail-backend=ses`, SEAM(#72-ses)).
+    /// AWS SES access key ID (`--mail-backend=ses`).
     #[arg(long, env = "VISIBOOKS_SES_ACCESS_KEY_ID")]
     ses_access_key_id: Option<String>,
     /// Name of the env var holding the AWS SES secret access key (defaults to `VISIBOOKS_SES_SECRET_ACCESS_KEY`).
@@ -202,6 +203,22 @@ struct Args {
     /// signing secret during zero-downtime secret rotation. Never logged.
     #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_PREVIOUS_SECRET_ENV")]
     stripe_connect_webhook_previous_secret_env: Option<String>,
+    /// Optional path to a secret file holding the AWS SES secret access key
+    /// (alternative to `--ses-secret-access-key-env`). Never logged.
+    #[arg(long, env = "VISIBOOKS_SES_SECRET_ACCESS_KEY_FILE")]
+    ses_secret_access_key_file: Option<String>,
+    /// Optional name of the env var holding a temporary AWS STS session token
+    /// for `--mail-backend=ses`. Never logged.
+    #[arg(long, env = "VISIBOOKS_SES_SESSION_TOKEN_ENV")]
+    ses_session_token_env: Option<String>,
+    /// Optional path to a secret file holding a temporary AWS STS session
+    /// token for `--mail-backend=ses`. Never logged.
+    #[arg(long, env = "VISIBOOKS_SES_SESSION_TOKEN_FILE")]
+    ses_session_token_file: Option<String>,
+    /// Optional comma-separated allowlist of AWS SNS Topic ARNs permitted on
+    /// `POST /webhooks/ses`.
+    #[arg(long, env = "VISIBOOKS_SES_SNS_TOPIC_ARN")]
+    ses_sns_topic_arn: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -374,27 +391,76 @@ fn parse_mailer(
                 .context("--ses-region (VISIBOOKS_SES_REGION) is required when --mail-backend=ses")?;
             let access_key_id = non_empty(args.ses_access_key_id.as_deref())
                 .context("--ses-access-key-id (VISIBOOKS_SES_ACCESS_KEY_ID) is required when --mail-backend=ses")?;
-            let secret_env_name = non_empty(args.ses_secret_access_key_env.as_deref())
-                .unwrap_or_else(|| DEFAULT_SES_SECRET_ENV.to_owned());
-            let secret_access_key = read_env(&secret_env_name)
-                .with_context(|| format!("SES secret access key env var {secret_env_name:?} is not set"))?;
-            if secret_access_key.is_empty() {
-                bail!("SES secret access key env var {secret_env_name:?} must not be empty");
+            let secret_file = non_empty(args.ses_secret_access_key_file.as_deref());
+            let secret_env_override = non_empty(args.ses_secret_access_key_env.as_deref());
+            if secret_file.is_some() && secret_env_override.is_some() {
+                bail!("specify only one of --ses-secret-access-key-file or --ses-secret-access-key-env");
             }
+            let secret_access_key = match secret_file {
+                Some(path) => read_secret_file(&path, "SES secret access key")?,
+                None => {
+                    let secret_env_name = secret_env_override.unwrap_or_else(|| DEFAULT_SES_SECRET_ENV.to_owned());
+                    let val = read_env(&secret_env_name)
+                        .with_context(|| format!("SES secret access key env var {secret_env_name:?} is not set"))?;
+                    if val.is_empty() {
+                        bail!("SES secret access key env var {secret_env_name:?} must not be empty");
+                    }
+                    val
+                }
+            };
+            let token_file = non_empty(args.ses_session_token_file.as_deref());
+            let token_env = non_empty(args.ses_session_token_env.as_deref());
+            if token_file.is_some() && token_env.is_some() {
+                bail!("specify only one of --ses-session-token-file or --ses-session-token-env");
+            }
+            let session_token = match (token_file, token_env) {
+                (Some(path), None) => Some(read_secret_file(&path, "SES session token")?),
+                (None, Some(env_name)) => {
+                    let val = read_env(&env_name)
+                        .with_context(|| format!("SES session token env var {env_name:?} is not set"))?;
+                    if val.is_empty() {
+                        bail!("SES session token env var {env_name:?} must not be empty");
+                    }
+                    Some(val)
+                }
+                _ => None,
+            };
             let mailer = SesMailer::new(
                 mail_config,
                 SesConfig {
                     region,
                     access_key_id,
                     secret_access_key,
+                    session_token,
                     endpoint: non_empty(args.ses_endpoint.as_deref()),
                 },
             )?;
-            let summary = format!("ses (region={}, config-only SEAM(#72-ses))", mailer.region());
+            let summary = format!("ses (region={}, from={})", mailer.region(), mailer.config().from_email);
             Ok((Arc::new(mailer), summary))
         }
         other => bail!("unsupported --mail-backend {other:?}; expected 'recording' or 'ses'"),
     }
+}
+
+fn read_secret_file(path: &str, label: &str) -> anyhow::Result<String> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("failed to read {label} file {path:?}"))?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        bail!("{label} file {path:?} must not be empty");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_ses_sns_topic_arns(args: &Args) -> Vec<String> {
+    non_empty(args.ses_sns_topic_arn.as_deref())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[tokio::main]
@@ -430,6 +496,7 @@ async fn main() -> anyhow::Result<()> {
     state.stripe_connect = stripe_connect;
     state.stripe_connect_return_url = stripe_connect_return_url;
     state.stripe_connect_webhook = stripe_connect_webhook.map(Arc::new);
+    state.ses_webhook.allowed_topic_arns = parse_ses_sns_topic_arns(&args);
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
@@ -481,6 +548,7 @@ async fn main() -> anyhow::Result<()> {
         .organisations
         .is_some()
         .then(|| MembershipReconciler::start(state.clone()));
+    let outbox_worker = OutboxRetryWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -488,6 +556,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    outbox_worker.close().await;
     if let Some(rec) = reconciler {
         rec.close().await;
     }
@@ -761,6 +830,10 @@ mod tests {
             stripe_connect_return_url: None,
             stripe_connect_webhook_secret_env: None,
             stripe_connect_webhook_previous_secret_env: None,
+            ses_secret_access_key_file: None,
+            ses_session_token_env: None,
+            ses_session_token_file: None,
+            ses_sns_topic_arn: None,
         }
     }
 
@@ -944,6 +1017,26 @@ mod tests {
         .unwrap();
         assert!(ses_summary.contains("us-east-1"));
         assert!(!ses_summary.contains(secret));
+
+        // Loading SES secret and session token from secret files works and never logs secrets.
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("ses_secret");
+        let token_path = dir.path().join("ses_token");
+        std::fs::write(&secret_path, format!("{secret}\n")).unwrap();
+        let tok = "never-expose-ses-session-token";
+        std::fs::write(&token_path, format!("{tok}\r\n")).unwrap();
+
+        let mut ses_from_file = base_args();
+        ses_from_file.mail_backend = "ses".into();
+        ses_from_file.ses_region = Some("us-west-2".into());
+        ses_from_file.ses_access_key_id = Some("AKIAFILE".into());
+        ses_from_file.ses_secret_access_key_file = Some(secret_path.to_str().unwrap().to_owned());
+        ses_from_file.ses_session_token_file = Some(token_path.to_str().unwrap().to_owned());
+
+        let (_, file_summary) = parse_mailer(&ses_from_file, true, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert!(file_summary.contains("us-west-2"));
+        assert!(!file_summary.contains(secret));
+        assert!(!file_summary.contains(tok));
     }
 
     #[test]

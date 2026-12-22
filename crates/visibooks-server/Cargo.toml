@@ -37,6 +37,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 zip.workspace = true
 chacha20poly1305.workspace = true
+der.workspace = true
+spki.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 visibooks-import-rails = { path = "../visibooks-import-rails" }
