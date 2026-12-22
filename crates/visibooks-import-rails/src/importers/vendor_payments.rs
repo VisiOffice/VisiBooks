@@ -546,6 +546,7 @@ impl TableImporter for BillApplicationsImporter {
                 };
 
                 let existing_id = cx.lookup_id(RAILS_TABLE_BILL_APPLICATIONS, rails_id).await?;
+                let voided_on = voided_at.map(|ts| ts.date_naive().max(applied_on));
                 let imp = ImportBillApplication {
                     vendor_payment_id,
                     bill_id,
@@ -555,6 +556,7 @@ impl TableImporter for BillApplicationsImporter {
                     created_by_kind,
                     created_by_id,
                     voided_at,
+                    voided_on,
                     voided_by_kind,
                     voided_by_id,
                     void_reason: void_reason.as_deref(),

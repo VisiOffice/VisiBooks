@@ -586,17 +586,15 @@ pub async fn document_origins_and_applications_for_entry(
         });
 
         let pa_rows = sqlx::query(
-            "SELECT pa.id, pa.payment_id, pa.amount_cents, pa.status, p.received_at
+            "SELECT pa.id, pa.payment_id, pa.amount_cents, pa.applied_on, pa.status
              FROM payment_applications pa
-             JOIN payments p ON p.id = pa.payment_id
              WHERE pa.invoice_id = $1
-             ORDER BY p.received_at ASC, pa.id ASC",
+             ORDER BY pa.applied_on ASC, pa.id ASC",
         )
         .bind(invoice_id)
         .fetch_all(&mut **tx)
         .await?;
         for pa in &pa_rows {
-            let received_at: DateTime<Utc> = pa.get("received_at");
             applications.push(CashBasisApplicationRow {
                 application_type: "payment_application",
                 application_id: pa.get("id"),
@@ -604,7 +602,7 @@ pub async fn document_origins_and_applications_for_entry(
                 parent_id: pa.get("payment_id"),
                 applied_amount: Cents(pa.get("amount_cents")),
                 source_total: total,
-                cash_date: received_at.date_naive(),
+                cash_date: pa.get("applied_on"),
                 lifecycle_status: pa.get("status"),
             });
         }
@@ -655,17 +653,15 @@ pub async fn document_origins_and_applications_for_entry(
         });
 
         let ba_rows = sqlx::query(
-            "SELECT ba.id, ba.vendor_payment_id, ba.amount_cents, ba.status, vp.paid_at
+            "SELECT ba.id, ba.vendor_payment_id, ba.amount_cents, ba.applied_on, ba.status
              FROM bill_applications ba
-             JOIN vendor_payments vp ON vp.id = ba.vendor_payment_id
              WHERE ba.bill_id = $1
-             ORDER BY vp.paid_at ASC, ba.id ASC",
+             ORDER BY ba.applied_on ASC, ba.id ASC",
         )
         .bind(bill_id)
         .fetch_all(&mut **tx)
         .await?;
         for ba in &ba_rows {
-            let paid_at: DateTime<Utc> = ba.get("paid_at");
             applications.push(CashBasisApplicationRow {
                 application_type: "bill_application",
                 application_id: ba.get("id"),
@@ -673,7 +669,7 @@ pub async fn document_origins_and_applications_for_entry(
                 parent_id: ba.get("vendor_payment_id"),
                 applied_amount: Cents(ba.get("amount_cents")),
                 source_total: total,
-                cash_date: paid_at.date_naive(),
+                cash_date: ba.get("applied_on"),
                 lifecycle_status: ba.get("status"),
             });
         }

@@ -800,3 +800,19 @@ pub(crate) async fn find_or_create_open_period_for_date(
 
     Ok(locked)
 }
+
+/// Refuses with `period_locked` if `date` falls inside a closed period.
+/// Unlike [`find_or_create_open_period_for_date`], this does not auto-create a
+/// period when none covers `date` (used by application unapply/void paths that
+/// do not post a journal entry).
+pub(crate) async fn ensure_date_not_in_closed_period(cx: &mut Cx<'_>, date: NaiveDate) -> Result<(), CommandError> {
+    if let Some(p) = periods::find_covering_date(&mut cx.tx, date).await?
+        && !p.status.accepts_edits()
+    {
+        return Err(CommandError::refused(
+            "period_locked",
+            format!("period '{}' ({} to {}) is closed", p.name, p.start_date, p.end_date),
+        ));
+    }
+    Ok(())
+}

@@ -150,6 +150,7 @@ struct SerializedBillApplication {
     created_by_kind: Option<ActorKind>,
     created_by_id: Option<Uuid>,
     voided_at: Option<DateTime<Utc>>,
+    voided_on: Option<NaiveDate>,
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     void_reason: Option<String>,
@@ -225,6 +226,7 @@ fn serialize_application(
         created_by_kind: app.created_by_kind,
         created_by_id: app.created_by_id,
         voided_at: app.voided_at,
+        voided_on: app.voided_on,
         voided_by_kind: app.voided_by_kind,
         voided_by_id: app.voided_by_id,
         void_reason: app.void_reason,
@@ -1955,18 +1957,28 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
         ));
     }
 
+    let voided_on = cx.now.date_naive().max(fresh_app.applied_on);
+    period_cmd::ensure_date_not_in_closed_period(cx, voided_on).await?;
+
     let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
-    let voided_app =
-        vendor_payments::void_application(&mut cx.tx, fresh_app.id, voided_by_kind, voided_by_id, &reason, cx.now)
-            .await
-            .map_err(write_err)?
-            .ok_or_else(|| {
-                CommandError::conflict_with(
-                    "application_already_voided",
-                    "bill application is already voided",
-                    Map::new(),
-                )
-            })?;
+    let voided_app = vendor_payments::void_application(
+        &mut cx.tx,
+        fresh_app.id,
+        voided_by_kind,
+        voided_by_id,
+        &reason,
+        voided_on,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| {
+        CommandError::conflict_with(
+            "application_already_voided",
+            "bill application is already voided",
+            Map::new(),
+        )
+    })?;
 
     let (updated_bill, bill_state) = recompute_and_save_bill_balances(cx, &bill_row).await?;
 
@@ -2054,6 +2066,7 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     // Reverse any posted clearing journal entry using the canonical reversal
     // path and the single period rule.
     let mut reversal_entry_id = before.reversal_entry_id;
+    let mut reversal_date_used: Option<NaiveDate> = None;
     if let Some(je_id) = before.journal_entry_id
         && let Some(je) = journal::get_for_update(&mut cx.tx, je_id).await?
     {
@@ -2065,6 +2078,7 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
                 if orig_period.status.accepts_edits() && input.reversal_date.is_none() {
                     let (_updated_orig, rev) = journal_cmd::reverse_entry_in_tx(cx, je, &orig_period, None).await?;
                     reversal_entry_id = Some(rev.id);
+                    reversal_date_used = Some(rev.entry_date);
                 } else {
                     let rev_date = input.reversal_date.unwrap_or_else(|| cx.now.date_naive());
                     if let Some(start) = journal::ledger_start_date(&mut cx.tx).await?
@@ -2081,10 +2095,16 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
                     let (_updated_orig, rev) =
                         journal_cmd::reverse_entry_in_tx(cx, je, &rev_period, Some(rev_date)).await?;
                     reversal_entry_id = Some(rev.id);
+                    reversal_date_used = Some(rev.entry_date);
                 }
             }
             EntryStatus::Reversed => {
                 reversal_entry_id = je.reversed_by_id;
+                if let Some(rev_id) = je.reversed_by_id
+                    && let Some(rev) = journal::get(&mut cx.tx, rev_id).await?
+                {
+                    reversal_date_used = Some(rev.entry_date);
+                }
             }
             _ => {}
         }
@@ -2093,12 +2113,20 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
     let mut voided_count = 0usize;
     for app in &active_apps {
+        let raw_void_date = reversal_date_used
+            .or(input.reversal_date)
+            .unwrap_or_else(|| cx.now.date_naive());
+        let voided_on = raw_void_date.max(app.applied_on);
+        if reversal_date_used.is_none() {
+            period_cmd::ensure_date_not_in_closed_period(cx, voided_on).await?;
+        }
         if vendor_payments::void_application(
             &mut cx.tx,
             app.id,
             voided_by_kind,
             voided_by_id,
             END_REASON_VENDOR_PAYMENT_VOIDED,
+            voided_on,
             cx.now,
         )
         .await

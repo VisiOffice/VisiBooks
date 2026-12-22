@@ -193,6 +193,7 @@ struct SerializedCreditNoteApplication {
     created_by_kind: Option<ActorKind>,
     created_by_id: Option<Uuid>,
     voided_at: Option<DateTime<Utc>>,
+    voided_on: Option<NaiveDate>,
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     void_reason: Option<String>,
@@ -277,6 +278,7 @@ fn serialize_application(
         created_by_kind: app.created_by_kind,
         created_by_id: app.created_by_id,
         voided_at: app.voided_at,
+        voided_on: app.voided_on,
         voided_by_kind: app.voided_by_kind,
         voided_by_id: app.voided_by_id,
         void_reason: app.void_reason,
@@ -1720,8 +1722,16 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
     let reason = invoice::normalize_optional_text(input.reason.as_deref(), "reason", MAX_REASON_CHARS)
         .map_err(inv_validation_err)?
         .unwrap_or_else(|| END_REASON_UNAPPLIED.to_owned());
+    unapply_with_date(cx, input.application_id, reason, None).await
+}
 
-    let app = credit_notes::get_application_by_id(&mut cx.tx, input.application_id)
+async fn unapply_with_date(
+    cx: &mut Cx<'_>,
+    application_id: Uuid,
+    reason: String,
+    explicit_voided_on: Option<NaiveDate>,
+) -> Result<Value, CommandError> {
+    let app = credit_notes::get_application_by_id(&mut cx.tx, application_id)
         .await?
         .ok_or(CommandError::NotFound("credit_note_application"))?;
 
@@ -1742,7 +1752,7 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
     }
 
     // Re-read after locking credit note so concurrent unapply cannot double-void.
-    let fresh_app = credit_notes::get_application_by_id(&mut cx.tx, input.application_id)
+    let fresh_app = credit_notes::get_application_by_id(&mut cx.tx, application_id)
         .await?
         .ok_or(CommandError::NotFound("credit_note_application"))?;
     if fresh_app.status != ApplicationStatus::Active {
@@ -1753,18 +1763,30 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
         ));
     }
 
+    let voided_on = explicit_voided_on
+        .unwrap_or_else(|| cx.now.date_naive())
+        .max(fresh_app.applied_on);
+    period_cmd::ensure_date_not_in_closed_period(cx, voided_on).await?;
+
     let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
-    let voided_app =
-        credit_notes::void_application(&mut cx.tx, fresh_app.id, voided_by_kind, voided_by_id, &reason, cx.now)
-            .await
-            .map_err(write_err)?
-            .ok_or_else(|| {
-                CommandError::conflict_with(
-                    "application_already_voided",
-                    "credit note application is already voided",
-                    Map::new(),
-                )
-            })?;
+    let voided_app = credit_notes::void_application(
+        &mut cx.tx,
+        fresh_app.id,
+        voided_by_kind,
+        voided_by_id,
+        &reason,
+        voided_on,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| {
+        CommandError::conflict_with(
+            "application_already_voided",
+            "credit note application is already voided",
+            Map::new(),
+        )
+    })?;
 
     // Recompute invoice paid/balance due and credit note applied/remaining.
     let updated_invoice = payment_cmd::recompute_and_save_invoice_balances(cx, &invoice_row).await?;
@@ -2031,14 +2053,7 @@ pub(crate) async fn unapply_and_void_for_refund(
 
     let active_apps = credit_notes::list_active_applications_for_credit_note(&mut cx.tx, cn.id).await?;
     for app in active_apps {
-        unapply(
-            cx,
-            UnapplyInput {
-                application_id: app.id,
-                reason: Some(reason.to_owned()),
-            },
-        )
-        .await?;
+        unapply_with_date(cx, app.id, reason.to_owned(), Some(cn.issue_date)).await?;
     }
 
     let voided = void(

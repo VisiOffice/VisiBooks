@@ -803,7 +803,8 @@ async fn credit_note_application_dated_on_applied_on_never_created_at() {
     let cna_id = applied["applications"][0]["id"].as_str().unwrap().to_owned();
 
     // As of Jan 20 (after credit note posted Jan 12, before applied_on Jan 25):
-    // cash TB and BS balance via UNAPPLIED-AR.
+    // an unapplied credit note has ZERO effect on the cash P&L and does not
+    // fabricate an UNAPPLIED-AR cash liability (#242).
     let jan20_tb = TestApp::ok(
         app.run(
             &owner,
@@ -814,10 +815,17 @@ async fn credit_note_application_dated_on_applied_on_never_created_at() {
         .await,
     );
     assert_eq!(jan20_tb["in_balance"], true);
-    assert_eq!(
-        find_tb_row(&jan20_tb, UNAPPLIED_CUSTOMER_PAYMENTS_NUMBER).unwrap()["balance"],
-        50_000
+    assert!(jan20_tb["accounts"].as_array().unwrap().is_empty());
+    let jan20_pl = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-01-01", "to": "2026-01-20", "basis": "cash" }),
+        )
+        .await,
     );
+    assert_eq!(jan20_pl["revenue_total"], 0);
 
     // As of Jan 31 (after applied_on Jan 25, BEFORE created_at Feb 10!):
     // synthetic revenue line MUST already appear on Jan 25, netting Sales (+50k) + Sales Returns (-50k) = 0,
@@ -834,6 +842,7 @@ async fn credit_note_application_dated_on_applied_on_never_created_at() {
     assert_eq!(jan31_tb["in_balance"], true);
     assert!(find_tb_row(&jan31_tb, UNAPPLIED_CUSTOMER_PAYMENTS_NUMBER).is_none());
     assert_eq!(find_tb_row(&jan31_tb, "4010").unwrap()["balance"], 50_000);
+    assert_eq!(find_tb_row(&jan31_tb, "4050").unwrap()["balance"], -50_000);
 
     let jan_gl = TestApp::ok(
         app.run(

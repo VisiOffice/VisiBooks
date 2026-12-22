@@ -194,6 +194,7 @@ struct SerializedDebitNoteApplication {
     created_by_kind: Option<ActorKind>,
     created_by_id: Option<Uuid>,
     voided_at: Option<DateTime<Utc>>,
+    voided_on: Option<NaiveDate>,
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     void_reason: Option<String>,
@@ -285,6 +286,7 @@ fn serialize_application(
         created_by_kind: app.created_by_kind,
         created_by_id: app.created_by_id,
         voided_at: app.voided_at,
+        voided_on: app.voided_on,
         voided_by_kind: app.voided_by_kind,
         voided_by_id: app.voided_by_id,
         void_reason: app.void_reason,
@@ -1707,18 +1709,28 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
         ));
     }
 
+    let voided_on = cx.now.date_naive().max(fresh_app.applied_on);
+    period_cmd::ensure_date_not_in_closed_period(cx, voided_on).await?;
+
     let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
-    let voided_app =
-        debit_notes::void_application(&mut cx.tx, fresh_app.id, voided_by_kind, voided_by_id, &reason, cx.now)
-            .await
-            .map_err(write_err)?
-            .ok_or_else(|| {
-                CommandError::conflict_with(
-                    "application_already_voided",
-                    "debit note application is already voided",
-                    Map::new(),
-                )
-            })?;
+    let voided_app = debit_notes::void_application(
+        &mut cx.tx,
+        fresh_app.id,
+        voided_by_kind,
+        voided_by_id,
+        &reason,
+        voided_on,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| {
+        CommandError::conflict_with(
+            "application_already_voided",
+            "debit note application is already voided",
+            Map::new(),
+        )
+    })?;
 
     // Recompute bill paid/balance due through the single existing path.
     let (updated_bill, bill_state) = vendor_payment_cmd::recompute_and_save_bill_balances(cx, &bill_row).await?;
