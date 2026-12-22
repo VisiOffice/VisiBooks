@@ -1618,3 +1618,136 @@ async fn webhook_survives_mailer_failure_and_blocks_cross_company_metadata() {
     assert_eq!(st_void, StatusCode::OK);
     assert_eq!(resp_void["ignored"], "invoice_not_posted");
 }
+
+#[tokio::test]
+async fn webhook_retries_stripe_lookup_failures_and_out_of_order_async_events() {
+    let Some(f) = setup_fixture().await else {
+        return;
+    };
+    let (acct_id, _clearing_id, _fee_id) = onboard_stripe_connect(&f).await;
+
+    // ── A transient Stripe lookup failure must not post the payment with fee = 0 ──
+    let (inv_id, _num, _tok) = create_and_post_invoice(&f, 50_000, "Quarterly support").await;
+    f.fake_connect.set_payment_intent(
+        &acct_id,
+        StripePaymentIntent {
+            id: "pi_test_retry_01".into(),
+            amount_cents: Cents(50_000),
+            payment_method_types: vec!["card".into()],
+            charge_payment_method_type: Some("card".into()),
+            balance_transaction: Some(StripePaymentBalanceTransaction {
+                id: "txn_test_retry_01".into(),
+                amount_cents: Cents(50_000),
+                fee_cents: Cents(1_480),
+                net_cents: Cents(48_520),
+            }),
+            balance_transaction_id: Some("txn_test_retry_01".into()),
+        },
+    );
+    let card_event = json!({
+        "id": "evt_test_retry_01",
+        "type": "checkout.session.completed",
+        "account": acct_id,
+        "data": {
+            "object": {
+                "id": "cs_test_retry_01",
+                "payment_intent": "pi_test_retry_01",
+                "amount_total": 50_000,
+                "payment_status": "paid",
+                "currency": "usd",
+                "metadata": {
+                    "invoice_id": inv_id.to_string(),
+                    "company_id": f.company_id.to_string(),
+                }
+            }
+        }
+    });
+
+    f.fake_connect
+        .fail_retrieve_payment_intent(Some("connection reset".into()));
+    let (st_fail, _) = post_signed_webhook(&f.app, &card_event).await;
+    assert_eq!(st_fail, StatusCode::INTERNAL_SERVER_ERROR);
+    let inv_after_fail = TestApp::ok(
+        f.app
+            .run(&f.owner, f.company_id, "invoice.get", json!({ "id": inv_id }))
+            .await,
+    );
+    assert_eq!(inv_after_fail["invoice"]["balance_due_cents"], 50_000);
+
+    // Stripe redelivers the same event once the lookup works: the fee is booked.
+    f.fake_connect.fail_retrieve_payment_intent(None);
+    let (st_ok, resp_ok) = post_signed_webhook(&f.app, &card_event).await;
+    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(resp_ok["duplicate"], false);
+    let pay_id = Uuid::parse_str(resp_ok["payment_id"].as_str().unwrap()).unwrap();
+    let pay = TestApp::ok(
+        f.app
+            .run(&f.owner, f.company_id, "payment.get", json!({ "id": pay_id }))
+            .await,
+    );
+    assert_eq!(pay["payment"]["fee_cents"], 1_480);
+    assert_eq!(pay["payment"]["status"], "confirmed");
+
+    // ── An async success delivered before checkout.session.completed is retried ──
+    let (ach_inv_id, _n2, _t2) = create_and_post_invoice(&f, 72_000, "Implementation phase two").await;
+    f.fake_connect.set_payment_intent(
+        &acct_id,
+        StripePaymentIntent {
+            id: "pi_test_order_02".into(),
+            amount_cents: Cents(72_000),
+            payment_method_types: vec!["us_bank_account".into()],
+            charge_payment_method_type: Some("us_bank_account".into()),
+            balance_transaction: None,
+            balance_transaction_id: None,
+        },
+    );
+    let session = |status: &str| {
+        json!({
+            "id": "cs_test_order_02",
+            "payment_intent": "pi_test_order_02",
+            "amount_total": 72_000,
+            "payment_status": status,
+            "currency": "usd",
+            "metadata": {
+                "invoice_id": ach_inv_id.to_string(),
+                "company_id": f.company_id.to_string(),
+            }
+        })
+    };
+    let succeeded_event = json!({
+        "id": "evt_test_order_succeeded",
+        "type": "checkout.session.async_payment_succeeded",
+        "account": acct_id,
+        "data": { "object": session("paid") }
+    });
+    let completed_event = json!({
+        "id": "evt_test_order_completed",
+        "type": "checkout.session.completed",
+        "account": acct_id,
+        "data": { "object": session("unpaid") }
+    });
+
+    let (st_early, _) = post_signed_webhook(&f.app, &succeeded_event).await;
+    assert_eq!(st_early, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (st_completed, resp_completed) = post_signed_webhook(&f.app, &completed_event).await;
+    assert_eq!(st_completed, StatusCode::OK);
+    let ach_pay_id = Uuid::parse_str(resp_completed["payment_id"].as_str().unwrap()).unwrap();
+
+    // The early event was not recorded as processed, so its retry now confirms the payment.
+    let (st_retry, resp_retry) = post_signed_webhook(&f.app, &succeeded_event).await;
+    assert_eq!(st_retry, StatusCode::OK);
+    assert_eq!(resp_retry["duplicate"], false);
+    let ach_pay = TestApp::ok(
+        f.app
+            .run(&f.owner, f.company_id, "payment.get", json!({ "id": ach_pay_id }))
+            .await,
+    );
+    assert_eq!(ach_pay["payment"]["status"], "confirmed");
+    let ach_inv = TestApp::ok(
+        f.app
+            .run(&f.owner, f.company_id, "invoice.get", json!({ "id": ach_inv_id }))
+            .await,
+    );
+    assert_eq!(ach_inv["invoice"]["balance_due_cents"], 0);
+}

@@ -301,7 +301,7 @@ async fn prefetch_stripe_info(
                 });
             };
 
-            Ok(fetch_payment_intent_and_fee(state, account_id, pi_id, async_payment).await)
+            fetch_payment_intent_and_fee(state, account_id, pi_id, async_payment).await
         }
         "checkout.session.async_payment_succeeded" => {
             let mut tx = state.store.begin(company_id).await?;
@@ -332,7 +332,7 @@ async fn prefetch_stripe_info(
                 });
             };
 
-            let fetched = fetch_payment_intent_and_fee(state, account_id, pi_id, true).await;
+            let fetched = fetch_payment_intent_and_fee(state, account_id, pi_id, true).await?;
             Ok(PrefetchedStripeInfo {
                 method: p.method,
                 fee_cents: fetched.fee_cents,
@@ -347,63 +347,42 @@ async fn prefetch_stripe_info(
 
 /// Fetches the PaymentIntent (with expanded `latest_charge.balance_transaction`)
 /// and falls back to `retrieve_balance_transaction` if Stripe returned an
-/// unexpanded transaction ID. Never fails the webhook on a Stripe lookup error:
-/// logs a warning and returns `fee_cents = 0` so fee-less payments still post.
+/// unexpanded transaction ID.
+///
+/// A Stripe lookup error fails the webhook (HTTP 500) so Stripe retries the
+/// delivery. Posting with `fee = 0` after a transient error would book the
+/// gross amount to clearing while Stripe deposits the net, leaving clearing
+/// permanently off by the fee. `fee = 0` is used only when Stripe reports no
+/// balance transaction yet (for example an ACH payment still processing).
 async fn fetch_payment_intent_and_fee(
     state: &AppState,
     account_id: &str,
     payment_intent_id: &str,
     async_payment: bool,
-) -> PrefetchedStripeInfo {
-    match state
+) -> anyhow::Result<PrefetchedStripeInfo> {
+    let pi = state
         .stripe_connect
         .retrieve_payment_intent(account_id, payment_intent_id)
         .await
-    {
-        Ok(pi) => {
-            let method = resolve_payment_method_from_stripe(
-                pi.charge_payment_method_type.as_deref(),
-                &pi.payment_method_types,
-                async_payment,
-            );
-            let fee_cents = if let Some(bt) = pi.balance_transaction {
-                Cents(bt.fee_cents.0.max(0))
-            } else if let Some(bt_id) = pi.balance_transaction_id.as_deref() {
-                match state
-                    .stripe_connect
-                    .retrieve_balance_transaction(account_id, bt_id)
-                    .await
-                {
-                    Ok(bt) => Cents(bt.fee_cents.0.max(0)),
-                    Err(err) => {
-                        tracing::warn!(
-                            account_id = %account_id,
-                            payment_intent_id = %payment_intent_id,
-                            balance_transaction_id = %bt_id,
-                            error = %err,
-                            "failed to retrieve Stripe balance transaction fee; posting with fee=0"
-                        );
-                        Cents::ZERO
-                    }
-                }
-            } else {
-                Cents::ZERO
-            };
-            PrefetchedStripeInfo { method, fee_cents }
-        }
-        Err(err) => {
-            tracing::warn!(
-                account_id = %account_id,
-                payment_intent_id = %payment_intent_id,
-                error = %err,
-                "failed to retrieve Stripe PaymentIntent; falling back to default method and fee=0"
-            );
-            PrefetchedStripeInfo {
-                method: resolve_payment_method_from_stripe(None, &[], async_payment),
-                fee_cents: Cents::ZERO,
-            }
-        }
-    }
+        .map_err(|err| anyhow::anyhow!("failed to retrieve Stripe PaymentIntent {payment_intent_id}: {err}"))?;
+    let method = resolve_payment_method_from_stripe(
+        pi.charge_payment_method_type.as_deref(),
+        &pi.payment_method_types,
+        async_payment,
+    );
+    let fee_cents = if let Some(bt) = pi.balance_transaction {
+        Cents(bt.fee_cents.0.max(0))
+    } else if let Some(bt_id) = pi.balance_transaction_id.as_deref() {
+        let bt = state
+            .stripe_connect
+            .retrieve_balance_transaction(account_id, bt_id)
+            .await
+            .map_err(|err| anyhow::anyhow!("failed to retrieve Stripe balance transaction {bt_id}: {err}"))?;
+        Cents(bt.fee_cents.0.max(0))
+    } else {
+        Cents::ZERO
+    };
+    Ok(PrefetchedStripeInfo { method, fee_cents })
 }
 
 async fn apply_checkout_completed(
@@ -627,7 +606,15 @@ async fn apply_async_payment_succeeded(
     let Some(payment_row) =
         payments::find_by_processor_id(&mut cx.tx, STRIPE_CONNECT_PROCESSOR_NAME, &session.id).await?
     else {
-        return emit_ignored(cx, event, session, "pending_payment_not_found", None).await;
+        // Stripe does not guarantee delivery order: this async event can
+        // arrive before (or concurrently with) `checkout.session.completed`.
+        // Fail without recording the event so Stripe retries it once the
+        // pending payment exists, instead of dropping it and leaving that
+        // payment pending forever.
+        return Err(CommandError::refused(
+            "pending_payment_not_found",
+            "no payment recorded yet for this checkout session; retry after checkout.session.completed",
+        ));
     };
     if payment_row.status != PaymentStatus::Pending {
         return emit_ignored(cx, event, session, "payment_not_pending", Some(payment_row.id)).await;
@@ -767,7 +754,15 @@ async fn apply_async_payment_failed(
     let Some(payment_row) =
         payments::find_by_processor_id(&mut cx.tx, STRIPE_CONNECT_PROCESSOR_NAME, &session.id).await?
     else {
-        return emit_ignored(cx, event, session, "pending_payment_not_found", None).await;
+        // Stripe does not guarantee delivery order: this async event can
+        // arrive before (or concurrently with) `checkout.session.completed`.
+        // Fail without recording the event so Stripe retries it once the
+        // pending payment exists, instead of dropping it and leaving that
+        // payment pending forever.
+        return Err(CommandError::refused(
+            "pending_payment_not_found",
+            "no payment recorded yet for this checkout session; retry after checkout.session.completed",
+        ));
     };
     if payment_row.status != PaymentStatus::Pending {
         return emit_ignored(cx, event, session, "payment_not_pending", Some(payment_row.id)).await;
