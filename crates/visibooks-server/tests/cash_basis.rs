@@ -3,7 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::Request;
 use chrono::{NaiveDate, TimeZone, Utc};
-use common::{TestApp, empty};
+use common::{TestApp, code, empty};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -1453,4 +1453,1244 @@ async fn cash_basis_filters_grouping_default_basis_mcp_close_readiness_and_rls()
     assert_eq!(co_b_tb["in_balance"], true);
     assert_eq!(co_b_tb["total_debits"], 0);
     assert_eq!(co_b_tb["accounts"].as_array().unwrap().len(), 0);
+}
+
+// ── Issue #242: Voided applications preserve closed periods on cash basis ─────
+
+async fn close_period_starting(app: &TestApp, actor: &Actor, company: Uuid, start_date: &str) {
+    let list = TestApp::ok(app.run(actor, company, "period.list", empty()).await);
+    let period_id = list["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["start_date"] == start_date)
+        .unwrap_or_else(|| panic!("expected period starting {start_date} in {list}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    TestApp::ok(app.run(actor, company, "period.close", json!({ "id": period_id })).await);
+}
+
+async fn cash_pl_snapshot(app: &TestApp, actor: &Actor, company: Uuid, from: &str, to: &str) -> Value {
+    TestApp::ok(
+        app.run(
+            actor,
+            company,
+            "report.profit_loss",
+            json!({ "from": from, "to": to, "basis": "cash" }),
+        )
+        .await,
+    )
+}
+
+async fn cash_bs_snapshot(app: &TestApp, actor: &Actor, company: Uuid, as_of: &str) -> Value {
+    TestApp::ok(
+        app.run(
+            actor,
+            company,
+            "report.balance_sheet",
+            json!({ "as_of": as_of, "basis": "cash" }),
+        )
+        .await,
+    )
+}
+
+async fn cash_tb_snapshot(app: &TestApp, actor: &Actor, company: Uuid, as_of: &str) -> Value {
+    TestApp::ok(
+        app.run(
+            actor,
+            company,
+            "report.trial_balance",
+            json!({ "as_of": as_of, "basis": "cash" }),
+        )
+        .await,
+    )
+}
+
+fn strip_meta(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("meta");
+    }
+    v
+}
+
+/// Issue #242 core AR refund cases:
+/// - Full refund after March is closed: March cash P&L, balance sheet, trial
+///   balance, snapshot, and GL are bit-for-bit unchanged; May shows the exact
+///   reversal with `cash_basis_event.is_reversal == true`.
+/// - Partial refund after March is closed (and subsequent `payment.refund_void`
+///   in open May): March is never double-counted or reduced; May shows the net
+///   partial reversal, then returns to zero when the refund is voided.
+/// - Concession partial refund after March is closed: March is unchanged and
+///   May nets cleanly to `-refund_amount` revenue / `-refund_amount` cash with
+///   zero `UNAPPLIED-AR`.
+#[tokio::test]
+async fn closed_period_unchanged_after_customer_payment_refund_full_partial_and_concession() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+
+    // ── Subcase A: Full refund (with sales tax) after March close ────────────
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+    let a = setup_core_accounts(&app, &owner, c).await;
+    let customer = create_contact(&app, &owner, c, "Northwind LLC", "customer").await;
+
+    let tr = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "tax_rate.create",
+            json!({ "name": "State Tax 10%", "rate_millipercent": 10_000, "collected_account_id": a.tax }),
+        )
+        .await,
+    );
+    let tax_rate_id = tr["tax_rate"]["id"].as_str().unwrap().to_owned();
+
+    let inv = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": customer,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [
+                    { "description": "Consulting", "quantity": "1", "unit_price_cents": 100_000, "revenue_account_id": a.rev_a, "tax_rate_id": tax_rate_id },
+                ]
+            }),
+        )
+        .await,
+    );
+    let inv_id: Uuid = inv["invoice"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c, "invoice.post", json!({ "id": inv_id })).await);
+
+    let pay = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "payment.apply",
+            json!({
+                "contact_id": customer,
+                "received_at": "2026-03-15T10:00:00Z",
+                "amount_cents": 110_000,
+                "receipt_mode": "clearing",
+                "applications": [{ "invoice_id": inv_id, "amount_cents": 110_000 }],
+            }),
+        )
+        .await,
+    );
+    let pay_id: Uuid = pay["payment"]["id"].as_str().unwrap().parse().unwrap();
+
+    close_period_starting(&app, &owner, c, "2026-03-01").await;
+
+    let mar_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c, "2026-03-01", "2026-03-31").await);
+    let mar_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c, "2026-03-31").await);
+    let mar_tb_before = strip_meta(cash_tb_snapshot(&app, &owner, c, "2026-03-31").await);
+    let mar_snap_before = strip_meta(TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.snapshot",
+            json!({ "from": "2026-03-01", "as_of": "2026-03-31", "basis": "cash" }),
+        )
+        .await,
+    ));
+    assert_eq!(mar_pl_before["revenue_total"], 100_000);
+    assert_eq!(mar_bs_before["in_balance"], true);
+    assert_eq!(mar_bs_before["asset_total"], 110_000);
+    assert_eq!(mar_bs_before["liability_total"], 10_000);
+    assert_eq!(mar_bs_before["current_earnings"], 100_000);
+
+    // Advance to May and issue a full refund dated May 10.
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "payment.refund",
+            json!({
+                "payment_id": pay_id,
+                "amount_cents": 110_000,
+                "date": "2026-05-10",
+                "reason": "Full post-close refund",
+            }),
+        )
+        .await,
+    );
+
+    // Closed March reports MUST be identical to what they returned at close!
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c, "2026-03-01", "2026-03-31").await),
+        mar_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c, "2026-03-31").await),
+        mar_bs_before
+    );
+    assert_eq!(
+        strip_meta(cash_tb_snapshot(&app, &owner, c, "2026-03-31").await),
+        mar_tb_before
+    );
+    assert_eq!(
+        strip_meta(TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "report.snapshot",
+                json!({ "from": "2026-03-01", "as_of": "2026-03-31", "basis": "cash" }),
+            )
+            .await,
+        )),
+        mar_snap_before
+    );
+
+    // May shows the exact reversal on May 10!
+    let may_pl = cash_pl_snapshot(&app, &owner, c, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may_pl["revenue_total"], -100_000);
+    assert_eq!(may_pl["net_income"], -100_000);
+
+    let may_bs = cash_bs_snapshot(&app, &owner, c, "2026-05-31").await;
+    assert_eq!(may_bs["in_balance"], true);
+    assert_eq!(may_bs["asset_total"], 0);
+    assert_eq!(may_bs["liability_total"], 0);
+    assert_eq!(may_bs["current_earnings"], 0);
+
+    let may_tb = cash_tb_snapshot(&app, &owner, c, "2026-05-31").await;
+    assert_eq!(may_tb["in_balance"], true);
+    assert!(find_tb_row(&may_tb, UNAPPLIED_CUSTOMER_PAYMENTS_NUMBER).is_none());
+
+    let may_gl = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.general_ledger",
+            json!({ "account_id": a.rev_a, "from": "2026-05-01", "to": "2026-05-31", "basis": "cash" }),
+        )
+        .await,
+    );
+    assert_eq!(may_gl["opening_balance"], 100_000);
+    assert_eq!(may_gl["closing_balance"], 0);
+    assert_eq!(may_gl["line_count"], 1);
+    assert_eq!(may_gl["lines"][0]["entry_date"], "2026-05-10");
+    assert_eq!(may_gl["lines"][0]["debit"], 100_000);
+    assert_eq!(may_gl["lines"][0]["cash_basis_event"]["is_reversal"], true);
+
+    let inv_check = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_check["ok"], true);
+
+    // ── Subcase B: Partial refund + refund_void after March close ────────────
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let c2 = app.company(&owner).await;
+    app.open_books(&owner, c2, "2026-01-01").await;
+    let a2 = setup_core_accounts(&app, &owner, c2).await;
+    let cust2 = create_contact(&app, &owner, c2, "Pinecrest Builders", "customer").await;
+
+    let inv2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "invoice.create",
+            json!({
+                "contact_id": cust2,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Design", "quantity": "1", "unit_price_cents": 100_000, "revenue_account_id": a2.rev_a }]
+            }),
+        )
+        .await,
+    );
+    let inv2_id: Uuid = inv2["invoice"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c2, "invoice.post", json!({ "id": inv2_id })).await);
+    let pay2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "payment.apply",
+            json!({
+                "contact_id": cust2,
+                "received_at": "2026-03-15T10:00:00Z",
+                "amount_cents": 100_000,
+                "receipt_mode": "clearing",
+                "applications": [{ "invoice_id": inv2_id, "amount_cents": 100_000 }],
+            }),
+        )
+        .await,
+    );
+    let pay2_id: Uuid = pay2["payment"]["id"].as_str().unwrap().parse().unwrap();
+
+    close_period_starting(&app, &owner, c2, "2026-03-01").await;
+    let mar2_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await);
+    let mar2_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await);
+
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    let partial_ref = TestApp::ok(
+        app.confirm(
+            &owner,
+            c2,
+            "payment.refund",
+            json!({
+                "payment_id": pay2_id,
+                "amount_cents": 30_000,
+                "date": "2026-05-10",
+                "reason": "Partial scope reduction",
+                "concession": false,
+            }),
+        )
+        .await,
+    );
+    let refund_id: Uuid = partial_ref["refund"]["id"].as_str().unwrap().parse().unwrap();
+
+    // March is UNCHANGED (not reduced AND not double-counted by the replacement app!).
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await),
+        mar2_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await),
+        mar2_bs_before
+    );
+
+    // May shows exactly -$300 net revenue, May BS shows $700 cash & $700 earnings, zero UNAPPLIED-AR.
+    let may2_pl = cash_pl_snapshot(&app, &owner, c2, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may2_pl["revenue_total"], -30_000);
+    let may2_bs = cash_bs_snapshot(&app, &owner, c2, "2026-05-31").await;
+    assert_eq!(may2_bs["in_balance"], true);
+    assert_eq!(may2_bs["asset_total"], 70_000);
+    assert_eq!(may2_bs["liability_total"], 0);
+    assert_eq!(may2_bs["current_earnings"], 70_000);
+
+    // Void the May refund while May is still open: March STILL unchanged, May returns to $0.
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 15, 12, 0, 0).unwrap());
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c2,
+            "payment.refund_void",
+            json!({ "refund_id": refund_id, "reason": "Entered in error" }),
+        )
+        .await,
+    );
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await),
+        mar2_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await),
+        mar2_bs_before
+    );
+    let may2_pl_after_void = cash_pl_snapshot(&app, &owner, c2, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may2_pl_after_void["revenue_total"], 0);
+    let may2_bs_after_void = cash_bs_snapshot(&app, &owner, c2, "2026-05-31").await;
+    assert_eq!(may2_bs_after_void["in_balance"], true);
+    assert_eq!(may2_bs_after_void["asset_total"], 100_000);
+    assert_eq!(may2_bs_after_void["liability_total"], 0);
+    assert_eq!(may2_bs_after_void["current_earnings"], 100_000);
+
+    // ── Subcase C: Concession partial refund after March close ───────────────
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 20, 12, 0, 0).unwrap());
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c2,
+            "payment.refund",
+            json!({
+                "payment_id": pay2_id,
+                "amount_cents": 40_000,
+                "date": "2026-05-20",
+                "reason": "Goodwill concession",
+                "concession": true,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await),
+        mar2_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await),
+        mar2_bs_before
+    );
+    let may2_pl_conc = cash_pl_snapshot(&app, &owner, c2, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may2_pl_conc["revenue_total"], -40_000);
+    let may2_bs_conc = cash_bs_snapshot(&app, &owner, c2, "2026-05-31").await;
+    assert_eq!(may2_bs_conc["in_balance"], true);
+    assert_eq!(may2_bs_conc["asset_total"], 60_000);
+    assert_eq!(may2_bs_conc["liability_total"], 0);
+    assert_eq!(may2_bs_conc["current_earnings"], 60_000);
+
+    let inv_check2 = TestApp::ok(app.run(&owner, c2, "ledger.check_invariants", empty()).await);
+    assert!(
+        inv_check2["passed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CHECK_TRIAL_BALANCE_TIES)),
+        "expected trial_balance_ties to pass: {inv_check2}"
+    );
+}
+
+/// Issue #242 AR `payment.unapply` and `payment.void` after period close:
+/// - Unapplying a `bank_deposit` payment while the clock is in a closed period
+///   is refused (`period_locked`); unapplying in May keeps March unchanged and
+///   shows the reversal + `UNAPPLIED-AR` liability in May.
+/// - Voiding a `clearing` payment (with processing fee) in May keeps March
+///   unchanged (even if the invoice itself is subsequently voided in May) and
+///   reverses both revenue and processing fee in May.
+#[tokio::test]
+async fn closed_period_unchanged_after_customer_payment_unapply_and_payment_void() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+
+    // ── Subcase A: `payment.unapply` (bank_deposit) after March close ────────
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let c1 = app.company(&owner).await;
+    app.open_books(&owner, c1, "2026-01-01").await;
+    let a1 = setup_core_accounts(&app, &owner, c1).await;
+    let cust1 = create_contact(&app, &owner, c1, "Redwood Services", "customer").await;
+
+    let inv1 = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "invoice.create",
+            json!({
+                "contact_id": cust1,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Audit", "quantity": "1", "unit_price_cents": 80_000, "revenue_account_id": a1.rev_a }]
+            }),
+        )
+        .await,
+    );
+    let inv1_id: Uuid = inv1["invoice"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c1, "invoice.post", json!({ "id": inv1_id })).await);
+
+    // Bank deposit JE (Dr Bank, Cr A/R) + bank_deposit payment applied Mar 15.
+    post_je(
+        &app,
+        &owner,
+        c1,
+        json!({
+            "entry_date": "2026-03-15",
+            "memo": "Customer deposit",
+            "contact_id": cust1,
+            "lines": [
+                { "account_id": a1.bank, "side": "debit", "amount": 80_000 },
+                { "account_id": a1.ar, "side": "credit", "amount": 80_000 },
+            ]
+        }),
+    )
+    .await;
+    let pay1 = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "payment.apply",
+            json!({
+                "contact_id": cust1,
+                "received_at": "2026-03-15T10:00:00Z",
+                "amount_cents": 80_000,
+                "receipt_mode": "bank_deposit",
+                "applications": [{ "invoice_id": inv1_id, "amount_cents": 80_000 }],
+            }),
+        )
+        .await,
+    );
+    let app1_id: Uuid = pay1["applications"][0]["id"].as_str().unwrap().parse().unwrap();
+
+    close_period_starting(&app, &owner, c1, "2026-03-01").await;
+    let mar1_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c1, "2026-03-01", "2026-03-31").await);
+    let mar1_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c1, "2026-03-31").await);
+    assert_eq!(mar1_pl_before["revenue_total"], 80_000);
+    assert_eq!(mar1_bs_before["asset_total"], 80_000);
+    assert_eq!(mar1_bs_before["liability_total"], 0);
+    assert_eq!(mar1_bs_before["current_earnings"], 80_000);
+
+    // Unapplying while clock is still inside closed March is refused.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c1,
+                "payment.unapply",
+                json!({ "application_id": app1_id, "reason": "Attempt inside closed period" }),
+            )
+            .await
+        ),
+        "period_locked"
+    );
+
+    // Advance to May and unapply.
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    let unapplied = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "payment.unapply",
+            json!({ "application_id": app1_id, "reason": "Applied to wrong invoice" }),
+        )
+        .await,
+    );
+    assert_eq!(unapplied["voided_application"]["voided_on"], "2026-05-10");
+
+    // Closed March unchanged.
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c1, "2026-03-01", "2026-03-31").await),
+        mar1_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c1, "2026-03-31").await),
+        mar1_bs_before
+    );
+
+    // May shows -$800 revenue reversal and $800 UNAPPLIED-AR liability (cash still in bank).
+    let may1_pl = cash_pl_snapshot(&app, &owner, c1, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may1_pl["revenue_total"], -80_000);
+    let may1_bs = cash_bs_snapshot(&app, &owner, c1, "2026-05-31").await;
+    assert_eq!(may1_bs["in_balance"], true);
+    assert_eq!(may1_bs["asset_total"], 80_000);
+    assert_eq!(may1_bs["liability_total"], 80_000);
+    assert_eq!(may1_bs["current_earnings"], 0);
+    assert_eq!(
+        may1_bs["liabilities"][0]["account_id"],
+        UNAPPLIED_CUSTOMER_PAYMENTS_ACCOUNT_ID.to_string()
+    );
+
+    // ── Subcase B: `payment.void` (clearing + fee) then `invoice.void` ───────
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let c2 = app.company(&owner).await;
+    app.open_books(&owner, c2, "2026-01-01").await;
+    let a2 = setup_core_accounts(&app, &owner, c2).await;
+    let cust2 = create_contact(&app, &owner, c2, "Cedar Ridge Co", "customer").await;
+
+    let inv2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "invoice.create",
+            json!({
+                "contact_id": cust2,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Implementation", "quantity": "1", "unit_price_cents": 50_000, "revenue_account_id": a2.rev_a }]
+            }),
+        )
+        .await,
+    );
+    let inv2_id: Uuid = inv2["invoice"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c2, "invoice.post", json!({ "id": inv2_id })).await);
+
+    let pay2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "payment.apply",
+            json!({
+                "contact_id": cust2,
+                "received_at": "2026-03-15T10:00:00Z",
+                "amount_cents": 50_000,
+                "fee_cents": 1_500,
+                "fee_account_id": a2.fees,
+                "receipt_mode": "clearing",
+                "applications": [{ "invoice_id": inv2_id, "amount_cents": 50_000 }],
+            }),
+        )
+        .await,
+    );
+    let pay2_id: Uuid = pay2["payment"]["id"].as_str().unwrap().parse().unwrap();
+
+    close_period_starting(&app, &owner, c2, "2026-03-01").await;
+    let mar2_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await);
+    let mar2_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await);
+    assert_eq!(mar2_pl_before["revenue_total"], 50_000);
+    assert_eq!(mar2_pl_before["expense_total"], 1_500);
+    assert_eq!(mar2_pl_before["net_income"], 48_500);
+
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c2,
+            "payment.void",
+            json!({ "id": pay2_id, "reason": "Returned check" }),
+        )
+        .await,
+    );
+
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await),
+        mar2_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await),
+        mar2_bs_before
+    );
+
+    let may2_pl = cash_pl_snapshot(&app, &owner, c2, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may2_pl["revenue_total"], -50_000);
+    assert_eq!(may2_pl["expense_total"], -1_500);
+    assert_eq!(may2_pl["net_income"], -48_500);
+    let may2_bs = cash_bs_snapshot(&app, &owner, c2, "2026-05-31").await;
+    assert_eq!(may2_bs["in_balance"], true);
+    assert_eq!(may2_bs["asset_total"], 0);
+    assert_eq!(may2_bs["liability_total"], 0);
+    assert_eq!(may2_bs["current_earnings"], 0);
+
+    let inv_check = TestApp::ok(app.run(&owner, c2, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_check["ok"], true);
+}
+
+/// Issue #242 AP matching cases: `vendor_payment.void` (with clearing GL) and
+/// `vendor_payment.unapply` (bank outflow without clearing GL) after March is
+/// closed keep March's cash P&L and balance sheet identical and recognise the
+/// exact expense reversal in May.
+#[tokio::test]
+async fn closed_period_unchanged_after_vendor_payment_unapply_and_void() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+
+    // ── Subcase A: `vendor_payment.void` (post_gl: true) after March close ───
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let c1 = app.company(&owner).await;
+    app.open_books(&owner, c1, "2026-01-01").await;
+    let a1 = setup_core_accounts(&app, &owner, c1).await;
+    let eq1 = create_account(
+        &app,
+        &owner,
+        c1,
+        json!({ "number": "3010", "name": "Owner Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    let vendor1 = create_contact(&app, &owner, c1, "Cascadia Supply", "vendor").await;
+
+    post_je(
+        &app,
+        &owner,
+        c1,
+        json!({
+            "entry_date": "2026-03-01",
+            "memo": "Seed capital",
+            "lines": [
+                { "account_id": a1.bank, "side": "debit", "amount": 100_000 },
+                { "account_id": eq1, "side": "credit", "amount": 100_000 },
+            ]
+        }),
+    )
+    .await;
+
+    let bill1 = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "bill.create",
+            json!({
+                "contact_id": vendor1,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [
+                    { "description": "Materials", "account_id": a1.exp_a, "quantity": "1", "unit_price_cents": 40_000 },
+                    { "description": "Supplies", "account_id": a1.exp_b, "quantity": "1", "unit_price_cents": 20_000 },
+                ]
+            }),
+        )
+        .await,
+    );
+    let bill1_id: Uuid = bill1["bill"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c1, "bill.post", json!({ "id": bill1_id })).await);
+
+    let vp1 = TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "vendor_payment.record",
+            json!({
+                "contact_id": vendor1,
+                "paid_at": "2026-03-15T10:00:00Z",
+                "amount_cents": 60_000,
+            }),
+        )
+        .await,
+    );
+    let vp1_id: Uuid = vp1["vendor_payment"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c1,
+            "vendor_payment.apply",
+            json!({
+                "vendor_payment_id": vp1_id,
+                "post_gl": true,
+                "applications": [{ "bill_id": bill1_id, "amount_cents": 60_000 }],
+            }),
+        )
+        .await,
+    );
+
+    close_period_starting(&app, &owner, c1, "2026-03-01").await;
+    let mar1_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c1, "2026-03-01", "2026-03-31").await);
+    let mar1_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c1, "2026-03-31").await);
+    assert_eq!(mar1_pl_before["expense_total"], 60_000);
+    assert_eq!(mar1_pl_before["net_income"], -60_000);
+    assert_eq!(mar1_bs_before["in_balance"], true);
+    assert_eq!(mar1_bs_before["current_earnings"], -60_000);
+
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            c1,
+            "vendor_payment.void",
+            json!({ "id": vp1_id, "reason": "Stopped check" }),
+        )
+        .await,
+    );
+    // Also void the bill in May — closed March MUST remain identical!
+    TestApp::ok(app.confirm(&owner, c1, "bill.void", json!({ "id": bill1_id })).await);
+
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c1, "2026-03-01", "2026-03-31").await),
+        mar1_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c1, "2026-03-31").await),
+        mar1_bs_before
+    );
+
+    let may1_pl = cash_pl_snapshot(&app, &owner, c1, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may1_pl["expense_total"], -60_000);
+    assert_eq!(may1_pl["net_income"], 60_000);
+    let may1_bs = cash_bs_snapshot(&app, &owner, c1, "2026-05-31").await;
+    assert_eq!(may1_bs["in_balance"], true);
+    assert_eq!(may1_bs["asset_total"], 100_000);
+    assert_eq!(may1_bs["current_earnings"], 0);
+    let may1_tb = cash_tb_snapshot(&app, &owner, c1, "2026-05-31").await;
+    assert!(find_tb_row(&may1_tb, UNAPPLIED_VENDOR_PREPAYMENTS_NUMBER).is_none());
+
+    // ── Subcase B: `vendor_payment.unapply` (post_gl: false) after March close ─
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let c2 = app.company(&owner).await;
+    app.open_books(&owner, c2, "2026-01-01").await;
+    let a2 = setup_core_accounts(&app, &owner, c2).await;
+    let eq2 = create_account(
+        &app,
+        &owner,
+        c2,
+        json!({ "number": "3010", "name": "Owner Equity", "account_type": "equity", "sub_type": "owners_equity" }),
+    )
+    .await;
+    let vendor2 = create_contact(&app, &owner, c2, "Evergreen Materials", "vendor").await;
+
+    post_je(
+        &app,
+        &owner,
+        c2,
+        json!({
+            "entry_date": "2026-03-01",
+            "memo": "Seed capital",
+            "lines": [
+                { "account_id": a2.bank, "side": "debit", "amount": 100_000 },
+                { "account_id": eq2, "side": "credit", "amount": 100_000 },
+            ]
+        }),
+    )
+    .await;
+
+    let bill2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "bill.create",
+            json!({
+                "contact_id": vendor2,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Tools", "account_id": a2.exp_a, "quantity": "1", "unit_price_cents": 40_000 }]
+            }),
+        )
+        .await,
+    );
+    let bill2_id: Uuid = bill2["bill"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c2, "bill.post", json!({ "id": bill2_id })).await);
+
+    post_je(
+        &app,
+        &owner,
+        c2,
+        json!({
+            "entry_date": "2026-03-15",
+            "memo": "Vendor wire",
+            "contact_id": vendor2,
+            "lines": [
+                { "account_id": a2.ap, "side": "debit", "amount": 40_000 },
+                { "account_id": a2.bank, "side": "credit", "amount": 40_000 },
+            ]
+        }),
+    )
+    .await;
+    let vp2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "vendor_payment.record",
+            json!({
+                "contact_id": vendor2,
+                "paid_at": "2026-03-15T10:00:00Z",
+                "amount_cents": 40_000,
+            }),
+        )
+        .await,
+    );
+    let vp2_id: Uuid = vp2["vendor_payment"]["id"].as_str().unwrap().parse().unwrap();
+    let ba2 = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "vendor_payment.apply",
+            json!({
+                "vendor_payment_id": vp2_id,
+                "post_gl": false,
+                "applications": [{ "bill_id": bill2_id, "amount_cents": 40_000 }],
+            }),
+        )
+        .await,
+    );
+    let ba2_id: Uuid = ba2["applications"][0]["id"].as_str().unwrap().parse().unwrap();
+
+    close_period_starting(&app, &owner, c2, "2026-03-01").await;
+    let mar2_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await);
+    let mar2_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await);
+    assert_eq!(mar2_pl_before["expense_total"], 40_000);
+
+    // Refused inside closed March.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c2,
+                "vendor_payment.unapply",
+                json!({ "application_id": ba2_id, "reason": "Too early" }),
+            )
+            .await
+        ),
+        "period_locked"
+    );
+
+    // Advance to May and unapply.
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    let unapplied = TestApp::ok(
+        app.run(
+            &owner,
+            c2,
+            "vendor_payment.unapply",
+            json!({ "application_id": ba2_id, "reason": "Reallocate to another bill" }),
+        )
+        .await,
+    );
+    assert_eq!(unapplied["voided_application"]["voided_on"], "2026-05-10");
+
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c2, "2026-03-01", "2026-03-31").await),
+        mar2_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c2, "2026-03-31").await),
+        mar2_bs_before
+    );
+
+    let may2_pl = cash_pl_snapshot(&app, &owner, c2, "2026-05-01", "2026-05-31").await;
+    assert_eq!(may2_pl["expense_total"], -40_000);
+    assert_eq!(may2_pl["net_income"], 40_000);
+    let may2_bs = cash_bs_snapshot(&app, &owner, c2, "2026-05-31").await;
+    assert_eq!(may2_bs["in_balance"], true);
+    assert_eq!(may2_bs["asset_total"], 100_000); // Bank 60,000 + UNAPPLIED-AP 40,000
+    assert_eq!(may2_bs["current_earnings"], 0);
+    assert!(may2_bs["assets"].as_array().unwrap().iter().any(|row| row["account_id"]
+        == UNAPPLIED_VENDOR_PREPAYMENTS_ACCOUNT_ID.to_string()
+        && row["balance"] == 40_000));
+
+    let inv_check = TestApp::ok(app.run(&owner, c2, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_check["ok"], true);
+}
+
+/// Issue #242 credit-note & debit-note applications + unapplied notes rule:
+/// - Unapplied credit notes and unapplied debit notes have ZERO effect on the
+///   cash P&L and do NOT fabricate `UNAPPLIED-AR` / `UNAPPLIED-AP` balances.
+/// - Applying in March, closing March, and unapplying (and voiding the note)
+///   in May leaves closed March's cash P&L, trial balance, and balance sheet
+///   identical while showing the exact reversal in May.
+#[tokio::test]
+async fn closed_period_unchanged_after_credit_note_and_debit_note_unapply_and_unapplied_notes_zero_on_cash_pl() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 20, 12, 0, 0).unwrap());
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+    let a = setup_core_accounts(&app, &owner, c).await;
+    let customer = create_contact(&app, &owner, c, "Summit Client", "customer").await;
+    let vendor = create_contact(&app, &owner, c, "Alpine Vendor", "vendor").await;
+
+    // Post invoice ($700) + credit note ($700) and bill ($500) + debit note ($500).
+    let inv = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": customer,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Consulting", "quantity": "1", "unit_price_cents": 70_000, "revenue_account_id": a.rev_a }]
+            }),
+        )
+        .await,
+    );
+    let inv_id: Uuid = inv["invoice"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c, "invoice.post", json!({ "id": inv_id })).await);
+
+    let cn = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "credit_note.create",
+            json!({
+                "contact_id": customer,
+                "issue_date": "2026-03-10",
+                "lines": [{ "description": "Credit adjustment", "quantity": "1", "unit_price_cents": 70_000, "revenue_account_id": a.returns }]
+            }),
+        )
+        .await,
+    );
+    let cn_id: Uuid = cn["credit_note"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c, "credit_note.post", json!({ "id": cn_id })).await);
+
+    let bill = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bill.create",
+            json!({
+                "contact_id": vendor,
+                "issue_date": "2026-03-05",
+                "due_date": "2026-04-04",
+                "lines": [{ "description": "Materials", "account_id": a.exp_a, "quantity": "1", "unit_price_cents": 50_000 }]
+            }),
+        )
+        .await,
+    );
+    let bill_id: Uuid = bill["bill"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c, "bill.post", json!({ "id": bill_id })).await);
+
+    let dn = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "debit_note.create",
+            json!({
+                "contact_id": vendor,
+                "issue_date": "2026-03-10",
+                "lines": [{ "description": "Vendor credit", "account_id": a.exp_b, "quantity": "1", "unit_price_cents": 50_000 }]
+            }),
+        )
+        .await,
+    );
+    let dn_id: Uuid = dn["debit_note"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c, "debit_note.post", json!({ "id": dn_id })).await);
+
+    // BEFORE applying either note: cash P&L and cash TB MUST be completely empty!
+    let unapplied_pl = cash_pl_snapshot(&app, &owner, c, "2026-03-01", "2026-03-31").await;
+    assert_eq!(unapplied_pl["revenue_total"], 0);
+    assert_eq!(unapplied_pl["expense_total"], 0);
+    assert_eq!(unapplied_pl["net_income"], 0);
+    let unapplied_tb = cash_tb_snapshot(&app, &owner, c, "2026-03-31").await;
+    assert_eq!(unapplied_tb["in_balance"], true);
+    assert!(unapplied_tb["accounts"].as_array().unwrap().is_empty());
+
+    // Apply both notes on March 15.
+    let cna = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "credit_note.apply",
+            json!({
+                "id": cn_id,
+                "applied_on": "2026-03-15",
+                "applications": [{ "invoice_id": inv_id, "amount_cents": 70_000 }],
+            }),
+        )
+        .await,
+    );
+    let cna_id: Uuid = cna["applications"][0]["id"].as_str().unwrap().parse().unwrap();
+
+    let dna = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "debit_note.apply",
+            json!({
+                "id": dn_id,
+                "applied_on": "2026-03-15",
+                "applications": [{ "bill_id": bill_id, "amount_cents": 50_000 }],
+            }),
+        )
+        .await,
+    );
+    let dna_id: Uuid = dna["applications"][0]["id"].as_str().unwrap().parse().unwrap();
+
+    close_period_starting(&app, &owner, c, "2026-03-01").await;
+
+    let mar_pl_before = strip_meta(cash_pl_snapshot(&app, &owner, c, "2026-03-01", "2026-03-31").await);
+    let mar_tb_before = strip_meta(cash_tb_snapshot(&app, &owner, c, "2026-03-31").await);
+    let mar_bs_before = strip_meta(cash_bs_snapshot(&app, &owner, c, "2026-03-31").await);
+    assert_eq!(find_tb_row(&mar_tb_before, "4010").unwrap()["balance"], 70_000);
+    assert_eq!(find_tb_row(&mar_tb_before, "4050").unwrap()["balance"], -70_000);
+    assert_eq!(find_tb_row(&mar_tb_before, "5010").unwrap()["balance"], 50_000);
+    assert_eq!(find_tb_row(&mar_tb_before, "6100").unwrap()["balance"], -50_000);
+    assert!(find_tb_row(&mar_tb_before, UNAPPLIED_CUSTOMER_PAYMENTS_NUMBER).is_none());
+    assert!(find_tb_row(&mar_tb_before, UNAPPLIED_VENDOR_PREPAYMENTS_NUMBER).is_none());
+
+    // Unapplying inside closed March is refused for both credit notes and debit notes.
+    assert_eq!(
+        code(
+            app.run(&owner, c, "credit_note.unapply", json!({ "application_id": cna_id }))
+                .await
+        ),
+        "period_locked"
+    );
+    assert_eq!(
+        code(
+            app.run(&owner, c, "debit_note.unapply", json!({ "application_id": dna_id }))
+                .await
+        ),
+        "period_locked"
+    );
+
+    // Advance to May: unapply and void both the credit note and the debit note.
+    app.set_now(Utc.with_ymd_and_hms(2026, 5, 10, 12, 0, 0).unwrap());
+    let cn_unapp = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "credit_note.unapply",
+            json!({ "application_id": cna_id, "reason": "Reversing credit" }),
+        )
+        .await,
+    );
+    assert_eq!(cn_unapp["voided_application"]["voided_on"], "2026-05-10");
+    TestApp::ok(app.confirm(&owner, c, "credit_note.void", json!({ "id": cn_id })).await);
+
+    let dn_unapp = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "debit_note.unapply",
+            json!({ "application_id": dna_id, "reason": "Reversing vendor credit" }),
+        )
+        .await,
+    );
+    assert_eq!(dn_unapp["voided_application"]["voided_on"], "2026-05-10");
+    TestApp::ok(app.confirm(&owner, c, "debit_note.void", json!({ "id": dn_id })).await);
+
+    // Closed March cash P&L, TB, and BS are UNCHANGED!
+    assert_eq!(
+        strip_meta(cash_pl_snapshot(&app, &owner, c, "2026-03-01", "2026-03-31").await),
+        mar_pl_before
+    );
+    assert_eq!(
+        strip_meta(cash_tb_snapshot(&app, &owner, c, "2026-03-31").await),
+        mar_tb_before
+    );
+    assert_eq!(
+        strip_meta(cash_bs_snapshot(&app, &owner, c, "2026-03-31").await),
+        mar_bs_before
+    );
+
+    // May GL shows the exact reversals on 2026-05-10 for both Service Revenue and Direct Costs,
+    // and May 31 cash BS & TB tie cleanly with zero balances and zero UNAPPLIED buckets!
+    let may_rev_gl = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.general_ledger",
+            json!({ "account_id": a.rev_a, "from": "2026-05-01", "to": "2026-05-31", "basis": "cash" }),
+        )
+        .await,
+    );
+    assert_eq!(may_rev_gl["opening_balance"], 70_000);
+    assert_eq!(may_rev_gl["closing_balance"], 0);
+    assert_eq!(may_rev_gl["lines"][0]["entry_date"], "2026-05-10");
+    assert_eq!(may_rev_gl["lines"][0]["debit"], 70_000);
+    assert_eq!(may_rev_gl["lines"][0]["cash_basis_event"]["is_reversal"], true);
+
+    let may_exp_gl = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.general_ledger",
+            json!({ "account_id": a.exp_a, "from": "2026-05-01", "to": "2026-05-31", "basis": "cash" }),
+        )
+        .await,
+    );
+    assert_eq!(may_exp_gl["opening_balance"], 50_000);
+    assert_eq!(may_exp_gl["closing_balance"], 0);
+    assert_eq!(may_exp_gl["lines"][0]["entry_date"], "2026-05-10");
+    assert_eq!(may_exp_gl["lines"][0]["credit"], 50_000);
+    assert_eq!(may_exp_gl["lines"][0]["cash_basis_event"]["is_reversal"], true);
+
+    let may_bs = cash_bs_snapshot(&app, &owner, c, "2026-05-31").await;
+    assert_eq!(may_bs["in_balance"], true);
+    assert_eq!(may_bs["asset_total"], 0);
+    assert_eq!(may_bs["liability_total"], 0);
+    assert_eq!(may_bs["current_earnings"], 0);
+
+    let inv_check = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_check["ok"], true);
+}
+
+/// Issue #242 closing entries interaction:
+/// Accrual year-end closing entries (`entry_type: closing`) are excluded from
+/// cash-basis P&L reports (so closed-year and new-year cash P&L figures are
+/// exact) and retained on as-of cash-basis balance sheets so total equity
+/// (`equity_plus_earnings`) always equals true cumulative cash-basis equity and
+/// the balance sheet always ties.
+#[tokio::test]
+async fn accrual_closing_entry_interaction_with_cash_basis_reports() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 25, 12, 0, 0).unwrap());
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2025-01-01").await;
+    let a = setup_core_accounts(&app, &owner, c).await;
+    let retained = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "3200", "name": "Retained Earnings", "account_type": "equity", "sub_type": "retained_earnings" }),
+    )
+    .await;
+    let customer = create_contact(&app, &owner, c, "Harbor Client", "customer").await;
+    let (agent, _key) = app.agent(c, &owner, &[Permission::Read, Permission::Prepare]).await;
+
+    // 2025: Cash sale $500 on Dec 15 + unpaid Invoice $1,000 on Dec 20.
+    post_je(
+        &app,
+        &owner,
+        c,
+        json!({
+            "entry_date": "2025-12-15",
+            "memo": "Cash sale",
+            "lines": [
+                { "account_id": a.bank, "side": "debit", "amount": 50_000 },
+                { "account_id": a.rev_a, "side": "credit", "amount": 50_000 },
+            ]
+        }),
+    )
+    .await;
+    let inv = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": customer,
+                "issue_date": "2025-12-20",
+                "due_date": "2026-01-19",
+                "lines": [{ "description": "Year-end project", "quantity": "1", "unit_price_cents": 100_000, "revenue_account_id": a.rev_a }]
+            }),
+        )
+        .await,
+    );
+    let inv_id: Uuid = inv["invoice"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.confirm(&owner, c, "invoice.post", json!({ "id": inv_id })).await);
+
+    // Create the January 2026 period so `proposal.approve` (which never auto-creates periods) can post on 2026-01-01.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "period.create",
+            json!({ "name": "January 2026", "start_date": "2026-01-01", "end_date": "2026-01-31" }),
+        )
+        .await,
+    );
+
+    // Post accrual year-end closing entry on 2026-01-01 ($1,500 accrual income -> Retained Earnings).
+    let prop = TestApp::ok(
+        app.run(
+            &agent,
+            c,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "title": "Close 2025",
+                "rationale": "Annual year-end close.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_id": retained, "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let prop_id: Uuid = prop["proposal"]["id"].as_str().unwrap().parse().unwrap();
+    let approved = TestApp::ok(app.run(&owner, c, "proposal.approve", json!({ "id": prop_id })).await);
+    assert_eq!(approved["proposal"]["status"], "approved");
+
+    // Customer pays the 2025 invoice in 2026 (Jan 20).
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "payment.apply",
+            json!({
+                "contact_id": customer,
+                "received_at": "2026-01-20T10:00:00Z",
+                "amount_cents": 100_000,
+                "receipt_mode": "clearing",
+                "applications": [{ "invoice_id": inv_id, "amount_cents": 100_000 }],
+            }),
+        )
+        .await,
+    );
+
+    // Cash P&L excludes EntryType::Closing -> 2025 = $500, 2026 = $1,000.
+    let pl_2025 = cash_pl_snapshot(&app, &owner, c, "2025-01-01", "2025-12-31").await;
+    assert_eq!(pl_2025["revenue_total"], 50_000);
+    let pl_2026 = cash_pl_snapshot(&app, &owner, c, "2026-01-01", "2026-01-31").await;
+    assert_eq!(pl_2026["revenue_total"], 100_000);
+
+    // As-of Cash Balance Sheets tie on every date; total equity (`equity_plus_earnings`)
+    // matches cumulative cash earnings ($500 before payment, $1,500 after payment).
+    let bs_2025 = cash_bs_snapshot(&app, &owner, c, "2025-12-31").await;
+    assert_eq!(bs_2025["in_balance"], true);
+    assert_eq!(bs_2025["asset_total"], 50_000);
+    assert_eq!(bs_2025["equity_plus_earnings"], 50_000);
+
+    let bs_jan1 = cash_bs_snapshot(&app, &owner, c, "2026-01-01").await;
+    assert_eq!(bs_jan1["in_balance"], true);
+    assert_eq!(bs_jan1["asset_total"], 50_000);
+    assert_eq!(bs_jan1["equity_total"], 150_000);
+    assert_eq!(bs_jan1["current_earnings"], -100_000);
+    assert_eq!(bs_jan1["equity_plus_earnings"], 50_000);
+
+    let bs_jan31 = cash_bs_snapshot(&app, &owner, c, "2026-01-31").await;
+    assert_eq!(bs_jan31["in_balance"], true);
+    assert_eq!(bs_jan31["asset_total"], 150_000);
+    assert_eq!(bs_jan31["equity_total"], 150_000);
+    assert_eq!(bs_jan31["current_earnings"], 0);
+    assert_eq!(bs_jan31["equity_plus_earnings"], 150_000);
+
+    let inv_check = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_check["ok"], true);
 }
