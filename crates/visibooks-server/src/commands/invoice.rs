@@ -1704,8 +1704,9 @@ fn build_outbound_invoice_email(
 /// existing blob download pattern (`GET /api/blobs/download?token=...` or S3
 /// presigned URL).
 ///
-/// SEAM(#78): Unauthenticated public PDF downloads at
-/// `/public/invoices/:token/pdf` will reuse [`render_invoice_pdf_with_context`].
+/// Unauthenticated public PDF downloads at `/public/invoices/{token}/pdf`
+/// reuse [`render_invoice_pdf_with_context`] via
+/// [`render_public_invoice_pdf_in_tx`].
 async fn pdf(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     let found = invoices::get_by_id(&mut cx.tx, input.id)
         .await?
@@ -2233,4 +2234,59 @@ async fn auto_send_posted_invoice(
             ))
         }
     }
+}
+
+/// Resolves the display tax-rate label for an invoice and its lines inside any
+/// company-scoped transaction.
+pub(crate) async fn resolve_tax_rate_label_in_tx(
+    tx: &mut visibooks_store::Tx,
+    inv: &Invoice,
+    lines: &[InvoiceLine],
+) -> anyhow::Result<Option<String>> {
+    let mut rate_lookup = HashMap::new();
+    for line in lines {
+        if let Some(tid) = line.tax_rate_id
+            && !rate_lookup.contains_key(&tid)
+            && let Some(rate) = tax_rates::get_by_id(tx, tid).await?
+        {
+            rate_lookup.insert(tid, rate.rate_millipercent);
+        }
+    }
+    let line_rates: Vec<Option<i32>> = lines
+        .iter()
+        .map(|l| {
+            l.tax_rate_millipercent_snapshot
+                .or_else(|| l.tax_rate_id.and_then(|id| rate_lookup.get(&id).copied()))
+        })
+        .collect();
+    let default_rate = match inv.default_tax_rate_id {
+        Some(tid) => match rate_lookup.get(&tid).copied() {
+            Some(r) => Some(r),
+            None => tax_rates::get_by_id(tx, tid).await?.map(|t| t.rate_millipercent),
+        },
+        None => None,
+    };
+    Ok(mail::resolve_invoice_tax_rate_label(&line_rates, default_rate))
+}
+
+/// Renders an invoice PDF inside an active company-scoped transaction using
+/// [`render_invoice_pdf_with_context`], returning `(pdf_bytes, filename)`.
+pub(crate) async fn render_public_invoice_pdf_in_tx(
+    tx: &mut visibooks_store::Tx,
+    company_name: &str,
+    inv: &Invoice,
+    contact: &contacts::Contact,
+    lines: &[InvoiceLine],
+) -> anyhow::Result<(Vec<u8>, String)> {
+    let tax_rate_label = resolve_tax_rate_label_in_tx(tx, inv, lines).await?;
+    let render_ctx = InvoiceRenderContext {
+        company_name,
+        inv,
+        lines,
+        contact,
+        tax_rate_label: tax_rate_label.as_deref(),
+    };
+    let bytes = render_invoice_pdf_with_context(&render_ctx);
+    let filename = mail::invoice_pdf_filename(inv.id, inv.invoice_number.as_deref());
+    Ok((bytes, filename))
 }

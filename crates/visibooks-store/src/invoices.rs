@@ -1362,3 +1362,44 @@ pub async fn record_send_status(
         .map_err(map_write_err)?;
     row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
 }
+
+/// Minimal identity resolved from an unauthenticated invoice `payment_token`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicInvoiceRef {
+    pub invoice_id: Uuid,
+    pub company_id: Uuid,
+}
+
+/// Resolves an exact public `payment_token` to `(invoice_id, company_id)`.
+///
+/// Works in an unscoped transaction (`Store::begin_unscoped`) using the narrow
+/// `invoices_payment_token_lookup` SELECT-only RLS policy, immediately
+/// clearing the session setting before returning so no subsequent query in the
+/// same transaction can see the row.
+pub async fn find_company_by_payment_token(tx: &mut Tx, token: &str) -> anyhow::Result<Option<PublicInvoiceRef>> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    sqlx::query("SELECT set_config('visibooks.payment_token', $1, true)")
+        .bind(trimmed)
+        .execute(&mut **tx)
+        .await?;
+
+    let found: Result<Option<(Uuid, Uuid)>, sqlx::Error> = sqlx::query_as(
+        "SELECT id, company_id
+         FROM invoices
+         WHERE payment_token = $1",
+    )
+    .bind(trimmed)
+    .fetch_optional(&mut **tx)
+    .await;
+
+    if found.is_ok() {
+        sqlx::query("SELECT set_config('visibooks.payment_token', '', true)")
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    Ok(found?.map(|(invoice_id, company_id)| PublicInvoiceRef { invoice_id, company_id }))
+}

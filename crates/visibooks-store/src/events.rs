@@ -272,3 +272,31 @@ pub async fn consume_confirm_token(
     .await?;
     Ok(r.rows_affected() == 1)
 }
+
+/// Returns whether an `invoice_viewed` event for `invoice_id` and `ip_address`
+/// was already recorded within the last hour (strictly after `now - 1 hour`).
+/// Must run inside a company-scoped transaction.
+pub async fn has_recent_invoice_view(
+    tx: &mut Tx,
+    invoice_id: Uuid,
+    ip_address: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let cutoff = now - chrono::Duration::hours(1);
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM events
+             WHERE kind = 'invoice_viewed'
+               AND entity_id = $1
+               AND payload->>'ip_address' = $2
+               AND created_at > $3
+         )",
+    )
+    .bind(invoice_id)
+    .bind(ip_address)
+    .bind(cutoff)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}

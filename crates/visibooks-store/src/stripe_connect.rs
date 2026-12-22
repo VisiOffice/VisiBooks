@@ -223,3 +223,21 @@ pub async fn lock_settings_row(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<
         .await?;
     Ok(())
 }
+
+/// Read-only check whether `event_id` has already been recorded in
+/// `processed_stripe_events`. Used as an early short-circuit before calling
+/// external Stripe APIs; atomic deduplication still happens via
+/// [`record_processed_event`] inside the committing transaction.
+pub async fn is_event_processed(tx: &mut Tx, event_id: &str) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM processed_stripe_events
+             WHERE event_id = $1
+         )",
+    )
+    .bind(event_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}

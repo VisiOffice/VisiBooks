@@ -12,8 +12,10 @@ pub mod mcp;
 pub mod organisations;
 pub mod payvy_api;
 pub mod provider;
+pub mod public_invoice;
 pub mod storage;
 pub mod stripe_connect;
+mod stripe_connect_checkout;
 pub mod stripe_payouts;
 pub mod suite_membership;
 
@@ -143,10 +145,7 @@ pub fn router(state: AppState) -> Router {
     let webauth_router = state.webauth.as_ref().map(webauth::Auth::router);
     let hosted = state.is_hosted();
     let mount_membership_webhook = hosted && state.membership_webhook.is_some();
-    // SEAM(#78): Unauthenticated public invoice routes
-    // (`/public/invoices/{token}/view`, `/public/invoices/{token}/pdf`,
-    // `/public/pay/{token}`) and the AWS SES delivery webhook
-    // (`/webhooks/ses`) land in #78.
+    // SEAM(#72-ses): AWS SES delivery webhook (`/webhooks/ses`) lands with #72.
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
@@ -160,6 +159,14 @@ pub fn router(state: AppState) -> Router {
             "/mcp",
             post(mcp::handle).layer(DefaultBodyLimit::max(MAX_COMMAND_BODY_BYTES)),
         )
+        .route("/public/invoices/{token}/view", get(public_invoice::view))
+        .route("/public/invoices/{token}/pdf", get(public_invoice::pdf))
+        .route("/public/pay/{token}", get(public_invoice::pay))
+        .route(
+            "/public/pay/{token}/checkout",
+            post(public_invoice::create_checkout),
+        )
+        .route("/public/pay/{token}/success", get(public_invoice::success))
         .route(
             stripe_connect::STRIPE_CONNECT_WEBHOOK_PATH,
             post(stripe_connect::handle_webhook)

@@ -32,6 +32,8 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
+use uuid::Uuid;
+use visibooks_domain::Cents;
 use visibooks_domain::stripe_connect::{parse_stripe_webhook_event, verify_stripe_webhook_signature};
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::stripe_connect as store_connect;
@@ -67,6 +69,59 @@ pub struct ConnectedAccount {
 pub struct AccountLink {
     pub url: String,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Request parameters for creating a Stripe Checkout Session on a connected
+/// account (`POST /v1/checkout/sessions` with `Stripe-Account`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateCheckoutSessionRequest {
+    pub account_id: String,
+    pub currency: String,
+    pub line_item_name: String,
+    pub unit_amount_cents: Cents,
+    pub payment_method_types: Vec<String>,
+    pub request_three_d_secure: String,
+    pub application_fee_amount_cents: Cents,
+    pub invoice_id: Uuid,
+    pub company_id: Uuid,
+    pub customer_email: Option<String>,
+    pub success_url: String,
+    pub cancel_url: String,
+}
+
+/// Stripe Checkout Session returned by `create_checkout_session`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutSession {
+    pub id: String,
+    pub url: String,
+}
+
+/// Balance transaction fee breakdown attached to a settled Stripe charge.
+/// Every amount is integer cents straight from Stripe (never computed by us).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripePaymentBalanceTransaction {
+    pub id: String,
+    pub amount_cents: Cents,
+    pub fee_cents: Cents,
+    pub net_cents: Cents,
+}
+
+/// Stripe PaymentIntent retrieved from a connected account with
+/// `expand[]=latest_charge.balance_transaction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripePaymentIntent {
+    pub id: String,
+    pub amount_cents: Cents,
+    pub payment_method_types: Vec<String>,
+    /// Actual payment method type on `latest_charge.payment_method_details.type`
+    /// when available (e.g. `"card"` or `"us_bank_account"`).
+    pub charge_payment_method_type: Option<String>,
+    /// Expanded balance transaction from `latest_charge.balance_transaction`,
+    /// when already created by Stripe.
+    pub balance_transaction: Option<StripePaymentBalanceTransaction>,
+    /// Unexpanded balance transaction ID (`txn_...`) when Stripe returned a
+    /// string reference instead of an expanded object.
+    pub balance_transaction_id: Option<String>,
 }
 
 /// Result of attempting to deauthorize a connected account at Stripe.
@@ -119,6 +174,29 @@ pub trait StripeConnect: Send + Sync {
     /// Deauthorizes our platform from the connected account (`POST /oauth/deauthorize`)
     /// without deleting the customer's Stripe account.
     fn deauthorize<'a>(&'a self, account_id: &'a str) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>>;
+
+    /// Creates a Checkout Session (`POST /v1/checkout/sessions`) on the
+    /// company's connected account (`Stripe-Account` header).
+    fn create_checkout_session<'a>(
+        &'a self,
+        req: &'a CreateCheckoutSessionRequest,
+    ) -> BoxFuture<'a, Result<CheckoutSession, StripeConnectError>>;
+
+    /// Retrieves a PaymentIntent (`GET /v1/payment_intents/{id}` with
+    /// `expand[]=latest_charge.balance_transaction`) on the connected account.
+    fn retrieve_payment_intent<'a>(
+        &'a self,
+        account_id: &'a str,
+        payment_intent_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentIntent, StripeConnectError>>;
+
+    /// Retrieves a single balance transaction (`GET /v1/balance_transactions/{id}`)
+    /// on the connected account to read Stripe's exact fee in integer cents.
+    fn retrieve_balance_transaction<'a>(
+        &'a self,
+        account_id: &'a str,
+        balance_transaction_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentBalanceTransaction, StripeConnectError>>;
 }
 
 /// Default [`StripeConnect`] when Stripe Connect is not configured.
@@ -151,6 +229,29 @@ impl StripeConnect for UnconfiguredStripeConnect {
         _account_id: &'a str,
     ) -> BoxFuture<'a, Result<DeauthorizeOutcome, StripeConnectError>> {
         Box::pin(async { Ok(DeauthorizeOutcome::Skipped) })
+    }
+
+    fn create_checkout_session<'a>(
+        &'a self,
+        _req: &'a CreateCheckoutSessionRequest,
+    ) -> BoxFuture<'a, Result<CheckoutSession, StripeConnectError>> {
+        Box::pin(async { Err(StripeConnectError::NotConfigured) })
+    }
+
+    fn retrieve_payment_intent<'a>(
+        &'a self,
+        _account_id: &'a str,
+        _payment_intent_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentIntent, StripeConnectError>> {
+        Box::pin(async { Err(StripeConnectError::NotConfigured) })
+    }
+
+    fn retrieve_balance_transaction<'a>(
+        &'a self,
+        _account_id: &'a str,
+        _balance_transaction_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentBalanceTransaction, StripeConnectError>> {
+        Box::pin(async { Err(StripeConnectError::NotConfigured) })
     }
 }
 
@@ -321,16 +422,51 @@ impl HttpStripeConnect {
             .map_err(|e| StripeConnectError::Config(format!("failed to build deauthorize URL: {e}")))
     }
 
+    fn checkout_sessions_url(&self) -> Result<Url, StripeConnectError> {
+        Url::parse(&format!("{}/v1/checkout/sessions", self.api_base_url))
+            .map_err(|e| StripeConnectError::Config(format!("failed to build checkout_sessions URL: {e}")))
+    }
+
+    fn payment_intent_url(&self, payment_intent_id: &str) -> Result<Url, StripeConnectError> {
+        let clean = validate_account_id_segment(payment_intent_id)?;
+        let mut url = Url::parse(&format!("{}/v1/payment_intents/{clean}", self.api_base_url))
+            .map_err(|e| StripeConnectError::Config(format!("failed to build payment_intent URL: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("expand[]", "latest_charge.balance_transaction");
+        Ok(url)
+    }
+
+    fn balance_transaction_url(&self, balance_transaction_id: &str) -> Result<Url, StripeConnectError> {
+        let clean = validate_account_id_segment(balance_transaction_id)?;
+        Url::parse(&format!("{}/v1/balance_transactions/{clean}", self.api_base_url))
+            .map_err(|e| StripeConnectError::Config(format!("failed to build balance_transaction URL: {e}")))
+    }
+
     async fn post_form_json<T: for<'de> Deserialize<'de>>(
         &self,
         url: Url,
         form: &[(&str, &str)],
     ) -> Result<T, StripeConnectError> {
-        let resp = self
+        let pairs: Vec<(String, String)> = form.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        self.post_form_json_for_account(url, &pairs, None).await
+    }
+
+    async fn post_form_json_for_account<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: Url,
+        form: &[(String, String)],
+        stripe_account: Option<&str>,
+    ) -> Result<T, StripeConnectError> {
+        let mut req = self
             .http
             .post(url)
             .header(AUTHORIZATION, format!("Bearer {}", self.secret_key))
-            .header(ACCEPT, "application/json")
+            .header(ACCEPT, "application/json");
+        if let Some(acct) = stripe_account {
+            let clean = validate_account_id_segment(acct)?;
+            req = req.header("Stripe-Account", clean);
+        }
+        let resp = req
             .form(form)
             .send()
             .await
@@ -354,11 +490,24 @@ impl HttpStripeConnect {
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: Url) -> Result<T, StripeConnectError> {
-        let resp = self
+        self.get_json_for_account(url, None).await
+    }
+
+    async fn get_json_for_account<T: for<'de> Deserialize<'de>>(
+        &self,
+        url: Url,
+        stripe_account: Option<&str>,
+    ) -> Result<T, StripeConnectError> {
+        let mut req = self
             .http
             .get(url)
             .header(AUTHORIZATION, format!("Bearer {}", self.secret_key))
-            .header(ACCEPT, "application/json")
+            .header(ACCEPT, "application/json");
+        if let Some(acct) = stripe_account {
+            let clean = validate_account_id_segment(acct)?;
+            req = req.header("Stripe-Account", clean);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| StripeConnectError::Transport(e.without_url().to_string()))?;
@@ -379,6 +528,64 @@ impl HttpStripeConnect {
 
         serde_json::from_str::<T>(&body).map_err(|e| StripeConnectError::InvalidResponse(e.to_string()))
     }
+}
+
+/// Builds the exact form-encoded parameters for `POST /v1/checkout/sessions`.
+pub fn build_checkout_session_form(req: &CreateCheckoutSessionRequest) -> Vec<(String, String)> {
+    let mut form = Vec::with_capacity(20);
+    form.push(("mode".into(), "payment".into()));
+
+    let mut has_card = false;
+    for (idx, method) in req.payment_method_types.iter().enumerate() {
+        if method.eq_ignore_ascii_case("card") {
+            has_card = true;
+        }
+        form.push((format!("payment_method_types[{idx}]"), method.clone()));
+    }
+    if has_card && !req.request_three_d_secure.trim().is_empty() {
+        form.push((
+            "payment_method_options[card][request_three_d_secure]".into(),
+            req.request_three_d_secure.trim().to_owned(),
+        ));
+    }
+
+    form.push((
+        "line_items[0][price_data][currency]".into(),
+        req.currency.trim().to_ascii_lowercase(),
+    ));
+    form.push((
+        "line_items[0][price_data][product_data][name]".into(),
+        req.line_item_name.clone(),
+    ));
+    form.push((
+        "line_items[0][price_data][unit_amount]".into(),
+        req.unit_amount_cents.0.to_string(),
+    ));
+    form.push(("line_items[0][quantity]".into(), "1".into()));
+
+    form.push((
+        "payment_intent_data[application_fee_amount]".into(),
+        req.application_fee_amount_cents.0.to_string(),
+    ));
+    form.push((
+        "payment_intent_data[metadata][invoice_id]".into(),
+        req.invoice_id.to_string(),
+    ));
+    form.push((
+        "payment_intent_data[metadata][company_id]".into(),
+        req.company_id.to_string(),
+    ));
+
+    form.push(("metadata[invoice_id]".into(), req.invoice_id.to_string()));
+    form.push(("metadata[company_id]".into(), req.company_id.to_string()));
+    form.push(("success_url".into(), req.success_url.clone()));
+    form.push(("cancel_url".into(), req.cancel_url.clone()));
+
+    if let Some(email) = req.customer_email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("customer_email".into(), email.to_owned()));
+    }
+
+    form
 }
 
 impl StripeConnect for HttpStripeConnect {
@@ -436,6 +643,158 @@ impl StripeConnect for HttpStripeConnect {
                 .post_form_json(url, &[("client_id", client_id.as_str()), ("stripe_user_id", clean)])
                 .await?;
             Ok(DeauthorizeOutcome::Deauthorized)
+        })
+    }
+
+    fn create_checkout_session<'a>(
+        &'a self,
+        req: &'a CreateCheckoutSessionRequest,
+    ) -> BoxFuture<'a, Result<CheckoutSession, StripeConnectError>> {
+        Box::pin(async move {
+            let url = self.checkout_sessions_url()?;
+            let form = build_checkout_session_form(req);
+            let dto: StripeCheckoutSessionDto = self
+                .post_form_json_for_account(url, &form, Some(&req.account_id))
+                .await?;
+            dto.into_domain()
+        })
+    }
+
+    fn retrieve_payment_intent<'a>(
+        &'a self,
+        account_id: &'a str,
+        payment_intent_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentIntent, StripeConnectError>> {
+        Box::pin(async move {
+            let url = self.payment_intent_url(payment_intent_id)?;
+            let dto: StripePaymentIntentDto = self.get_json_for_account(url, Some(account_id)).await?;
+            dto.into_domain()
+        })
+    }
+
+    fn retrieve_balance_transaction<'a>(
+        &'a self,
+        account_id: &'a str,
+        balance_transaction_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentBalanceTransaction, StripeConnectError>> {
+        Box::pin(async move {
+            let url = self.balance_transaction_url(balance_transaction_id)?;
+            let dto: StripeBalanceTransactionDto = self.get_json_for_account(url, Some(account_id)).await?;
+            dto.into_domain()
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StripeCheckoutSessionDto {
+    id: String,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+impl StripeCheckoutSessionDto {
+    fn into_domain(self) -> Result<CheckoutSession, StripeConnectError> {
+        let id = self.id.trim().to_owned();
+        if id.is_empty() {
+            return Err(StripeConnectError::InvalidResponse(
+                "Stripe checkout session response had empty id".into(),
+            ));
+        }
+        let url = self
+            .url
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| StripeConnectError::InvalidResponse("Stripe checkout session response had no url".into()))?;
+        Ok(CheckoutSession { id, url })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StripeBalanceTransactionDto {
+    id: String,
+    #[serde(default)]
+    amount: i64,
+    #[serde(default)]
+    fee: i64,
+    #[serde(default)]
+    net: i64,
+}
+
+impl StripeBalanceTransactionDto {
+    fn into_domain(self) -> Result<StripePaymentBalanceTransaction, StripeConnectError> {
+        let id = self.id.trim().to_owned();
+        if id.is_empty() {
+            return Err(StripeConnectError::InvalidResponse(
+                "Stripe balance transaction response had empty id".into(),
+            ));
+        }
+        Ok(StripePaymentBalanceTransaction {
+            id,
+            amount_cents: Cents(self.amount),
+            fee_cents: Cents(self.fee),
+            net_cents: Cents(self.net),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StripePaymentIntentDto {
+    id: String,
+    #[serde(default)]
+    amount: i64,
+    #[serde(default)]
+    payment_method_types: Vec<String>,
+    #[serde(default)]
+    latest_charge: Option<Value>,
+}
+
+impl StripePaymentIntentDto {
+    fn into_domain(self) -> Result<StripePaymentIntent, StripeConnectError> {
+        let id = self.id.trim().to_owned();
+        if id.is_empty() {
+            return Err(StripeConnectError::InvalidResponse(
+                "Stripe payment intent response had empty id".into(),
+            ));
+        }
+        let mut charge_payment_method_type = None;
+        let mut balance_transaction = None;
+        let mut balance_transaction_id = None;
+
+        if let Some(Value::Object(charge)) = self.latest_charge {
+            charge_payment_method_type = charge
+                .get("payment_method_details")
+                .and_then(|d| d.get("type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            match charge.get("balance_transaction") {
+                Some(Value::Object(bt_obj)) => {
+                    let bt_dto: StripeBalanceTransactionDto =
+                        serde_json::from_value(Value::Object(bt_obj.clone()))
+                            .map_err(|e| StripeConnectError::InvalidResponse(e.to_string()))?;
+                    let bt = bt_dto.into_domain()?;
+                    balance_transaction_id = Some(bt.id.clone());
+                    balance_transaction = Some(bt);
+                }
+                Some(Value::String(bt_id)) => {
+                    let t = bt_id.trim();
+                    if !t.is_empty() {
+                        balance_transaction_id = Some(t.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(StripePaymentIntent {
+            id,
+            amount_cents: Cents(self.amount),
+            payment_method_types: self.payment_method_types,
+            charge_payment_method_type,
+            balance_transaction,
+            balance_transaction_id,
         })
     }
 }
@@ -608,7 +967,19 @@ pub async fn handle_webhook(State(state): State<AppState>, headers: HeaderMap, b
         }
     };
 
-    // 3. Dedupe by event ID and apply effects atomically in one transaction.
+    // 3. Checkout session events run through the payment command pipeline
+    //    (performing Stripe API lookups outside DB transactions, then
+    //    committing processed_stripe_events + payment + GL atomically).
+    if matches!(
+        event.event_type.as_str(),
+        "checkout.session.completed"
+            | "checkout.session.async_payment_succeeded"
+            | "checkout.session.async_payment_failed"
+    ) {
+        return crate::stripe_connect_checkout::handle_checkout_event(&state, &event, now).await;
+    }
+
+    // 4. Dedupe by event ID and apply effects atomically in one transaction.
     let mut tx = match state.store.begin_unscoped().await {
         Ok(tx) => tx,
         Err(err) => {
@@ -728,10 +1099,6 @@ pub async fn handle_webhook(State(state): State<AppState>, headers: HeaderMap, b
             }
         }
     }
-    // SEAM(#78): `checkout.session.completed`,
-    // `checkout.session.async_payment_succeeded`, and
-    // `checkout.session.async_payment_failed` land with public invoice
-    // checkout (#78).
 
     if let Err(err) = tx.commit().await {
         tracing::error!(error = ?err, event_id = %event.id, "failed to commit Stripe Connect webhook");
@@ -765,19 +1132,28 @@ pub struct RecordedAccountLinkCall {
 }
 
 static NEXT_FAKE_ACCOUNT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_FAKE_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default)]
 struct FakeStripeConnectState {
     accounts: HashMap<String, ConnectedAccount>,
+    payment_intents: HashMap<(String, String), StripePaymentIntent>,
+    balance_transactions: HashMap<(String, String), StripePaymentBalanceTransaction>,
     created_account_ids: Vec<String>,
     account_link_calls: Vec<RecordedAccountLinkCall>,
     retrieve_calls: Vec<String>,
     deauthorize_calls: Vec<String>,
+    checkout_session_calls: Vec<CreateCheckoutSessionRequest>,
+    retrieve_payment_intent_calls: Vec<(String, String)>,
+    retrieve_balance_transaction_calls: Vec<(String, String)>,
     deauthorize_skipped: bool,
     fail_create_account: Option<String>,
     fail_create_account_link: Option<String>,
     fail_retrieve_account: Option<String>,
     fail_deauthorize: Option<String>,
+    fail_create_checkout_session: Option<String>,
+    fail_retrieve_payment_intent: Option<String>,
+    fail_retrieve_balance_transaction: Option<String>,
 }
 
 /// Pure in-memory fake [`StripeConnect`] for unit and integration tests.
@@ -886,6 +1262,67 @@ impl FakeStripeConnect {
             .accounts
             .contains_key(account_id)
     }
+
+    pub fn set_payment_intent(&self, account_id: &str, pi: StripePaymentIntent) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .payment_intents
+            .insert((account_id.to_owned(), pi.id.clone()), pi);
+    }
+
+    pub fn set_balance_transaction(&self, account_id: &str, bt: StripePaymentBalanceTransaction) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .balance_transactions
+            .insert((account_id.to_owned(), bt.id.clone()), bt);
+    }
+
+    pub fn fail_create_checkout_session(&self, message: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_create_checkout_session = message;
+    }
+
+    pub fn fail_retrieve_payment_intent(&self, message: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_retrieve_payment_intent = message;
+    }
+
+    pub fn fail_retrieve_balance_transaction(&self, message: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_retrieve_balance_transaction = message;
+    }
+
+    pub fn checkout_session_calls(&self) -> Vec<CreateCheckoutSessionRequest> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkout_session_calls
+            .clone()
+    }
+
+    pub fn retrieve_payment_intent_calls(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retrieve_payment_intent_calls
+            .clone()
+    }
+
+    pub fn retrieve_balance_transaction_calls(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retrieve_balance_transaction_calls
+            .clone()
+    }
 }
 
 impl StripeConnect for FakeStripeConnect {
@@ -967,6 +1404,69 @@ impl StripeConnect for FakeStripeConnect {
             // deauthorizing revokes platform access without deleting the
             // customer's Stripe account.
             Ok(DeauthorizeOutcome::Deauthorized)
+        })
+    }
+
+    fn create_checkout_session<'a>(
+        &'a self,
+        req: &'a CreateCheckoutSessionRequest,
+    ) -> BoxFuture<'a, Result<CheckoutSession, StripeConnectError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref msg) = st.fail_create_checkout_session {
+                return Err(StripeConnectError::Transport(msg.clone()));
+            }
+            st.checkout_session_calls.push(req.clone());
+            let seq = NEXT_FAKE_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let id = format!("cs_fake_{seq:04}");
+            Ok(CheckoutSession {
+                url: format!("https://checkout.stripe.test/c/pay/{id}"),
+                id,
+            })
+        })
+    }
+
+    fn retrieve_payment_intent<'a>(
+        &'a self,
+        account_id: &'a str,
+        payment_intent_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentIntent, StripeConnectError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.retrieve_payment_intent_calls
+                .push((account_id.to_owned(), payment_intent_id.to_owned()));
+            if let Some(ref msg) = st.fail_retrieve_payment_intent {
+                return Err(StripeConnectError::Transport(msg.clone()));
+            }
+            st.payment_intents
+                .get(&(account_id.to_owned(), payment_intent_id.to_owned()))
+                .cloned()
+                .ok_or_else(|| StripeConnectError::HttpStatus {
+                    status: 404,
+                    message: format!("No such payment_intent: {payment_intent_id}"),
+                })
+        })
+    }
+
+    fn retrieve_balance_transaction<'a>(
+        &'a self,
+        account_id: &'a str,
+        balance_transaction_id: &'a str,
+    ) -> BoxFuture<'a, Result<StripePaymentBalanceTransaction, StripeConnectError>> {
+        Box::pin(async move {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.retrieve_balance_transaction_calls
+                .push((account_id.to_owned(), balance_transaction_id.to_owned()));
+            if let Some(ref msg) = st.fail_retrieve_balance_transaction {
+                return Err(StripeConnectError::Transport(msg.clone()));
+            }
+            st.balance_transactions
+                .get(&(account_id.to_owned(), balance_transaction_id.to_owned()))
+                .cloned()
+                .ok_or_else(|| StripeConnectError::HttpStatus {
+                    status: 404,
+                    message: format!("No such balance_transaction: {balance_transaction_id}"),
+                })
         })
     }
 }
@@ -1103,5 +1603,140 @@ mod tests {
         let outcome = fake.deauthorize(&created.id).await.unwrap();
         assert_eq!(outcome, DeauthorizeOutcome::Deauthorized);
         assert!(fake.account_still_exists(&created.id));
+    }
+
+    #[test]
+    fn checkout_session_form_urls_and_payment_intent_dtos_work() {
+        let client = HttpStripeConnect::new(StripeConnectHttpConfig {
+            api_base_url: "https://api.stripe.com".into(),
+            connect_base_url: "https://connect.stripe.com".into(),
+            secret_key: "sk_test_fake_secret".into(),
+            client_id: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            client.checkout_sessions_url().unwrap().as_str(),
+            "https://api.stripe.com/v1/checkout/sessions"
+        );
+        assert_eq!(
+            client.payment_intent_url("pi_test_123").unwrap().as_str(),
+            "https://api.stripe.com/v1/payment_intents/pi_test_123?expand%5B%5D=latest_charge.balance_transaction"
+        );
+        assert!(client.payment_intent_url("../evil").is_err());
+        assert_eq!(
+            client.balance_transaction_url("txn_test_123").unwrap().as_str(),
+            "https://api.stripe.com/v1/balance_transactions/txn_test_123"
+        );
+        assert!(client.balance_transaction_url("bad/id").is_err());
+
+        let inv_id = Uuid::now_v7();
+        let co_id = Uuid::now_v7();
+        let form = build_checkout_session_form(&CreateCheckoutSessionRequest {
+            account_id: "acct_test_1".into(),
+            currency: "USD".into(),
+            line_item_name: "Invoice INV-00010".into(),
+            unit_amount_cents: Cents(125_000),
+            payment_method_types: vec!["card".into(), "us_bank_account".into()],
+            request_three_d_secure: "any".into(),
+            application_fee_amount_cents: Cents::ZERO,
+            invoice_id: inv_id,
+            company_id: co_id,
+            customer_email: Some("ap@harbor.test".into()),
+            success_url: "https://books.example.test/public/pay/tok/success?session_id={CHECKOUT_SESSION_ID}".into(),
+            cancel_url: "https://books.example.test/public/pay/tok".into(),
+        });
+        assert!(form.contains(&("mode".into(), "payment".into())));
+        assert!(form.contains(&("payment_method_types[0]".into(), "card".into())));
+        assert!(form.contains(&("payment_method_types[1]".into(), "us_bank_account".into())));
+        assert!(form.contains(&(
+            "payment_method_options[card][request_three_d_secure]".into(),
+            "any".into()
+        )));
+        assert!(form.contains(&("line_items[0][price_data][currency]".into(), "usd".into())));
+        assert!(form.contains(&(
+            "line_items[0][price_data][product_data][name]".into(),
+            "Invoice INV-00010".into()
+        )));
+        assert!(form.contains(&("line_items[0][price_data][unit_amount]".into(), "125000".into())));
+        assert!(form.contains(&("line_items[0][quantity]".into(), "1".into())));
+        assert!(form.contains(&("payment_intent_data[application_fee_amount]".into(), "0".into())));
+        assert!(form.contains(&("payment_intent_data[metadata][invoice_id]".into(), inv_id.to_string())));
+        assert!(form.contains(&("payment_intent_data[metadata][company_id]".into(), co_id.to_string())));
+        assert!(form.contains(&("metadata[invoice_id]".into(), inv_id.to_string())));
+        assert!(form.contains(&("metadata[company_id]".into(), co_id.to_string())));
+        assert!(form.contains(&("customer_email".into(), "ap@harbor.test".into())));
+
+        // ACH-only checkout omits card-only 3DS option.
+        let ach_only_form = build_checkout_session_form(&CreateCheckoutSessionRequest {
+            account_id: "acct_test_1".into(),
+            currency: "USD".into(),
+            line_item_name: "Invoice INV-00011".into(),
+            unit_amount_cents: Cents(50_000),
+            payment_method_types: vec!["us_bank_account".into()],
+            request_three_d_secure: "any".into(),
+            application_fee_amount_cents: Cents::ZERO,
+            invoice_id: inv_id,
+            company_id: co_id,
+            customer_email: None,
+            success_url: "https://books.example.test/public/pay/tok/success".into(),
+            cancel_url: "https://books.example.test/public/pay/tok".into(),
+        });
+        assert!(!ach_only_form
+            .iter()
+            .any(|(k, _)| k == "payment_method_options[card][request_three_d_secure]"));
+
+        // Expanded PaymentIntent fixture (card with balance transaction).
+        let pi_expanded: StripePaymentIntentDto = serde_json::from_str(
+            r#"{
+                "id": "pi_test_card_1",
+                "amount": 100000,
+                "payment_method_types": ["card"],
+                "latest_charge": {
+                    "id": "ch_test_1",
+                    "payment_method_details": { "type": "card" },
+                    "balance_transaction": {
+                        "id": "txn_test_1",
+                        "amount": 100000,
+                        "fee": 2930,
+                        "net": 97070
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let pi_expanded = pi_expanded.into_domain().unwrap();
+        assert_eq!(pi_expanded.charge_payment_method_type.as_deref(), Some("card"));
+        assert_eq!(
+            pi_expanded.balance_transaction,
+            Some(StripePaymentBalanceTransaction {
+                id: "txn_test_1".into(),
+                amount_cents: Cents(100_000),
+                fee_cents: Cents(2_930),
+                net_cents: Cents(97_070),
+            })
+        );
+
+        // Pending ACH fixture (balance_transaction is null until settlement).
+        let pi_pending_ach: StripePaymentIntentDto = serde_json::from_str(
+            r#"{
+                "id": "pi_test_ach_1",
+                "amount": 320000,
+                "payment_method_types": ["us_bank_account"],
+                "latest_charge": {
+                    "id": "ch_test_ach_1",
+                    "payment_method_details": { "type": "us_bank_account" },
+                    "balance_transaction": null
+                }
+            }"#,
+        )
+        .unwrap();
+        let pi_pending_ach = pi_pending_ach.into_domain().unwrap();
+        assert_eq!(
+            pi_pending_ach.charge_payment_method_type.as_deref(),
+            Some("us_bank_account")
+        );
+        assert_eq!(pi_pending_ach.balance_transaction, None);
+        assert_eq!(pi_pending_ach.balance_transaction_id, None);
     }
 }
