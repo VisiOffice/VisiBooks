@@ -371,6 +371,17 @@ impl TableImporter for PaymentsImporter {
                             ),
                         );
                     }
+                    Err(WriteError::DuplicateProcessorId) => {
+                        outcome.record_skipped();
+                        outcome.flag(
+                            rails_id,
+                            "duplicate_processor_id",
+                            format!(
+                                "Rails payment {rails_id} collides on processor/processor_id ({:?}/{:?}); skipped",
+                                processor, processor_id
+                            ),
+                        );
+                    }
                     Err(
                         WriteError::DuplicateActiveApplication
                         | WriteError::ImmutableApplication
@@ -649,7 +660,11 @@ impl TableImporter for PaymentApplicationsImporter {
                             ),
                         );
                     }
-                    Err(WriteError::DuplicateExternalId | WriteError::ImmutableRefund) => {
+                    Err(
+                        WriteError::DuplicateExternalId
+                        | WriteError::DuplicateProcessorId
+                        | WriteError::ImmutableRefund,
+                    ) => {
                         outcome.record_skipped();
                         outcome.flag(
                             rails_id,

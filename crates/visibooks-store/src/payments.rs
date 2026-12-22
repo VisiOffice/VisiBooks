@@ -221,6 +221,7 @@ fn application_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<PaymentAppl
 #[derive(Debug)]
 pub enum WriteError {
     DuplicateExternalId,
+    DuplicateProcessorId,
     DuplicateActiveApplication,
     ImmutableApplication,
     ImmutableRefund,
@@ -234,6 +235,7 @@ impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WriteError::DuplicateExternalId => f.write_str("duplicate external_id for company and external_source"),
+            WriteError::DuplicateProcessorId => f.write_str("duplicate processor_id for company and processor"),
             WriteError::DuplicateActiveApplication => {
                 f.write_str("payment already has an active application to this invoice")
             }
@@ -257,6 +259,9 @@ fn map_write_err(e: sqlx::Error) -> WriteError {
                     "payments_company_external_source_id_unique" | "payments_company_external_id_no_source_unique",
                 ) => {
                     return WriteError::DuplicateExternalId;
+                }
+                Some("payments_company_processor_id_unique") => {
+                    return WriteError::DuplicateProcessorId;
                 }
                 Some("payment_applications_active_payment_invoice") => {
                     return WriteError::DuplicateActiveApplication;
@@ -1588,6 +1593,44 @@ pub async fn find_default_bank_cash_account(
          LIMIT 1",
     )
     .bind(clearing_account_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(account_from_row).transpose()
+}
+
+/// Finds a payment in the current company by `(processor, processor_id)`
+/// (e.g. `("stripe_connect", "cs_...")`). Used for checkout webhook
+/// idempotency and async ACH settlement/failure updates.
+pub async fn find_by_processor_id(tx: &mut Tx, processor: &str, processor_id: &str) -> anyhow::Result<Option<Payment>> {
+    let sql = format!(
+        "SELECT {PAYMENT_COLS} \
+         FROM payments \
+         WHERE processor = $1 AND processor_id = $2 \
+         LIMIT 1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(processor)
+        .bind(processor_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(payment_from_row).transpose()
+}
+
+/// Finds the first active expense account whose name contains
+/// `"processing fee"` (case-insensitive), matching Rails' fallback when
+/// `company_settings.processing_fee_account_id` is unset.
+pub async fn find_processing_fee_account(tx: &mut Tx) -> anyhow::Result<Option<Account>> {
+    let row = sqlx::query(
+        "SELECT id, number, name, account_type, sub_type, normal_balance, active,
+                cash_flow_category, is_1099_reportable, parent_id,
+                counterparty_company_id, faces_owner, created_at, updated_at
+         FROM accounts
+         WHERE account_type = 'expense'
+           AND active = true
+           AND name ILIKE '%processing fee%'
+         ORDER BY number ASC, id ASC
+         LIMIT 1",
+    )
     .fetch_optional(&mut **tx)
     .await?;
     row.as_ref().map(account_from_row).transpose()

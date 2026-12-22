@@ -67,6 +67,10 @@ fn write_err(e: WriteError) -> CommandError {
             "duplicate_external_id",
             "a payment with this external_source and external_id already exists in this company",
         ),
+        WriteError::DuplicateProcessorId => CommandError::refused(
+            "duplicate_processor_id",
+            "a payment with this processor and processor_id already exists in this company",
+        ),
         WriteError::DuplicateActiveApplication => CommandError::refused(
             "application_already_exists",
             "payment already has an active application to this invoice",
@@ -2567,4 +2571,25 @@ async fn refund_void(cx: &mut Cx<'_>, input: RefundVoidInput) -> Result<Value, C
         "credit_note_reversal_entry_id": credit_note_reversal_entry_id,
         "restored_application_count": restored_count,
     }))
+}
+
+/// System-internal entrypoint to the existing `payment.void` logic inside an
+/// active company-scoped [`Cx`], used by inbound Stripe Connect
+/// `checkout.session.async_payment_failed` webhooks (#78) to void a pending
+/// ACH payment without weakening `person_only: true` on `payment.void`.
+pub(crate) async fn void_in_tx(
+    cx: &mut Cx<'_>,
+    id: Uuid,
+    reason: Option<String>,
+    reversal_date: Option<NaiveDate>,
+) -> Result<Value, CommandError> {
+    void(
+        cx,
+        VoidInput {
+            id,
+            reason,
+            reversal_date,
+        },
+    )
+    .await
 }

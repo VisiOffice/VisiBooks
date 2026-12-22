@@ -54,6 +54,9 @@ pub enum EmailKind {
     CreditNotePosted,
     PaymentReceipt,
     ContactStatement,
+    PaymentInitiated,
+    PaymentFailed,
+    OwnerPaymentNotification,
 }
 
 impl EmailKind {
@@ -64,6 +67,9 @@ impl EmailKind {
             EmailKind::CreditNotePosted => "credit_note_posted",
             EmailKind::PaymentReceipt => "payment_receipt",
             EmailKind::ContactStatement => "contact_statement",
+            EmailKind::PaymentInitiated => "payment_initiated",
+            EmailKind::PaymentFailed => "payment_failed",
+            EmailKind::OwnerPaymentNotification => "owner_payment_notification",
         }
     }
 
@@ -74,6 +80,9 @@ impl EmailKind {
             "credit_note_posted" => EmailKind::CreditNotePosted,
             "payment_receipt" => EmailKind::PaymentReceipt,
             "contact_statement" => EmailKind::ContactStatement,
+            "payment_initiated" => EmailKind::PaymentInitiated,
+            "payment_failed" => EmailKind::PaymentFailed,
+            "owner_payment_notification" => EmailKind::OwnerPaymentNotification,
             _ => return None,
         })
     }
@@ -528,7 +537,7 @@ pub struct InvoiceEmailInput<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvoiceEmailConfig<'a> {
     pub from_email: &'a str,
-    /// Public API origin for `/public/invoices/:token/view` & `/public/pay/:token` (SEAM(#78)).
+    /// Public API origin for `/public/invoices/:token/view` & `/public/pay/:token`.
     pub public_origin: &'a str,
     /// App origin for fallback authenticated `/invoices/:id` link when no payment token exists.
     pub app_origin: &'a str,
@@ -566,7 +575,6 @@ pub fn build_invoice_posted_email(
     let public_origin = cfg.public_origin.trim().trim_end_matches('/');
     let app_origin = cfg.app_origin.trim().trim_end_matches('/');
 
-    // SEAM(#78): public invoice view and pay pages land in #78.
     let (invoice_url, pay_url) = match input.payment_token.map(str::trim).filter(|t| !t.is_empty()) {
         Some(token) => (
             format!("{public_origin}/public/invoices/{token}/view"),

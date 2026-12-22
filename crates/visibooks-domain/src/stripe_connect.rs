@@ -5,10 +5,19 @@
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::Cents;
+use crate::payment::PaymentMethod;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Processor identifier stored on `payments.processor` and
+/// `payments.external_source` for Stripe Connect online invoice payments.
+pub const STRIPE_CONNECT_PROCESSOR_NAME: &str = "stripe_connect";
 
 /// Default account name created for payment clearing on Stripe Connect onboarding.
 pub const DEFAULT_PAYMENT_CLEARING_ACCOUNT_NAME: &str = "Payment Clearing";
@@ -284,6 +293,12 @@ impl StripeWebhookParseError {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawStripeWebhookData {
+    #[serde(default)]
+    object: Value,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawStripeWebhookEvent {
     #[serde(default)]
     id: String,
@@ -291,6 +306,8 @@ struct RawStripeWebhookEvent {
     event_type: String,
     #[serde(default)]
     account: Option<String>,
+    #[serde(default)]
+    data: Option<RawStripeWebhookData>,
 }
 
 /// Validated Stripe Connect webhook event envelope.
@@ -299,6 +316,7 @@ pub struct StripeWebhookEvent {
     pub id: String,
     pub event_type: String,
     pub account: Option<String>,
+    pub data_object: Value,
 }
 
 /// Parses and validates a raw Stripe Connect webhook JSON payload.
@@ -314,11 +332,181 @@ pub fn parse_stripe_webhook_event(raw_body: &[u8]) -> Result<StripeWebhookEvent,
         return Err(StripeWebhookParseError::MissingEventType);
     }
     let account = raw.account.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let data_object = raw.data.map(|d| d.object).unwrap_or(Value::Null);
     Ok(StripeWebhookEvent {
         id,
         event_type,
         account,
+        data_object,
     })
+}
+
+/// Parsed `checkout.session` payload extracted from a Stripe Connect webhook
+/// (`checkout.session.completed`, `checkout.session.async_payment_succeeded`,
+/// or `checkout.session.async_payment_failed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StripeCheckoutSessionEvent {
+    pub id: String,
+    pub payment_intent: Option<String>,
+    pub amount_total_cents: Cents,
+    pub payment_status: String,
+    pub currency: Option<String>,
+    pub invoice_id: Option<Uuid>,
+    pub company_id: Option<Uuid>,
+}
+
+/// Errors when parsing `data.object` for a Stripe Checkout Session webhook.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StripeCheckoutSessionParseError {
+    #[error("checkout session payload must be a JSON object")]
+    NotAnObject,
+    #[error("checkout session id is required")]
+    MissingSessionId,
+    #[error("checkout session amount_total must be a non-negative integer")]
+    InvalidAmountTotal,
+}
+
+/// Parses `event.data.object` for a `checkout.session.*` webhook event.
+pub fn parse_checkout_session_object(
+    obj: &Value,
+) -> Result<StripeCheckoutSessionEvent, StripeCheckoutSessionParseError> {
+    let map = obj.as_object().ok_or(StripeCheckoutSessionParseError::NotAnObject)?;
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(StripeCheckoutSessionParseError::MissingSessionId)?
+        .to_owned();
+
+    // `payment_intent` may be a string ID ("pi_...") or an expanded object
+    // with an `"id"` field.
+    let payment_intent = match map.get("payment_intent") {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Some(Value::Object(pi)) => pi
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+
+    let amount_total_cents = match map.get("amount_total") {
+        None | Some(Value::Null) => Cents::ZERO,
+        Some(v) => {
+            let n = v.as_i64().ok_or(StripeCheckoutSessionParseError::InvalidAmountTotal)?;
+            if n < 0 {
+                return Err(StripeCheckoutSessionParseError::InvalidAmountTotal);
+            }
+            Cents(n)
+        }
+    };
+
+    let payment_status = map
+        .get("payment_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let currency = map
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_uppercase());
+
+    let metadata = map.get("metadata").and_then(Value::as_object);
+    let invoice_id = metadata
+        .and_then(|m| m.get("invoice_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let company_id = metadata
+        .and_then(|m| m.get("company_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(|s| Uuid::parse_str(s).ok());
+
+    Ok(StripeCheckoutSessionEvent {
+        id,
+        payment_intent,
+        amount_total_cents,
+        payment_status,
+        currency,
+        invoice_id,
+        company_id,
+    })
+}
+
+/// Resolves the VisiBooks [`PaymentMethod`] (`Card` or `Ach`) from a Stripe
+/// PaymentIntent's charge payment method type, PaymentIntent
+/// `payment_method_types`, and whether the Checkout Session is asynchronous
+/// (`payment_status == "unpaid"`).
+pub fn resolve_payment_method_from_stripe(
+    charge_payment_method_type: Option<&str>,
+    payment_method_types: &[String],
+    async_payment: bool,
+) -> PaymentMethod {
+    if let Some(pm_type) = charge_payment_method_type.map(str::trim).filter(|s| !s.is_empty()) {
+        if pm_type.eq_ignore_ascii_case("us_bank_account") {
+            return PaymentMethod::Ach;
+        }
+        if pm_type.eq_ignore_ascii_case("card") {
+            return PaymentMethod::Card;
+        }
+    }
+    if payment_method_types
+        .first()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("us_bank_account"))
+    {
+        return PaymentMethod::Ach;
+    }
+    if async_payment
+        && (payment_method_types.is_empty()
+            || payment_method_types
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case("us_bank_account")))
+    {
+        return PaymentMethod::Ach;
+    }
+    PaymentMethod::Card
+}
+
+/// Standardized processing fee description stored on Stripe Connect payments.
+pub fn stripe_fee_description(method: PaymentMethod) -> &'static str {
+    match method {
+        PaymentMethod::Ach => "Stripe ACH processing fee",
+        _ => "Stripe card processing fee",
+    }
+}
+
+/// Split of a completed Stripe Checkout payment against the invoice's current
+/// remaining balance at completion time: `apply_cents = min(gross, balance)`
+/// and `excess_cents = gross - apply_cents` (non-zero when another payment
+/// lowered the invoice balance while checkout was in flight).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckoutApplicationSplit {
+    pub apply_cents: Cents,
+    pub excess_cents: Cents,
+}
+
+/// Re-checks the current invoice balance against the gross checkout amount and
+/// returns both the amount to apply to the invoice (`min(gross, balance)`) and
+/// any explicit overpayment excess (`gross - apply`).
+pub fn compute_checkout_application(gross_cents: Cents, invoice_balance_due_cents: Cents) -> CheckoutApplicationSplit {
+    let gross = Cents(gross_cents.0.max(0));
+    let balance = Cents(invoice_balance_due_cents.0.max(0));
+    let apply_cents = Cents(gross.0.min(balance.0));
+    let excess_cents = Cents(gross.0.saturating_sub(apply_cents.0));
+    CheckoutApplicationSplit {
+        apply_cents,
+        excess_cents,
+    }
 }
 
 #[cfg(test)]
@@ -478,7 +666,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checkout_session_parsing_method_detection_and_overpayment_split() {
+        let inv_id = Uuid::now_v7();
+        let co_id = Uuid::now_v7();
+        let raw = serde_json::json!({
+            "id": "cs_test_001",
+            "payment_intent": "pi_test_001",
+            "amount_total": 125_000,
+            "payment_status": "unpaid",
+            "currency": "usd",
+            "metadata": {
+                "invoice_id": inv_id.to_string(),
+                "company_id": co_id.to_string(),
+            }
+        });
+        let parsed = parse_checkout_session_object(&raw).unwrap();
+        assert_eq!(parsed.id, "cs_test_001");
+        assert_eq!(parsed.payment_intent.as_deref(), Some("pi_test_001"));
+        assert_eq!(parsed.amount_total_cents, Cents(125_000));
+        assert_eq!(parsed.payment_status, "unpaid");
+        assert_eq!(parsed.currency.as_deref(), Some("USD"));
+        assert_eq!(parsed.invoice_id, Some(inv_id));
+        assert_eq!(parsed.company_id, Some(co_id));
+
+        assert_eq!(
+            resolve_payment_method_from_stripe(Some("us_bank_account"), &["card".into()], false),
+            PaymentMethod::Ach
+        );
+        assert_eq!(
+            resolve_payment_method_from_stripe(None, &["us_bank_account".into()], false),
+            PaymentMethod::Ach
+        );
+        assert_eq!(
+            resolve_payment_method_from_stripe(None, &["card".into(), "us_bank_account".into()], true),
+            PaymentMethod::Ach
+        );
+        assert_eq!(
+            resolve_payment_method_from_stripe(None, &["card".into()], false),
+            PaymentMethod::Card
+        );
+
+        assert_eq!(
+            stripe_fee_description(PaymentMethod::Card),
+            "Stripe card processing fee"
+        );
+        assert_eq!(stripe_fee_description(PaymentMethod::Ach), "Stripe ACH processing fee");
+
+        assert_eq!(
+            compute_checkout_application(Cents(100_000), Cents(100_000)),
+            CheckoutApplicationSplit {
+                apply_cents: Cents(100_000),
+                excess_cents: Cents::ZERO,
+            }
+        );
+        assert_eq!(
+            compute_checkout_application(Cents(100_000), Cents(60_000)),
+            CheckoutApplicationSplit {
+                apply_cents: Cents(60_000),
+                excess_cents: Cents(40_000),
+            }
+        );
+        assert_eq!(
+            compute_checkout_application(Cents(100_000), Cents::ZERO),
+            CheckoutApplicationSplit {
+                apply_cents: Cents::ZERO,
+                excess_cents: Cents(100_000),
+            }
+        );
+    }
+
     proptest! {
+        #[test]
+        fn checkout_application_split_conserves_gross(
+            gross in 0i64..=100_000_000,
+            balance in 0i64..=100_000_000,
+        ) {
+            let split = compute_checkout_application(Cents(gross), Cents(balance));
+            prop_assert_eq!(split.apply_cents.0 + split.excess_cents.0, gross);
+            prop_assert!(split.apply_cents.0 <= balance);
+            prop_assert!(split.apply_cents.0 >= 0);
+            prop_assert!(split.excess_cents.0 >= 0);
+        }
         #[test]
         fn accepted_payment_methods_parse_is_idempotent(
             raw in prop::collection::vec(
