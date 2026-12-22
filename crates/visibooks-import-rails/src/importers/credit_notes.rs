@@ -770,6 +770,7 @@ impl TableImporter for CreditNoteApplicationsImporter {
                     created_by_kind: None,
                     created_by_id: None,
                     voided_at: None,
+                    voided_on: None,
                     voided_by_kind: None,
                     voided_by_id: None,
                     void_reason: None,

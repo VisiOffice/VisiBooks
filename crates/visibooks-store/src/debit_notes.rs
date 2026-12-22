@@ -80,6 +80,7 @@ pub struct DebitNoteApplication {
     pub created_by_kind: Option<ActorKind>,
     pub created_by_id: Option<Uuid>,
     pub voided_at: Option<DateTime<Utc>>,
+    pub voided_on: Option<NaiveDate>,
     pub voided_by_kind: Option<ActorKind>,
     pub voided_by_id: Option<Uuid>,
     pub void_reason: Option<String>,
@@ -110,11 +111,11 @@ const LINE_COLS: &str = "id, debit_note_id, position, account_id, item_id, descr
     tax_rate_millipercent_snapshot, tax_amount_cents, created_at, updated_at";
 
 const APP_COLS: &str = "id, debit_note_id, bill_id, amount_cents, applied_on, status, \
-    created_by_kind, created_by_id, voided_at, voided_by_kind, voided_by_id, void_reason, \
+    created_by_kind, created_by_id, voided_at, voided_on, voided_by_kind, voided_by_id, void_reason, \
     mutation_decision_id, created_at, updated_at";
 
 const APP_COLS_ALIASED: &str = "a.id, a.debit_note_id, a.bill_id, a.amount_cents, a.applied_on, a.status, \
-    a.created_by_kind, a.created_by_id, a.voided_at, a.voided_by_kind, a.voided_by_id, a.void_reason, \
+    a.created_by_kind, a.created_by_id, a.voided_at, a.voided_on, a.voided_by_kind, a.voided_by_id, a.void_reason, \
     a.mutation_decision_id, a.created_at, a.updated_at";
 
 fn dn_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<DebitNote> {
@@ -192,6 +193,7 @@ fn app_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<DebitNoteApplicatio
         created_by_kind,
         created_by_id: r.get("created_by_id"),
         voided_at: r.get("voided_at"),
+        voided_on: r.get("voided_on"),
         voided_by_kind,
         voided_by_id: r.get("voided_by_id"),
         void_reason: r.get("void_reason"),
@@ -858,12 +860,14 @@ pub async fn void_application(
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     reason: &str,
+    voided_on: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<Option<DebitNoteApplication>, WriteError> {
     let sql = format!(
         "UPDATE debit_note_applications \
          SET status = 'voided', \
              voided_at = $2, \
+             voided_on = $6, \
              voided_by_kind = $3, \
              voided_by_id = $4, \
              void_reason = $5, \
@@ -877,6 +881,7 @@ pub async fn void_application(
         .bind(voided_by_kind.map(ActorKind::as_str))
         .bind(voided_by_id)
         .bind(reason)
+        .bind(voided_on)
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_write_err)?;

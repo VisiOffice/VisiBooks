@@ -144,6 +144,7 @@ struct SerializedApplication {
     created_by_kind: Option<ActorKind>,
     created_by_id: Option<Uuid>,
     voided_at: Option<DateTime<Utc>>,
+    voided_on: Option<NaiveDate>,
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     void_reason: Option<String>,
@@ -258,6 +259,7 @@ fn serialize_application(app: PaymentApplication, invoice_number: Option<String>
         created_by_kind: app.created_by_kind,
         created_by_id: app.created_by_id,
         voided_at: app.voided_at,
+        voided_on: app.voided_on,
         voided_by_kind: app.voided_by_kind,
         voided_by_id: app.voided_by_id,
         void_reason: app.void_reason,
@@ -1627,8 +1629,11 @@ async fn unapply(cx: &mut Cx<'_>, input: UnapplyInput) -> Result<Value, CommandE
         ));
     }
 
+    let voided_on = cx.now.date_naive().max(fresh_app.applied_on);
+    period_cmd::ensure_date_not_in_closed_period(cx, voided_on).await?;
+
     let (voided_app, updated_invoice) =
-        void_application_and_recompute_invoice(cx, fresh_app.id, &invoice_row, &reason).await?;
+        void_application_and_recompute_invoice(cx, fresh_app.id, &invoice_row, &reason, voided_on).await?;
 
     // If a clearing payment's GL had failed and no active applications remain,
     // clear the failure marker so the invariant check stops flagging it.
@@ -1725,6 +1730,7 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     // Reverse any posted clearing journal entry through the canonical journal
     // reversal code and the single period rule.
     let mut reversal_entry_id = before.reversal_entry_id;
+    let mut reversal_date_used: Option<NaiveDate> = None;
     if let Some(je_id) = before.journal_entry_id
         && let Some(je) = journal::get_for_update(&mut cx.tx, je_id).await?
     {
@@ -1736,16 +1742,23 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
                 if orig_period.status.accepts_edits() && input.reversal_date.is_none() {
                     let (_updated_orig, rev) = journal_cmd::reverse_entry_in_tx(cx, je, &orig_period, None).await?;
                     reversal_entry_id = Some(rev.id);
+                    reversal_date_used = Some(rev.entry_date);
                 } else {
                     let rev_date = input.reversal_date.unwrap_or_else(|| cx.now.date_naive());
                     let rev_period = period_cmd::find_or_create_open_period_for_date(cx, rev_date).await?;
                     let (_updated_orig, rev) =
                         journal_cmd::reverse_entry_in_tx(cx, je, &rev_period, Some(rev_date)).await?;
                     reversal_entry_id = Some(rev.id);
+                    reversal_date_used = Some(rev.entry_date);
                 }
             }
             EntryStatus::Reversed => {
                 reversal_entry_id = je.reversed_by_id;
+                if let Some(rev_id) = je.reversed_by_id
+                    && let Some(rev) = journal::get(&mut cx.tx, rev_id).await?
+                {
+                    reversal_date_used = Some(rev.entry_date);
+                }
             }
             _ => {}
         }
@@ -1754,12 +1767,20 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
     let mut voided_count = 0usize;
     for app in &active_apps {
+        let raw_void_date = reversal_date_used
+            .or(input.reversal_date)
+            .unwrap_or_else(|| cx.now.date_naive());
+        let voided_on = raw_void_date.max(app.applied_on);
+        if reversal_date_used.is_none() {
+            period_cmd::ensure_date_not_in_closed_period(cx, voided_on).await?;
+        }
         if payments::void_application(
             &mut cx.tx,
             app.id,
             voided_by_kind,
             voided_by_id,
             END_REASON_PAYMENT_VOIDED,
+            voided_on,
             cx.now,
         )
         .await
@@ -1897,19 +1918,27 @@ async fn void_application_and_recompute_invoice(
     application_id: Uuid,
     invoice_row: &Invoice,
     reason: &str,
+    voided_on: NaiveDate,
 ) -> Result<(PaymentApplication, Invoice), CommandError> {
     let (voided_by_kind, voided_by_id) = actor_identity(cx.actor);
-    let voided_app =
-        payments::void_application(&mut cx.tx, application_id, voided_by_kind, voided_by_id, reason, cx.now)
-            .await
-            .map_err(write_err)?
-            .ok_or_else(|| {
-                CommandError::conflict_with(
-                    "application_already_voided",
-                    "payment application is already voided",
-                    Map::new(),
-                )
-            })?;
+    let voided_app = payments::void_application(
+        &mut cx.tx,
+        application_id,
+        voided_by_kind,
+        voided_by_id,
+        reason,
+        voided_on,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| {
+        CommandError::conflict_with(
+            "application_already_voided",
+            "payment application is already voided",
+            Map::new(),
+        )
+    })?;
     let updated_invoice = recompute_and_save_invoice_balances(cx, invoice_row).await?;
     Ok((voided_app, updated_invoice))
 }
@@ -2172,8 +2201,15 @@ async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandErr
             .get(&item.invoice_id)
             .ok_or(CommandError::NotFound("invoice"))?;
 
-        let (_voided_app, _updated_after_void) =
-            void_application_and_recompute_invoice(cx, item.application_id, inv, END_REASON_PAYMENT_REFUNDED).await?;
+        let voided_on = input.date.max(item.applied_on);
+        let (_voided_app, _updated_after_void) = void_application_and_recompute_invoice(
+            cx,
+            item.application_id,
+            inv,
+            END_REASON_PAYMENT_REFUNDED,
+            voided_on,
+        )
+        .await?;
 
         let replacement_application_id = if let Some(rem) = item.remainder_cents {
             let orig_evidence = evidence_by_app_id
@@ -2187,7 +2223,7 @@ async fn refund(cx: &mut Cx<'_>, input: RefundInput) -> Result<Value, CommandErr
                     payment_id: payment_row.id,
                     invoice_id: inv.id,
                     amount_cents: rem,
-                    applied_on: item.applied_on,
+                    applied_on: voided_on,
                     created_by_kind: actor_kind,
                     created_by_id: actor_id,
                     mutation_decision_id: cx.mutation_decision_id,
@@ -2431,9 +2467,18 @@ async fn refund_void(cx: &mut Cx<'_>, input: RefundVoidInput) -> Result<Value, C
         }
 
         let (new_amount, evidence) = if let Some(cur_app) = active_by_invoice.remove(&inv.id) {
-            payments::void_application(&mut cx.tx, cur_app.id, actor_kind, actor_id, &void_reason, cx.now)
-                .await
-                .map_err(write_err)?;
+            let cur_voided_on = refund_row.refund_date.max(cur_app.applied_on);
+            payments::void_application(
+                &mut cx.tx,
+                cur_app.id,
+                actor_kind,
+                actor_id,
+                &void_reason,
+                cur_voided_on,
+                cx.now,
+            )
+            .await
+            .map_err(write_err)?;
             let combined = cur_app
                 .amount_cents
                 .checked_add(rec.unapplied_cents)
@@ -2448,6 +2493,7 @@ async fn refund_void(cx: &mut Cx<'_>, input: RefundVoidInput) -> Result<Value, C
             (rec.unapplied_cents, json!({ "restored_from_refund_id": refund_row.id }))
         };
 
+        let restored_applied_on = refund_row.refund_date.max(rec.applied_on);
         let restored = payments::create_application(
             &mut cx.tx,
             cx.company_id,
@@ -2455,7 +2501,7 @@ async fn refund_void(cx: &mut Cx<'_>, input: RefundVoidInput) -> Result<Value, C
                 payment_id: payment_row.id,
                 invoice_id: inv.id,
                 amount_cents: new_amount,
-                applied_on: rec.applied_on,
+                applied_on: restored_applied_on,
                 created_by_kind: actor_kind,
                 created_by_id: actor_id,
                 mutation_decision_id: cx.mutation_decision_id,

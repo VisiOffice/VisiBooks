@@ -63,6 +63,7 @@ pub struct BillApplication {
     pub created_by_kind: Option<ActorKind>,
     pub created_by_id: Option<Uuid>,
     pub voided_at: Option<DateTime<Utc>>,
+    pub voided_on: Option<NaiveDate>,
     pub voided_by_kind: Option<ActorKind>,
     pub voided_by_id: Option<Uuid>,
     pub void_reason: Option<String>,
@@ -91,11 +92,11 @@ const VP_COLS_ALIASED: &str = "vp.id, vp.contact_id, vp.paid_at, vp.amount_cents
     vp.external_source, vp.external_id, vp.created_at, vp.updated_at";
 
 const APP_COLS: &str = "id, vendor_payment_id, bill_id, amount_cents, applied_on, status, \
-    created_by_kind, created_by_id, voided_at, voided_by_kind, voided_by_id, void_reason, \
+    created_by_kind, created_by_id, voided_at, voided_on, voided_by_kind, voided_by_id, void_reason, \
     mutation_decision_id, evidence, created_at, updated_at";
 
 const APP_COLS_ALIASED: &str = "ba.id, ba.vendor_payment_id, ba.bill_id, ba.amount_cents, \
-    ba.applied_on, ba.status, ba.created_by_kind, ba.created_by_id, ba.voided_at, \
+    ba.applied_on, ba.status, ba.created_by_kind, ba.created_by_id, ba.voided_at, ba.voided_on, \
     ba.voided_by_kind, ba.voided_by_id, ba.void_reason, ba.mutation_decision_id, \
     ba.evidence, ba.created_at, ba.updated_at";
 
@@ -158,6 +159,7 @@ fn application_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<BillApplica
         created_by_kind: parse_actor_kind(r.get("created_by_kind"))?,
         created_by_id: r.get("created_by_id"),
         voided_at: r.get("voided_at"),
+        voided_on: r.get("voided_on"),
         voided_by_kind: parse_actor_kind(r.get("voided_by_kind"))?,
         voided_by_id: r.get("voided_by_id"),
         void_reason: r.get("void_reason"),
@@ -687,12 +689,14 @@ pub async fn void_application(
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     void_reason: &str,
+    voided_on: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<Option<BillApplication>, WriteError> {
     let sql = format!(
         "UPDATE bill_applications \
          SET status = 'voided', \
              voided_at = $2, \
+             voided_on = $6, \
              voided_by_kind = $3, \
              voided_by_id = $4, \
              void_reason = $5, \
@@ -706,6 +710,7 @@ pub async fn void_application(
         .bind(voided_by_kind.map(ActorKind::as_str))
         .bind(voided_by_id)
         .bind(void_reason)
+        .bind(voided_on)
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_write_err)?;
@@ -1066,6 +1071,7 @@ pub struct ImportBillApplication<'a> {
     pub created_by_kind: Option<ActorKind>,
     pub created_by_id: Option<Uuid>,
     pub voided_at: Option<DateTime<Utc>>,
+    pub voided_on: Option<NaiveDate>,
     pub voided_by_kind: Option<ActorKind>,
     pub voided_by_id: Option<Uuid>,
     pub void_reason: Option<&'a str>,
@@ -1084,6 +1090,7 @@ fn app_matches_import(cur: &BillApplication, imp: &ImportBillApplication<'_>) ->
         && cur.created_by_kind == imp.created_by_kind
         && cur.created_by_id == imp.created_by_id
         && cur.voided_at == imp.voided_at
+        && cur.voided_on == imp.voided_on
         && cur.voided_by_kind == imp.voided_by_kind
         && cur.voided_by_id == imp.voided_by_id
         && cur.void_reason.as_deref() == imp.void_reason
@@ -1114,16 +1121,18 @@ async fn import_upsert_application_conn(
                     "UPDATE bill_applications \
                      SET status = 'voided', \
                          voided_at = $2, \
-                         voided_by_kind = $3, \
-                         voided_by_id = $4, \
-                         void_reason = $5, \
-                         updated_at = $6 \
+                         voided_on = $3, \
+                         voided_by_kind = $4, \
+                         voided_by_id = $5, \
+                         void_reason = $6, \
+                         updated_at = $7 \
                      WHERE id = $1 \
                      RETURNING {APP_COLS}"
                 );
                 let updated_row = sqlx::query(sqlx::AssertSqlSafe(upd))
                     .bind(id)
                     .bind(imp.voided_at)
+                    .bind(imp.voided_on)
                     .bind(imp.voided_by_kind.map(ActorKind::as_str))
                     .bind(imp.voided_by_id)
                     .bind(imp.void_reason)
@@ -1144,14 +1153,14 @@ async fn import_upsert_application_conn(
     let ins = format!(
         "INSERT INTO bill_applications ( \
              id, company_id, vendor_payment_id, bill_id, amount_cents, applied_on, \
-             status, created_by_kind, created_by_id, voided_at, voided_by_kind, \
+             status, created_by_kind, created_by_id, voided_at, voided_on, voided_by_kind, \
              voided_by_id, void_reason, mutation_decision_id, evidence, \
              created_at, updated_at \
          ) VALUES ( \
              $1, $2, $3, $4, $5, $6, \
-             $7, $8, $9, $10, $11, \
-             $12, $13, $14, $15, \
-             $16, $17 \
+             $7, $8, $9, $10, $11, $12, \
+             $13, $14, $15, $16, \
+             $17, $18 \
          ) RETURNING {APP_COLS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(ins))
@@ -1165,6 +1174,7 @@ async fn import_upsert_application_conn(
         .bind(imp.created_by_kind.map(ActorKind::as_str))
         .bind(imp.created_by_id)
         .bind(imp.voided_at)
+        .bind(imp.voided_on)
         .bind(imp.voided_by_kind.map(ActorKind::as_str))
         .bind(imp.voided_by_id)
         .bind(imp.void_reason)

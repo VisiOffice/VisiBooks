@@ -1,32 +1,40 @@
-//! Pure cash-basis accounting transformation (issue #39).
+//! Pure cash-basis accounting transformation (issues #39 and #242).
 //!
 //! No I/O, no clock, and no database. Turns posted/reversed accrual journal
-//! lines plus active payment, credit-note, and bill applications into balanced
-//! cash-basis lines:
+//! lines plus payment, credit-note, bill, and debit-note applications into
+//! balanced cash-basis lines:
 //!
-//! 1. **Invoice and bill posting entries** (and any reversals of them) are
-//!    excluded.
+//! 1. **Invoice, bill, credit-note, and debit-note posting entries** (and any
+//!    reversals of them) are excluded. Unapplied invoices, bills, credit notes,
+//!    and debit notes therefore have zero effect on the cash P&L or balance
+//!    sheet.
 //! 2. **Every other entry's non-AR/AP lines** are kept as-is on their own
 //!    `entry_date` (preserving `entry_type` so closing entries stay out of P&L
 //!    while closing retained earnings on as-of statements).
-//! 3. **Active applications** (customer payment applications dated on
-//!    `payment.received_at`, credit note applications dated on `applied_on`,
-//!    vendor bill applications dated on `vendor_payment.paid_at`, and vendor
-//!    debit note applications dated on `applied_on`) bring back the source
-//!    invoice's or bill's non-AR/AP lines prorated in exact integer cents via
+//! 3. **Applications** (customer payment applications, credit note applications,
+//!    vendor bill applications, and vendor debit note applications, each dated
+//!    on its `applied_on` accounting date) bring back the source invoice's or
+//!    bill's non-AR/AP lines prorated in exact integer cents via
 //!    largest-remainder allocation (no floats), each carrying synthetic lineage
-//!    to its source journal line and application.
-//! 4. **The orphan rule (non-negotiable):** AR/AP lines on non-invoice/bill
-//!    entries (such as a bank row categorized directly to A/R or A/P, an
-//!    unapplied or partly applied payment, a credit note, or a debit note) are
-//!    never dropped one-sided. Their net unapplied amount is routed to a
-//!    synthetic `"Unapplied payments (customer)"` liability account
-//!    (`UNAPPLIED-AR`) or `"Unapplied payments (vendor)"` asset account
-//!    (`UNAPPLIED-AP`), offset by each application's balancing entry. Wherever
-//!    every AR/AP movement has an application behind it, the unapplied bucket
-//!    nets to zero and is omitted; wherever unapplied or orphan cash remains,
-//!    it appears on the synthetic unapplied account so cash-basis trial
-//!    balances and balance sheets always tie.
+//!    to its source journal line and application. Credit-note and debit-note
+//!    applications simultaneously prorate their own note's non-AR/AP lines so
+//!    both sides balance directly on `applied_on`.
+//! 4. **Voided applications (#242):** An application stays in effect for every
+//!    report date on or after `applied_on` and strictly before `voided_on`; on
+//!    `voided_on`, an equal-and-opposite reversal is recognised (matching the
+//!    one inclusion rule for posted/reversed journal entries) so closed periods
+//!    never change when an application is voided later.
+//! 5. **The orphan rule (non-negotiable):** AR/AP lines on non-document entries
+//!    (such as a bank row categorized directly to A/R or A/P, or an unapplied
+//!    or partly applied payment) are never dropped one-sided. Their net
+//!    unapplied amount is routed to a synthetic
+//!    `"Unapplied payments (customer)"` liability account (`UNAPPLIED-AR`) or
+//!    `"Unapplied payments (vendor)"` asset account (`UNAPPLIED-AP`), offset by
+//!    each payment/bill application's balancing entry (and restored on
+//!    `voided_on`). Wherever every AR/AP movement has an application behind it,
+//!    the unapplied bucket nets to zero and is omitted; wherever unapplied or
+//!    orphan cash remains, it appears on the synthetic unapplied account so
+//!    cash-basis trial balances and balance sheets always tie.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -68,6 +76,7 @@ pub const UNAPPLIED_VENDOR_PREPAYMENTS_NAME: &str = "Unapplied payments (vendor)
 const UNAPPLIED_SYNTHETIC_ENTRY_NAMESPACE: &[u8] = b"visibooks:cash_basis:unapplied_entry:v1";
 const UNAPPLIED_SYNTHETIC_LINE_NAMESPACE: &[u8] = b"visibooks:cash_basis:unapplied_line:v1";
 const APPLICATION_SYNTHETIC_LINE_NAMESPACE: &[u8] = b"visibooks:cash_basis:application_line:v1";
+const APPLICATION_REVERSAL_SYNTHETIC_LINE_NAMESPACE: &[u8] = b"visibooks:cash_basis:application_reversal_line:v1";
 
 /// Returns the synthetic liability account holding unapplied customer money on
 /// cash-basis statements.
@@ -203,6 +212,8 @@ pub struct CashBasisLineage {
     pub debit_note_id: Option<Uuid>,
     pub applied_amount: Cents,
     pub source_total: Cents,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reversal: bool,
 }
 
 /// Minimal account classification needed by the cash-basis transform.
@@ -236,26 +247,38 @@ pub struct AccrualLine {
     pub group_segment_id: Option<Uuid>,
 }
 
-/// One active application event (customer payment, credit note, or vendor bill
-/// payment) that triggers cash-basis recognition of a posted invoice or bill.
+/// One application event (customer payment, credit note, vendor bill payment,
+/// or vendor debit note) that triggers cash-basis recognition on `cash_date`
+/// (`applied_on`) and, if later voided, an equal-and-opposite reversal on
+/// `voided_on`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CashBasisApplication {
     pub kind: CashBasisApplicationKind,
     pub application_id: Uuid,
     /// `payment_id` for [`CashBasisApplicationKind::PaymentApplication`],
     /// `credit_note_id` for [`CashBasisApplicationKind::CreditNoteApplication`],
-    /// or `vendor_payment_id` for [`CashBasisApplicationKind::BillApplication`].
+    /// `vendor_payment_id` for [`CashBasisApplicationKind::BillApplication`], or
+    /// `debit_note_id` for [`CashBasisApplicationKind::DebitNoteApplication`].
     pub parent_id: Uuid,
     /// `invoices.journal_entry_id` or `bills.journal_entry_id`.
     pub source_journal_entry_id: Uuid,
     /// Document total (`invoices.total_cents` or `bills.total_cents`).
     pub source_total: Cents,
+    /// For credit-note and debit-note applications: the note's posting
+    /// `journal_entry_id`, prorated alongside the invoice/bill on `cash_date`
+    /// (and reversed on `voided_on`) instead of hitting cash P&L while unapplied.
+    pub counterpart_journal_entry_id: Option<Uuid>,
+    /// Credit note or debit note total (`credit_notes.total_cents` or
+    /// `debit_notes.total_cents`), paired with `counterpart_journal_entry_id`.
+    pub counterpart_total: Option<Cents>,
     /// Applied amount (`amount_cents > 0`).
     pub applied_amount: Cents,
-    /// Cash-basis recognition date: `payment.received_at` date for customer
-    /// payments, `credit_note_applications.applied_on` for credit notes, or
-    /// `vendor_payment.paid_at` date for vendor payments.
+    /// Cash-basis recognition date (`applied_on`).
     pub cash_date: NaiveDate,
+    /// Accounting date on which the application was voided, if voided.
+    /// The application stays active for every report date `< voided_on` and
+    /// its reversal is recognised on `voided_on`.
+    pub voided_on: Option<NaiveDate>,
 }
 
 /// Optional report-level dimension filters applied after proration so prorated
@@ -275,7 +298,11 @@ pub struct CashBasisInput {
     pub invoice_entry_ids: HashSet<Uuid>,
     /// Journal entry IDs created by bill posting (`bills.journal_entry_id`).
     pub bill_entry_ids: HashSet<Uuid>,
-    /// Active non-void applications dated on or before the report cutoff.
+    /// Journal entry IDs created by credit note posting (`credit_notes.journal_entry_id`).
+    pub credit_note_entry_ids: HashSet<Uuid>,
+    /// Journal entry IDs created by debit note posting (`debit_notes.journal_entry_id`).
+    pub debit_note_entry_ids: HashSet<Uuid>,
+    /// Active and voided applications with `applied_on <= cutoff`.
     pub applications: Vec<CashBasisApplication>,
     pub filter: CashBasisFilter,
 }
@@ -597,6 +624,21 @@ fn synthetic_application_line_id(kind: CashBasisApplicationKind, application_id:
     )
 }
 
+fn synthetic_application_reversal_line_id(
+    kind: CashBasisApplicationKind,
+    application_id: Uuid,
+    source_line_id: Uuid,
+) -> Uuid {
+    deterministic_uuid(
+        APPLICATION_REVERSAL_SYNTHETIC_LINE_NAMESPACE,
+        &[
+            kind.as_str().as_bytes(),
+            application_id.as_bytes(),
+            source_line_id.as_bytes(),
+        ],
+    )
+}
+
 fn synthetic_unapplied_ids(account_id: Uuid, date: NaiveDate) -> (Uuid, Uuid) {
     let date_str = date.to_string();
     let entry_id = deterministic_uuid(
@@ -614,16 +656,22 @@ fn format_synthetic_memo(
     source_line_memo: Option<&str>,
     source_entry_memo: Option<&str>,
     app: &CashBasisApplication,
+    is_reversal: bool,
 ) -> String {
     let base = source_line_memo
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| source_entry_memo.map(str::trim).filter(|s| !s.is_empty()));
+    let tag = if is_reversal {
+        "cash basis reversal"
+    } else {
+        "cash basis"
+    };
     let suffix = match app.kind {
-        CashBasisApplicationKind::PaymentApplication => format!("cash basis — payment {}", app.parent_id),
-        CashBasisApplicationKind::CreditNoteApplication => format!("cash basis — credit note {}", app.parent_id),
-        CashBasisApplicationKind::BillApplication => format!("cash basis — vendor payment {}", app.parent_id),
-        CashBasisApplicationKind::DebitNoteApplication => format!("cash basis — debit note {}", app.parent_id),
+        CashBasisApplicationKind::PaymentApplication => format!("{tag} — payment {}", app.parent_id),
+        CashBasisApplicationKind::CreditNoteApplication => format!("{tag} — credit note {}", app.parent_id),
+        CashBasisApplicationKind::BillApplication => format!("{tag} — vendor payment {}", app.parent_id),
+        CashBasisApplicationKind::DebitNoteApplication => format!("{tag} — debit note {}", app.parent_id),
     };
     match base {
         Some(text) => format!("{text} ({suffix})"),
@@ -640,8 +688,112 @@ fn line_matches_filter(contact_id: Option<Uuid>, matches_segment_filter: bool, f
     !filter.segment_filtered || matches_segment_filter
 }
 
+fn compute_prorated_weights(
+    lines: &[&AccrualLine],
+    natural_side: Side,
+    applied_amount: Cents,
+) -> Result<Option<Vec<i64>>, LedgerError> {
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let weights: Vec<i64> = lines
+        .iter()
+        .map(|l| {
+            if l.side == natural_side {
+                l.amount.0
+            } else {
+                -l.amount.0
+            }
+        })
+        .collect();
+    let weight_sum: i128 = weights.iter().map(|&w| i128::from(w)).sum();
+    if weight_sum <= 0 {
+        return Ok(None);
+    }
+    prorate_signed_cents(&weights, applied_amount.0).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_prorated_lines(
+    lines: &[&AccrualLine],
+    allocated: &[i64],
+    natural_side: Side,
+    app: &CashBasisApplication,
+    source_total: Cents,
+    filter: CashBasisFilter,
+    out_lines: &mut Vec<CashBasisLine>,
+    lineage_by_line_id: &mut HashMap<Uuid, CashBasisLineage>,
+) -> Result<(), LedgerError> {
+    let passes: &[(NaiveDate, bool)] = match app.voided_on {
+        Some(raw_void_date) => &[(app.cash_date, false), (raw_void_date.max(app.cash_date), true)],
+        None => &[(app.cash_date, false)],
+    };
+
+    for &(entry_date, is_reversal) in passes {
+        for (src, &prorated) in lines.iter().zip(allocated.iter()) {
+            if prorated == 0 {
+                continue;
+            }
+            if !line_matches_filter(src.contact_id, src.matches_segment_filter, filter) {
+                continue;
+            }
+
+            let forward_side = if prorated > 0 {
+                natural_side
+            } else {
+                natural_side.flip()
+            };
+            let side = if is_reversal { forward_side.flip() } else { forward_side };
+            let abs_amount = prorated.checked_abs().ok_or(LedgerError::AmountOverflow)?;
+            let line_id = if is_reversal {
+                synthetic_application_reversal_line_id(app.kind, app.application_id, src.id)
+            } else {
+                synthetic_application_line_id(app.kind, app.application_id, src.id)
+            };
+            let lineage = CashBasisLineage {
+                source_journal_line_id: src.id,
+                source_journal_entry_id: src.journal_entry_id,
+                application_type: app.kind,
+                application_id: app.application_id,
+                payment_id: (app.kind == CashBasisApplicationKind::PaymentApplication).then_some(app.parent_id),
+                credit_note_id: (app.kind == CashBasisApplicationKind::CreditNoteApplication).then_some(app.parent_id),
+                vendor_payment_id: (app.kind == CashBasisApplicationKind::BillApplication).then_some(app.parent_id),
+                debit_note_id: (app.kind == CashBasisApplicationKind::DebitNoteApplication).then_some(app.parent_id),
+                applied_amount: app.applied_amount,
+                source_total,
+                is_reversal,
+            };
+            lineage_by_line_id.insert(line_id, lineage.clone());
+
+            let memo = format_synthetic_memo(src.line_memo.as_deref(), src.entry_memo.as_deref(), app, is_reversal);
+            out_lines.push(CashBasisLine {
+                id: line_id,
+                journal_entry_id: src.journal_entry_id,
+                account_id: src.account_id,
+                side,
+                amount: Cents(abs_amount),
+                entry_date,
+                status: EntryStatus::Posted,
+                entry_type: if is_reversal {
+                    EntryType::Reversing
+                } else {
+                    EntryType::Standard
+                },
+                line_memo: Some(memo),
+                entry_memo: None,
+                contact_id: src.contact_id,
+                group_segment_id: src.group_segment_id,
+                position: src.position,
+                lineage: Some(lineage),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 /// Single pure domain function turning posted/reversed accrual ledger lines
-/// plus active applications into a balanced [`CashBasisLedger`].
+/// plus applications (active and voided) into a balanced [`CashBasisLedger`].
 pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger, LedgerError> {
     let ar_ids: HashSet<Uuid> = input
         .accounts
@@ -656,16 +808,24 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
         .map(|a| a.id)
         .collect();
 
-    // Index all accrual lines of invoice and bill entries for proration.
-    // Reversals of invoice/bill entries are excluded alongside their originals.
+    let is_doc_entry_id = |je_id: &Uuid| -> bool {
+        input.invoice_entry_ids.contains(je_id)
+            || input.bill_entry_ids.contains(je_id)
+            || input.credit_note_entry_ids.contains(je_id)
+            || input.debit_note_entry_ids.contains(je_id)
+    };
+
+    // Index all non-draft accrual lines of invoice, bill, credit-note, and
+    // debit-note posting entries for proration. Both `Posted` and `Reversed`
+    // originals are indexed so a document voided in a later period still
+    // supplies its prorated lines for pre-void periods. Reversals of these
+    // entries are excluded alongside their originals.
     let mut doc_lines_by_entry: HashMap<Uuid, Vec<&AccrualLine>> = HashMap::new();
     for line in &input.lines {
         if line.status == EntryStatus::Draft {
             continue;
         }
-        if input.invoice_entry_ids.contains(&line.journal_entry_id)
-            || input.bill_entry_ids.contains(&line.journal_entry_id)
-        {
+        if is_doc_entry_id(&line.journal_entry_id) {
             doc_lines_by_entry.entry(line.journal_entry_id).or_default().push(line);
         }
     }
@@ -683,14 +843,10 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
     let mut unapplied_ap_by_date: BTreeMap<NaiveDate, i128> = BTreeMap::new();
 
     let is_excluded_doc_entry = |line: &AccrualLine| -> bool {
-        input.invoice_entry_ids.contains(&line.journal_entry_id)
-            || input.bill_entry_ids.contains(&line.journal_entry_id)
-            || line
-                .reversal_of_id
-                .is_some_and(|orig| input.invoice_entry_ids.contains(&orig) || input.bill_entry_ids.contains(&orig))
+        is_doc_entry_id(&line.journal_entry_id) || line.reversal_of_id.is_some_and(|orig| is_doc_entry_id(&orig))
     };
 
-    // Part 1: Walk every non-invoice/bill accrual line.
+    // Part 1: Walk every non-document accrual line.
     // - Non-AR/AP lines stay as-is (subject to optional contact/segment filter).
     // - AR/AP lines move into the synthetic Unapplied bucket on their entry_date
     //   (never dropped one-sided!).
@@ -757,7 +913,9 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
         });
     }
 
-    // Part 2 & 3: Synthesize prorated invoice/bill lines from active applications.
+    // Part 2 & 3: Synthesize prorated lines from active and voided applications.
+    // Every application recognises on `cash_date` (`applied_on`) and, if voided,
+    // recognises its equal-and-opposite reversal on `voided_on`.
     // Sort deterministically by (cash_date, kind, application_id).
     let mut apps = input.applications.clone();
     apps.sort_by(|a, b| {
@@ -776,13 +934,6 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
             continue;
         };
 
-        // Only synthesize from posted source entries (a reversed/voided invoice
-        // or bill has no active applications in normal flow, and must never
-        // emit synthetic cash-basis lines).
-        if source_lines.iter().any(|l| l.status != EntryStatus::Posted) {
-            continue;
-        }
-
         let is_ar_side = app.kind.is_receivable();
         let non_control_lines: Vec<&AccrualLine> = source_lines
             .iter()
@@ -796,94 +947,88 @@ pub fn transform_to_cash_basis(input: &CashBasisInput) -> Result<CashBasisLedger
             })
             .collect();
 
-        if non_control_lines.is_empty() {
-            continue;
-        }
-
-        // Signed weights in the source document's natural non-control direction:
+        // Source document's natural non-control direction:
         // - Invoice: Credit is positive (+), Debit (e.g. Sales Discounts) is negative (-).
         // - Bill:    Debit is positive (+), Credit (e.g. Purchase Discounts) is negative (-).
-        let weights: Vec<i64> = non_control_lines
-            .iter()
-            .map(|l| {
-                let is_natural = if is_ar_side {
-                    l.side == Side::Credit
-                } else {
-                    l.side == Side::Debit
-                };
-                if is_natural { l.amount.0 } else { -l.amount.0 }
-            })
-            .collect();
+        let source_natural = if is_ar_side { Side::Credit } else { Side::Debit };
+        let Some(allocated) = compute_prorated_weights(&non_control_lines, source_natural, app.applied_amount)? else {
+            continue;
+        };
 
-        let weight_sum: i128 = weights.iter().map(|&w| i128::from(w)).sum();
-        if weight_sum <= 0 {
+        if let Some(cp_je_id) = app.counterpart_journal_entry_id {
+            let Some(cp_lines) = doc_lines_by_entry.get(&cp_je_id) else {
+                continue;
+            };
+            let cp_non_control: Vec<&AccrualLine> = cp_lines
+                .iter()
+                .copied()
+                .filter(|l| {
+                    if is_ar_side {
+                        !ar_ids.contains(&l.account_id)
+                    } else {
+                        !ap_ids.contains(&l.account_id)
+                    }
+                })
+                .collect();
+            // Counterpart note's natural non-control direction is the opposite of
+            // the source document:
+            // - Credit note: Debit is positive (+, e.g. Sales Returns / Tax), Credit is negative (-).
+            // - Debit note:  Credit is positive (+, e.g. Expense / Inventory / Tax), Debit is negative (-).
+            let cp_natural = source_natural.flip();
+            let Some(cp_allocated) = compute_prorated_weights(&cp_non_control, cp_natural, app.applied_amount)? else {
+                continue;
+            };
+            let cp_total = app.counterpart_total.unwrap_or(app.source_total);
+            emit_prorated_lines(
+                &non_control_lines,
+                &allocated,
+                source_natural,
+                app,
+                app.source_total,
+                input.filter,
+                &mut out_lines,
+                &mut lineage_by_line_id,
+            )?;
+            emit_prorated_lines(
+                &cp_non_control,
+                &cp_allocated,
+                cp_natural,
+                app,
+                cp_total,
+                input.filter,
+                &mut out_lines,
+                &mut lineage_by_line_id,
+            )?;
             continue;
         }
 
-        let allocated = prorate_signed_cents(&weights, app.applied_amount.0)?;
-
         // Balancing side on the synthetic unapplied bucket (when unfiltered by
-        // segment and matching any contact filter).
+        // segment and matching any contact filter). On `voided_on`, the
+        // balancing entry is reversed back into the unapplied bucket.
         let entry_contact_id = non_control_lines.first().and_then(|l| l.contact_id);
         if !input.filter.segment_filtered && input.filter.contact_id.is_none_or(|cid| entry_contact_id == Some(cid)) {
-            if is_ar_side {
-                // Dr UNAPPLIED-AR reduces customer liability (credit - debit).
-                *unapplied_ar_by_date.entry(app.cash_date).or_insert(0) -= i128::from(app.applied_amount.0);
+            let bucket = if is_ar_side {
+                &mut unapplied_ar_by_date
             } else {
-                // Cr UNAPPLIED-AP reduces vendor prepayment asset (debit - credit).
-                *unapplied_ap_by_date.entry(app.cash_date).or_insert(0) -= i128::from(app.applied_amount.0);
+                &mut unapplied_ap_by_date
+            };
+            *bucket.entry(app.cash_date).or_insert(0) -= i128::from(app.applied_amount.0);
+            if let Some(raw_void_date) = app.voided_on {
+                let void_date = raw_void_date.max(app.cash_date);
+                *bucket.entry(void_date).or_insert(0) += i128::from(app.applied_amount.0);
             }
         }
 
-        for (src, &prorated) in non_control_lines.iter().zip(allocated.iter()) {
-            if prorated == 0 {
-                continue;
-            }
-            if !line_matches_filter(src.contact_id, src.matches_segment_filter, input.filter) {
-                continue;
-            }
-
-            let side = if is_ar_side {
-                if prorated > 0 { Side::Credit } else { Side::Debit }
-            } else if prorated > 0 {
-                Side::Debit
-            } else {
-                Side::Credit
-            };
-            let abs_amount = prorated.checked_abs().ok_or(LedgerError::AmountOverflow)?;
-            let line_id = synthetic_application_line_id(app.kind, app.application_id, src.id);
-            let lineage = CashBasisLineage {
-                source_journal_line_id: src.id,
-                source_journal_entry_id: src.journal_entry_id,
-                application_type: app.kind,
-                application_id: app.application_id,
-                payment_id: (app.kind == CashBasisApplicationKind::PaymentApplication).then_some(app.parent_id),
-                credit_note_id: (app.kind == CashBasisApplicationKind::CreditNoteApplication).then_some(app.parent_id),
-                vendor_payment_id: (app.kind == CashBasisApplicationKind::BillApplication).then_some(app.parent_id),
-                debit_note_id: (app.kind == CashBasisApplicationKind::DebitNoteApplication).then_some(app.parent_id),
-                applied_amount: app.applied_amount,
-                source_total: app.source_total,
-            };
-            lineage_by_line_id.insert(line_id, lineage.clone());
-
-            let memo = format_synthetic_memo(src.line_memo.as_deref(), src.entry_memo.as_deref(), app);
-            out_lines.push(CashBasisLine {
-                id: line_id,
-                journal_entry_id: src.journal_entry_id,
-                account_id: src.account_id,
-                side,
-                amount: Cents(abs_amount),
-                entry_date: app.cash_date,
-                status: EntryStatus::Posted,
-                entry_type: EntryType::Standard,
-                line_memo: Some(memo),
-                entry_memo: None,
-                contact_id: src.contact_id,
-                group_segment_id: src.group_segment_id,
-                position: src.position,
-                lineage: Some(lineage),
-            });
-        }
+        emit_prorated_lines(
+            &non_control_lines,
+            &allocated,
+            source_natural,
+            app,
+            app.source_total,
+            input.filter,
+            &mut out_lines,
+            &mut lineage_by_line_id,
+        )?;
     }
 
     // Part 4: Emit per-date netted synthetic unapplied lines whenever non-zero.
@@ -1076,14 +1221,19 @@ mod tests {
             ],
             invoice_entry_ids: HashSet::from([uid(100)]),
             bill_entry_ids: HashSet::new(),
+            credit_note_entry_ids: HashSet::new(),
+            debit_note_entry_ids: HashSet::new(),
             applications: vec![CashBasisApplication {
                 kind: CashBasisApplicationKind::PaymentApplication,
                 application_id: uid(300),
                 parent_id: uid(301),
                 source_journal_entry_id: uid(100),
                 source_total: Cents(10_800),
+                counterpart_journal_entry_id: None,
+                counterpart_total: None,
                 applied_amount: Cents(10_800),
                 cash_date: d(2026, 2, 5),
+                voided_on: None,
             }],
             filter: CashBasisFilter::default(),
         };
@@ -1159,14 +1309,19 @@ mod tests {
             ],
             invoice_entry_ids: HashSet::from([uid(100)]),
             bill_entry_ids: HashSet::new(),
+            credit_note_entry_ids: HashSet::new(),
+            debit_note_entry_ids: HashSet::new(),
             applications: vec![CashBasisApplication {
                 kind: CashBasisApplicationKind::PaymentApplication,
                 application_id: uid(400),
                 parent_id: uid(401),
                 source_journal_entry_id: uid(100),
                 source_total: Cents(100_000),
+                counterpart_journal_entry_id: None,
+                counterpart_total: None,
                 applied_amount: Cents(40_000),
                 cash_date: d(2026, 1, 15),
+                voided_on: None,
             }],
             filter: CashBasisFilter::default(),
         };
@@ -1234,14 +1389,19 @@ mod tests {
             ],
             invoice_entry_ids: HashSet::new(),
             bill_entry_ids: HashSet::from([uid(100)]),
+            credit_note_entry_ids: HashSet::new(),
+            debit_note_entry_ids: HashSet::new(),
             applications: vec![CashBasisApplication {
                 kind: CashBasisApplicationKind::BillApplication,
                 application_id: uid(400),
                 parent_id: uid(401),
                 source_journal_entry_id: uid(100),
                 source_total: Cents(50_000),
+                counterpart_journal_entry_id: None,
+                counterpart_total: None,
                 applied_amount: Cents(30_000),
                 cash_date: d(2026, 1, 12),
+                voided_on: None,
             }],
             filter: CashBasisFilter::default(),
         };
@@ -1295,21 +1455,28 @@ mod tests {
             ],
             invoice_entry_ids: HashSet::from([uid(100)]),
             bill_entry_ids: HashSet::new(),
+            credit_note_entry_ids: HashSet::from([uid(200)]),
+            debit_note_entry_ids: HashSet::new(),
             applications: vec![CashBasisApplication {
                 kind: CashBasisApplicationKind::CreditNoteApplication,
                 application_id: uid(500),
                 parent_id: uid(501),
                 source_journal_entry_id: uid(100),
                 source_total: Cents(10_000),
+                counterpart_journal_entry_id: Some(uid(200)),
+                counterpart_total: Some(Cents(10_000)),
                 applied_amount: Cents(10_000),
                 cash_date: d(2026, 1, 20),
+                voided_on: None,
             }],
             filter: CashBasisFilter::default(),
         };
 
         let ledger = transform_to_cash_basis(&input).unwrap();
+        let pl_accounts: Vec<ProfitLossAccount> = tb_accounts.iter().map(ProfitLossAccount::from).collect();
 
-        // As of Jan 15 (before applied_on): balanced via Unapplied Customer Payments liability.
+        // As of Jan 15 (before applied_on): unapplied credit note has ZERO
+        // effect on cash P&L and does NOT fabricate UNAPPLIED-AR cash liability!
         let mid_tb = trial_balance(
             &ledger.to_as_of_posted_lines(d(2026, 1, 15)).unwrap(),
             &tb_accounts,
@@ -1317,19 +1484,138 @@ mod tests {
         )
         .unwrap();
         assert!(mid_tb.in_balance);
-        assert_eq!(
-            mid_tb.account(UNAPPLIED_CUSTOMER_PAYMENTS_ACCOUNT_ID).unwrap().balance,
-            Cents(10_000)
-        );
+        assert!(mid_tb.accounts.is_empty());
+        let mid_pl = profit_loss(&ledger.to_posted_lines(), &pl_accounts, d(2026, 1, 1), d(2026, 1, 15)).unwrap();
+        assert_eq!(mid_pl.revenue_total, Cents::ZERO);
 
         // As of Jan 20 (on applied_on): Sales +10000, Sales Returns -10000, Unapplied 0 (omitted).
         let end_lines = ledger.to_as_of_posted_lines(d(2026, 1, 20)).unwrap();
         let end_tb = trial_balance(&end_lines, &tb_accounts, d(2026, 1, 20)).unwrap();
         assert!(end_tb.in_balance);
         assert!(end_tb.account(UNAPPLIED_CUSTOMER_PAYMENTS_ACCOUNT_ID).is_none());
+        assert_eq!(end_tb.account(uid(3)).unwrap().balance, Cents(10_000));
+        assert_eq!(end_tb.account(uid(4)).unwrap().balance, Cents(-10_000));
         let end_bs = balance_sheet(&end_lines, &tb_accounts, d(2026, 1, 20)).unwrap();
         assert!(end_bs.in_balance);
         assert_eq!(end_bs.current_earnings, Cents::ZERO);
+    }
+
+    #[test]
+    fn voided_applications_preserve_closed_periods_and_reverse_on_void_date() {
+        let tb_accounts = accounts_with_synthetic(&[
+            tb_acct(1, "1010", "Checking", AccountType::Asset, NormalBalance::Debit),
+            tb_acct(2, "1100", "AR", AccountType::Asset, NormalBalance::Debit),
+            tb_acct(3, "2000", "AP", AccountType::Liability, NormalBalance::Credit),
+            tb_acct(4, "4000", "Revenue", AccountType::Revenue, NormalBalance::Credit),
+            tb_acct(5, "5000", "Expense", AccountType::Expense, NormalBalance::Debit),
+        ]);
+        let metas = vec![
+            meta(1, Some(AccountSubType::Bank)),
+            meta(2, Some(AccountSubType::AccountsReceivable)),
+            meta(3, Some(AccountSubType::AccountsPayable)),
+            meta(4, Some(AccountSubType::Income)),
+            meta(5, Some(AccountSubType::Cogs)),
+        ];
+        let pl_accounts: Vec<ProfitLossAccount> = tb_accounts.iter().map(ProfitLossAccount::from).collect();
+
+        // Invoice $1,000 posted Mar 5 (even if later voided -> status Reversed),
+        // paid & applied Mar 15, refunded May 10 (application voided_on = May 10,
+        // refund JE on May 10: Dr AR $1,000, Cr Bank $1,000).
+        // Bill $400 posted Mar 6, paid & applied Mar 16, voided May 12 (reversal JE on May 12).
+        let mut inv_ar = acc_line(11, 100, 2, Side::Debit, 100_000, d(2026, 3, 5), 1);
+        inv_ar.status = EntryStatus::Reversed;
+        let mut inv_rev = acc_line(12, 100, 4, Side::Credit, 100_000, d(2026, 3, 5), 2);
+        inv_rev.status = EntryStatus::Reversed;
+
+        let input = CashBasisInput {
+            accounts: metas,
+            lines: vec![
+                inv_ar,
+                inv_rev,
+                // Payment JE Mar 15
+                acc_line(21, 200, 1, Side::Debit, 100_000, d(2026, 3, 15), 1),
+                acc_line(22, 200, 2, Side::Credit, 100_000, d(2026, 3, 15), 2),
+                // Refund JE May 10
+                acc_line(23, 201, 2, Side::Debit, 100_000, d(2026, 5, 10), 1),
+                acc_line(24, 201, 1, Side::Credit, 100_000, d(2026, 5, 10), 2),
+                // Bill JE Mar 6
+                acc_line(31, 300, 5, Side::Debit, 40_000, d(2026, 3, 6), 1),
+                acc_line(32, 300, 3, Side::Credit, 40_000, d(2026, 3, 6), 2),
+                // Vendor payment JE Mar 16
+                acc_line(41, 400, 3, Side::Debit, 40_000, d(2026, 3, 16), 1),
+                acc_line(42, 400, 1, Side::Credit, 40_000, d(2026, 3, 16), 2),
+                // Vendor payment void reversal JE May 12
+                acc_line(43, 401, 1, Side::Debit, 40_000, d(2026, 5, 12), 1),
+                acc_line(44, 401, 3, Side::Credit, 40_000, d(2026, 5, 12), 2),
+            ],
+            invoice_entry_ids: HashSet::from([uid(100)]),
+            bill_entry_ids: HashSet::from([uid(300)]),
+            credit_note_entry_ids: HashSet::new(),
+            debit_note_entry_ids: HashSet::new(),
+            applications: vec![
+                CashBasisApplication {
+                    kind: CashBasisApplicationKind::PaymentApplication,
+                    application_id: uid(500),
+                    parent_id: uid(501),
+                    source_journal_entry_id: uid(100),
+                    source_total: Cents(100_000),
+                    counterpart_journal_entry_id: None,
+                    counterpart_total: None,
+                    applied_amount: Cents(100_000),
+                    cash_date: d(2026, 3, 15),
+                    voided_on: Some(d(2026, 5, 10)),
+                },
+                CashBasisApplication {
+                    kind: CashBasisApplicationKind::BillApplication,
+                    application_id: uid(600),
+                    parent_id: uid(601),
+                    source_journal_entry_id: uid(300),
+                    source_total: Cents(40_000),
+                    counterpart_journal_entry_id: None,
+                    counterpart_total: None,
+                    applied_amount: Cents(40_000),
+                    cash_date: d(2026, 3, 16),
+                    voided_on: Some(d(2026, 5, 12)),
+                },
+            ],
+            filter: CashBasisFilter::default(),
+        };
+
+        let ledger = transform_to_cash_basis(&input).unwrap();
+
+        // Closed March: revenue $1,000, expense $400, net income $600, Bank $600, no unapplied!
+        let mar_pl = profit_loss(&ledger.to_posted_lines(), &pl_accounts, d(2026, 3, 1), d(2026, 3, 31)).unwrap();
+        assert_eq!(mar_pl.revenue_total, Cents(100_000));
+        assert_eq!(mar_pl.expense_total, Cents(40_000));
+        assert_eq!(mar_pl.net_income, Cents(60_000));
+
+        let mar_bs = balance_sheet(
+            &ledger.to_as_of_posted_lines(d(2026, 3, 31)).unwrap(),
+            &tb_accounts,
+            d(2026, 3, 31),
+        )
+        .unwrap();
+        assert!(mar_bs.in_balance);
+        assert_eq!(mar_bs.asset_total, Cents(60_000));
+        assert_eq!(mar_bs.liability_total, Cents::ZERO);
+        assert_eq!(mar_bs.current_earnings, Cents(60_000));
+
+        // May: revenue -$1,000, expense -$400, net income -$600; May 31 BS nets to $0!
+        let may_pl = profit_loss(&ledger.to_posted_lines(), &pl_accounts, d(2026, 5, 1), d(2026, 5, 31)).unwrap();
+        assert_eq!(may_pl.revenue_total, Cents(-100_000));
+        assert_eq!(may_pl.expense_total, Cents(-40_000));
+        assert_eq!(may_pl.net_income, Cents(-60_000));
+
+        let may_bs = balance_sheet(
+            &ledger.to_as_of_posted_lines(d(2026, 5, 31)).unwrap(),
+            &tb_accounts,
+            d(2026, 5, 31),
+        )
+        .unwrap();
+        assert!(may_bs.in_balance);
+        assert_eq!(may_bs.asset_total, Cents::ZERO);
+        assert_eq!(may_bs.liability_total, Cents::ZERO);
+        assert_eq!(may_bs.current_earnings, Cents::ZERO);
     }
 
     proptest! {
@@ -1376,6 +1662,8 @@ mod tests {
             bill_pay_pct in 0i64..=100,
             orphan_ap in 0i64..=50_000,
             cash_sale in 0i64..=50_000,
+            void_inv_app in any::<bool>(),
+            void_bill_app in any::<bool>(),
             as_of_day in 1u32..=28,
         ) {
             let tb_accounts = accounts_with_synthetic(&[
@@ -1435,8 +1723,11 @@ mod tests {
                     parent_id: uid(601),
                     source_journal_entry_id: uid(100),
                     source_total: Cents(inv_total),
+                    counterpart_journal_entry_id: None,
+                    counterpart_total: None,
                     applied_amount: Cents(inv_applied),
                     cash_date: d(2026, 1, 12),
+                    voided_on: void_inv_app.then_some(d(2026, 1, 22)),
                 });
             }
 
@@ -1474,8 +1765,11 @@ mod tests {
                     parent_id: uid(602),
                     source_journal_entry_id: uid(200),
                     source_total: Cents(bill_total),
+                    counterpart_journal_entry_id: None,
+                    counterpart_total: None,
                     applied_amount: Cents(bill_applied),
                     cash_date: d(2026, 1, 18),
+                    voided_on: void_bill_app.then_some(d(2026, 1, 25)),
                 });
             }
 
@@ -1499,6 +1793,8 @@ mod tests {
                 lines,
                 invoice_entry_ids: HashSet::from([uid(100)]),
                 bill_entry_ids: HashSet::from([uid(200)]),
+                credit_note_entry_ids: HashSet::new(),
+                debit_note_entry_ids: HashSet::new(),
                 applications,
                 filter: CashBasisFilter::default(),
             };

@@ -70,6 +70,7 @@ pub struct PaymentApplication {
     pub created_by_kind: Option<ActorKind>,
     pub created_by_id: Option<Uuid>,
     pub voided_at: Option<DateTime<Utc>>,
+    pub voided_on: Option<NaiveDate>,
     pub voided_by_kind: Option<ActorKind>,
     pub voided_by_id: Option<Uuid>,
     pub void_reason: Option<String>,
@@ -127,11 +128,11 @@ const PAYMENT_COLS_ALIASED: &str = "p.id, p.contact_id, p.received_at, p.amount_
     p.created_at, p.updated_at";
 
 const APP_COLS: &str = "id, payment_id, invoice_id, amount_cents, applied_on, status, \
-    created_by_kind, created_by_id, voided_at, voided_by_kind, voided_by_id, void_reason, \
+    created_by_kind, created_by_id, voided_at, voided_on, voided_by_kind, voided_by_id, void_reason, \
     mutation_decision_id, evidence, created_at, updated_at";
 
 const APP_COLS_ALIASED: &str = "pa.id, pa.payment_id, pa.invoice_id, pa.amount_cents, pa.applied_on, \
-    pa.status, pa.created_by_kind, pa.created_by_id, pa.voided_at, pa.voided_by_kind, \
+    pa.status, pa.created_by_kind, pa.created_by_id, pa.voided_at, pa.voided_on, pa.voided_by_kind, \
     pa.voided_by_id, pa.void_reason, pa.mutation_decision_id, pa.evidence, \
     pa.created_at, pa.updated_at";
 
@@ -206,6 +207,7 @@ fn application_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<PaymentAppl
         created_by_kind: parse_actor_kind(r.get("created_by_kind"))?,
         created_by_id: r.get("created_by_id"),
         voided_at: r.get("voided_at"),
+        voided_on: r.get("voided_on"),
         voided_by_kind: parse_actor_kind(r.get("voided_by_kind"))?,
         voided_by_id: r.get("voided_by_id"),
         void_reason: r.get("void_reason"),
@@ -757,12 +759,14 @@ pub async fn void_application(
     voided_by_kind: Option<ActorKind>,
     voided_by_id: Option<Uuid>,
     void_reason: &str,
+    voided_on: NaiveDate,
     now: DateTime<Utc>,
 ) -> Result<Option<PaymentApplication>, WriteError> {
     let sql = format!(
         "UPDATE payment_applications \
          SET status = 'voided', \
              voided_at = $2, \
+             voided_on = $6, \
              voided_by_kind = $3, \
              voided_by_id = $4, \
              void_reason = $5, \
@@ -776,6 +780,7 @@ pub async fn void_application(
         .bind(voided_by_kind.map(ActorKind::as_str))
         .bind(voided_by_id)
         .bind(void_reason)
+        .bind(voided_on)
         .fetch_optional(&mut **tx)
         .await
         .map_err(map_write_err)?;
@@ -809,12 +814,9 @@ pub async fn active_applied_sum_for_invoice(tx: &mut Tx, invoice_id: Uuid) -> an
     Ok(Cents(sum))
 }
 
-/// Returns all active payment applications dated on or before `as_of`
-/// (`applied_on <= as_of`), ordered deterministically by `(applied_on, id)`.
-///
-/// SEAM(#39): Cash-basis P&L and Balance Sheet reporting will consume these
-/// rows to attribute invoice revenue and tax proportionally on each
-/// application's `applied_on` accounting date.
+/// Returns all payment applications active as of `as_of`:
+/// `applied_on <= as_of AND (voided_on IS NULL OR voided_on > as_of)`,
+/// ordered deterministically by `(applied_on, id)`.
 pub async fn list_active_applications_through(
     tx: &mut Tx,
     as_of: NaiveDate,
@@ -837,8 +839,8 @@ pub async fn list_active_applications_through(
          FROM payment_applications pa
          JOIN payments p ON p.id = pa.payment_id
          JOIN invoices i ON i.id = pa.invoice_id
-         WHERE pa.status = 'active'
-           AND pa.applied_on <= $1
+         WHERE pa.applied_on <= $1
+           AND (pa.voided_on IS NULL OR pa.voided_on > $1)
          ORDER BY pa.applied_on ASC, pa.id ASC",
     )
     .bind(as_of)
@@ -1188,6 +1190,7 @@ pub struct ImportPaymentApplication<'a> {
     pub created_by_kind: Option<ActorKind>,
     pub created_by_id: Option<Uuid>,
     pub voided_at: Option<DateTime<Utc>>,
+    pub voided_on: Option<NaiveDate>,
     pub voided_by_kind: Option<ActorKind>,
     pub voided_by_id: Option<Uuid>,
     pub void_reason: Option<&'a str>,
@@ -1206,6 +1209,7 @@ fn app_matches_import(cur: &PaymentApplication, imp: &ImportPaymentApplication<'
         && cur.created_by_kind == imp.created_by_kind
         && cur.created_by_id == imp.created_by_id
         && cur.voided_at == imp.voided_at
+        && cur.voided_on == imp.voided_on
         && cur.voided_by_kind == imp.voided_by_kind
         && cur.voided_by_id == imp.voided_by_id
         && cur.void_reason.as_deref() == imp.void_reason
@@ -1236,16 +1240,18 @@ async fn import_upsert_application_conn(
                     "UPDATE payment_applications \
                      SET status = 'voided', \
                          voided_at = $2, \
-                         voided_by_kind = $3, \
-                         voided_by_id = $4, \
-                         void_reason = $5, \
-                         updated_at = $6 \
+                         voided_on = $3, \
+                         voided_by_kind = $4, \
+                         voided_by_id = $5, \
+                         void_reason = $6, \
+                         updated_at = $7 \
                      WHERE id = $1 \
                      RETURNING {APP_COLS}"
                 );
                 let updated_row = sqlx::query(sqlx::AssertSqlSafe(upd))
                     .bind(id)
                     .bind(imp.voided_at)
+                    .bind(imp.voided_on)
                     .bind(imp.voided_by_kind.map(ActorKind::as_str))
                     .bind(imp.voided_by_id)
                     .bind(imp.void_reason)
@@ -1266,14 +1272,14 @@ async fn import_upsert_application_conn(
     let ins = format!(
         "INSERT INTO payment_applications ( \
              id, company_id, payment_id, invoice_id, amount_cents, applied_on, \
-             status, created_by_kind, created_by_id, voided_at, voided_by_kind, \
+             status, created_by_kind, created_by_id, voided_at, voided_on, voided_by_kind, \
              voided_by_id, void_reason, mutation_decision_id, evidence, \
              created_at, updated_at \
          ) VALUES ( \
              $1, $2, $3, $4, $5, $6, \
-             $7, $8, $9, $10, $11, \
-             $12, $13, $14, $15, \
-             $16, $17 \
+             $7, $8, $9, $10, $11, $12, \
+             $13, $14, $15, $16, \
+             $17, $18 \
          ) RETURNING {APP_COLS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(ins))
@@ -1287,6 +1293,7 @@ async fn import_upsert_application_conn(
         .bind(imp.created_by_kind.map(ActorKind::as_str))
         .bind(imp.created_by_id)
         .bind(imp.voided_at)
+        .bind(imp.voided_on)
         .bind(imp.voided_by_kind.map(ActorKind::as_str))
         .bind(imp.voided_by_id)
         .bind(imp.void_reason)
