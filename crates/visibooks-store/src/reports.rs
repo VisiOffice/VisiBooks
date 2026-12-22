@@ -811,10 +811,7 @@ pub async fn job_transactions_vendor_summaries(
 /// [`visibooks_domain::cash_basis::transform_to_cash_basis`] keeps every
 /// application in effect for report dates `< voided_on` and recognises its
 /// equal-and-opposite reversal on `voided_on`.
-pub async fn load_cash_basis_applications(
-    tx: &mut Tx,
-    cutoff: NaiveDate,
-) -> anyhow::Result<Vec<CashBasisApplication>> {
+pub async fn load_cash_basis_applications(tx: &mut Tx, cutoff: NaiveDate) -> anyhow::Result<Vec<CashBasisApplication>> {
     let mut applications: Vec<CashBasisApplication> = Vec::new();
 
     // 1. Customer payment applications (confirmed/refunded/void payment, dated on applied_on).

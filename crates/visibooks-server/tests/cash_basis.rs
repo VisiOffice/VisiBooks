@@ -1468,7 +1468,10 @@ async fn close_period_starting(app: &TestApp, actor: &Actor, company: Uuid, star
         .as_str()
         .unwrap()
         .to_owned();
-    TestApp::ok(app.run(actor, company, "period.close", json!({ "id": period_id })).await);
+    TestApp::ok(
+        app.run(actor, company, "period.close", json!({ "id": period_id }))
+            .await,
+    );
 }
 
 async fn cash_pl_snapshot(app: &TestApp, actor: &Actor, company: Uuid, from: &str, to: &str) -> Value {

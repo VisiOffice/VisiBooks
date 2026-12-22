@@ -698,7 +698,13 @@ fn compute_prorated_weights(
     }
     let weights: Vec<i64> = lines
         .iter()
-        .map(|l| if l.side == natural_side { l.amount.0 } else { -l.amount.0 })
+        .map(|l| {
+            if l.side == natural_side {
+                l.amount.0
+            } else {
+                -l.amount.0
+            }
+        })
         .collect();
     let weight_sum: i128 = weights.iter().map(|&w| i128::from(w)).sum();
     if weight_sum <= 0 {
@@ -719,10 +725,7 @@ fn emit_prorated_lines(
     lineage_by_line_id: &mut HashMap<Uuid, CashBasisLineage>,
 ) -> Result<(), LedgerError> {
     let passes: &[(NaiveDate, bool)] = match app.voided_on {
-        Some(raw_void_date) => &[
-            (app.cash_date, false),
-            (raw_void_date.max(app.cash_date), true),
-        ],
+        Some(raw_void_date) => &[(app.cash_date, false), (raw_void_date.max(app.cash_date), true)],
         None => &[(app.cash_date, false)],
     };
 
@@ -735,12 +738,12 @@ fn emit_prorated_lines(
                 continue;
             }
 
-            let forward_side = if prorated > 0 { natural_side } else { natural_side.flip() };
-            let side = if is_reversal {
-                forward_side.flip()
+            let forward_side = if prorated > 0 {
+                natural_side
             } else {
-                forward_side
+                natural_side.flip()
             };
+            let side = if is_reversal { forward_side.flip() } else { forward_side };
             let abs_amount = prorated.checked_abs().ok_or(LedgerError::AmountOverflow)?;
             let line_id = if is_reversal {
                 synthetic_application_reversal_line_id(app.kind, app.application_id, src.id)
