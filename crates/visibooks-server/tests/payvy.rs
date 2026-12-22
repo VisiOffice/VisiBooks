@@ -1278,8 +1278,8 @@ async fn cached_catalog_reads_page_by_id_and_isolate_companies() {
                     "contact_type": "both",
                     "email": "ap@riverbend.example",
                     "tax_id": "12-3456789",
-                    "source": "quarry",
-                    "external_id": "quarry_vendor_44"
+                    "source": "erp_sync",
+                    "external_id": "erp_vendor_44"
                 }),
             )
             .await,
@@ -1365,8 +1365,8 @@ async fn cached_catalog_reads_page_by_id_and_isolate_companies() {
     assert_eq!(status, StatusCode::OK);
     let both_rows = both["data"].as_array().unwrap();
     assert_eq!(both_rows.len(), 1);
-    assert_eq!(both_rows[0]["external_source"], "quarry");
-    assert_eq!(both_rows[0]["external_id"], "quarry_vendor_44");
+    assert_eq!(both_rows[0]["external_source"], "erp_sync");
+    assert_eq!(both_rows[0]["external_id"], "erp_vendor_44");
     assert!(both_rows[0].get("tax_id").is_none(), "must never emit raw tax_id");
 
     // 4. Segments read includes segment_type, accepts_postings, and top-level segmentation_enabled.
