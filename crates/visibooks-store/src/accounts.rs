@@ -552,3 +552,22 @@ pub async fn set_parent_for_import(
         }
     }
 }
+
+/// Lists one cursor page of accounts ordered strictly by `id ASC` for adapter
+/// catalog syncs. Fetches up to `limit + 1` rows so the caller can determine
+/// `has_more`.
+pub async fn list_page_by_id(tx: &mut Tx, after: Option<Uuid>, limit: i64) -> anyhow::Result<Vec<Account>> {
+    let fetch_limit = limit.clamp(1, 100) + 1;
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM accounts \
+         WHERE ($1::uuid IS NULL OR id > $1) \
+         ORDER BY id ASC \
+         LIMIT $2"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(after)
+        .bind(fetch_limit)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(from_row).collect()
+}

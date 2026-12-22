@@ -905,3 +905,51 @@ pub async fn import_upsert_in_savepoint(
         }
     }
 }
+
+/// Fetches a contact locked `FOR UPDATE` in the current company (used to
+/// serialize same-vendor duplicate-invoice checks).
+pub async fn get_for_update(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<Contact>> {
+    let sql = format!("SELECT {SELECT_COLS} FROM contacts WHERE id = $1 FOR UPDATE");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Lists one cursor page of contacts ordered strictly by `id ASC` (including
+/// archived contacts) for adapter catalog syncs. Fetches up to `limit + 1` rows
+/// so the caller can determine `has_more`.
+pub async fn list_page_by_id(
+    tx: &mut Tx,
+    contact_type: Option<ContactType>,
+    email: Option<&str>,
+    query: Option<&str>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> anyhow::Result<Vec<Contact>> {
+    let query_pattern = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(like_substring_pattern);
+    let email_filter = email.map(str::trim).filter(|e| !e.is_empty());
+    let fetch_limit = limit.clamp(1, 100) + 1;
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM contacts \
+         WHERE ($1::text IS NULL OR contact_type = $1) \
+           AND ($2::text IS NULL OR email = $2) \
+           AND ($3::text IS NULL OR name ILIKE $3 ESCAPE '\\' OR COALESCE(email, '') ILIKE $3 ESCAPE '\\') \
+           AND ($4::uuid IS NULL OR id > $4) \
+         ORDER BY id ASC \
+         LIMIT $5"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(contact_type.map(ContactType::as_str))
+        .bind(email_filter)
+        .bind(query_pattern)
+        .bind(after)
+        .bind(fetch_limit)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(from_row).collect()
+}

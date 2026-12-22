@@ -10,6 +10,7 @@ pub mod invariants;
 pub mod mailer;
 pub mod mcp;
 pub mod organisations;
+pub mod payvy_api;
 pub mod provider;
 pub mod storage;
 pub mod stripe_connect;
@@ -163,7 +164,8 @@ pub fn router(state: AppState) -> Router {
             stripe_connect::STRIPE_CONNECT_WEBHOOK_PATH,
             post(stripe_connect::handle_webhook)
                 .layer(DefaultBodyLimit::max(stripe_connect::MAX_STRIPE_WEBHOOK_BODY_BYTES)),
-        );
+        )
+        .merge(payvy_api::routes());
     if mount_membership_webhook {
         app = app.route(
             suite_membership::MEMBERSHIP_WEBHOOK_PATH,

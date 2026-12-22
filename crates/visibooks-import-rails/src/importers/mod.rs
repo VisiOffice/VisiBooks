@@ -32,6 +32,7 @@ pub mod loans;
 pub mod merchant_mappings;
 pub mod opening_balance_versions;
 pub mod payments;
+pub mod payvy_receipts;
 pub mod people;
 pub mod periods;
 pub mod receipt_documents;
@@ -175,5 +176,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(credit_notes::CreditNotesImporter),
         Box::new(credit_notes::CreditNoteApplicationsImporter),
         Box::new(clearing_settlements::ClearingSettlementsImporter),
+        Box::new(payvy_receipts::PayvyReceiptsImporter),
     ]
 }

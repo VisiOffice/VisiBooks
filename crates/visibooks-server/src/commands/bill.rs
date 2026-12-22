@@ -1124,14 +1124,14 @@ fn record_change<T: PartialEq + Serialize>(changes: &mut Map<String, Value>, fie
 
 // ── Posting & bulk posting (#86) ──────────────────────────────────────────────
 
-struct PostedBillOutcome {
-    bill: Bill,
-    detail: Value,
-    journal_entry: Value,
-    inventory_movements: Vec<Value>,
+pub(crate) struct PostedBillOutcome {
+    pub(crate) bill: Bill,
+    pub(crate) detail: Value,
+    pub(crate) journal_entry: Value,
+    pub(crate) inventory_movements: Vec<Value>,
 }
 
-async fn post_bill_in_tx(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<PostedBillOutcome, CommandError> {
+pub(crate) async fn post_bill_in_tx(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<PostedBillOutcome, CommandError> {
     let before = bills::get_for_update(&mut cx.tx, bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
@@ -1616,8 +1616,15 @@ async fn bulk_post(cx: &mut Cx<'_>, input: BulkPostInput) -> Result<Value, Comma
 
 // ── Voiding (#87) ─────────────────────────────────────────────────────────────
 
-async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
-    let before = bills::get_for_update(&mut cx.tx, input.id)
+pub(crate) struct VoidedBillOutcome {
+    pub(crate) bill: Bill,
+    pub(crate) detail: Value,
+    pub(crate) reversal_entry_id: Option<Uuid>,
+    pub(crate) reversed_movement_count: usize,
+}
+
+pub(crate) async fn void_bill_in_tx(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<VoidedBillOutcome, CommandError> {
+    let before = bills::get_for_update(&mut cx.tx, bill_id)
         .await?
         .ok_or(CommandError::NotFound("bill"))?;
 
@@ -1752,10 +1759,11 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         .map(|c| c.name)
         .unwrap_or_default();
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
-    let detail = SerializedBillDetail {
+    let detail = serde_json::to_value(SerializedBillDetail {
         bill: serialize_bill(voided.clone(), contact_name, false),
         lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
-    };
+    })
+    .map_err(|e| CommandError::Internal(e.into()))?;
 
     let mut payload = json!({
         "bill_id": voided.id,
@@ -1776,9 +1784,19 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     // payment authorization cancellation, inbox document reset, and commitment
     // allocation release belong to Payvy (AP workflow).
 
+    Ok(VoidedBillOutcome {
+        bill: voided,
+        detail,
+        reversal_entry_id,
+        reversed_movement_count,
+    })
+}
+
+async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let outcome = void_bill_in_tx(cx, input.id).await?;
     Ok(json!({
-        "bill": detail,
-        "reversal_entry_id": reversal_entry_id,
-        "reversed_movement_count": reversed_movement_count,
+        "bill": outcome.detail,
+        "reversal_entry_id": outcome.reversal_entry_id,
+        "reversed_movement_count": outcome.reversed_movement_count,
     }))
 }

@@ -1453,3 +1453,59 @@ pub async fn list_open_for_contact(tx: &mut Tx, contact_id: Uuid) -> anyhow::Res
         .await?;
     rows.iter().map(bill_from_row).collect()
 }
+
+/// Returns `true` if any bill in this company carries `(external_source, external_id)`.
+pub async fn exists_by_external(tx: &mut Tx, external_source: &str, external_id: &str) -> anyhow::Result<bool> {
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM bills
+             WHERE external_source = $1 AND external_id = $2
+         )",
+    )
+    .bind(external_source)
+    .bind(external_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(found)
+}
+
+/// Lists every non-null `vendor_invoice_number` on non-void bills for `contact_id`
+/// in this company, for duplicate-invoice detection under the vendor row lock.
+pub async fn list_non_void_vendor_invoice_numbers(tx: &mut Tx, contact_id: Uuid) -> anyhow::Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT vendor_invoice_number
+         FROM bills
+         WHERE contact_id = $1
+           AND status <> 'void'
+           AND vendor_invoice_number IS NOT NULL",
+    )
+    .bind(contact_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.get("vendor_invoice_number")).collect())
+}
+
+/// Updates `metadata` and `updated_at` on a bill (allowed on posted bills by
+/// `bills_guard_immutable`, used by Payvy `document_link`).
+pub async fn update_metadata(
+    tx: &mut Tx,
+    id: Uuid,
+    metadata: &Value,
+    now: DateTime<Utc>,
+) -> Result<Option<Bill>, WriteError> {
+    let sql = format!(
+        "UPDATE bills \
+         SET metadata = $2, updated_at = $3 \
+         WHERE id = $1 \
+         RETURNING {BILL_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(metadata)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(bill_from_row).transpose().map_err(WriteError::Db)
+}
