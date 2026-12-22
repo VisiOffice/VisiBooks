@@ -75,6 +75,7 @@ struct StripeFixture {
     customer_a: Uuid,
     customer_b: Uuid,
     fake: Arc<FakeStripePayouts>,
+    acct: String,
 }
 
 async fn setup_fixture(app: &mut TestApp, owner: &Actor) -> StripeFixture {
@@ -195,9 +196,11 @@ async fn setup_fixture(app: &mut TestApp, owner: &Actor) -> StripeFixture {
     let connection_id = Uuid::parse_str(conn["connection"]["id"].as_str().unwrap()).unwrap();
     let feed_id = Uuid::parse_str(conn["connection"]["feed_accounts"][0]["id"].as_str().unwrap()).unwrap();
 
-    // Payouts are read only from the company's own connected account.
+    // Payouts are read only from the company's own connected account. Account
+    // ids are unique across companies, so each fixture gets its own.
+    let acct = format!("acct_test_{}", company_id.simple());
     let mut tx = app.store.begin(company_id).await.unwrap();
-    visibooks_store::stripe_connect::set_account_id(&mut tx, company_id, "acct_northwind_test", app.now())
+    visibooks_store::stripe_connect::set_account_id(&mut tx, company_id, &acct, app.now())
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -212,6 +215,7 @@ async fn setup_fixture(app: &mut TestApp, owner: &Actor) -> StripeFixture {
         customer_a,
         customer_b,
         fake,
+        acct,
     }
 }
 
@@ -408,8 +412,8 @@ async fn settles_each_payout_from_stripes_own_breakdown_fees_and_all() {
         d(2026, 10, 8),
         vec![bt("payment", 495_600, 500, Some("pi_beta"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po_a, txns_a);
-    fx.fake.add_payout("acct_northwind_test", po_b, txns_b);
+    fx.fake.add_payout(&fx.acct, po_a, txns_a);
+    fx.fake.add_payout(&fx.acct, po_b, txns_b);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 2);
@@ -495,7 +499,7 @@ async fn books_only_stripes_own_charge_when_payment_fee_is_already_booked() {
             bt("stripe_fee", -150, 0, None),
         ],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
@@ -543,7 +547,7 @@ async fn leaves_payout_with_unknown_payment_for_a_person_and_records_skip_reason
             bt("stripe_fee", -150, 0, None),
         ],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 0);
@@ -643,7 +647,7 @@ async fn settles_multi_payment_payout_with_mixed_booked_and_unbooked_fees_and_fx
             bt("stripe_fx_fee", -250, 0, None),
         ],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
@@ -774,7 +778,7 @@ async fn single_payment_with_booked_fee_and_no_extra_fees_posts_single_line_with
         d(2026, 10, 7),
         vec![bt("payment", 50_000, 500, Some("pi_clean"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
@@ -817,7 +821,7 @@ async fn stripe_description_breaks_tie_between_competing_deposits_and_ambiguous_
         d(2026, 10, 7),
         vec![bt("payment", 100_500, 500, Some("pi_tie"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
@@ -863,19 +867,19 @@ async fn skips_refund_dispute_adjustment_date_outside_window_and_multiple_payout
         d(2026, 10, 2),
         vec![bt("payment", 80_000, 0, Some("pi_ref")), bt("refund", -5_000, 0, None)],
     );
-    fx.fake.add_payout("acct_northwind_test", po_ref, txns_ref);
+    fx.fake.add_payout(&fx.acct, po_ref, txns_ref);
 
     // Row 2: payout is 6 days later -> outside ±5 day window -> no_matching_payout.
     let row_far = seed_deposit(&app, &fx, "dep-far", 33_000, d(2026, 10, 10), "STRIPE").await;
     let (po_far, txns_far) = payout_with_txns("po_far", 33_000, d(2026, 10, 16), vec![]);
-    fx.fake.add_payout("acct_northwind_test", po_far, txns_far);
+    fx.fake.add_payout(&fx.acct, po_far, txns_far);
 
     // Row 3: two payouts of same amount within ±5 days -> multiple_matching_payouts.
     let row_dup = seed_deposit(&app, &fx, "dep-dup", 44_000, d(2026, 10, 10), "STRIPE").await;
     let (po_dup1, txns_dup1) = payout_with_txns("po_dup1", 44_000, d(2026, 10, 9), vec![]);
     let (po_dup2, txns_dup2) = payout_with_txns("po_dup2", 44_000, d(2026, 10, 11), vec![]);
-    fx.fake.add_payout("acct_northwind_test", po_dup1, txns_dup1);
-    fx.fake.add_payout("acct_northwind_test", po_dup2, txns_dup2);
+    fx.fake.add_payout(&fx.acct, po_dup1, txns_dup1);
+    fx.fake.add_payout(&fx.acct, po_dup2, txns_dup2);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 0);
@@ -962,8 +966,8 @@ async fn closed_period_skips_atomically_and_missing_period_is_opened_by_single_r
         d(2026, 11, 2),
         vec![bt("payment", 200_500, 500, Some("pi_nov"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po_sep, txns_sep);
-    fx.fake.add_payout("acct_northwind_test", po_nov, txns_nov);
+    fx.fake.add_payout(&fx.acct, po_sep, txns_sep);
+    fx.fake.add_payout(&fx.acct, po_nov, txns_nov);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
@@ -1049,7 +1053,7 @@ async fn configured_processing_fee_account_wins_and_missing_fee_account_skips_wi
         d(2026, 10, 7),
         vec![bt("payment", 100_500, 500, Some("pi_nofeeacct"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 0);
@@ -1144,7 +1148,7 @@ async fn claimed_payout_is_not_recategorized_by_rules_and_unlink_releases_settle
         d(2026, 10, 7),
         vec![bt("payment", 100_500, 500, Some("pi_pipe"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
@@ -1268,7 +1272,7 @@ async fn skips_payment_not_waiting_in_clearing_or_wrong_external_source_or_amoun
         d(2026, 10, 7),
         vec![bt("payment", 50_000, 500, Some("pi_settled"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po_already, txns_already);
+    fx.fake.add_payout(&fx.acct, po_already, txns_already);
 
     // 2. Payment in clearing whose clearing amount doesn't match net OR gross -> clearing_amount_mismatch.
     stripe_payment(
@@ -1290,7 +1294,7 @@ async fn skips_payment_not_waiting_in_clearing_or_wrong_external_source_or_amoun
         d(2026, 10, 7),
         vec![bt("payment", 60_000, 500, Some("pi_mismatch"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po_mismatch, txns_mismatch);
+    fx.fake.add_payout(&fx.acct, po_mismatch, txns_mismatch);
 
     // 3. Parts don't sum to deposit -> payout_parts_sum_mismatch.
     stripe_payment(&app, &owner, &fx, fx.customer_a, 70_500, "pi_sum", 0, "2026-10-05").await;
@@ -1301,7 +1305,7 @@ async fn skips_payment_not_waiting_in_clearing_or_wrong_external_source_or_amoun
         d(2026, 10, 7),
         vec![bt("payment", 70_500, 500, Some("pi_sum"))], // parts sum to 70_000 != 70_100
     );
-    fx.fake.add_payout("acct_northwind_test", po_sum, txns_sum);
+    fx.fake.add_payout(&fx.acct, po_sum, txns_sum);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 0);
@@ -1357,7 +1361,7 @@ async fn autopilot_populates_stripe_payout_matched_and_handles_two_payments_in_o
             bt("payment", 80_000, 500, Some("pi_ap2")),
         ],
     );
-    fx.fake.add_payout("acct_northwind_test", po, txns);
+    fx.fake.add_payout(&fx.acct, po, txns);
 
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.autopilot", empty()).await);
     assert_eq!(res["skipped"], false);
@@ -1395,7 +1399,7 @@ async fn payout_already_settled_does_not_make_a_later_same_amount_payout_ambiguo
         d(2026, 10, 3),
         vec![bt("payment", 100_500, 500, Some("pi_first"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po_a, txns_a);
+    fx.fake.add_payout(&fx.acct, po_a, txns_a);
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res["stripe_payout_matched"], 1);
     assert_eq!(settlements_for_txn(&app, fx.company_id, first_row).await.len(), 1);
@@ -1410,7 +1414,7 @@ async fn payout_already_settled_does_not_make_a_later_same_amount_payout_ambiguo
         d(2026, 10, 5),
         vec![bt("payment", 100_500, 500, Some("pi_second"))],
     );
-    fx.fake.add_payout("acct_northwind_test", po_b, txns_b);
+    fx.fake.add_payout(&fx.acct, po_b, txns_b);
     let res2 = TestApp::ok(app.run(&owner, fx.company_id, "automation.run", empty()).await);
     assert_eq!(res2["stripe_payout_matched"], 1);
     assert_eq!(settlements_for_txn(&app, fx.company_id, second_row).await.len(), 1);
