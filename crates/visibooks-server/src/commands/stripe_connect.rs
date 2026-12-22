@@ -103,6 +103,7 @@ async fn authorize(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     })?;
     let return_url = validate_return_url(raw_return_url).map_err(map_stripe_err)?;
 
+    store_connect::lock_settings_row(&mut cx.tx, cx.company_id).await?;
     let current = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
     let existing_account_id = current.stripe_connect_account_id;
     let created_account = existing_account_id.is_none();
@@ -164,6 +165,9 @@ async fn authorize(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
 }
 
 async fn status(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
+    // Serialize onboarding completion: without the lock, two status polls could
+    // both see `onboarded_at` unset and both try to create the payment accounts.
+    store_connect::lock_settings_row(&mut cx.tx, cx.company_id).await?;
     let mut current = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
     let mut newly_onboarded = false;
     let mut created_clearing_account_id = None;

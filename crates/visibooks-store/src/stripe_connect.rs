@@ -211,3 +211,15 @@ pub async fn record_processed_event(
     .await?;
     Ok(row.is_some())
 }
+
+/// Locks `company_id`'s `company_settings` row (if it exists) for the rest of
+/// the transaction, so concurrent Stripe Connect onboarding steps (two
+/// `stripe_connect.status` polls, or `authorize` racing `status`) run one at a
+/// time instead of both creating accounts or connected accounts.
+pub async fn lock_settings_row(tx: &mut Tx, company_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("SELECT 1 FROM company_settings WHERE company_id = $1 FOR UPDATE")
+        .bind(company_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(())
+}
