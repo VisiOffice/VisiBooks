@@ -638,7 +638,19 @@ async fn handle_ses_notification(state: &AppState, envelope: &SnsEnvelope, now: 
     let mut suppressed_emails = Vec::new();
     let trusted_for_suppression = outbox.is_some() || !state.ses_webhook.allowed_topic_arns.is_empty();
     if trusted_for_suppression {
-        for target in ses_event.suppression_targets() {
+        // When the event matched one of our outbox rows, only that row's own
+        // recipients may be suppressed. The SES message id is visible to the
+        // recipient (it is the Message-ID local part), so without a pinned
+        // topic a recipient could otherwise forge a signed bounce from their
+        // own SNS topic listing arbitrary addresses.
+        let allowed_recipients: Option<Vec<String>> = outbox
+            .as_ref()
+            .map(|row| row.recipients.iter().map(|r| r.trim().to_ascii_lowercase()).collect());
+        for target in ses_event.suppression_targets().into_iter().filter(|t| {
+            allowed_recipients
+                .as_ref()
+                .is_none_or(|allowed| allowed.iter().any(|a| a == &t.email_lower))
+        }) {
             match mail_store::upsert_suppression(
                 &mut tx,
                 &target.email_lower,
