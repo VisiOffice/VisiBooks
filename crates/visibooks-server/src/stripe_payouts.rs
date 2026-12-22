@@ -1,16 +1,18 @@
 //! Stripe Connect payout transport abstraction (issue #59).
 //!
 //! Three implementations are provided:
-//! - [`UnconfiguredStripePayouts`]: default when Stripe Connect is not
-//!   configured; reports no connected account so post-import skips the step
-//!   without making any network calls.
+//! - [`UnconfiguredStripePayouts`]: default when Stripe is not configured;
+//!   post-import skips the step without making any network calls.
 //! - [`HttpStripePayouts`]: real Stripe REST API implementation behind
-//!   configuration (`--stripe-secret-key-env`, `--stripe-api-base-url`, and
-//!   optional fallback `--stripe-connect-account-id-env`). Both the secret key
-//!   and optional fallback connected account ID are loaded via secret-env
-//!   indirection and redacted from [`fmt::Debug`] and logs. Per-company
-//!   connected account IDs stored via Stripe Connect onboarding (#77) take
-//!   precedence over the optional server-wide fallback.
+//!   configuration (`--stripe-secret-key-env`, `--stripe-api-base-url`). The
+//!   secret key is loaded via secret-env indirection and redacted from
+//!   [`fmt::Debug`] and logs.
+//!
+//! The connected account a company's payouts are read from is ONLY that
+//! company's own `company_settings.stripe_connect_account_id` (Stripe Connect
+//! onboarding, #77). There is deliberately no server-wide account: one would
+//! settle a single Stripe account's payouts into every unconnected company's
+//! books. A company with no connected account gets no payout settlement.
 //! - [`FakeStripePayouts`]: pure in-memory fake for tests (no network calls).
 
 use std::collections::HashMap;
@@ -25,7 +27,6 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
-use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::stripe_payout::{StripeBalanceTransaction, StripePayout};
 
@@ -58,15 +59,6 @@ pub trait StripePayouts: Send + Sync {
     /// Returns `false` for [`UnconfiguredStripePayouts`].
     fn is_configured(&self) -> bool;
 
-    /// Returns a fallback Stripe Connect account ID (`acct_...`) when
-    /// `company_settings.stripe_connect_account_id` is unset.
-    ///
-    /// Per-company connected accounts persisted by Stripe Connect onboarding
-    /// (#77) always take precedence. Single-tenant hosts that have not
-    /// onboarded via Stripe Connect may supply a server-wide fallback via
-    /// `--stripe-connect-account-id-env`.
-    fn connected_account_for(&self, company_id: Uuid) -> Option<String>;
-
     /// Lists paid payouts on `connected_account_id` arriving within `[from, to]`
     /// (inclusive UTC calendar dates).
     fn list_paid_payouts<'a>(
@@ -94,10 +86,6 @@ impl StripePayouts for UnconfiguredStripePayouts {
         false
     }
 
-    fn connected_account_for(&self, _company_id: Uuid) -> Option<String> {
-        None
-    }
-
     fn list_paid_payouts<'a>(
         &'a self,
         _connected_account_id: &'a str,
@@ -118,18 +106,12 @@ impl StripePayouts for UnconfiguredStripePayouts {
 
 /// Configuration for [`HttpStripePayouts`].
 ///
-/// `secret_key` and the optional fallback `connected_account_id` are loaded via
-/// secret-env indirection and redacted from [`fmt::Debug`].
-///
-/// When `connected_account_id` is `None` (the default), payout settlement uses
-/// each company's own `company_settings.stripe_connect_account_id` from
-/// Postgres. When `Some`, it acts only as a fallback for companies that have
-/// not onboarded via Stripe Connect.
+/// `secret_key` is loaded via secret-env indirection and redacted from
+/// [`fmt::Debug`]. Connected account IDs come from each company's settings.
 #[derive(Clone)]
 pub struct StripeHttpConfig {
     pub api_base_url: String,
     pub secret_key: String,
-    pub connected_account_id: Option<String>,
 }
 
 impl fmt::Debug for StripeHttpConfig {
@@ -137,10 +119,6 @@ impl fmt::Debug for StripeHttpConfig {
         f.debug_struct("StripeHttpConfig")
             .field("api_base_url", &self.api_base_url)
             .field("secret_key", &"[REDACTED]")
-            .field(
-                "connected_account_id",
-                &self.connected_account_id.as_ref().map(|_| "[REDACTED]"),
-            )
             .finish()
     }
 }
@@ -150,9 +128,6 @@ impl fmt::Debug for StripeHttpConfig {
 pub struct HttpStripePayouts {
     base_url: String,
     secret_key: String,
-    /// Optional server-wide fallback connected account ID when a company has
-    /// not onboarded its own Stripe Connect account.
-    connected_account_id: Option<String>,
     http: reqwest::Client,
 }
 
@@ -161,10 +136,6 @@ impl fmt::Debug for HttpStripePayouts {
         f.debug_struct("HttpStripePayouts")
             .field("base_url", &self.base_url)
             .field("secret_key", &"[REDACTED]")
-            .field(
-                "connected_account_id",
-                &self.connected_account_id.as_ref().map(|_| "[REDACTED]"),
-            )
             .finish()
     }
 }
@@ -188,21 +159,6 @@ impl HttpStripePayouts {
         if secret_key.is_empty() {
             return Err(StripePayoutsError::Config("Stripe secret key must not be empty".into()));
         }
-        let connected_account_id = match config.connected_account_id {
-            Some(raw) => {
-                let trimmed = raw.trim().to_owned();
-                if trimmed.is_empty() {
-                    return Err(StripePayoutsError::Config(
-                        "Stripe connected account ID must not be empty".into(),
-                    ));
-                }
-                HeaderValue::from_str(&trimmed).map_err(|_| {
-                    StripePayoutsError::Config("Stripe connected account ID contains invalid header characters".into())
-                })?;
-                Some(trimmed)
-            }
-            None => None,
-        };
         HeaderValue::from_str(&format!("Bearer {secret_key}"))
             .map_err(|_| StripePayoutsError::Config("Stripe secret key contains invalid header characters".into()))?;
 
@@ -215,7 +171,6 @@ impl HttpStripePayouts {
         Ok(Self {
             base_url: raw_base,
             secret_key,
-            connected_account_id,
             http,
         })
     }
@@ -310,10 +265,6 @@ impl HttpStripePayouts {
 impl StripePayouts for HttpStripePayouts {
     fn is_configured(&self) -> bool {
         true
-    }
-
-    fn connected_account_for(&self, _company_id: Uuid) -> Option<String> {
-        self.connected_account_id.clone()
     }
 
     fn list_paid_payouts<'a>(
@@ -491,7 +442,6 @@ fn parse_stripe_error_message(body: &str) -> Option<String> {
 
 #[derive(Debug, Default)]
 struct FakeStripePayoutsState {
-    company_accounts: HashMap<Uuid, String>,
     payouts_by_account: HashMap<String, Vec<StripePayout>>,
     balance_txns_by_payout: HashMap<(String, String), Vec<StripeBalanceTransaction>>,
     fail_list_payouts: Option<String>,
@@ -510,22 +460,6 @@ pub struct FakeStripePayouts {
 impl FakeStripePayouts {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn set_company_account(&self, company_id: Uuid, connected_account_id: impl Into<String>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .company_accounts
-            .insert(company_id, connected_account_id.into());
-    }
-
-    pub fn clear_company_account(&self, company_id: Uuid) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .company_accounts
-            .remove(&company_id);
     }
 
     pub fn add_payout(
@@ -579,15 +513,6 @@ impl FakeStripePayouts {
 impl StripePayouts for FakeStripePayouts {
     fn is_configured(&self) -> bool {
         true
-    }
-
-    fn connected_account_for(&self, company_id: Uuid) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .company_accounts
-            .get(&company_id)
-            .cloned()
     }
 
     fn list_paid_payouts<'a>(
@@ -646,58 +571,35 @@ mod tests {
     }
 
     #[test]
-    fn http_config_validates_and_redacts_secrets_and_account_id() {
+    fn http_config_validates_and_redacts_secret() {
         let secret = "sk_test_super_secret_never_log";
-        let acct = "acct_test_secret_connect_account";
         let cfg = StripeHttpConfig {
             api_base_url: "https://api.stripe.com/".into(),
             secret_key: secret.into(),
-            connected_account_id: Some(acct.into()),
         };
         let cfg_dbg = format!("{cfg:?}");
         assert!(!cfg_dbg.contains(secret));
-        assert!(!cfg_dbg.contains(acct));
         assert!(cfg_dbg.contains("[REDACTED]"));
 
         let client = HttpStripePayouts::new(cfg).unwrap();
         let client_dbg = format!("{client:?}");
         assert!(!client_dbg.contains(secret));
-        assert!(!client_dbg.contains(acct));
         assert_eq!(client.base_url(), "https://api.stripe.com");
         assert!(client.is_configured());
-        assert_eq!(client.connected_account_for(Uuid::now_v7()).as_deref(), Some(acct));
 
-        // Works without a server-wide fallback connected account ID (per-company mode).
-        let per_company = HttpStripePayouts::new(StripeHttpConfig {
-            api_base_url: "https://api.stripe.com".into(),
-            secret_key: secret.into(),
-            connected_account_id: None,
-        })
-        .unwrap();
-        assert!(per_company.is_configured());
-        assert_eq!(per_company.connected_account_for(Uuid::now_v7()), None);
-
-        // Rejects empty secret, empty fallback account, bad URL scheme, credentials in URL.
+        // Rejects empty secret, bad URL scheme, credentials in URL.
         for bad in [
             StripeHttpConfig {
                 api_base_url: "https://api.stripe.com".into(),
                 secret_key: "".into(),
-                connected_account_id: Some(acct.into()),
-            },
-            StripeHttpConfig {
-                api_base_url: "https://api.stripe.com".into(),
-                secret_key: secret.into(),
-                connected_account_id: Some("   ".into()),
             },
             StripeHttpConfig {
                 api_base_url: "ftp://api.stripe.com".into(),
                 secret_key: secret.into(),
-                connected_account_id: Some(acct.into()),
             },
             StripeHttpConfig {
                 api_base_url: "https://user:pass@api.stripe.com".into(),
                 secret_key: secret.into(),
-                connected_account_id: Some(acct.into()),
             },
         ] {
             assert!(HttpStripePayouts::new(bad).is_err());
@@ -709,7 +611,6 @@ mod tests {
         let client = HttpStripePayouts::new(StripeHttpConfig {
             api_base_url: DEFAULT_STRIPE_API_BASE_URL.into(),
             secret_key: "sk_test_fake_example".into(),
-            connected_account_id: Some("acct_example".into()),
         })
         .unwrap();
 
@@ -779,11 +680,8 @@ mod tests {
     #[tokio::test]
     async fn fake_stripe_payouts_filters_by_window_and_tracks_calls() {
         let fake = FakeStripePayouts::new();
-        let company = Uuid::now_v7();
-        assert_eq!(fake.connected_account_for(company), None);
-
-        fake.set_company_account(company, "acct_test");
-        assert_eq!(fake.connected_account_for(company).as_deref(), Some("acct_test"));
+        assert!(fake.is_configured());
+        assert!(!UnconfiguredStripePayouts.is_configured());
 
         fake.add_payout(
             "acct_test",

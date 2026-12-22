@@ -143,14 +143,12 @@ pub(crate) async fn settle_in_tx(
         return Ok(StripePayoutSettleOutcome::default());
     }
 
-    // Prefer each company's own onboarded Stripe Connect account from
-    // `company_settings`, falling back to any server-wide configured account
-    // only for hosts that have not onboarded via Stripe Connect.
+    // Payouts are read ONLY from this company's own connected account
+    // (`company_settings.stripe_connect_account_id`, set by Stripe Connect
+    // onboarding). There is no server-wide fallback: a company that has not
+    // connected Stripe gets no payout settlement, and automation skips quietly.
     let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
-    let Some(connected_account_id) = company_settings
-        .stripe_connect_account_id
-        .or_else(|| cx.stripe_payouts.connected_account_for(cx.company_id))
-    else {
+    let Some(connected_account_id) = company_settings.stripe_connect_account_id else {
         return Ok(StripePayoutSettleOutcome::default());
     };
 

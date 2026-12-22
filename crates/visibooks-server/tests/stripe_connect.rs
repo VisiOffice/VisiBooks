@@ -658,7 +658,7 @@ async fn webhook_deauthorized_verifies_hmac_clears_only_matching_company_and_is_
 /// Ports `spec/services/books/payment_processors/stripe_connect_spec.rb` AND
 /// verifies SEAM(#77) resolution (payout settlement uses the company's own
 /// onboarded `stripe_connect_account_id` and its auto-created clearing & fee
-/// accounts, overriding any fallback, and stops settling after disconnect).
+/// accounts, with no server-wide fallback, and stops settling after disconnect).
 #[tokio::test]
 async fn ported_stripe_connect_spec_and_per_company_payout_settlement() {
     let Some(mut app) = TestApp::new().await else {
@@ -681,10 +681,6 @@ async fn ported_stripe_connect_spec_and_per_company_payout_settlement() {
     let status = TestApp::ok(app.run(&owner, c, "stripe_connect.status", empty()).await);
     let clearing_id = Uuid::parse_str(status["payment_clearing_account_id"].as_str().unwrap()).unwrap();
     let fee_id = Uuid::parse_str(status["processing_fee_account_id"].as_str().unwrap()).unwrap();
-
-    // Set a DIFFERENT fallback account on FakeStripePayouts to prove the company's
-    // own `company_settings.stripe_connect_account_id` takes precedence!
-    fake_payouts.set_company_account(c, "acct_fallback_ignored");
 
     // Set up checking, AR, revenue, customer, and CSV bank feed.
     let bank_id = Uuid::parse_str(
@@ -990,7 +986,7 @@ async fn ported_stripe_connect_spec_and_per_company_payout_settlement() {
     assert_eq!(inv_after["invoice"]["balance_due_cents"], 0);
 
     // Now seed the bank deposit ($3,193.50) and register the Stripe payout under
-    // `acct_id` (the company's onboarded Connect account, NOT `acct_fallback_ignored`).
+    // `acct_id` (the company's onboarded Connect account).
     let conn = TestApp::ok(
         app.run(
             &owner,
@@ -1071,8 +1067,8 @@ async fn ported_stripe_connect_spec_and_per_company_payout_settlement() {
     assert_eq!(settlements[0].payment_id, Some(ach_pay_id));
     assert_eq!(settlements[0].amount_cents, Cents(319_350));
 
-    // After disconnecting (and removing fallback), automation makes zero Stripe payout calls.
-    fake_payouts.clear_company_account(c);
+    // After disconnecting, the company has no connected account, so automation
+    // makes zero Stripe payout calls (there is no server-wide fallback).
     TestApp::ok(app.confirm(&owner, c, "stripe_connect.disconnect", empty()).await);
     let calls_before = fake_payouts.list_payouts_calls();
     let run_after_disc = TestApp::ok(app.run(&owner, c, "automation.run", empty()).await);

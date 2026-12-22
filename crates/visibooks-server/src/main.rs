@@ -24,7 +24,6 @@ const DEFAULT_S3_SECRET_ENV: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
 const DEFAULT_SES_SECRET_ENV: &str = "VISIBOOKS_SES_SECRET_ACCESS_KEY";
 const DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET";
 const DEFAULT_STRIPE_SECRET_KEY_ENV: &str = "VISIBOOKS_STRIPE_SECRET_KEY";
-const DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID";
 const DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET";
 
 #[derive(Parser)]
@@ -181,12 +180,6 @@ struct Args {
     /// Never logged.
     #[arg(long, env = "VISIBOOKS_STRIPE_SECRET_KEY_ENV")]
     stripe_secret_key_env: Option<String>,
-    /// Optional name of the env var holding a server-wide fallback Stripe Connect
-    /// account ID (`acct_...`) for single-tenant hosts whose companies have not
-    /// onboarded via Stripe Connect. Per-company accounts in `company_settings`
-    /// always take precedence. Never logged.
-    #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID_ENV")]
-    stripe_connect_account_id_env: Option<String>,
     /// Optional base URL for Stripe Connect OAuth endpoints (defaults to
     /// `https://connect.stripe.com`, used for `/oauth/deauthorize`).
     #[arg(long, env = "VISIBOOKS_STRIPE_CONNECT_BASE_URL")]
@@ -586,9 +579,8 @@ fn parse_stripe_payouts(
 ) -> anyhow::Result<(Arc<dyn StripePayouts>, String)> {
     let api_base_url = non_empty(args.stripe_api_base_url.as_deref());
     let secret_key_env = non_empty(args.stripe_secret_key_env.as_deref());
-    let account_id_env = non_empty(args.stripe_connect_account_id_env.as_deref());
 
-    if api_base_url.is_none() && secret_key_env.is_none() && account_id_env.is_none() {
+    if api_base_url.is_none() && secret_key_env.is_none() {
         return Ok((Arc::new(UnconfiguredStripePayouts), "disabled".to_owned()));
     }
 
@@ -599,46 +591,15 @@ fn parse_stripe_payouts(
         bail!("Stripe secret key env var {secret_env_name:?} must not be empty");
     }
 
-    let fallback_account_id = match account_id_env {
-        Some(env_name) => {
-            let val = read_env(&env_name)
-                .with_context(|| format!("Stripe Connect account ID env var {env_name:?} is not set"))?;
-            if val.trim().is_empty() {
-                bail!("Stripe Connect account ID env var {env_name:?} must not be empty");
-            }
-            Some(val)
-        }
-        None => match read_env(DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV) {
-            Ok(val) if !val.trim().is_empty() => Some(val),
-            Ok(_) => {
-                bail!("Stripe Connect account ID env var {DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV:?} must not be empty")
-            }
-            Err(std::env::VarError::NotPresent) => None,
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to read Stripe Connect account ID env var {DEFAULT_STRIPE_CONNECT_ACCOUNT_ID_ENV:?}"
-                    )
-                });
-            }
-        },
-    };
-
-    let has_fallback = fallback_account_id.is_some();
+    // Payouts are read only from each company's own connected account
+    // (`company_settings.stripe_connect_account_id`); there is deliberately no
+    // server-wide connected account.
     let base_url = api_base_url.unwrap_or_else(|| DEFAULT_STRIPE_API_BASE_URL.to_owned());
     let client = HttpStripePayouts::new(StripeHttpConfig {
         api_base_url: base_url,
         secret_key,
-        connected_account_id: fallback_account_id,
     })?;
-    let summary = if has_fallback {
-        format!(
-            "http (base_url={}, per-company Connect accounts with fallback)",
-            client.base_url()
-        )
-    } else {
-        format!("http (base_url={}, per-company Connect accounts)", client.base_url())
-    };
+    let summary = format!("http (base_url={}, per-company Connect accounts)", client.base_url());
     Ok((Arc::new(client), summary))
 }
 
@@ -795,7 +756,6 @@ mod tests {
             membership_webhook_previous_secret_env: None,
             stripe_api_base_url: None,
             stripe_secret_key_env: None,
-            stripe_connect_account_id_env: None,
             stripe_connect_base_url: None,
             stripe_connect_client_id_env: None,
             stripe_connect_return_url: None,
@@ -1074,44 +1034,28 @@ mod tests {
         let (unconfigured, summary) =
             parse_stripe_payouts(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert_eq!(summary, "disabled");
-        assert!(unconfigured.connected_account_for(uuid::Uuid::now_v7()).is_none());
+        assert!(!unconfigured.is_configured());
 
-        let mut missing_secret = base_args();
-        missing_secret.stripe_secret_key_env = Some("MY_STRIPE_KEY".into());
-        missing_secret.stripe_connect_account_id_env = Some("MY_STRIPE_ACCT".into());
-        let err = parse_stripe_payouts(&missing_secret, |_| Err(std::env::VarError::NotPresent))
+        let mut args = base_args();
+        args.stripe_secret_key_env = Some("MY_STRIPE_KEY".into());
+        let err = parse_stripe_payouts(&args, |_| Err(std::env::VarError::NotPresent))
             .err()
             .expect("missing secret key env must fail");
         assert!(err.to_string().contains("MY_STRIPE_KEY"));
 
+        // Payouts are read only from each company's own connected account; a
+        // server-wide account ID in the environment is never read.
         let secret = "sk_test_fake_never_appear_in_logs";
-        let acct = "acct_fake_never_appear_in_logs";
-        let (configured, summary) = parse_stripe_payouts(&missing_secret, |name| match name {
+        let (configured, summary) = parse_stripe_payouts(&args, |name| match name {
             "MY_STRIPE_KEY" => Ok(secret.into()),
-            "MY_STRIPE_ACCT" => Ok(acct.into()),
+            "VISIBOOKS_STRIPE_CONNECT_ACCOUNT_ID" => panic!("server-wide connected account must never be read"),
             _ => Err(std::env::VarError::NotPresent),
         })
         .unwrap();
         assert!(summary.contains("https://api.stripe.com"));
+        assert!(summary.contains("per-company Connect accounts"));
         assert!(!summary.contains(secret));
-        assert!(!summary.contains(acct));
         assert!(configured.is_configured());
-        assert_eq!(
-            configured.connected_account_for(uuid::Uuid::now_v7()).as_deref(),
-            Some(acct)
-        );
-
-        // Per-company mode works without a server-wide fallback connected account ID.
-        let mut per_company_args = base_args();
-        per_company_args.stripe_secret_key_env = Some("MY_STRIPE_KEY".into());
-        let (per_company, pc_summary) = parse_stripe_payouts(&per_company_args, |name| match name {
-            "MY_STRIPE_KEY" => Ok(secret.into()),
-            _ => Err(std::env::VarError::NotPresent),
-        })
-        .unwrap();
-        assert!(per_company.is_configured());
-        assert!(per_company.connected_account_for(uuid::Uuid::now_v7()).is_none());
-        assert!(pc_summary.contains("per-company Connect accounts"));
     }
 
     #[test]

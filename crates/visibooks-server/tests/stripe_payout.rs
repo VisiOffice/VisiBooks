@@ -195,7 +195,12 @@ async fn setup_fixture(app: &mut TestApp, owner: &Actor) -> StripeFixture {
     let connection_id = Uuid::parse_str(conn["connection"]["id"].as_str().unwrap()).unwrap();
     let feed_id = Uuid::parse_str(conn["connection"]["feed_accounts"][0]["id"].as_str().unwrap()).unwrap();
 
-    fake.set_company_account(company_id, "acct_northwind_test");
+    // Payouts are read only from the company's own connected account.
+    let mut tx = app.store.begin(company_id).await.unwrap();
+    visibooks_store::stripe_connect::set_account_id(&mut tx, company_id, "acct_northwind_test", app.now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 
     StripeFixture {
         company_id,
@@ -577,7 +582,13 @@ async fn does_nothing_for_company_without_stripe_connect_configured() {
     app.set_now(Utc.with_ymd_and_hms(2026, 10, 10, 12, 0, 0).unwrap());
     let owner = app.person("Owner").await;
     let fx = setup_fixture(&mut app, &owner).await;
-    fx.fake.clear_company_account(fx.company_id);
+    // The company has no connected account of its own (and there is no
+    // server-wide fallback), so payout settlement is skipped quietly.
+    let mut tx = app.store.begin(fx.company_id).await.unwrap();
+    visibooks_store::stripe_connect::clear_connection(&mut tx, fx.company_id, app.now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 
     seed_deposit(
         &app,
