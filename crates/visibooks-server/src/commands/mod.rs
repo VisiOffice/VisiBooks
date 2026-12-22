@@ -39,6 +39,7 @@ mod loan;
 mod merchant_mapping;
 mod opening_balance;
 mod payment;
+mod payvy;
 pub mod period;
 mod proposal;
 mod receipt;
@@ -799,6 +800,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "loan" => loan::run(cx, name, input).await,
         "merchant_mapping" => merchant_mapping::run(cx, name, input).await,
         "payment" => payment::run(cx, name, input).await,
+        "payvy" => payvy::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "proposal" => proposal::run(cx, name, input).await,
         "receipt" => receipt::run(cx, name, input).await,

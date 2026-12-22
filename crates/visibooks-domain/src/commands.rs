@@ -41,6 +41,7 @@ mod loan;
 mod merchant_mapping;
 mod opening_balance;
 mod payment;
+mod payvy;
 mod period;
 mod proposal;
 mod receipt;
@@ -143,6 +144,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     merchant_mapping::COMMANDS,
     opening_balance::COMMANDS,
     payment::COMMANDS,
+    payvy::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
     receipt::COMMANDS,

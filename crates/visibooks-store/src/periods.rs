@@ -429,3 +429,36 @@ pub async fn upsert_for_import(
         }
     }
 }
+
+/// Finds and locks (`FOR UPDATE`) the period covering `date`, if any.
+pub async fn find_covering_date_for_update(tx: &mut Tx, date: NaiveDate) -> Result<Option<Period>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, name, start_date, end_date, status, created_at, updated_at
+         FROM periods
+         WHERE start_date <= $1 AND end_date >= $1
+         FOR UPDATE",
+    )
+    .bind(date)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(period_from_row).transpose()
+}
+
+/// Lists one cursor page of periods ordered strictly by `id ASC` for adapter
+/// catalog syncs. Fetches up to `limit + 1` rows so the caller can determine
+/// `has_more`.
+pub async fn list_page_by_id(tx: &mut Tx, after: Option<Uuid>, limit: i64) -> Result<Vec<Period>, sqlx::Error> {
+    let fetch_limit = limit.clamp(1, 100) + 1;
+    let rows = sqlx::query(
+        "SELECT id, name, start_date, end_date, status, created_at, updated_at
+         FROM periods
+         WHERE ($1::uuid IS NULL OR id > $1)
+         ORDER BY id ASC
+         LIMIT $2",
+    )
+    .bind(after)
+    .bind(fetch_limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(period_from_row).collect()
+}

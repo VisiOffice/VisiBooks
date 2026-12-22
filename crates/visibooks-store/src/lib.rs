@@ -41,6 +41,7 @@ pub mod merchant_mappings;
 pub mod mutation_decisions;
 pub mod opening_balances;
 pub mod payments;
+pub mod payvy;
 pub mod periods;
 pub mod proposals;
 pub mod receipts;

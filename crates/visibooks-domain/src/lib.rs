@@ -49,6 +49,7 @@ pub mod mutation_policy;
 pub mod opening_balance;
 pub mod organisation;
 pub mod payment;
+pub mod payvy;
 pub mod period;
 pub mod permissions;
 pub mod profit_loss;

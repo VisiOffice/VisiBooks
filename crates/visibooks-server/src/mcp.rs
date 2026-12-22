@@ -981,7 +981,7 @@ fn tool_for_verb(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
 
 pub fn tools_for(actor: &Actor) -> Vec<Value> {
     let mut out = Vec::new();
-    for spec in commands::all().filter(|s| allowed(actor, None, s)) {
+    for spec in commands::all().filter(|s| allowed(actor, None, s) && !s.name.starts_with("payvy.")) {
         let mut had_mapping = false;
         for mapping in verb_map::for_command(spec.name) {
             had_mapping = true;

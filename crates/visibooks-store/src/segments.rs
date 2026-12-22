@@ -1204,3 +1204,74 @@ pub async fn upsert_line_segment_for_import(
     .map_err(map_sqlx_err)?;
     Ok((id, UpsertOutcome::Inserted))
 }
+
+/// Lists one cursor page of segments paired with their `SegmentType`, ordered
+/// strictly by `segments.id ASC`, for adapter catalog syncs. Fetches up to
+/// `limit + 1` rows so the caller can determine `has_more`.
+pub async fn list_segments_page_by_id(
+    tx: &mut Tx,
+    after: Option<Uuid>,
+    limit: i64,
+) -> anyhow::Result<Vec<(Segment, SegmentType)>> {
+    let fetch_limit = limit.clamp(1, 100) + 1;
+    let rows = sqlx::query(
+        "SELECT s.id, s.segment_type_id, s.parent_id, s.name, s.code, s.active, s.status,
+                s.created_at, s.updated_at,
+                st.id AS st_id, st.name AS st_name, st.code AS st_code,
+                st.position AS st_position, st.active AS st_active,
+                st.created_at AS st_created_at, st.updated_at AS st_updated_at
+         FROM segments s
+         JOIN segment_types st ON st.id = s.segment_type_id
+         WHERE ($1::uuid IS NULL OR s.id > $1)
+         ORDER BY s.id ASC
+         LIMIT $2",
+    )
+    .bind(after)
+    .bind(fetch_limit)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let seg = segment_from_row(r)?;
+        let st = SegmentType {
+            id: r.get("st_id"),
+            name: r.get("st_name"),
+            code: r.get("st_code"),
+            position: r.get("st_position"),
+            active: r.get("st_active"),
+            created_at: r.get("st_created_at"),
+            updated_at: r.get("st_updated_at"),
+        };
+        out.push((seg, st));
+    }
+    Ok(out)
+}
+
+/// Returns required `segment_type_id`s (sorted ascending) grouped by
+/// `account_id` for the supplied accounts.
+pub async fn list_required_segment_type_ids_for_accounts(
+    tx: &mut Tx,
+    account_ids: &[Uuid],
+) -> anyhow::Result<HashMap<Uuid, Vec<Uuid>>> {
+    if account_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT account_id, segment_type_id
+         FROM account_segment_requirements
+         WHERE account_id = ANY($1)
+         ORDER BY account_id ASC, segment_type_id ASC",
+    )
+    .bind(account_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for r in rows {
+        let acct_id: Uuid = r.get("account_id");
+        let st_id: Uuid = r.get("segment_type_id");
+        out.entry(acct_id).or_default().push(st_id);
+    }
+    Ok(out)
+}
