@@ -398,9 +398,7 @@ pub fn parse_checkout_session_object(
     let amount_total_cents = match map.get("amount_total") {
         None | Some(Value::Null) => Cents::ZERO,
         Some(v) => {
-            let n = v
-                .as_i64()
-                .ok_or(StripeCheckoutSessionParseError::InvalidAmountTotal)?;
+            let n = v.as_i64().ok_or(StripeCheckoutSessionParseError::InvalidAmountTotal)?;
             if n < 0 {
                 return Err(StripeCheckoutSessionParseError::InvalidAmountTotal);
             }
@@ -709,7 +707,10 @@ mod tests {
             PaymentMethod::Card
         );
 
-        assert_eq!(stripe_fee_description(PaymentMethod::Card), "Stripe card processing fee");
+        assert_eq!(
+            stripe_fee_description(PaymentMethod::Card),
+            "Stripe card processing fee"
+        );
         assert_eq!(stripe_fee_description(PaymentMethod::Ach), "Stripe ACH processing fee");
 
         assert_eq!(

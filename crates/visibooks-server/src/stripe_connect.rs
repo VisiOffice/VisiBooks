@@ -771,9 +771,8 @@ impl StripePaymentIntentDto {
 
             match charge.get("balance_transaction") {
                 Some(Value::Object(bt_obj)) => {
-                    let bt_dto: StripeBalanceTransactionDto =
-                        serde_json::from_value(Value::Object(bt_obj.clone()))
-                            .map_err(|e| StripeConnectError::InvalidResponse(e.to_string()))?;
+                    let bt_dto: StripeBalanceTransactionDto = serde_json::from_value(Value::Object(bt_obj.clone()))
+                        .map_err(|e| StripeConnectError::InvalidResponse(e.to_string()))?;
                     let bt = bt_dto.into_domain()?;
                     balance_transaction_id = Some(bt.id.clone());
                     balance_transaction = Some(bt);
@@ -1682,9 +1681,11 @@ mod tests {
             success_url: "https://books.example.test/public/pay/tok/success".into(),
             cancel_url: "https://books.example.test/public/pay/tok".into(),
         });
-        assert!(!ach_only_form
-            .iter()
-            .any(|(k, _)| k == "payment_method_options[card][request_three_d_secure]"));
+        assert!(
+            !ach_only_form
+                .iter()
+                .any(|(k, _)| k == "payment_method_options[card][request_three_d_secure]")
+        );
 
         // Expanded PaymentIntent fixture (card with balance transaction).
         let pi_expanded: StripePaymentIntentDto = serde_json::from_str(

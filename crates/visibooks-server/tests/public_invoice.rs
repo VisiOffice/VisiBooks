@@ -250,7 +250,11 @@ async fn create_and_post_invoice(f: &Fixture, amount_cents: i64, description: &s
     (id, number, token)
 }
 
-async fn get_public(app: &TestApp, uri: &str, headers: &[(&str, &str)]) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+async fn get_public(
+    app: &TestApp,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
     let mut builder = Request::builder().method("GET").uri(uri);
     for (k, v) in headers {
         builder = builder.header(*k, *v);
@@ -414,7 +418,12 @@ async fn public_view_pdf_pay_success_escaping_isolation_and_view_deduplication()
     };
     let ev1 = TestApp::ok(
         f.app
-            .run(&f.owner, f.company_id, "event.list", json!({ "kind": "invoice_viewed" }))
+            .run(
+                &f.owner,
+                f.company_id,
+                "event.list",
+                json!({ "kind": "invoice_viewed" }),
+            )
             .await,
     );
     assert_eq!(count_views(&ev1), 1);
@@ -432,7 +441,12 @@ async fn public_view_pdf_pay_success_escaping_isolation_and_view_deduplication()
     assert_eq!(s, StatusCode::OK);
     let ev2 = TestApp::ok(
         f.app
-            .run(&f.owner, f.company_id, "event.list", json!({ "kind": "invoice_viewed" }))
+            .run(
+                &f.owner,
+                f.company_id,
+                "event.list",
+                json!({ "kind": "invoice_viewed" }),
+            )
             .await,
     );
     assert_eq!(count_views(&ev2), 1);
@@ -447,7 +461,12 @@ async fn public_view_pdf_pay_success_escaping_isolation_and_view_deduplication()
     assert_eq!(s, StatusCode::OK);
     let ev3 = TestApp::ok(
         f.app
-            .run(&f.owner, f.company_id, "event.list", json!({ "kind": "invoice_viewed" }))
+            .run(
+                &f.owner,
+                f.company_id,
+                "event.list",
+                json!({ "kind": "invoice_viewed" }),
+            )
             .await,
     );
     assert_eq!(count_views(&ev3), 2);
@@ -463,7 +482,12 @@ async fn public_view_pdf_pay_success_escaping_isolation_and_view_deduplication()
     assert_eq!(s, StatusCode::OK);
     let ev4 = TestApp::ok(
         f.app
-            .run(&f.owner, f.company_id, "event.list", json!({ "kind": "invoice_viewed" }))
+            .run(
+                &f.owner,
+                f.company_id,
+                "event.list",
+                json!({ "kind": "invoice_viewed" }),
+            )
             .await,
     );
     assert_eq!(count_views(&ev4), 3);
@@ -492,7 +516,11 @@ async fn public_view_pdf_pay_success_escaping_isolation_and_view_deduplication()
     // 5. After onboarding Stripe Connect, /view includes Pay link and /pay shows Pay Now.
     onboard_stripe_connect(&f).await;
     let (_, _, view_after) = get_public(&f.app, &format!("/public/invoices/{token}/view"), &[]).await;
-    assert!(String::from_utf8(view_after).unwrap().contains(&format!("/public/pay/{token}")));
+    assert!(
+        String::from_utf8(view_after)
+            .unwrap()
+            .contains(&format!("/public/pay/{token}"))
+    );
 
     let (_, _, pay_after) = get_public(&f.app, &format!("/public/pay/{token}"), &[]).await;
     let pay_after_html = String::from_utf8(pay_after).unwrap();
@@ -595,7 +623,12 @@ async fn checkout_creates_connected_account_session_and_refuses_when_disabled() 
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body["checkout_url"].as_str().unwrap().starts_with("https://checkout.stripe.test/"));
+    assert!(
+        body["checkout_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://checkout.stripe.test/")
+    );
     let session_id = body["session_id"].as_str().unwrap().to_owned();
 
     let calls = f.fake_connect.checkout_session_calls();
@@ -622,7 +655,12 @@ async fn checkout_creates_connected_account_session_and_refuses_when_disabled() 
     // Verify `checkout_started` event recorded with amount and IP.
     let events = TestApp::ok(
         f.app
-            .run(&f.owner, f.company_id, "event.list", json!({ "kind": "checkout_started" }))
+            .run(
+                &f.owner,
+                f.company_id,
+                "event.list",
+                json!({ "kind": "checkout_started" }),
+            )
             .await,
     );
     assert_eq!(events["events"].as_array().unwrap().len(), 1);
@@ -665,7 +703,12 @@ async fn checkout_creates_connected_account_session_and_refuses_when_disabled() 
     // Toggling online payments off refuses checkout.
     TestApp::ok(
         f.app
-            .run(&f.owner, f.company_id, "stripe_connect.toggle", json!({ "enabled": false }))
+            .run(
+                &f.owner,
+                f.company_id,
+                "stripe_connect.toggle",
+                json!({ "enabled": false }),
+            )
             .await,
     );
     let (status3, _) = post_public(&f.app, &format!("/public/pay/{token}/checkout"), &[]).await;
@@ -1056,11 +1099,7 @@ async fn webhook_ach_pending_settled_fee_reread_and_ach_failure() {
     );
     assert_eq!(
         je_lines_map(&je),
-        HashMap::from([
-            (clearing_id, (384_500, 0)),
-            (fee_id, (500, 0)),
-            (f.ar_id, (0, 385_000)),
-        ])
+        HashMap::from([(clearing_id, (384_500, 0)), (fee_id, (500, 0)), (f.ar_id, (0, 385_000)),])
     );
 
     let inv1_paid = TestApp::ok(
@@ -1169,7 +1208,10 @@ async fn webhook_ach_pending_settled_fee_reread_and_ach_failure() {
             .await,
     );
     assert_eq!(fail_events["events"].as_array().unwrap().len(), 1);
-    assert_eq!(fail_events["events"][0]["payload"]["payment_id"], fail_pay_id.to_string());
+    assert_eq!(
+        fail_events["events"][0]["payload"]["payment_id"],
+        fail_pay_id.to_string()
+    );
     assert_eq!(fail_events["events"][0]["payload"]["invoice_number"], inv2_num);
     assert_eq!(fail_events["events"][0]["payload"]["amount_cents"], 210_000);
 
@@ -1267,11 +1309,7 @@ async fn webhook_overpayment_rechecks_balance_and_records_excess_explicitly() {
     );
     assert_eq!(
         je_lines_map(&je1),
-        HashMap::from([
-            (clearing_id, (59_700, 0)),
-            (fee_id, (300, 0)),
-            (f.ar_id, (0, 60_000)),
-        ])
+        HashMap::from([(clearing_id, (59_700, 0)), (fee_id, (300, 0)), (f.ar_id, (0, 60_000)),])
     );
 
     let inv1_after = TestApp::ok(
@@ -1341,6 +1379,104 @@ async fn webhook_overpayment_rechecks_balance_and_records_excess_explicitly() {
     assert_eq!(pay2["payment"]["applied_cents"], 0);
     assert_eq!(pay2["payment"]["unapplied_cents"], 50_000);
 
+    // ── Case C: ACH settles after a partial manual payment reduced the balance ──
+    let (inv3_id, _inv3_num, _tok3) = create_and_post_invoice(&f, 80_000, "Phase 3 build").await;
+    f.fake_connect.set_payment_intent(
+        &acct_id,
+        StripePaymentIntent {
+            id: "pi_test_ach_overpay".into(),
+            amount_cents: Cents(80_000),
+            payment_method_types: vec!["us_bank_account".into()],
+            charge_payment_method_type: Some("us_bank_account".into()),
+            balance_transaction: None,
+            balance_transaction_id: None,
+        },
+    );
+    let ach_init = json!({
+        "id": "evt_test_ach_overpay_init",
+        "type": "checkout.session.completed",
+        "account": acct_id,
+        "data": {
+            "object": {
+                "id": "cs_test_ach_overpay",
+                "payment_intent": "pi_test_ach_overpay",
+                "amount_total": 80_000,
+                "payment_status": "unpaid",
+                "currency": "usd",
+                "metadata": {
+                    "invoice_id": inv3_id.to_string(),
+                    "company_id": f.company_id.to_string(),
+                }
+            }
+        }
+    });
+    let (st3_init, res3_init) = post_signed_webhook(&f.app, &ach_init).await;
+    assert_eq!(st3_init, StatusCode::OK);
+    let pay3_id = Uuid::parse_str(res3_init["payment_id"].as_str().unwrap()).unwrap();
+
+    // Before ACH settles, $300 manual payment lands -> balance is now $500.
+    TestApp::ok(
+        f.app
+            .run(
+                &f.owner,
+                f.company_id,
+                "payment.apply",
+                json!({
+                    "applications": [{ "invoice_id": inv3_id, "amount_cents": 30_000 }],
+                    "method": "check",
+                }),
+            )
+            .await,
+    );
+
+    f.fake_connect.set_payment_intent(
+        &acct_id,
+        StripePaymentIntent {
+            id: "pi_test_ach_overpay".into(),
+            amount_cents: Cents(80_000),
+            payment_method_types: vec!["us_bank_account".into()],
+            charge_payment_method_type: Some("us_bank_account".into()),
+            balance_transaction: Some(StripePaymentBalanceTransaction {
+                id: "txn_test_ach_overpay".into(),
+                amount_cents: Cents(80_000),
+                fee_cents: Cents(500),
+                net_cents: Cents(79_500),
+            }),
+            balance_transaction_id: Some("txn_test_ach_overpay".into()),
+        },
+    );
+    let ach_succ = json!({
+        "id": "evt_test_ach_overpay_succ",
+        "type": "checkout.session.async_payment_succeeded",
+        "account": acct_id,
+        "data": {
+            "object": {
+                "id": "cs_test_ach_overpay",
+                "payment_intent": "pi_test_ach_overpay",
+                "amount_total": 80_000,
+                "payment_status": "paid",
+                "currency": "usd",
+                "metadata": {
+                    "invoice_id": inv3_id.to_string(),
+                    "company_id": f.company_id.to_string(),
+                }
+            }
+        }
+    });
+    let (st3_succ, _) = post_signed_webhook(&f.app, &ach_succ).await;
+    assert_eq!(st3_succ, StatusCode::OK);
+
+    let pay3 = TestApp::ok(
+        f.app
+            .run(&f.owner, f.company_id, "payment.get", json!({ "id": pay3_id }))
+            .await,
+    );
+    assert_eq!(pay3["payment"]["status"], "confirmed");
+    assert_eq!(pay3["payment"]["amount_cents"], 80_000);
+    assert_eq!(pay3["payment"]["applied_cents"], 50_000);
+    assert_eq!(pay3["payment"]["unapplied_cents"], 30_000);
+    assert_eq!(pay3["payment"]["fee_cents"], 500);
+
     let overpay_events = TestApp::ok(
         f.app
             .run(
@@ -1351,7 +1487,7 @@ async fn webhook_overpayment_rechecks_balance_and_records_excess_explicitly() {
             )
             .await,
     );
-    assert_eq!(overpay_events["events"].as_array().unwrap().len(), 2);
+    assert_eq!(overpay_events["events"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -1445,5 +1581,40 @@ async fn webhook_survives_mailer_failure_and_blocks_cross_company_metadata() {
     };
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].status, OutboxStatus::Failed);
-    assert!(outbox[0].error.as_deref().unwrap().contains("simulated transport outage"));
+    assert!(
+        outbox[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("simulated transport outage")
+    );
+
+    // 3. Checkout completion for a voided invoice is ignored cleanly.
+    let (void_inv_id, _vnum, _vtok) = create_and_post_invoice(&f, 20_000, "Voided engagement").await;
+    TestApp::ok(
+        f.app
+            .confirm(&f.owner, f.company_id, "invoice.void", json!({ "id": void_inv_id }))
+            .await,
+    );
+    let void_event = json!({
+        "id": "evt_test_void_inv",
+        "type": "checkout.session.completed",
+        "account": acct_id,
+        "data": {
+            "object": {
+                "id": "cs_test_void_inv",
+                "payment_intent": "pi_test_void_inv",
+                "amount_total": 20_000,
+                "payment_status": "paid",
+                "currency": "usd",
+                "metadata": {
+                    "invoice_id": void_inv_id.to_string(),
+                    "company_id": f.company_id.to_string(),
+                }
+            }
+        }
+    });
+    let (st_void, resp_void) = post_signed_webhook(&f.app, &void_event).await;
+    assert_eq!(st_void, StatusCode::OK);
+    assert_eq!(resp_void["ignored"], "invoice_not_posted");
 }

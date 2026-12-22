@@ -243,8 +243,7 @@ pub fn render_public_invoice_page(input: &PublicInvoicePageInput<'_>, mode: Publ
         }
         PublicInvoiceMode::Pay => {
             if input.online_payments_available && has_balance {
-                let checkout_url_json =
-                    serde_json::to_string(input.checkout_url).unwrap_or_else(|_| "\"\"".to_owned());
+                let checkout_url_json = serde_json::to_string(input.checkout_url).unwrap_or_else(|_| "\"\"".to_owned());
                 // Escape `</` inside inline `<script>` so nothing can close the script tag.
                 let safe_checkout_js = checkout_url_json.replace("</", "<\\/");
                 format!(
@@ -337,7 +336,11 @@ pub fn render_public_invoice_page(input: &PublicInvoicePageInput<'_>, mode: Publ
     );
 
     let title = match mode {
-        PublicInvoiceMode::View => format!("Invoice {} — {}", input.invoice_number.trim(), input.company_name.trim()),
+        PublicInvoiceMode::View => format!(
+            "Invoice {} — {}",
+            input.invoice_number.trim(),
+            input.company_name.trim()
+        ),
         PublicInvoiceMode::Pay => format!("Pay Invoice {} — VisiBooks", input.invoice_number.trim()),
     };
     page_shell(&title, &body)
@@ -541,10 +544,7 @@ pub fn build_payment_initiated_email(
     let amount = format_money(input.amount_cents, input.currency);
 
     let from = format_books_from(company, input.from_email);
-    let subject = format!(
-        "Payment initiated for Invoice {}",
-        sanitize_header_display_name(number)
-    );
+    let subject = format!("Payment initiated for Invoice {}", sanitize_header_display_name(number));
 
     let text_body = format!(
         "Payment Initiated\n\nHi {contact},\n\nYour ACH payment to {company} has been initiated and is being processed.\n\n  Amount:  {amount}\n  Invoice: {number}\n  Method:  ACH Bank Transfer\n  Status:  Processing\n\nACH payments typically take 3-5 business days to settle. You will receive a confirmation once the payment has been processed.\n\n--\nSent via VisiBooks on behalf of {company}.\n"
@@ -681,7 +681,9 @@ pub fn build_owner_payment_notification_email(
     );
     if input.overpayment_cents.is_positive() {
         let excess = format_money(input.overpayment_cents, input.currency);
-        text_body.push_str(&format!("\nNote: Overpayment of {excess} recorded as unapplied credit.\n"));
+        text_body.push_str(&format!(
+            "\nNote: Overpayment of {excess} recorded as unapplied credit.\n"
+        ));
     }
     text_body.push_str("\n--\nVisiBooks payment notification.\n");
 

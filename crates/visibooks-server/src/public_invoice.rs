@@ -141,7 +141,10 @@ fn plain_not_found() -> Response {
     (
         StatusCode::NOT_FOUND,
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
             (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
             (X_ROBOTS_TAG.clone(), HeaderValue::from_static("noindex, nofollow")),
             (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
@@ -155,7 +158,10 @@ fn plain_internal_error() -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
             (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         ],
         "Internal error",
@@ -167,7 +173,10 @@ fn html_response(status: StatusCode, html: String) -> Response {
     (
         status,
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
             (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
             (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
             (X_ROBOTS_TAG.clone(), HeaderValue::from_static("noindex, nofollow")),
@@ -214,11 +223,7 @@ fn public_origin(state: &AppState) -> String {
 }
 
 fn render_loaded_page(loaded: &LoadedPublicInvoice, token: &str, mode: PublicInvoiceMode) -> String {
-    let number = loaded
-        .invoice
-        .invoice_number
-        .as_deref()
-        .unwrap_or("Draft");
+    let number = loaded.invoice.invoice_number.as_deref().unwrap_or("Draft");
     let page_lines: Vec<PublicInvoiceLine> = loaded
         .lines
         .iter()
@@ -330,7 +335,10 @@ pub async fn view(State(state): State<AppState>, Path(token): Path<String>, head
     }
 
     let clean_token = loaded.invoice.payment_token.as_deref().unwrap_or(token.trim());
-    html_response(StatusCode::OK, render_loaded_page(&loaded, clean_token, PublicInvoiceMode::View))
+    html_response(
+        StatusCode::OK,
+        render_loaded_page(&loaded, clean_token, PublicInvoiceMode::View),
+    )
 }
 
 /// `GET /public/invoices/{token}/pdf`
@@ -349,7 +357,10 @@ pub async fn pdf(State(state): State<AppState>, Path(token): Path<String>) -> Re
         return (
             StatusCode::GONE,
             [
-                (header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8")),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                ),
                 (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
                 (X_ROBOTS_TAG.clone(), HeaderValue::from_static("noindex, nofollow")),
             ],
@@ -413,7 +424,10 @@ pub async fn pay(State(state): State<AppState>, Path(token): Path<String>) -> Re
     }
 
     let clean_token = loaded.invoice.payment_token.as_deref().unwrap_or(token.trim());
-    html_response(StatusCode::OK, render_loaded_page(&loaded, clean_token, PublicInvoiceMode::Pay))
+    html_response(
+        StatusCode::OK,
+        render_loaded_page(&loaded, clean_token, PublicInvoiceMode::Pay),
+    )
 }
 
 /// `POST /public/pay/{token}/checkout`

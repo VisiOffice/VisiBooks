@@ -254,14 +254,9 @@ async fn record_ignored_event_unscoped(
     now: DateTime<Utc>,
 ) -> anyhow::Result<bool> {
     let mut tx = state.store.begin_unscoped().await?;
-    let inserted = store_connect::record_processed_event(
-        &mut tx,
-        &event.id,
-        &event.event_type,
-        event.account.as_deref(),
-        now,
-    )
-    .await?;
+    let inserted =
+        store_connect::record_processed_event(&mut tx, &event.id, &event.event_type, event.account.as_deref(), now)
+            .await?;
     if inserted {
         tx.commit().await?;
     } else {
@@ -452,10 +447,7 @@ async fn apply_checkout_completed(
         None
     };
 
-    let inv_number = inv
-        .invoice_number
-        .clone()
-        .unwrap_or_else(|| inv.id.to_string());
+    let inv_number = inv.invoice_number.clone().unwrap_or_else(|| inv.id.to_string());
     let split = compute_checkout_application(gross, inv.balance_due_cents);
     let payment_ref_target = session.payment_intent.as_deref().unwrap_or(&session.id);
     let payment_reference = format!("Stripe {payment_ref_target}");
@@ -653,10 +645,7 @@ async fn apply_async_payment_succeeded(
 
     let gross = payment_row.gross_amount_cents.unwrap_or(payment_row.amount_cents);
     let split = compute_checkout_application(gross, inv.balance_due_cents);
-    let inv_number = inv
-        .invoice_number
-        .clone()
-        .unwrap_or_else(|| inv.id.to_string());
+    let inv_number = inv.invoice_number.clone().unwrap_or_else(|| inv.id.to_string());
 
     let mut update_input = json!({
         "id": payment_row.id,
@@ -975,9 +964,8 @@ async fn ensure_processing_fee_account_in_tx(cx: &mut Cx<'_>) -> Result<Uuid, Co
     }
 
     let used_numbers = accounts::list_numbers(&mut cx.tx).await?;
-    let number =
-        domain_account::next_available_number(AccountType::Expense, used_numbers.iter().map(String::as_str))
-            .map_err(|e| CommandError::refused("processing_fee_account_creation_failed", e.to_string()))?;
+    let number = domain_account::next_available_number(AccountType::Expense, used_numbers.iter().map(String::as_str))
+        .map_err(|e| CommandError::refused("processing_fee_account_creation_failed", e.to_string()))?;
     let created = accounts::create(
         &mut cx.tx,
         cx.company_id,

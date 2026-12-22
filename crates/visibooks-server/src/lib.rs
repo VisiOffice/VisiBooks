@@ -162,10 +162,7 @@ pub fn router(state: AppState) -> Router {
         .route("/public/invoices/{token}/view", get(public_invoice::view))
         .route("/public/invoices/{token}/pdf", get(public_invoice::pdf))
         .route("/public/pay/{token}", get(public_invoice::pay))
-        .route(
-            "/public/pay/{token}/checkout",
-            post(public_invoice::create_checkout),
-        )
+        .route("/public/pay/{token}/checkout", post(public_invoice::create_checkout))
         .route("/public/pay/{token}/success", get(public_invoice::success))
         .route(
             stripe_connect::STRIPE_CONNECT_WEBHOOK_PATH,
