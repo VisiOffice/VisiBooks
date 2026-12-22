@@ -170,10 +170,7 @@ pub enum OutboxDispatchKind {
     InvoiceSend,
     InvoiceAutoSend,
     ContactStatementSend,
-    ContactStatementBulkItem {
-        contact_id: Uuid,
-        contact_name: String,
-    },
+    ContactStatementBulkItem { contact_id: Uuid, contact_name: String },
 }
 
 /// Summary of one [`process_due_outbox`] pass.
@@ -372,11 +369,7 @@ async fn finalize_permanent_failure(
 }
 
 /// Processes up to `limit` due `pending` rows across all companies.
-pub async fn process_due_outbox(
-    state: &AppState,
-    now: DateTime<Utc>,
-    limit: i64,
-) -> anyhow::Result<OutboxBatchReport> {
+pub async fn process_due_outbox(state: &AppState, now: DateTime<Utc>, limit: i64) -> anyhow::Result<OutboxBatchReport> {
     let mut list_tx = state.store.begin_unscoped().await?;
     let due = mail_store::list_due_outbox_ids(&mut list_tx, now, limit).await?;
     list_tx.rollback().await.ok();
@@ -615,7 +608,9 @@ pub(crate) async fn dispatch_post_commit_outbox(
                             "email_delivery_failed"
                         };
                         if let Some(arr) = value.get_mut("sent").and_then(Value::as_array_mut) {
-                            arr.retain(|item| item.get("outbox_id").and_then(Value::as_str) != Some(target_id.as_str()));
+                            arr.retain(|item| {
+                                item.get("outbox_id").and_then(Value::as_str) != Some(target_id.as_str())
+                            });
                         }
                         if let Some(arr) = value.get_mut("skipped").and_then(Value::as_array_mut) {
                             arr.push(json!({

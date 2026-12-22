@@ -179,7 +179,12 @@ pub fn build_raw_mime(msg: &MimeMessage) -> Result<Vec<u8>, MimeError> {
             );
             out.push_str("\r\n");
 
-            write_text_part(&mut out, &alt_boundary, "text/plain; charset=utf-8", msg.text_body.as_bytes());
+            write_text_part(
+                &mut out,
+                &alt_boundary,
+                "text/plain; charset=utf-8",
+                msg.text_body.as_bytes(),
+            );
             if let Some(ref html) = msg.html_body {
                 write_text_part(&mut out, &alt_boundary, "text/html; charset=utf-8", html.as_bytes());
             }
@@ -199,7 +204,12 @@ pub fn build_raw_mime(msg: &MimeMessage) -> Result<Vec<u8>, MimeError> {
             );
             out.push_str("\r\n");
 
-            write_text_part(&mut out, &mixed_boundary, "text/plain; charset=utf-8", msg.text_body.as_bytes());
+            write_text_part(
+                &mut out,
+                &mixed_boundary,
+                "text/plain; charset=utf-8",
+                msg.text_body.as_bytes(),
+            );
             for att in &msg.attachments {
                 write_attachment_part(&mut out, &mixed_boundary, att);
             }
@@ -213,7 +223,12 @@ pub fn build_raw_mime(msg: &MimeMessage) -> Result<Vec<u8>, MimeError> {
             );
             out.push_str("\r\n");
 
-            write_text_part(&mut out, &alt_boundary, "text/plain; charset=utf-8", msg.text_body.as_bytes());
+            write_text_part(
+                &mut out,
+                &alt_boundary,
+                "text/plain; charset=utf-8",
+                msg.text_body.as_bytes(),
+            );
             if let Some(ref html) = msg.html_body {
                 write_text_part(&mut out, &alt_boundary, "text/html; charset=utf-8", html.as_bytes());
             }
@@ -250,10 +265,7 @@ fn write_attachment_part(out: &mut String, boundary: &str, att: &MimeAttachment)
     let non_ascii = !att.filename.is_ascii();
     let content_type_header = if non_ascii {
         let pct = rfc2231_percent_encode(&att.filename);
-        format!(
-            "{}; name=\"{ascii_name}\"; name*=UTF-8''{pct}",
-            att.content_type.trim()
-        )
+        format!("{}; name=\"{ascii_name}\"; name*=UTF-8''{pct}", att.content_type.trim())
     } else {
         format!("{}; name=\"{ascii_name}\"", att.content_type.trim())
     };
@@ -421,11 +433,7 @@ fn encode_header_text(name: &str, value: &str) -> Result<String, MimeError> {
 }
 
 fn validate_header_name(name: &str) -> Result<(), MimeError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| (33..=126).contains(&b) && b != b':')
-    {
+    if name.is_empty() || !name.bytes().all(|b| (33..=126).contains(&b) && b != b':') {
         return Err(MimeError::InvalidHeaderName(name.to_owned()));
     }
     let lower = name.to_ascii_lowercase();
@@ -612,7 +620,9 @@ mod tests {
     }
 
     fn parse_mime_entity(raw: &str) -> ParsedEntity {
-        let (header_block, body_str) = raw.split_once("\r\n\r\n").expect("MIME must have header/body separator");
+        let (header_block, body_str) = raw
+            .split_once("\r\n\r\n")
+            .expect("MIME must have header/body separator");
         let headers = unfold_and_parse_headers(header_block);
         let ct = headers.get("content-type").cloned().unwrap_or_default();
 
@@ -661,7 +671,10 @@ mod tests {
     fn builds_and_parses_multipart_mixed_with_alternatives_pdf_and_headers() {
         let pdf_bytes: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
         let mut headers = BTreeMap::new();
-        headers.insert("X-VisiBooks-Invoice-Id".into(), "01950000-0000-7000-8000-000000000001".into());
+        headers.insert(
+            "X-VisiBooks-Invoice-Id".into(),
+            "01950000-0000-7000-8000-000000000001".into(),
+        );
         headers.insert("X-SES-CONFIGURATION-SET".into(), "visibooks-invoice-tracking".into());
 
         let msg = MimeMessage {
@@ -700,7 +713,7 @@ mod tests {
 
         let parsed = parse_mime_entity(&raw_str);
         assert_eq!(parsed.headers.get("mime-version").map(String::as_str), Some("1.0"));
-        assert!(parsed.headers.get("bcc").is_none());
+        assert!(!parsed.headers.contains_key("bcc"));
         assert_eq!(
             parsed.headers.get("x-visibooks-invoice-id").map(String::as_str),
             Some("01950000-0000-7000-8000-000000000001")
@@ -709,10 +722,7 @@ mod tests {
             parsed.headers.get("x-ses-configuration-set").map(String::as_str),
             Some("visibooks-invoice-tracking")
         );
-        assert_eq!(
-            decode_rfc2047(parsed.headers.get("subject").unwrap()),
-            msg.subject
-        );
+        assert_eq!(decode_rfc2047(parsed.headers.get("subject").unwrap()), msg.subject);
         assert_eq!(
             decode_rfc2047(parsed.headers.get("from").unwrap()),
             "Café Northwind, LLC via VisiBooks <hello@visibooks.app>"
@@ -739,7 +749,10 @@ mod tests {
 
         // Part 1: PDF attachment
         let pdf_part = &parsed.parts[1];
-        assert_eq!(pdf_part.headers["content-type"], "application/pdf; name=\"INV-00042.pdf\"");
+        assert_eq!(
+            pdf_part.headers["content-type"],
+            "application/pdf; name=\"INV-00042.pdf\""
+        );
         assert_eq!(
             pdf_part.headers["content-disposition"],
             "attachment; filename=\"INV-00042.pdf\""
@@ -774,10 +787,7 @@ mod tests {
 
         let mut reserved = base.clone();
         reserved.headers.insert("Bcc".into(), "secret@example.test".into());
-        assert!(matches!(
-            build_raw_mime(&reserved),
-            Err(MimeError::ReservedHeader(_))
-        ));
+        assert!(matches!(build_raw_mime(&reserved), Err(MimeError::ReservedHeader(_))));
 
         let mut bad_name = base;
         bad_name.headers.insert("Bad Header".into(), "value".into());
@@ -822,7 +832,10 @@ mod tests {
         let parsed_alt = parse_mime_entity(&String::from_utf8(build_raw_mime(&alt).unwrap()).unwrap());
         assert!(parsed_alt.headers["content-type"].starts_with("multipart/alternative;"));
         assert_eq!(parsed_alt.parts.len(), 2);
-        assert_eq!(String::from_utf8(parsed_alt.parts[1].body.clone()).unwrap(), "<p>HTML</p>");
+        assert_eq!(
+            String::from_utf8(parsed_alt.parts[1].body.clone()).unwrap(),
+            "<p>HTML</p>"
+        );
     }
 
     proptest! {

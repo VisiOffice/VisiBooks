@@ -25,15 +25,14 @@ pub const DAILY_EMAIL_CAP_PAID: i32 = 500;
 /// Default sender email address used in `From` headers.
 pub const DEFAULT_FROM_EMAIL: &str = "hello@visibooks.app";
 
-/// Default AWS SES configuration set header for delivery/open/click/bounce tracking
-/// (SEAM(#78): webhooks correlate events using this configuration set and
-/// [`HEADER_INVOICE_ID`]).
+/// Default AWS SES configuration set header for delivery/open/click/bounce
+/// tracking via `POST /webhooks/ses`.
 pub const DEFAULT_SES_CONFIGURATION_SET: &str = "visibooks-invoice-tracking";
 
-/// Header identifying the VisiBooks invoice UUID for SES webhook correlation (SEAM(#78)).
+/// Header identifying the VisiBooks invoice UUID for SES webhook correlation.
 pub const HEADER_INVOICE_ID: &str = "X-VisiBooks-Invoice-Id";
 
-/// Header identifying the SES configuration set for event publishing (SEAM(#72-ses), SEAM(#78)).
+/// Header identifying the SES configuration set for event publishing.
 pub const HEADER_SES_CONFIGURATION_SET: &str = "X-SES-CONFIGURATION-SET";
 
 /// Statement tracking headers carried for future statement delivery tracking.
@@ -227,7 +226,11 @@ pub fn retry_backoff_seconds(attempt: i32, retry_after_secs: Option<u64>) -> i64
         .saturating_mul(1_i64 << shift)
         .min(RETRY_BACKOFF_MAX_SECS);
     let hinted = retry_after_secs
-        .map(|s| i64::try_from(s).unwrap_or(RETRY_BACKOFF_MAX_SECS).clamp(1, RETRY_BACKOFF_MAX_SECS))
+        .map(|s| {
+            i64::try_from(s)
+                .unwrap_or(RETRY_BACKOFF_MAX_SECS)
+                .clamp(1, RETRY_BACKOFF_MAX_SECS)
+        })
         .unwrap_or(0);
     exp.max(hinted)
 }

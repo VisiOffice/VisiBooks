@@ -26,7 +26,7 @@ use visibooks_domain::mail::{
     DEFAULT_FROM_EMAIL, DEFAULT_SES_CONFIGURATION_SET, EmailKind, HEADER_SES_CONFIGURATION_SET,
 };
 use visibooks_domain::mime::{MimeAttachment, MimeMessage, build_raw_mime, extract_envelope_address};
-use visibooks_domain::sigv4::{SigV4Credentials, sign_request};
+use visibooks_domain::sigv4::{SigV4Credentials, SigV4Request, sign_request};
 
 use crate::Clock;
 
@@ -435,12 +435,14 @@ impl SesMailer {
                 region: &self.ses_config.region,
                 service: "ses",
             },
-            "POST",
-            &host,
-            &canonical_uri,
-            "",
-            "application/json",
-            &payload_bytes,
+            &SigV4Request {
+                method: "POST",
+                host: &host,
+                canonical_uri: &canonical_uri,
+                canonical_query: "",
+                content_type: "application/json",
+                payload: &payload_bytes,
+            },
             now,
         );
 
@@ -668,10 +670,20 @@ mod tests {
         assert_eq!(mailer.count(), 0);
     }
 
+    type CapturedSesRequest = (BTreeMap<String, String>, Value);
+
+    #[derive(Clone)]
+    struct FakeSesResponse {
+        status: StatusCode,
+        err_type: Option<&'static str>,
+        retry_after: Option<&'static str>,
+        body: Value,
+    }
+
     #[derive(Clone)]
     struct FakeSesState {
-        next_response: Arc<Mutex<(StatusCode, Option<&'static str>, Option<&'static str>, Value)>>,
-        captured: Arc<Mutex<Vec<(BTreeMap<String, String>, Value)>>>,
+        next_response: Arc<Mutex<FakeSesResponse>>,
+        captured: Arc<Mutex<Vec<CapturedSesRequest>>>,
     }
 
     async fn fake_ses_handler(
@@ -684,12 +696,12 @@ mod tests {
             .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_owned(), s.to_owned())))
             .collect();
         st.captured.lock().unwrap().push((hdrs, body));
-        let (status, err_type, retry_after, resp_body) = st.next_response.lock().unwrap().clone();
-        let mut resp = (status, Json(resp_body)).into_response();
-        if let Some(et) = err_type {
+        let next = st.next_response.lock().unwrap().clone();
+        let mut resp = (next.status, Json(next.body)).into_response();
+        if let Some(et) = next.err_type {
             resp.headers_mut().insert("x-amzn-errortype", et.parse().unwrap());
         }
-        if let Some(ra) = retry_after {
+        if let Some(ra) = next.retry_after {
             resp.headers_mut().insert("retry-after", ra.parse().unwrap());
         }
         resp
@@ -740,12 +752,12 @@ mod tests {
 
         // Start a local fake SES v2 HTTP server (no external network).
         let state = FakeSesState {
-            next_response: Arc::new(Mutex::new((
-                StatusCode::OK,
-                None,
-                None,
-                json!({ "MessageId": "01000195-ses-fake-0001" }),
-            ))),
+            next_response: Arc::new(Mutex::new(FakeSesResponse {
+                status: StatusCode::OK,
+                err_type: None,
+                retry_after: None,
+                body: json!({ "MessageId": "01000195-ses-fake-0001" }),
+            })),
             captured: Arc::new(Mutex::new(Vec::new())),
         };
         let app = Router::new()
@@ -784,19 +796,13 @@ mod tests {
             assert_eq!(captured.len(), 1);
             let (hdrs, body) = &captured[0];
             assert_eq!(hdrs.get("x-amz-date").map(String::as_str), Some("20260315T140000Z"));
-            assert_eq!(
-                hdrs.get("x-amz-security-token").map(String::as_str),
-                Some(session_tok)
-            );
+            assert_eq!(hdrs.get("x-amz-security-token").map(String::as_str), Some(session_tok));
             let auth = hdrs.get("authorization").unwrap();
             assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20260315/us-east-1/ses/aws4_request,"));
             assert_eq!(body["FromEmailAddress"], "hello@visibooks.app");
             assert_eq!(body["Destination"]["ToAddresses"], json!(["billing@example.test"]));
             assert_eq!(body["Destination"]["CcAddresses"], json!(["ap@example.test"]));
-            assert_eq!(
-                body["Destination"]["BccAddresses"],
-                json!(["audit-bcc@example.test"])
-            );
+            assert_eq!(body["Destination"]["BccAddresses"], json!(["audit-bcc@example.test"]));
             assert_eq!(body["ConfigurationSetName"], DEFAULT_SES_CONFIGURATION_SET);
 
             let raw_b64 = body["Content"]["Raw"]["Data"].as_str().unwrap();
@@ -804,37 +810,40 @@ mod tests {
             assert!(raw_mime.contains("X-VisiBooks-Invoice-Id: 01950000-0000-7000-8000-000000000001"));
             assert!(raw_mime.contains("X-SES-CONFIGURATION-SET: visibooks-invoice-tracking"));
             assert!(raw_mime.contains("=?UTF-8?B?"));
-            assert!(!raw_mime.contains("audit-bcc@example.test"), "Bcc must never appear in raw MIME");
+            assert!(
+                !raw_mime.contains("audit-bcc@example.test"),
+                "Bcc must never appear in raw MIME"
+            );
         }
 
         // 2. 429 Throttling with Retry-After -> Retryable with retry_after_secs.
-        *state.next_response.lock().unwrap() = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Some("TooManyRequestsException"),
-            Some("45"),
-            json!({ "message": "Maximum sending rate exceeded." }),
-        );
+        *state.next_response.lock().unwrap() = FakeSesResponse {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            err_type: Some("TooManyRequestsException"),
+            retry_after: Some("45"),
+            body: json!({ "message": "Maximum sending rate exceeded." }),
+        };
         let err = mailer.send(&sample_email()).await.unwrap_err();
         assert!(err.is_retryable());
         assert_eq!(err.retry_after_secs(), Some(45));
 
         // 3. 503 Service Unavailable -> Retryable.
-        *state.next_response.lock().unwrap() = (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("ServiceUnavailableException"),
-            None,
-            json!({ "message": "Temporary SES outage" }),
-        );
+        *state.next_response.lock().unwrap() = FakeSesResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            err_type: Some("ServiceUnavailableException"),
+            retry_after: None,
+            body: json!({ "message": "Temporary SES outage" }),
+        };
         let err = mailer.send(&sample_email()).await.unwrap_err();
         assert!(err.is_retryable());
 
         // 4. 400 MessageRejected -> Permanent Rejected (NOT retryable).
-        *state.next_response.lock().unwrap() = (
-            StatusCode::BAD_REQUEST,
-            Some("MessageRejected"),
-            None,
-            json!({ "message": "Email address is not verified." }),
-        );
+        *state.next_response.lock().unwrap() = FakeSesResponse {
+            status: StatusCode::BAD_REQUEST,
+            err_type: Some("MessageRejected"),
+            retry_after: None,
+            body: json!({ "message": "Email address is not verified." }),
+        };
         let err = mailer.send(&sample_email()).await.unwrap_err();
         assert!(!err.is_retryable());
         assert!(matches!(

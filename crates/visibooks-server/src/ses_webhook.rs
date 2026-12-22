@@ -25,11 +25,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
@@ -127,7 +127,13 @@ impl SnsHttpClient for ReqwestSnsHttpClient {
             let validated = validate_sns_cert_url(cert_url).map_err(|e| SnsHttpError::InvalidUrl(e.to_string()))?;
             let key = validated.as_str().to_owned();
 
-            if let Some(cached) = self.cert_cache.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            if let Some(cached) = self
+                .cert_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+            {
                 return Ok(cached);
             }
 
@@ -276,8 +282,8 @@ fn decode_x509_time<'a, R: Reader<'a>>(reader: &mut R) -> Result<DateTime<Utc>, 
         .map_err(|e| SnsVerifyError::InvalidCert(format!("validity time header: {e}")))?;
     let unix_secs: i64 = match header.tag {
         Tag::UtcTime => {
-            let t = UtcTime::decode(reader)
-                .map_err(|e| SnsVerifyError::InvalidCert(format!("invalid UTCTime: {e}")))?;
+            let t =
+                UtcTime::decode(reader).map_err(|e| SnsVerifyError::InvalidCert(format!("invalid UTCTime: {e}")))?;
             i64::try_from(t.to_unix_duration().as_secs())
                 .map_err(|_| SnsVerifyError::InvalidCert("UTCTime overflow".into()))?
         }
@@ -330,7 +336,12 @@ fn parse_x509_rsa_cert(pem: &str) -> Result<ParsedCert, SnsVerifyError> {
                 while !tbs.is_finished() {
                     let _ext: AnyRef<'_> = tbs.decode()?;
                 }
-                Ok((not_before, not_after, spki.algorithm.oid, spki.subject_public_key.raw_bytes().to_vec()))
+                Ok((
+                    not_before,
+                    not_after,
+                    spki.algorithm.oid,
+                    spki.subject_public_key.raw_bytes().to_vec(),
+                ))
             })?;
             // Drain outer signatureAlgorithm and signatureValue.
             while !cert.is_finished() {
@@ -771,11 +782,13 @@ async fn append_ses_tracking_event(
             .and_then(|s| s.trim().parse::<i64>().ok());
 
         let orig_payload: Option<Value> = match statement_event_id {
-            Some(eid) => sqlx::query("SELECT payload FROM events WHERE id = $1 AND kind = 'contact_statement_email_sent'")
-                .bind(eid)
-                .fetch_optional(&mut **tx)
-                .await?
-                .map(|r| r.get("payload")),
+            Some(eid) => {
+                sqlx::query("SELECT payload FROM events WHERE id = $1 AND kind = 'contact_statement_email_sent'")
+                    .bind(eid)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .map(|r| r.get("payload"))
+            }
             None => None,
         };
 

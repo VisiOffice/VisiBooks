@@ -90,10 +90,7 @@ impl SnsEnvelope {
                     .subscribe_url
                     .as_deref()
                     .ok_or(SnsValidationError::MissingField("SubscribeURL"))?;
-                let token = self
-                    .token
-                    .as_deref()
-                    .ok_or(SnsValidationError::MissingField("Token"))?;
+                let token = self.token.as_deref().ok_or(SnsValidationError::MissingField("Token"))?;
                 push_sns_field(&mut out, "Message", &self.message);
                 push_sns_field(&mut out, "MessageId", &self.message_id);
                 push_sns_field(&mut out, "SubscribeURL", subscribe_url);
@@ -186,7 +183,9 @@ fn is_valid_sns_host(host: &str) -> bool {
     if region.is_empty() || region.starts_with('-') || region.ends_with('-') {
         return false;
     }
-    region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    region
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 // ── SES Notification Payload Parsing ──────────────────────────────────────────
@@ -217,10 +216,7 @@ impl SesMail {
     }
 
     pub fn headers_map(&self) -> BTreeMap<String, String> {
-        self.headers
-            .iter()
-            .map(|h| (h.name.clone(), h.value.clone()))
-            .collect()
+        self.headers.iter().map(|h| (h.name.clone(), h.value.clone())).collect()
     }
 }
 
@@ -342,9 +338,7 @@ impl SesEventNotification {
     /// Returns the canonical SES event type string (`"Delivery"`, `"Bounce"`,
     /// `"Complaint"`, `"Open"`, `"Click"`, `"Reject"`, etc.).
     pub fn kind(&self) -> Option<&str> {
-        self.event_type
-            .as_deref()
-            .or(self.notification_type.as_deref())
+        self.event_type.as_deref().or(self.notification_type.as_deref())
     }
 
     /// Maps the SES event to an outbox `delivery_status` update, if any.

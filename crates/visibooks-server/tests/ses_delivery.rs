@@ -97,7 +97,11 @@ impl TestSnsSigner {
 
 /// Builds a minimal valid DER-encoded X.509 v3 PEM certificate containing the
 /// given RSA SubjectPublicKeyInfo and validity timestamps.
-fn build_self_signed_x509_pem(public_key: &RsaPublicKey, not_before: DateTime<Utc>, not_after: DateTime<Utc>) -> String {
+fn build_self_signed_x509_pem(
+    public_key: &RsaPublicKey,
+    not_before: DateTime<Utc>,
+    not_after: DateTime<Utc>,
+) -> String {
     let spki_der = public_key.to_public_key_der().expect("encode SPKI DER");
 
     let version_der = der_explicit_context(0, &Int::new(&[2]).unwrap().to_der().unwrap());
@@ -139,10 +143,13 @@ fn der_sequence(parts: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn der_explicit_context(tag_num: u8, inner: &[u8]) -> Vec<u8> {
-    let _ = (Tag::ContextSpecific {
-        number: TagNumber::new(tag_num),
-        constructed: true,
-    }, TagMode::Explicit);
+    let _ = (
+        Tag::ContextSpecific {
+            number: TagNumber::new(tag_num),
+            constructed: true,
+        },
+        TagMode::Explicit,
+    );
     der_tlv(0xA0 | tag_num, inner)
 }
 
@@ -167,6 +174,8 @@ fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 
 // ── Fake local SES v2 HTTP server ─────────────────────────────────────────────
 
+type CapturedSesRequest = (BTreeMap<String, String>, Value);
+
 #[derive(Clone)]
 struct FakeSesResponse {
     status: StatusCode,
@@ -176,9 +185,16 @@ struct FakeSesResponse {
 }
 
 #[derive(Clone)]
+struct FakeSesHandlerState {
+    responses: Arc<Mutex<VecDeque<FakeSesResponse>>>,
+    captured: Arc<Mutex<Vec<CapturedSesRequest>>>,
+    seq: Arc<Mutex<u64>>,
+}
+
+#[derive(Clone)]
 struct FakeSesServer {
     responses: Arc<Mutex<VecDeque<FakeSesResponse>>>,
-    captured: Arc<Mutex<Vec<(BTreeMap<String, String>, Value)>>>,
+    captured: Arc<Mutex<Vec<CapturedSesRequest>>>,
     base_url: String,
     _task: Arc<tokio::task::JoinHandle<()>>,
 }
@@ -191,7 +207,11 @@ impl FakeSesServer {
 
         let app = Router::new()
             .route("/v2/email/outbound-emails", post(fake_ses_send_email))
-            .with_state((responses.clone(), captured.clone(), seq.clone()));
+            .with_state(FakeSesHandlerState {
+                responses: responses.clone(),
+                captured: captured.clone(),
+                seq,
+            });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -211,7 +231,7 @@ impl FakeSesServer {
         self.responses.lock().unwrap().push_back(resp);
     }
 
-    fn captured(&self) -> Vec<(BTreeMap<String, String>, Value)> {
+    fn captured(&self) -> Vec<CapturedSesRequest> {
         self.captured.lock().unwrap().clone()
     }
 
@@ -221,11 +241,7 @@ impl FakeSesServer {
 }
 
 async fn fake_ses_send_email(
-    State((responses, captured, seq)): State<(
-        Arc<Mutex<VecDeque<FakeSesResponse>>>,
-        Arc<Mutex<Vec<(BTreeMap<String, String>, Value)>>>,
-        Arc<Mutex<u64>>,
-    )>,
+    State(st): State<FakeSesHandlerState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> impl IntoResponse {
@@ -233,9 +249,9 @@ async fn fake_ses_send_email(
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_owned(), s.to_owned())))
         .collect();
-    captured.lock().unwrap().push((hdrs, body));
+    st.captured.lock().unwrap().push((hdrs, body));
 
-    if let Some(next) = responses.lock().unwrap().pop_front() {
+    if let Some(next) = st.responses.lock().unwrap().pop_front() {
         let mut resp = (next.status, Json(next.body)).into_response();
         if let Some(et) = next.err_type {
             resp.headers_mut().insert("x-amzn-errortype", et.parse().unwrap());
@@ -246,7 +262,7 @@ async fn fake_ses_send_email(
         return resp;
     }
 
-    let mut n = seq.lock().unwrap();
+    let mut n = st.seq.lock().unwrap();
     *n += 1;
     let msg_id = format!("01000195-fake-ses-{:04}", *n);
     (StatusCode::OK, Json(json!({ "MessageId": msg_id }))).into_response()
@@ -345,7 +361,8 @@ async fn post_ses_webhook(app: &TestApp, body: &[u8]) -> (StatusCode, Value) {
     let resp = visibooks_server::router(app.state.clone()).oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let json_val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    let json_val: Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
     (status, json_val)
 }
 
@@ -399,7 +416,8 @@ async fn ses_mailer_delivers_raw_mime_stores_provider_id_handles_retries_and_4xx
 
     let (hdrs, body) = &fake_ses.captured()[0];
     assert!(
-        hdrs["authorization"].starts_with("AWS4-HMAC-SHA256 Credential=AKIAFAKETEST/20260115/us-east-1/ses/aws4_request,")
+        hdrs["authorization"]
+            .starts_with("AWS4-HMAC-SHA256 Credential=AKIAFAKETEST/20260115/us-east-1/ses/aws4_request,")
     );
     assert_eq!(body["ConfigurationSetName"], DEFAULT_SES_CONFIGURATION_SET);
     let raw_mime = String::from_utf8(
@@ -409,8 +427,13 @@ async fn ses_mailer_delivers_raw_mime_stores_provider_id_handles_retries_and_4xx
     )
     .unwrap();
     assert!(raw_mime.contains(&format!("{HEADER_INVOICE_ID}: {inv_id}")));
-    assert!(raw_mime.contains(&format!("{HEADER_SES_CONFIGURATION_SET}: {DEFAULT_SES_CONFIGURATION_SET}")));
-    assert!(raw_mime.contains("=?UTF-8?B?"), "non-ASCII company name must use RFC 2047");
+    assert!(raw_mime.contains(&format!(
+        "{HEADER_SES_CONFIGURATION_SET}: {DEFAULT_SES_CONFIGURATION_SET}"
+    )));
+    assert!(
+        raw_mime.contains("=?UTF-8?B?"),
+        "non-ASCII company name must use RFC 2047"
+    );
     assert!(raw_mime.contains("application/pdf"));
 
     {
@@ -548,15 +571,7 @@ async fn crash_after_claim_and_concurrent_delivery_never_send_twice() {
     app.open_books(&owner, c, "2025-01-01").await;
     setup_posting_accounts(&app, &owner, c).await;
 
-    let customer = create_customer(
-        &app,
-        &owner,
-        c,
-        "Cascade Lumber",
-        Some("ap@cascade.example.test"),
-        &[],
-    )
-    .await;
+    let customer = create_customer(&app, &owner, c, "Cascade Lumber", Some("ap@cascade.example.test"), &[]).await;
     let (inv_id, _) = create_and_post_invoice(&app, &owner, c, customer).await;
 
     // Enqueue via retryable failure so we have a pending row with a real payload.
@@ -586,9 +601,15 @@ async fn crash_after_claim_and_concurrent_delivery_never_send_twice() {
 
     // After the simulated crash, neither direct deliver_outbox_row nor process_due_outbox
     // will ever resend that row.
-    let res = deliver_outbox_row(&app.state, c, outbox_id, t_retry + Duration::seconds(300), &DeliveryActor::system())
-        .await
-        .unwrap();
+    let res = deliver_outbox_row(
+        &app.state,
+        c,
+        outbox_id,
+        t_retry + Duration::seconds(300),
+        &DeliveryActor::system(),
+    )
+    .await
+    .unwrap();
     assert_eq!(res, OutboxDeliveryOutcome::AlreadyHandled);
 
     let pass = process_due_outbox(&app.state, t_retry + Duration::hours(2), 50)
@@ -661,11 +682,7 @@ async fn ses_sns_webhook_verifies_signatures_confirms_tracks_events_and_suppress
     fake_sns.insert_cert(cert_url, &signer.cert_pem);
 
     let expired_cert_url = "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-expired.pem";
-    let expired_signer = TestSnsSigner::generate(
-        expired_cert_url,
-        now - Duration::days(60),
-        now - Duration::days(1),
-    );
+    let expired_signer = TestSnsSigner::generate(expired_cert_url, now - Duration::days(60), now - Duration::days(1));
     fake_sns.insert_cert(expired_cert_url, &expired_signer.cert_pem);
 
     let topic_arn = "arn:aws:sns:us-east-1:123456789012:visibooks-ses-events";
@@ -908,7 +925,10 @@ async fn ses_sns_webhook_verifies_signatures_confirms_tracks_events_and_suppress
     app.set_now(app.now() + Duration::seconds(5));
     let sent2 = TestApp::ok(app.confirm(&owner, c, "invoice.send", json!({ "id": inv_id })).await);
     assert_eq!(sent2["recipients"], json!(["backup@riverfront.example.test"]));
-    assert_eq!(sent2["suppressed_recipients"], json!(["bounced@riverfront.example.test"]));
+    assert_eq!(
+        sent2["suppressed_recipients"],
+        json!(["bounced@riverfront.example.test"])
+    );
     assert_eq!(mailer.sent().last().unwrap().to, vec!["backup@riverfront.example.test"]);
 
     // 5f. Complaint suppresses address globally across companies.
@@ -981,17 +1001,19 @@ async fn ses_sns_webhook_verifies_signatures_confirms_tracks_events_and_suppress
         .await
         .unwrap();
         assert_eq!(blocked.len(), 2);
-        let reason_bounce: String =
-            sqlx::query_scalar("SELECT reason FROM email_suppressions WHERE email_lower = 'bounced@riverfront.example.test'")
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
+        let reason_bounce: String = sqlx::query_scalar(
+            "SELECT reason FROM email_suppressions WHERE email_lower = 'bounced@riverfront.example.test'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
         assert_eq!(reason_bounce, SuppressionReason::HardBounce.as_str());
-        let reason_complaint: String =
-            sqlx::query_scalar("SELECT reason FROM email_suppressions WHERE email_lower = 'backup@riverfront.example.test'")
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
+        let reason_complaint: String = sqlx::query_scalar(
+            "SELECT reason FROM email_suppressions WHERE email_lower = 'backup@riverfront.example.test'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
         assert_eq!(reason_complaint, SuppressionReason::Complaint.as_str());
         tx.rollback().await.unwrap();
     }

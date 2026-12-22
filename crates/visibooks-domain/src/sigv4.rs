@@ -28,32 +28,28 @@ pub struct SignedHeaders {
     pub session_token: Option<String>,
 }
 
+/// HTTP request details signed by [`sign_request`].
+pub struct SigV4Request<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub canonical_uri: &'a str,
+    pub canonical_query: &'a str,
+    pub content_type: &'a str,
+    pub payload: &'a [u8],
+}
+
 /// Computes the AWS Signature Version 4 headers (`x-amz-date`,
 /// `x-amz-content-sha256`, `authorization`, and optional `x-amz-security-token`)
 /// for an HTTP request.
-///
-/// `host` must match the HTTP `Host` header (including `:port` if non-default).
-/// `canonical_uri` is the absolute path (e.g. `"/v2/email/outbound-emails"`).
-/// `canonical_query` is the sorted query string (empty `""` for SES v2 SendEmail).
-/// `content_type` is the `content-type` header value (e.g. `"application/json"`).
-pub fn sign_request(
-    creds: &SigV4Credentials<'_>,
-    method: &str,
-    host: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    content_type: &str,
-    payload: &[u8],
-    now: DateTime<Utc>,
-) -> SignedHeaders {
+pub fn sign_request(creds: &SigV4Credentials<'_>, req: &SigV4Request<'_>, now: DateTime<Utc>) -> SignedHeaders {
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = now.format("%Y%m%d").to_string();
-    let content_sha256 = hex::encode(Sha256::digest(payload));
+    let content_sha256 = hex::encode(Sha256::digest(req.payload));
 
     // Canonical headers MUST be sorted by lowercase header name.
     let mut header_pairs: Vec<(&str, &str)> = vec![
-        ("content-type", content_type.trim()),
-        ("host", host.trim()),
+        ("content-type", req.content_type.trim()),
+        ("host", req.host.trim()),
         ("x-amz-content-sha256", content_sha256.as_str()),
         ("x-amz-date", amz_date.as_str()),
     ];
@@ -73,9 +69,10 @@ pub fn sign_request(
     }
     let signed_headers = signed_header_names.join(";");
 
-    let encoded_uri = uri_encode_path(canonical_uri);
+    let encoded_uri = uri_encode_path(req.canonical_uri);
     let canonical_request = format!(
-        "{method}\n{encoded_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{content_sha256}"
+        "{}\n{encoded_uri}\n{}\n{canonical_headers}\n{signed_headers}\n{content_sha256}",
+        req.method, req.canonical_query
     );
     let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
 
@@ -136,16 +133,15 @@ mod tests {
             region: "us-east-1",
             service: "ses",
         };
-        let signed = sign_request(
-            &creds,
-            "POST",
-            "email.us-east-1.amazonaws.com",
-            "/v2/email/outbound-emails",
-            "",
-            "application/json",
-            body,
-            now,
-        );
+        let req = SigV4Request {
+            method: "POST",
+            host: "email.us-east-1.amazonaws.com",
+            canonical_uri: "/v2/email/outbound-emails",
+            canonical_query: "",
+            content_type: "application/json",
+            payload: body,
+        };
+        let signed = sign_request(&creds, &req, now);
         assert_eq!(signed.amz_date, "20260315T123000Z");
         assert_eq!(signed.content_sha256, hex::encode(Sha256::digest(body)));
         assert!(signed.authorization.starts_with(
@@ -160,16 +156,7 @@ mod tests {
             session_token: Some("session-token-123"),
             ..creds
         };
-        let signed_with_token = sign_request(
-            &creds_with_token,
-            "POST",
-            "email.us-east-1.amazonaws.com",
-            "/v2/email/outbound-emails",
-            "",
-            "application/json",
-            body,
-            now,
-        );
+        let signed_with_token = sign_request(&creds_with_token, &req, now);
         assert!(signed_with_token.authorization.contains("x-amz-security-token"));
         assert_ne!(signed.authorization, signed_with_token.authorization);
         assert_eq!(signed_with_token.session_token.as_deref(), Some("session-token-123"));

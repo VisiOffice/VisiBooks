@@ -11,9 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
-use visibooks_domain::mail::{
-    DEFAULT_MAX_OUTBOX_ATTEMPTS, DeliveryStatus, EmailKind, OutboxStatus, SuppressionReason,
-};
+use visibooks_domain::mail::{DEFAULT_MAX_OUTBOX_ATTEMPTS, DeliveryStatus, EmailKind, OutboxStatus, SuppressionReason};
 
 use crate::{Tx, new_id};
 
@@ -350,11 +348,7 @@ pub async fn mark_outbox_failed(
 /// Lists up to `limit` due `pending` outbox rows across companies for the
 /// background retry worker. Runs in an unscoped transaction via the narrow
 /// `email_outbox_due_worker_lookup` SELECT policy and immediately resets the GUC.
-pub async fn list_due_outbox_ids(
-    tx: &mut Tx,
-    now: DateTime<Utc>,
-    limit: i64,
-) -> anyhow::Result<Vec<DueOutboxItem>> {
+pub async fn list_due_outbox_ids(tx: &mut Tx, now: DateTime<Utc>, limit: i64) -> anyhow::Result<Vec<DueOutboxItem>> {
     sqlx::query("SELECT set_config('visibooks.outbox_worker', '1', true)")
         .execute(&mut **tx)
         .await?;
