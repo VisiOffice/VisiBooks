@@ -24,7 +24,7 @@ use visibooks_store::invoices::{
     self, Invoice, InvoiceFilter, InvoiceLine, InvoiceLinePostUpdate, NewDraftInvoice, NewInvoiceLine,
     PostInvoiceUpdate, UpdateDraftInvoice, WriteError,
 };
-use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry};
+use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry, QueuedOutboxEntry};
 use visibooks_store::{access, accounts, contacts, journal, periods, segments, services, settings, tax_rates};
 
 use super::journal as journal_cmd;
@@ -1776,36 +1776,6 @@ async fn pdf(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     }))
 }
 
-async fn persist_failed_outbox_audit(cx: &Cx<'_>, outbound: &OutboundEmail, invoice_id: Uuid, error_message: &str) {
-    let Ok(mut audit_tx) = cx.store.begin(cx.company_id).await else {
-        tracing::warn!(invoice_id = %invoice_id, "failed to open audit tx for failed email outbox row");
-        return;
-    };
-    let res = mail_store::record_outbox(
-        &mut audit_tx,
-        cx.company_id,
-        NewOutboxEntry {
-            kind: outbound.kind,
-            recipients: &outbound.to,
-            from_address: &outbound.from,
-            subject: &outbound.subject,
-            related_record_type: Some("invoice"),
-            related_record_id: Some(invoice_id),
-            status: OutboxStatus::Failed,
-            error: Some(error_message),
-            provider_message_id: None,
-            sent_at: None,
-        },
-        cx.now,
-    )
-    .await;
-    if res.is_ok() {
-        let _ = audit_tx.commit().await;
-    } else {
-        let _ = audit_tx.rollback().await;
-    }
-}
-
 async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> {
     let inv = invoices::get_for_update(&mut cx.tx, input.id)
         .await?
@@ -1826,17 +1796,29 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         .await?
         .ok_or(CommandError::NotFound("contact"))?;
 
-    let recipients = match input.to {
+    let raw_recipients = match input.to {
         Some(ref raw) => mail::normalize_recipients(raw).map_err(|e| CommandError::Invalid(e.to_string()))?,
         None => mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients)
             .map_err(|e| CommandError::Invalid(e.to_string()))?,
     };
-    if recipients.is_empty() {
+    if raw_recipients.is_empty() {
         return Err(CommandError::refused(
             "no_recipients",
             "no email recipients available for this invoice",
         ));
     }
+
+    let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &raw_recipients, &[], &[]).await?;
+    if filtered.to.is_empty() {
+        return Err(CommandError::refused(
+            "recipient_suppressed",
+            format!(
+                "all recipient addresses are suppressed due to a previous bounce or complaint ({})",
+                filtered.suppressed.join(", ")
+            ),
+        ));
+    }
+    let recipients = filtered.to;
 
     let cap = mail::daily_email_cap_for_plan(cx.entitlement_plan.as_deref());
     let sent_date = cx.now.date_naive();
@@ -1864,9 +1846,9 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
     };
     let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, input.attach_pdf);
 
-    let (outbox_row, provider_message_id) = if cx.preview {
+    if cx.preview {
         // Preview never dispatches an external email; transaction rolls back.
-        let row = mail_store::record_outbox(
+        let outbox_row = mail_store::record_outbox(
             &mut cx.tx,
             cx.company_id,
             NewOutboxEntry {
@@ -1884,75 +1866,105 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
             cx.now,
         )
         .await?;
-        (row, None)
-    } else {
-        match cx.mailer.send(&outbound).await {
-            Ok(receipt) => {
-                let row = mail_store::record_outbox(
-                    &mut cx.tx,
-                    cx.company_id,
-                    NewOutboxEntry {
-                        kind: outbound.kind,
-                        recipients: &outbound.to,
-                        from_address: &outbound.from,
-                        subject: &outbound.subject,
-                        related_record_type: Some("invoice"),
-                        related_record_id: Some(inv.id),
-                        status: OutboxStatus::Sent,
-                        error: None,
-                        provider_message_id: Some(&receipt.message_id),
-                        sent_at: Some(cx.now),
-                    },
-                    cx.now,
-                )
-                .await?;
-                (row, Some(receipt.message_id))
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                persist_failed_outbox_audit(cx, &outbound, inv.id, &err_msg).await;
-                return Err(CommandError::refused(
-                    "email_delivery_failed",
-                    format!("failed to send invoice email: {err_msg}"),
-                ));
-            }
-        }
-    };
+        let updated = invoices::record_email_sent(&mut cx.tx, inv.id, cx.now)
+            .await
+            .map_err(write_err)?
+            .ok_or_else(|| {
+                CommandError::conflict_with("invoice_not_posted", "invoice is no longer posted", Map::new())
+            })?;
+        cx.emit(
+            "invoice_email_sent",
+            Some(updated.id),
+            json!({
+                "invoice_id": updated.id,
+                "invoice_number": updated.invoice_number,
+                "recipients": outbound.to,
+                "outbox_id": outbox_row.id,
+                "attach_pdf": input.attach_pdf,
+                "auto_sent": false,
+                "provider_message_id": Value::Null,
+            }),
+        )
+        .await?;
 
-    let updated = invoices::record_email_sent(&mut cx.tx, inv.id, cx.now)
-        .await
-        .map_err(write_err)?
-        .ok_or_else(|| CommandError::conflict_with("invoice_not_posted", "invoice is no longer posted", Map::new()))?;
+        let detail = SerializedInvoiceDetail {
+            invoice: serialize_invoice(updated.clone(), contact.name),
+            lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
+        };
+
+        return Ok(json!({
+            "sent": false,
+            "recipients": outbound.to,
+            "suppressed_recipients": filtered.suppressed,
+            "from": outbound.from,
+            "subject": outbound.subject,
+            "attach_pdf": input.attach_pdf,
+            "outbox_id": outbox_row.id,
+            "provider_message_id": Value::Null,
+            "last_sent_at": updated.last_sent_at,
+            "daily_emails_sent": new_daily_count,
+            "daily_email_cap": cap,
+            "invoice": detail,
+        }));
+    }
+
+    let payload = serde_json::to_value(&outbound).map_err(|e| CommandError::Internal(e.into()))?;
+    let outbox_row = mail_store::enqueue_outbox(
+        &mut cx.tx,
+        cx.company_id,
+        QueuedOutboxEntry {
+            kind: outbound.kind,
+            recipients: &outbound.to,
+            from_address: &outbound.from,
+            subject: &outbound.subject,
+            related_record_type: Some("invoice"),
+            related_record_id: Some(inv.id),
+            payload: &payload,
+            sent_date: Some(sent_date),
+            auto_send: false,
+            attach_pdf: input.attach_pdf,
+            max_attempts: None,
+        },
+        cx.now,
+    )
+    .await?;
 
     cx.emit(
-        "invoice_email_sent",
-        Some(updated.id),
+        "invoice_email_queued",
+        Some(inv.id),
         json!({
-            "invoice_id": updated.id,
-            "invoice_number": updated.invoice_number,
+            "invoice_id": inv.id,
+            "invoice_number": inv.invoice_number,
             "recipients": outbound.to,
+            "suppressed_recipients": filtered.suppressed,
             "outbox_id": outbox_row.id,
             "attach_pdf": input.attach_pdf,
             "auto_sent": false,
-            "provider_message_id": provider_message_id,
         }),
     )
     .await?;
 
+    // Deliver outside the DB transaction immediately after commit.
+    cx.defer_outbox_delivery_after_commit(crate::outbox::PendingOutboxDispatch {
+        outbox_id: outbox_row.id,
+        kind: crate::outbox::OutboxDispatchKind::InvoiceSend,
+    });
+
     let detail = SerializedInvoiceDetail {
-        invoice: serialize_invoice(updated.clone(), contact.name),
+        invoice: serialize_invoice(inv.clone(), contact.name),
         lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
     };
 
     Ok(json!({
-        "sent": !cx.preview,
+        "sent": false,
         "recipients": outbound.to,
+        "suppressed_recipients": filtered.suppressed,
         "from": outbound.from,
         "subject": outbound.subject,
         "attach_pdf": input.attach_pdf,
         "outbox_id": outbox_row.id,
-        "provider_message_id": provider_message_id,
-        "last_sent_at": updated.last_sent_at,
+        "provider_message_id": Value::Null,
+        "last_sent_at": inv.last_sent_at,
         "daily_emails_sent": new_daily_count,
         "daily_email_cap": cap,
         "invoice": detail,
@@ -1963,6 +1975,9 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
 /// is enabled. Never fails the invoice posting: records `no_recipients`,
 /// `daily_cap`, or `failed` directly on the invoice and in `email_outbox` so
 /// skips and failures are surfaced instead of swallowed silently.
+///
+/// The provider call runs AFTER the posting transaction commits so a rollback
+/// can never leave an unrecorded sent email.
 async fn auto_send_posted_invoice(
     cx: &mut Cx<'_>,
     posted: &Invoice,
@@ -1970,7 +1985,7 @@ async fn auto_send_posted_invoice(
     contact: &contacts::Contact,
     rate_lookup: &HashMap<Uuid, i32>,
 ) -> Result<(Invoice, Value), CommandError> {
-    let recipients = match mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients) {
+    let raw_recipients = match mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients) {
         Ok(list) => list,
         Err(err) => {
             let msg = err.to_string();
@@ -1992,7 +2007,7 @@ async fn auto_send_posted_invoice(
         }
     };
 
-    if recipients.is_empty() {
+    if raw_recipients.is_empty() {
         let updated =
             invoices::record_send_status(&mut cx.tx, posted.id, InvoiceSendStatus::NoRecipients, None, cx.now)
                 .await
@@ -2021,6 +2036,63 @@ async fn auto_send_posted_invoice(
         contact,
         tax_rate_label: tax_rate_label.as_deref(),
     };
+
+    let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &raw_recipients, &[], &[]).await?;
+    if filtered.to.is_empty() {
+        let err_msg = format!(
+            "recipient_suppressed: all recipients are suppressed ({})",
+            filtered.suppressed.join(", ")
+        );
+        let outbound = build_outbound_invoice_email(cx, &render_ctx, raw_recipients, false);
+        let outbox = mail_store::record_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            NewOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("invoice"),
+                related_record_id: Some(posted.id),
+                status: OutboxStatus::Failed,
+                error: Some(&err_msg),
+                provider_message_id: None,
+                sent_at: None,
+            },
+            cx.now,
+        )
+        .await?;
+        let updated =
+            invoices::record_send_status(&mut cx.tx, posted.id, InvoiceSendStatus::Failed, Some(&err_msg), cx.now)
+                .await
+                .map_err(write_err)?
+                .unwrap_or_else(|| posted.clone());
+        cx.emit(
+            "invoice_email_failed",
+            Some(updated.id),
+            json!({
+                "invoice_id": updated.id,
+                "invoice_number": updated.invoice_number,
+                "recipients": outbound.to,
+                "outbox_id": outbox.id,
+                "error": err_msg,
+                "suppressed": true,
+            }),
+        )
+        .await?;
+        return Ok((
+            updated,
+            json!({
+                "attempted": true,
+                "sent": false,
+                "status": InvoiceSendStatus::Failed,
+                "error": err_msg,
+                "recipients": outbound.to,
+                "outbox_id": outbox.id,
+            }),
+        ));
+    }
+    let recipients = filtered.to;
 
     let cap = mail::daily_email_cap_for_plan(cx.entitlement_plan.as_deref());
     let sent_date = cx.now.date_naive();
@@ -2133,107 +2205,42 @@ async fn auto_send_posted_invoice(
         ));
     }
 
-    match cx.mailer.send(&outbound).await {
-        Ok(receipt) => {
-            let outbox = mail_store::record_outbox(
-                &mut cx.tx,
-                cx.company_id,
-                NewOutboxEntry {
-                    kind: outbound.kind,
-                    recipients: &outbound.to,
-                    from_address: &outbound.from,
-                    subject: &outbound.subject,
-                    related_record_type: Some("invoice"),
-                    related_record_id: Some(posted.id),
-                    status: OutboxStatus::Sent,
-                    error: None,
-                    provider_message_id: Some(&receipt.message_id),
-                    sent_at: Some(cx.now),
-                },
-                cx.now,
-            )
-            .await?;
-            let updated = invoices::record_email_sent(&mut cx.tx, posted.id, cx.now)
-                .await
-                .map_err(write_err)?
-                .unwrap_or_else(|| posted.clone());
-            cx.emit(
-                "invoice_email_sent",
-                Some(updated.id),
-                json!({
-                    "invoice_id": updated.id,
-                    "invoice_number": updated.invoice_number,
-                    "recipients": outbound.to,
-                    "outbox_id": outbox.id,
-                    "attach_pdf": true,
-                    "auto_sent": true,
-                    "provider_message_id": receipt.message_id,
-                }),
-            )
-            .await?;
-            Ok((
-                updated,
-                json!({
-                    "attempted": true,
-                    "sent": true,
-                    "status": InvoiceSendStatus::Sent,
-                    "recipients": outbound.to,
-                    "outbox_id": outbox.id,
-                    "provider_message_id": receipt.message_id,
-                }),
-            ))
-        }
-        Err(err) => {
-            let err_msg = err.to_string();
-            mail_store::refund_daily_cap(&mut cx.tx, cx.company_id, sent_date, cx.now).await?;
-            let outbox = mail_store::record_outbox(
-                &mut cx.tx,
-                cx.company_id,
-                NewOutboxEntry {
-                    kind: outbound.kind,
-                    recipients: &outbound.to,
-                    from_address: &outbound.from,
-                    subject: &outbound.subject,
-                    related_record_type: Some("invoice"),
-                    related_record_id: Some(posted.id),
-                    status: OutboxStatus::Failed,
-                    error: Some(&err_msg),
-                    provider_message_id: None,
-                    sent_at: None,
-                },
-                cx.now,
-            )
-            .await?;
-            let updated =
-                invoices::record_send_status(&mut cx.tx, posted.id, InvoiceSendStatus::Failed, Some(&err_msg), cx.now)
-                    .await
-                    .map_err(write_err)?
-                    .unwrap_or_else(|| posted.clone());
-            cx.emit(
-                "invoice_email_failed",
-                Some(updated.id),
-                json!({
-                    "invoice_id": updated.id,
-                    "invoice_number": updated.invoice_number,
-                    "recipients": outbound.to,
-                    "outbox_id": outbox.id,
-                    "error": err_msg,
-                }),
-            )
-            .await?;
-            Ok((
-                updated,
-                json!({
-                    "attempted": true,
-                    "sent": false,
-                    "status": InvoiceSendStatus::Failed,
-                    "error": err_msg,
-                    "recipients": outbound.to,
-                    "outbox_id": outbox.id,
-                }),
-            ))
-        }
-    }
+    let payload = serde_json::to_value(&outbound).map_err(|e| CommandError::Internal(e.into()))?;
+    let outbox = mail_store::enqueue_outbox(
+        &mut cx.tx,
+        cx.company_id,
+        QueuedOutboxEntry {
+            kind: outbound.kind,
+            recipients: &outbound.to,
+            from_address: &outbound.from,
+            subject: &outbound.subject,
+            related_record_type: Some("invoice"),
+            related_record_id: Some(posted.id),
+            payload: &payload,
+            sent_date: Some(sent_date),
+            auto_send: true,
+            attach_pdf: true,
+            max_attempts: None,
+        },
+        cx.now,
+    )
+    .await?;
+
+    cx.defer_outbox_delivery_after_commit(crate::outbox::PendingOutboxDispatch {
+        outbox_id: outbox.id,
+        kind: crate::outbox::OutboxDispatchKind::InvoiceAutoSend,
+    });
+
+    Ok((
+        posted.clone(),
+        json!({
+            "attempted": true,
+            "sent": false,
+            "status": "pending",
+            "recipients": outbound.to,
+            "outbox_id": outbox.id,
+        }),
+    ))
 }
 
 /// Resolves the display tax-rate label for an invoice and its lines inside any

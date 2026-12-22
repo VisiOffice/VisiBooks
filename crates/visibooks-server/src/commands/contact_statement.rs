@@ -17,7 +17,7 @@ use visibooks_domain::contact_statement_pdf;
 use visibooks_domain::invoice;
 use visibooks_domain::mail::{self, EmailKind, OutboxStatus, StatementTracking};
 use visibooks_store::contact_statement as store_statement;
-use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry};
+use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry, QueuedOutboxEntry};
 use visibooks_store::{access, contacts};
 
 use super::{CommandError, Cx, parse};
@@ -117,36 +117,6 @@ fn build_outbound_statement_email(
         }],
     };
     (outbound, rendered_message)
-}
-
-async fn persist_failed_outbox_audit(cx: &Cx<'_>, outbound: &OutboundEmail, contact_id: Uuid, error_message: &str) {
-    let Ok(mut audit_tx) = cx.store.begin(cx.company_id).await else {
-        tracing::warn!(contact_id = %contact_id, "failed to open audit tx for failed statement email outbox row");
-        return;
-    };
-    let res = mail_store::record_outbox(
-        &mut audit_tx,
-        cx.company_id,
-        NewOutboxEntry {
-            kind: outbound.kind,
-            recipients: &outbound.to,
-            from_address: &outbound.from,
-            subject: &outbound.subject,
-            related_record_type: Some("contact"),
-            related_record_id: Some(contact_id),
-            status: OutboxStatus::Failed,
-            error: Some(error_message),
-            provider_message_id: None,
-            sent_at: None,
-        },
-        cx.now,
-    )
-    .await;
-    if res.is_ok() {
-        let _ = audit_tx.commit().await;
-    } else {
-        let _ = audit_tx.rollback().await;
-    }
 }
 
 // ── contact_statement.pdf ─────────────────────────────────────────────────────
@@ -286,10 +256,23 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         ));
     }
 
-    let cc = match input.cc.as_ref() {
+    let raw_cc = match input.cc.as_ref() {
         Some(raw) => mail::normalize_recipients(raw).map_err(|e| CommandError::Invalid(e.to_string()))?,
         None => Vec::new(),
     };
+
+    let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &recipients, &raw_cc, &[]).await?;
+    if filtered.to.is_empty() {
+        return Err(CommandError::refused(
+            "recipient_suppressed",
+            format!(
+                "all recipient addresses are suppressed due to a previous bounce or complaint ({})",
+                filtered.suppressed.join(", ")
+            ),
+        ));
+    }
+    let recipients = filtered.to;
+    let cc = filtered.cc;
 
     // Statements sent to customers NEVER include AP.
     let statement = compute_statement_for_contact(cx, &contact, input.from, to_date, &currency, false).await?;
@@ -381,44 +364,38 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
             cx.now,
         )
         .await?;
-        (row, None)
+        (row, None::<String>)
     } else {
-        match cx.mailer.send(&outbound).await {
-            Ok(receipt) => {
-                let row = mail_store::record_outbox(
-                    &mut cx.tx,
-                    cx.company_id,
-                    NewOutboxEntry {
-                        kind: outbound.kind,
-                        recipients: &outbound.to,
-                        from_address: &outbound.from,
-                        subject: &outbound.subject,
-                        related_record_type: Some("contact"),
-                        related_record_id: Some(contact.id),
-                        status: OutboxStatus::Sent,
-                        error: None,
-                        provider_message_id: Some(&receipt.message_id),
-                        sent_at: Some(cx.now),
-                    },
-                    cx.now,
-                )
-                .await?;
-                (row, Some(receipt.message_id))
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                persist_failed_outbox_audit(cx, &outbound, contact.id, &err_msg).await;
-                return Err(CommandError::refused(
-                    "email_delivery_failed",
-                    format!("failed to send statement email: {err_msg}"),
-                ));
-            }
-        }
+        let payload = serde_json::to_value(&outbound).map_err(|e| CommandError::Internal(e.into()))?;
+        let row = mail_store::enqueue_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            QueuedOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("contact"),
+                related_record_id: Some(contact.id),
+                payload: &payload,
+                sent_date: Some(sent_date),
+                auto_send: false,
+                attach_pdf: true,
+                max_attempts: None,
+            },
+            cx.now,
+        )
+        .await?;
+        cx.defer_outbox_delivery_after_commit(crate::outbox::PendingOutboxDispatch {
+            outbox_id: row.id,
+            kind: crate::outbox::OutboxDispatchKind::ContactStatementSend,
+        });
+        (row, None::<String>)
     };
 
     let mut resp = json!({
         "dry_run": cx.preview,
-        "sent": !cx.preview,
+        "sent": false,
         "contact_id": contact.id,
         "customer": contact.name,
         "recipients": outbound.to,
@@ -560,6 +537,22 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
             continue;
         }
 
+        let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &recipients, &cc, &[]).await?;
+        if filtered.to.is_empty() {
+            skipped_items.push(json!({
+                "contact_id": contact.id,
+                "contact_name": contact.name,
+                "code": "recipient_suppressed",
+                "reason": format!(
+                    "All recipient addresses are suppressed ({})",
+                    filtered.suppressed.join(", ")
+                ),
+            }));
+            continue;
+        }
+        let recipients = filtered.to;
+        let contact_cc = filtered.cc;
+
         // Statements sent to customers NEVER include AP.
         let statement = compute_statement_for_contact(cx, &contact, input.from, to_date, &currency, false).await?;
 
@@ -579,7 +572,7 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
             &company.name,
             &statement,
             recipients.clone(),
-            cc.clone(),
+            contact_cc.clone(),
             input.subject.as_deref(),
             input.message.as_deref(),
             None,
@@ -589,7 +582,7 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
         let company_name_owned = company.name.clone();
         let statement_for_sp = statement.clone();
         let recipients_for_sp = recipients.clone();
-        let cc_for_sp = cc.clone();
+        let cc_for_sp = contact_cc.clone();
         let subject_opt = input.subject.clone();
         let message_opt = input.message.clone();
         let preview_subject = preview_outbound.subject.clone();
@@ -651,30 +644,27 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
                         .await?;
                         Ok((event_id, row.id, None, outbound.subject))
                     } else {
-                        match cx.mailer.send(&outbound).await {
-                            Ok(receipt) => {
-                                let row = mail_store::record_outbox(
-                                    &mut cx.tx,
-                                    cx.company_id,
-                                    NewOutboxEntry {
-                                        kind: outbound.kind,
-                                        recipients: &outbound.to,
-                                        from_address: &outbound.from,
-                                        subject: &outbound.subject,
-                                        related_record_type: Some("contact"),
-                                        related_record_id: Some(contact_for_sp.id),
-                                        status: OutboxStatus::Sent,
-                                        error: None,
-                                        provider_message_id: Some(&receipt.message_id),
-                                        sent_at: Some(cx.now),
-                                    },
-                                    cx.now,
-                                )
-                                .await?;
-                                Ok((event_id, row.id, Some(receipt.message_id), outbound.subject))
-                            }
-                            Err(err) => Err(CommandError::refused("email_delivery_failed", err.to_string())),
-                        }
+                        let payload = serde_json::to_value(&outbound).map_err(|e| CommandError::Internal(e.into()))?;
+                        let row = mail_store::enqueue_outbox(
+                            &mut cx.tx,
+                            cx.company_id,
+                            QueuedOutboxEntry {
+                                kind: outbound.kind,
+                                recipients: &outbound.to,
+                                from_address: &outbound.from,
+                                subject: &outbound.subject,
+                                related_record_type: Some("contact"),
+                                related_record_id: Some(contact_for_sp.id),
+                                payload: &payload,
+                                sent_date: Some(sent_date),
+                                auto_send: false,
+                                attach_pdf: true,
+                                max_attempts: None,
+                            },
+                            cx.now,
+                        )
+                        .await?;
+                        Ok((event_id, row.id, None, outbound.subject))
                     }
                 })
             })
@@ -682,11 +672,20 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
 
         match sp_result {
             Ok((event_id, outbox_id, provider_message_id, rendered_subject)) => {
+                if !cx.preview {
+                    cx.defer_outbox_delivery_after_commit(crate::outbox::PendingOutboxDispatch {
+                        outbox_id,
+                        kind: crate::outbox::OutboxDispatchKind::ContactStatementBulkItem {
+                            contact_id: contact.id,
+                            contact_name: contact.name.clone(),
+                        },
+                    });
+                }
                 let mut entry = json!({
                     "contact_id": contact.id,
                     "contact_name": contact.name,
                     "recipients": recipients,
-                    "cc": cc,
+                    "cc": contact_cc,
                     "from": statement.from,
                     "to": statement.to,
                     "currency": statement.currency,

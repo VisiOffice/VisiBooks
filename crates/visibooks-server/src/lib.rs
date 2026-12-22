@@ -10,9 +10,11 @@ pub mod invariants;
 pub mod mailer;
 pub mod mcp;
 pub mod organisations;
+pub mod outbox;
 pub mod payvy_api;
 pub mod provider;
 pub mod public_invoice;
+pub mod ses_webhook;
 pub mod storage;
 pub mod stripe_connect;
 mod stripe_connect_checkout;
@@ -83,6 +85,8 @@ pub struct AppState {
     pub stripe_connect_return_url: Option<String>,
     /// Inbound Stripe Connect webhook signature verification config.
     pub stripe_connect_webhook: Option<Arc<stripe_connect::StripeConnectWebhookConfig>>,
+    /// Inbound AWS SES SNS webhook configuration (signature verifier + HTTP seam).
+    pub ses_webhook: ses_webhook::SesWebhookConfig,
 }
 
 impl AppState {
@@ -111,6 +115,7 @@ impl AppState {
             stripe_connect: Arc::new(stripe_connect::UnconfiguredStripeConnect),
             stripe_connect_return_url: None,
             stripe_connect_webhook: None,
+            ses_webhook: ses_webhook::SesWebhookConfig::default(),
         }
     }
 
@@ -145,7 +150,6 @@ pub fn router(state: AppState) -> Router {
     let webauth_router = state.webauth.as_ref().map(webauth::Auth::router);
     let hosted = state.is_hosted();
     let mount_membership_webhook = hosted && state.membership_webhook.is_some();
-    // SEAM(#72-ses): AWS SES delivery webhook (`/webhooks/ses`) lands with #72.
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/api/commands", get(list_commands))
@@ -168,6 +172,10 @@ pub fn router(state: AppState) -> Router {
             stripe_connect::STRIPE_CONNECT_WEBHOOK_PATH,
             post(stripe_connect::handle_webhook)
                 .layer(DefaultBodyLimit::max(stripe_connect::MAX_STRIPE_WEBHOOK_BODY_BYTES)),
+        )
+        .route(
+            ses_webhook::SES_WEBHOOK_PATH,
+            post(ses_webhook::handle_webhook).layer(DefaultBodyLimit::max(ses_webhook::MAX_SES_WEBHOOK_BODY_BYTES)),
         )
         .merge(payvy_api::routes());
     if mount_membership_webhook {

@@ -110,6 +110,7 @@ impl FromStr for EmailKind {
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
     Pending,
+    Sending,
     Sent,
     Failed,
     SkippedDailyCap,
@@ -119,6 +120,7 @@ impl OutboxStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             OutboxStatus::Pending => "pending",
+            OutboxStatus::Sending => "sending",
             OutboxStatus::Sent => "sent",
             OutboxStatus::Failed => "failed",
             OutboxStatus::SkippedDailyCap => "skipped_daily_cap",
@@ -128,12 +130,106 @@ impl OutboxStatus {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "pending" => OutboxStatus::Pending,
+            "sending" => OutboxStatus::Sending,
             "sent" => OutboxStatus::Sent,
             "failed" => OutboxStatus::Failed,
             "skipped_daily_cap" => OutboxStatus::SkippedDailyCap,
             _ => return None,
         })
     }
+}
+
+/// Provider delivery lifecycle reported asynchronously by AWS SES webhooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Delivered,
+    Bounced,
+    Complained,
+    Rejected,
+}
+
+impl DeliveryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeliveryStatus::Delivered => "delivered",
+            DeliveryStatus::Bounced => "bounced",
+            DeliveryStatus::Complained => "complained",
+            DeliveryStatus::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "delivered" => DeliveryStatus::Delivered,
+            "bounced" => DeliveryStatus::Bounced,
+            "complained" => DeliveryStatus::Complained,
+            "rejected" => DeliveryStatus::Rejected,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reason an email address was added to the installation-wide suppression list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressionReason {
+    HardBounce,
+    Complaint,
+}
+
+impl SuppressionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SuppressionReason::HardBounce => "hard_bounce",
+            SuppressionReason::Complaint => "complaint",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "hard_bounce" => SuppressionReason::HardBounce,
+            "complaint" => SuppressionReason::Complaint,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for SuppressionReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default maximum delivery attempts for a single `email_outbox` row before
+/// retryable errors (throttling / 5xx) transition the row to `failed`.
+pub const DEFAULT_MAX_OUTBOX_ATTEMPTS: i32 = 5;
+
+const RETRY_BACKOFF_BASE_SECS: i64 = 30;
+const RETRY_BACKOFF_MAX_SECS: i64 = 3_600;
+
+/// Computes the retry delay in seconds after `attempt` (1-indexed) failed with
+/// a retryable provider error (HTTP 429 / throttling / 5xx / transient network
+/// error).
+///
+/// Uses exponential backoff (`30s`, `60s`, `120s`, `240s`, ...) capped at 1
+/// hour, honoring a larger `Retry-After` hint from the provider (also capped at
+/// 1 hour).
+pub fn retry_backoff_seconds(attempt: i32, retry_after_secs: Option<u64>) -> i64 {
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(10);
+    let exp = RETRY_BACKOFF_BASE_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(RETRY_BACKOFF_MAX_SECS);
+    let hinted = retry_after_secs
+        .map(|s| i64::try_from(s).unwrap_or(RETRY_BACKOFF_MAX_SECS).clamp(1, RETRY_BACKOFF_MAX_SECS))
+        .unwrap_or(0);
+    exp.max(hinted)
 }
 
 impl fmt::Display for OutboxStatus {
@@ -960,6 +1056,18 @@ mod tests {
         );
         assert_eq!(resolve_invoice_tax_rate_label(&[None], Some(7500)), Some("7.5%".into()));
         assert_eq!(resolve_invoice_tax_rate_label(&[], None), None);
+    }
+
+    #[test]
+    fn retry_backoff_doubles_and_honors_retry_after_cap() {
+        assert_eq!(retry_backoff_seconds(1, None), 30);
+        assert_eq!(retry_backoff_seconds(2, None), 60);
+        assert_eq!(retry_backoff_seconds(3, None), 120);
+        assert_eq!(retry_backoff_seconds(4, None), 240);
+        assert_eq!(retry_backoff_seconds(20, None), 3_600);
+        assert_eq!(retry_backoff_seconds(1, Some(90)), 90);
+        assert_eq!(retry_backoff_seconds(3, Some(10)), 120);
+        assert_eq!(retry_backoff_seconds(1, Some(99_999)), 3_600);
     }
 
     proptest! {
