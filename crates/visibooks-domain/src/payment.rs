@@ -24,6 +24,7 @@ use crate::ledger::Side;
 pub const DEFAULT_CURRENCY: &str = "USD";
 pub const CLEARING_ACCOUNT_DEFAULT_NAME: &str = "Undeposited Funds";
 pub const END_REASON_PAYMENT_VOIDED: &str = "payment_voided";
+pub const END_REASON_PAYMENT_RETURNED: &str = "payment_returned";
 pub const END_REASON_UNAPPLIED: &str = "unapplied";
 pub const END_REASON_PAYMENT_REFUNDED: &str = "payment_refunded";
 pub const END_REASON_REFUND_VOIDED: &str = "refund_voided";

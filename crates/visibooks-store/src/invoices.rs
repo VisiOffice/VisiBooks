@@ -1403,3 +1403,38 @@ pub async fn find_company_by_payment_token(tx: &mut Tx, token: &str) -> anyhow::
 
     Ok(found?.map(|(invoice_id, company_id)| PublicInvoiceRef { invoice_id, company_id }))
 }
+
+// ── Bank deposit invoice matching (#76) ───────────────────────────────────────
+
+/// Lists all open (`status = 'posted'`, `balance_due_cents > 0`) customer
+/// invoices matching `currency` (case-insensitive) and optionally narrowed to
+/// `contact_id`, ordered deterministically by `(due_date ASC, id ASC)`.
+pub async fn list_open_posted_for_matching(
+    tx: &mut Tx,
+    currency: &str,
+    contact_id: Option<Uuid>,
+) -> anyhow::Result<Vec<InvoiceWithContact>> {
+    let sql = format!(
+        "SELECT {INVOICE_COLS_ALIASED}, c.name AS contact_name \
+         FROM invoices i \
+         JOIN contacts c ON c.id = i.contact_id \
+         WHERE i.status = 'posted' \
+           AND i.balance_due_cents > 0 \
+           AND UPPER(i.currency) = UPPER($1) \
+           AND ($2::uuid IS NULL OR i.contact_id = $2) \
+         ORDER BY i.due_date ASC, i.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(currency)
+        .bind(contact_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(InvoiceWithContact {
+                invoice: invoice_from_row(r)?,
+                contact_name: r.get("contact_name"),
+            })
+        })
+        .collect()
+}

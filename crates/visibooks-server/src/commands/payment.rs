@@ -323,6 +323,11 @@ fn serialize_payment_summary(
     }
 }
 
+pub(crate) async fn serialize_payment_detail(cx: &mut Cx<'_>, payment_id: Uuid) -> Result<Value, CommandError> {
+    let detail = load_payment_detail(cx, payment_id).await?;
+    serde_json::to_value(detail).map_err(|e| CommandError::Internal(e.into()))
+}
+
 async fn load_payment_detail(cx: &mut Cx<'_>, payment_id: Uuid) -> Result<SerializedPaymentDetail, CommandError> {
     let found = payments::get_by_id(&mut cx.tx, payment_id)
         .await?
@@ -446,7 +451,10 @@ pub(crate) async fn resolve_clearing_account(
     ))
 }
 
-async fn resolve_ar_account(cx: &mut Cx<'_>, configured_id: Option<Uuid>) -> Result<Option<Account>, CommandError> {
+pub(crate) async fn resolve_ar_account(
+    cx: &mut Cx<'_>,
+    configured_id: Option<Uuid>,
+) -> Result<Option<Account>, CommandError> {
     if let Some(id) = configured_id
         && let Some(acct) = accounts::get_by_id(&mut cx.tx, id).await?
         && acct.active
