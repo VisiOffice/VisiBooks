@@ -53,6 +53,7 @@ pub mod search;
 pub mod segments;
 pub mod services;
 pub mod settings;
+pub mod statement_schedules;
 pub mod stripe_connect;
 pub mod stripe_payouts;
 pub mod suite_membership;

@@ -57,6 +57,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 mod segment;
 mod setup;
+mod statement_schedule;
 mod stripe_connect;
 mod stripe_payout;
 mod tax_document;
@@ -844,6 +845,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,
         "setup" => setup::run(cx, name, input).await,
+        "statement_schedule" => statement_schedule::run(cx, name, input).await,
         "stripe_connect" => stripe_connect::run(cx, name, input).await,
         "tax_document" => tax_document::run(cx, name, input).await,
         "tax_rate" => tax_rate::run(cx, name, input).await,

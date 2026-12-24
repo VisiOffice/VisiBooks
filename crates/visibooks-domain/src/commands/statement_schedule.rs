@@ -1,0 +1,77 @@
+use super::{CommandSpec, RiskTier};
+use crate::permissions::Permission;
+
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "statement_schedule.list",
+        summary: "List scheduled customer statement definitions for this company newest first, optionally filtered by status (active or paused). Includes the company's explicit base currency.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["active","paused"]}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.get",
+        summary: "Fetch one customer statement schedule by id together with its recent run history and delivery summaries.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"runs_limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum recent runs to include (default 20, max 100)."}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.runs",
+        summary: "List customer statement schedule run history newest first, optionally filtered by schedule_id, with sent/skipped counts, errors, and SES delivery summaries.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"schedule_id":{"type":"string","format":"uuid"},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum runs to return (default 20, max 100)."}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.create",
+        summary: "Create a weekly or monthly customer statement schedule using the company's explicit base currency. Weekly schedules take day_of_week (0=Sunday..6=Saturday); monthly schedules take day_of_month (1..28 or \"last\" for the last day of each month). Day defaults from start_on.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["name","frequency","start_on"],"properties":{"name":{"type":"string","minLength":1,"maxLength":200},"frequency":{"type":"string","enum":["weekly","monthly"]},"day_of_week":{"type":["integer","null"],"minimum":0,"maximum":6,"description":"0 (Sunday) through 6 (Saturday). Allowed only for weekly schedules; defaults to start_on weekday."},"day_of_month":{"oneOf":[{"type":"integer","minimum":1,"maximum":28},{"type":"string","enum":["last"]},{"type":"null"}],"description":"1..28 or \"last\" (last calendar day of each month). Allowed only for monthly schedules; defaults from start_on (days 29..31 default to \"last\")."},"start_on":{"type":"string","format":"date"},"lookback_days":{"type":"integer","minimum":1,"maximum":365,"default":30},"subject_template":{"type":["string","null"],"maxLength":500,"description":"Optional subject template using {{ company_name }}, {{ customer_name }}, {{ from_date }}, {{ to_date }}, {{ total_due }}, {{ overdue_amount }}."},"body_template":{"type":["string","null"],"maxLength":20000,"description":"Optional body template using the same {{ x }} merge tags."},"cc_emails":{"type":"array","items":{"type":"string","maxLength":254}},"excluded_contact_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"status":{"type":"string","enum":["active","paused"],"default":"active"}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.update",
+        summary: "Update a customer statement schedule. Recomputes next_run_on from today when timing fields (frequency, day_of_week, day_of_month, start_on) change on an active schedule.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string","minLength":1,"maxLength":200},"frequency":{"type":"string","enum":["weekly","monthly"]},"day_of_week":{"type":["integer","null"],"minimum":0,"maximum":6},"day_of_month":{"oneOf":[{"type":"integer","minimum":1,"maximum":28},{"type":"string","enum":["last"]},{"type":"null"}]},"start_on":{"type":"string","format":"date"},"lookback_days":{"type":"integer","minimum":1,"maximum":365},"subject_template":{"type":["string","null"],"maxLength":500},"body_template":{"type":["string","null"],"maxLength":20000},"cc_emails":{"type":"array","items":{"type":"string","maxLength":254}},"excluded_contact_ids":{"type":"array","items":{"type":"string","format":"uuid"}}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.pause",
+        summary: "Pause an active customer statement schedule and clear next_run_on.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.resume",
+        summary: "Resume a paused customer statement schedule and recompute next_run_on from today.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.delete",
+        summary: "Delete a customer statement schedule while preserving historical run records.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "statement_schedule.run_due",
+        summary: "Run all active customer statement schedules due on or before today (or run_on) for this company as the system actor, emailing eligible non-excluded customers through the shared batch sender, advancing next_run_on on completion, and recording run history (leaving next_run_on unadvanced on skipped_daily_cap).",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"run_on":{"type":"string","format":"date","description":"Optional override date (YYYY-MM-DD); defaults to today from the server clock."}}}"#,
+    },
+];

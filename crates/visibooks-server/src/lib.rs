@@ -15,6 +15,7 @@ pub mod payvy_api;
 pub mod provider;
 pub mod public_invoice;
 pub mod ses_webhook;
+pub mod statement_scheduler;
 pub mod storage;
 pub mod stripe_connect;
 mod stripe_connect_checkout;

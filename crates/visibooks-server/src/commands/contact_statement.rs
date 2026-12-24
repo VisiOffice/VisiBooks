@@ -18,7 +18,7 @@ use visibooks_domain::invoice;
 use visibooks_domain::mail::{self, EmailKind, OutboxStatus, StatementTracking};
 use visibooks_store::contact_statement as store_statement;
 use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry, QueuedOutboxEntry};
-use visibooks_store::{access, contacts};
+use visibooks_store::{access, contacts, statement_schedules as store_schedules};
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -78,6 +78,8 @@ fn build_outbound_statement_email(
     subject_template: Option<&str>,
     message_template: Option<&str>,
     event_id: Option<i64>,
+    schedule_id: Option<Uuid>,
+    schedule_run_key: Option<&str>,
 ) -> (OutboundEmail, String) {
     let cfg = cx.mailer.config();
     let rendered = contact_statement::build_contact_statement_email(StatementEmailInput {
@@ -91,8 +93,8 @@ fn build_outbound_statement_email(
         message_template,
         tracking: StatementTracking {
             statement_send_event_id: event_id.map(|id| id.to_string()),
-            schedule_id: None,
-            schedule_run_key: None,
+            schedule_id: schedule_id.map(|id| id.to_string()),
+            schedule_run_key: schedule_run_key.map(str::to_owned),
         },
     });
 
@@ -309,6 +311,8 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         input.subject.as_deref(),
         input.message.as_deref(),
         None,
+        None,
+        None,
     );
 
     let mut event_payload = json!({
@@ -342,6 +346,8 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         input.subject.as_deref(),
         input.message.as_deref(),
         Some(event_id),
+        None,
+        None,
     );
 
     let (outbox_row, provider_message_id) = if cx.preview {
@@ -434,37 +440,59 @@ struct BulkSendInput {
     message: Option<String>,
 }
 
-async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, CommandError> {
-    if input.contact_ids.is_empty() {
-        return Err(CommandError::Invalid(
-            "contact_ids must contain at least one contact".into(),
-        ));
-    }
-    if input.contact_ids.len() > MAX_BULK_CONTACTS {
-        return Err(CommandError::Invalid(format!(
-            "contact_ids cannot exceed {MAX_BULK_CONTACTS} contacts"
-        )));
-    }
+/// Shared request for [`send_statement_batch`], used by both
+/// `contact_statement.bulk_send` (`source = "bulk_send"`) and
+/// `statement_schedule.run_due` (`source = "schedule"`).
+pub(crate) struct StatementBatchRequest<'a> {
+    pub contact_ids: Vec<Uuid>,
+    pub from: Option<NaiveDate>,
+    pub to: NaiveDate,
+    pub currency: &'a str,
+    pub cc: &'a [String],
+    pub subject: Option<&'a str>,
+    pub message: Option<&'a str>,
+    pub source: &'static str,
+    pub schedule_id: Option<Uuid>,
+    pub schedule_run_key: Option<&'a str>,
+    /// When `Some`, deferred post-commit dispatches use
+    /// [`crate::outbox::OutboxDispatchKind::ContactStatementScheduleItem`]
+    /// linked to this `statement_schedule_runs.id`.
+    pub schedule_run_id: Option<Uuid>,
+}
 
-    // Deduplicate preserving input order.
-    let mut seen = HashSet::with_capacity(input.contact_ids.len());
-    let contact_ids: Vec<Uuid> = input.contact_ids.into_iter().filter(|id| seen.insert(*id)).collect();
+/// Output of [`send_statement_batch`].
+pub(crate) struct StatementBatchResult {
+    pub sent: Vec<Value>,
+    pub skipped: Vec<Value>,
+    pub daily_emails_sent: i32,
+    pub daily_email_cap: i32,
+    pub dispatches: Vec<crate::outbox::PendingOutboxDispatch>,
+}
 
-    let to_date = input.to.unwrap_or_else(|| cx.now.date_naive());
-    if let Some(from) = input.from
-        && from > to_date
+/// Single shared batch statement sender used by both manual bulk sends and
+/// scheduled statement runs (issues #80 and #81).
+///
+/// Does not call `cx.defer_outbox_delivery_after_commit` directly so callers
+/// running inside a savepoint can register the returned `dispatches` only after
+/// their savepoint succeeds.
+pub(crate) async fn send_statement_batch(
+    cx: &mut Cx<'_>,
+    req: StatementBatchRequest<'_>,
+) -> Result<StatementBatchResult, CommandError> {
+    if let Some(from) = req.from
+        && from > req.to
     {
         return Err(CommandError::Invalid(format!(
-            "from date ({from}) must be on or before to date ({to_date})"
+            "from date ({from}) must be on or before to date ({})",
+            req.to
         )));
     }
 
-    let currency =
-        invoice::normalize_currency(input.currency.as_deref()).map_err(|e| CommandError::Invalid(e.to_string()))?;
-    let cc = match input.cc.as_ref() {
-        Some(raw) => mail::normalize_recipients(raw).map_err(|e| CommandError::Invalid(e.to_string()))?,
-        None => Vec::new(),
-    };
+    let currency = invoice::normalize_currency(Some(req.currency)).map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    // Deduplicate preserving input order.
+    let mut seen = HashSet::with_capacity(req.contact_ids.len());
+    let contact_ids: Vec<Uuid> = req.contact_ids.into_iter().filter(|id| seen.insert(*id)).collect();
 
     let company = access::get_company(&mut cx.tx, cx.company_id)
         .await?
@@ -480,9 +508,15 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
         ));
     }
 
-    let message_present = input.message.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+    let already_sent = match req.schedule_run_key {
+        Some(rk) => store_schedules::already_sent_contacts_for_run_key(&mut cx.tx, rk).await?,
+        None => HashSet::new(),
+    };
+
+    let message_present = req.message.map(str::trim).is_some_and(|s| !s.is_empty());
     let mut sent_items: Vec<Value> = Vec::new();
     let mut skipped_items: Vec<Value> = Vec::new();
+    let mut dispatches: Vec<crate::outbox::PendingOutboxDispatch> = Vec::new();
 
     for contact_id in contact_ids {
         let Some(contact) = contacts::get_by_id(&mut cx.tx, contact_id).await? else {
@@ -515,6 +549,16 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
             continue;
         }
 
+        if already_sent.contains(&contact.id) {
+            skipped_items.push(json!({
+                "contact_id": contact.id,
+                "contact_name": contact.name,
+                "code": "already_sent_for_run",
+                "reason": "Statement already sent for this schedule run",
+            }));
+            continue;
+        }
+
         let recipients = match mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients) {
             Ok(list) => list,
             Err(err) => {
@@ -537,7 +581,7 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
             continue;
         }
 
-        let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &recipients, &cc, &[]).await?;
+        let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &recipients, req.cc, &[]).await?;
         if filtered.to.is_empty() {
             skipped_items.push(json!({
                 "contact_id": contact.id,
@@ -554,7 +598,7 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
         let contact_cc = filtered.cc;
 
         // Statements sent to customers NEVER include AP.
-        let statement = compute_statement_for_contact(cx, &contact, input.from, to_date, &currency, false).await?;
+        let statement = compute_statement_for_contact(cx, &contact, req.from, req.to, &currency, false).await?;
 
         let cap_attempt = mail_store::try_consume_daily_cap(&mut cx.tx, cx.company_id, sent_date, cap, cx.now).await?;
         if let CapAttempt::Exceeded { .. } = cap_attempt {
@@ -573,9 +617,11 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
             &statement,
             recipients.clone(),
             contact_cc.clone(),
-            input.subject.as_deref(),
-            input.message.as_deref(),
+            req.subject,
+            req.message,
             None,
+            req.schedule_id,
+            req.schedule_run_key,
         );
 
         let contact_for_sp = contact.clone();
@@ -583,33 +629,40 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
         let statement_for_sp = statement.clone();
         let recipients_for_sp = recipients.clone();
         let cc_for_sp = contact_cc.clone();
-        let subject_opt = input.subject.clone();
-        let message_opt = input.message.clone();
+        let subject_opt = req.subject.map(str::to_owned);
+        let message_opt = req.message.map(str::to_owned);
         let preview_subject = preview_outbound.subject.clone();
+        let source = req.source;
+        let schedule_id = req.schedule_id;
+        let schedule_run_key_opt = req.schedule_run_key.map(str::to_owned);
 
         let sp_result: Result<(i64, Uuid, Option<String>, String), CommandError> = cx
             .in_savepoint("bulk_send_contact", move |cx| {
                 Box::pin(async move {
+                    let mut event_payload = json!({
+                        "contact_id": contact_for_sp.id,
+                        "contact_name": contact_for_sp.name,
+                        "from": statement_for_sp.from,
+                        "to": statement_for_sp.to,
+                        "currency": statement_for_sp.currency,
+                        "subject": preview_subject,
+                        "recipients": recipients_for_sp,
+                        "cc": cc_for_sp,
+                        "message_present": message_present,
+                        "balance_due_cents": statement_for_sp.balance_due_cents,
+                        "overdue_cents": statement_for_sp.overdue_cents,
+                        "bulk_send": true,
+                        "source": source,
+                    });
+                    if let Some(sid) = schedule_id {
+                        event_payload["schedule_id"] = json!(sid);
+                    }
+                    if let Some(ref rk) = schedule_run_key_opt {
+                        event_payload["schedule_run_key"] = json!(rk);
+                    }
+
                     let event_id = cx
-                        .emit(
-                            "contact_statement_email_sent",
-                            Some(contact_for_sp.id),
-                            json!({
-                                "contact_id": contact_for_sp.id,
-                                "contact_name": contact_for_sp.name,
-                                "from": statement_for_sp.from,
-                                "to": statement_for_sp.to,
-                                "currency": statement_for_sp.currency,
-                                "subject": preview_subject,
-                                "recipients": recipients_for_sp,
-                                "cc": cc_for_sp,
-                                "message_present": message_present,
-                                "balance_due_cents": statement_for_sp.balance_due_cents,
-                                "overdue_cents": statement_for_sp.overdue_cents,
-                                "bulk_send": true,
-                                "source": "bulk_send",
-                            }),
-                        )
+                        .emit("contact_statement_email_sent", Some(contact_for_sp.id), event_payload)
                         .await?;
 
                     let (outbound, _) = build_outbound_statement_email(
@@ -621,6 +674,8 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
                         subject_opt.as_deref(),
                         message_opt.as_deref(),
                         Some(event_id),
+                        schedule_id,
+                        schedule_run_key_opt.as_deref(),
                     );
 
                     if cx.preview {
@@ -673,13 +728,19 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
         match sp_result {
             Ok((event_id, outbox_id, provider_message_id, rendered_subject)) => {
                 if !cx.preview {
-                    cx.defer_outbox_delivery_after_commit(crate::outbox::PendingOutboxDispatch {
-                        outbox_id,
-                        kind: crate::outbox::OutboxDispatchKind::ContactStatementBulkItem {
+                    let kind = match (req.schedule_run_id, req.schedule_id) {
+                        (Some(run_id), Some(sid)) => crate::outbox::OutboxDispatchKind::ContactStatementScheduleItem {
+                            run_id,
+                            schedule_id: sid,
                             contact_id: contact.id,
                             contact_name: contact.name.clone(),
                         },
-                    });
+                        _ => crate::outbox::OutboxDispatchKind::ContactStatementBulkItem {
+                            contact_id: contact.id,
+                            contact_name: contact.name.clone(),
+                        },
+                    };
+                    dispatches.push(crate::outbox::PendingOutboxDispatch { outbox_id, kind });
                 }
                 let mut entry = json!({
                     "contact_id": contact.id,
@@ -734,26 +795,77 @@ async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, Comma
 
     let final_daily_count = mail_store::daily_sent_count(&mut cx.tx, cx.company_id, sent_date).await?;
 
+    Ok(StatementBatchResult {
+        sent: sent_items,
+        skipped: skipped_items,
+        daily_emails_sent: final_daily_count,
+        daily_email_cap: cap,
+        dispatches,
+    })
+}
+
+async fn bulk_send(cx: &mut Cx<'_>, input: BulkSendInput) -> Result<Value, CommandError> {
+    if input.contact_ids.is_empty() {
+        return Err(CommandError::Invalid(
+            "contact_ids must contain at least one contact".into(),
+        ));
+    }
+    if input.contact_ids.len() > MAX_BULK_CONTACTS {
+        return Err(CommandError::Invalid(format!(
+            "contact_ids cannot exceed {MAX_BULK_CONTACTS} contacts"
+        )));
+    }
+
+    let to_date = input.to.unwrap_or_else(|| cx.now.date_naive());
+    let currency =
+        invoice::normalize_currency(input.currency.as_deref()).map_err(|e| CommandError::Invalid(e.to_string()))?;
+    let cc = match input.cc.as_ref() {
+        Some(raw) => mail::normalize_recipients(raw).map_err(|e| CommandError::Invalid(e.to_string()))?,
+        None => Vec::new(),
+    };
+
+    let result = send_statement_batch(
+        cx,
+        StatementBatchRequest {
+            contact_ids: input.contact_ids,
+            from: input.from,
+            to: to_date,
+            currency: &currency,
+            cc: &cc,
+            subject: input.subject.as_deref(),
+            message: input.message.as_deref(),
+            source: "bulk_send",
+            schedule_id: None,
+            schedule_run_key: None,
+            schedule_run_id: None,
+        },
+    )
+    .await?;
+
+    for d in result.dispatches {
+        cx.defer_outbox_delivery_after_commit(d);
+    }
+
     cx.emit(
         "contact_statement_bulk_send_completed",
         None,
         json!({
-            "sent_count": sent_items.len(),
-            "skipped_count": skipped_items.len(),
+            "sent_count": result.sent.len(),
+            "skipped_count": result.skipped.len(),
             "from": input.from,
             "to": to_date,
             "currency": currency,
-            "skipped": skipped_items,
+            "skipped": result.skipped,
         }),
     )
     .await?;
 
     Ok(json!({
-        "sent_count": sent_items.len(),
-        "skipped_count": skipped_items.len(),
-        "daily_emails_sent": final_daily_count,
-        "daily_email_cap": cap,
-        "sent": sent_items,
-        "skipped": skipped_items,
+        "sent_count": result.sent.len(),
+        "skipped_count": result.skipped.len(),
+        "daily_emails_sent": result.daily_emails_sent,
+        "daily_email_cap": result.daily_email_cap,
+        "sent": result.sent,
+        "skipped": result.skipped,
     }))
 }
