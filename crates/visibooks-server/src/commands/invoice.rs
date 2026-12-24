@@ -2672,3 +2672,21 @@ async fn send_reminder(cx: &mut Cx<'_>, input: SendReminderInput) -> Result<Valu
         "reminder": serialized_rem,
     }))
 }
+
+/// Auto-sends an already-posted invoice through the standard `auto_send_posted_invoice`
+/// path (suppression list, shared daily email cap, PDF attachment, and
+/// post-commit outbox dispatch). Used by billing plans when a plan enables
+/// `auto_send_posted_invoices` while company-wide `auto_send_on_post` is off.
+pub(crate) async fn auto_send_posted_invoice_by_id(cx: &mut Cx<'_>, invoice_id: Uuid) -> Result<Value, CommandError> {
+    let found = invoices::get_by_id(&mut cx.tx, invoice_id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    let posted = found.invoice;
+    let contact = contacts::get_by_id(&mut cx.tx, posted.contact_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("contact_not_found", "contact not found"))?;
+    let lines = invoices::list_lines(&mut cx.tx, posted.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let (_updated, summary) = auto_send_posted_invoice(cx, &posted, &lines, &contact, &rate_lookup).await?;
+    Ok(summary)
+}

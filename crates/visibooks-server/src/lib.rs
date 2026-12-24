@@ -2,6 +2,7 @@
 //! registry. See `commands/mod.rs` for how a command runs.
 
 pub mod auth;
+pub mod billing_plan_worker;
 pub mod commands;
 pub mod confirm;
 pub mod credentials;

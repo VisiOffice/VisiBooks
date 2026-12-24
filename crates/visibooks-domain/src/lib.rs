@@ -9,6 +9,7 @@ pub mod attachment;
 pub mod automation;
 pub mod bank_transaction;
 pub mod bill;
+pub mod billing_plan;
 pub mod business_context;
 pub mod cash_basis;
 pub mod cash_flow;
