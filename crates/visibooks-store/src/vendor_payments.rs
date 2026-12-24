@@ -1248,3 +1248,49 @@ pub async fn list_recent_non_void_for_contact(
         .await?;
     rows.iter().map(vendor_payment_from_row).collect()
 }
+
+/// Returns `true` when the current company already has a vendor payment keyed
+/// by `(external_source, external_id)`. Used by Payvy recording to refuse
+/// adopting an externally-keyed record that lacks a receipt.
+pub async fn exists_by_external(tx: &mut Tx, external_source: &str, external_id: &str) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM vendor_payments \
+             WHERE external_source = $1 AND external_id = $2 \
+         )",
+    )
+    .bind(external_source)
+    .bind(external_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
+/// Sets `payment_reference` on a vendor payment when it is currently absent
+/// (or blank). Never replaces a different existing non-empty reference.
+pub async fn set_payment_reference_if_blank(
+    tx: &mut Tx,
+    id: Uuid,
+    payment_reference: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<VendorPayment>, WriteError> {
+    let sql = format!(
+        "UPDATE vendor_payments \
+         SET payment_reference = $2, \
+             updated_at = $3 \
+         WHERE id = $1 \
+           AND (payment_reference IS NULL OR btrim(payment_reference) = '') \
+         RETURNING {VP_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(payment_reference)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref()
+        .map(vendor_payment_from_row)
+        .transpose()
+        .map_err(WriteError::Db)
+}

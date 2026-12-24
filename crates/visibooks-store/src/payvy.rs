@@ -131,8 +131,8 @@ fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<PayvyReceipt> {
 ///   `resource_id`.
 /// - If the competitor rolls back, this insert succeeds and claims the key.
 ///
-/// SEAM(#96): Reused by vendor payment recording with
-/// `PayvyReceiptKind::VendorPayment`.
+/// Shared by bill (`PayvyReceiptKind::Bill`) and vendor payment
+/// (`PayvyReceiptKind::VendorPayment`) recording.
 pub async fn claim_receipt(
     tx: &mut Tx,
     company_id: Uuid,

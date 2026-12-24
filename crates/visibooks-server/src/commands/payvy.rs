@@ -5,25 +5,31 @@
 //! the single bill posting/voiding rules (`commands::bill::post_bill_in_tx`
 //! and `commands::bill::void_bill_in_tx`).
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
-use visibooks_domain::account::AccountType;
+use visibooks_domain::account::{AccountSubType, AccountType};
 use visibooks_domain::bill::{self as domain_bill, BillStatus};
 use visibooks_domain::contact::ContactType;
 use visibooks_domain::invoice::Quantity;
 use visibooks_domain::ledger::EntryStatus;
 use visibooks_domain::payvy::{
-    self as domain_payvy, EXTERNAL_SOURCE_PAYVY, PayvyErrorCode, PayvyReceiptKind, PayvyRefusal,
+    self as domain_payvy, EXTERNAL_SOURCE_PAYVY, PAYVY_END_REASON_PAYMENT_VOIDED, PayvyErrorCode, PayvyReceiptKind,
+    PayvyRefusal,
 };
 use visibooks_domain::permissions::{self, Permission};
+use visibooks_domain::vendor_payment::VendorPaymentStatus;
 use visibooks_store::bills::{self, Bill, NewBillLine, NewDraftBill, WriteError as BillWriteError};
 use visibooks_store::payvy::{self as payvy_store, ClaimOutcome, PayvyStoreError, is_pg_busy_anyhow, is_pg_busy_sqlx};
-use visibooks_store::{access, accounts, contacts, journal, periods, segments, settings};
+use visibooks_store::vendor_payments::{self, VendorPayment, WriteError as VendorPaymentWriteError};
+use visibooks_store::{access, accounts, clearing, contacts, journal, periods, segments, settings};
 
 use super::access_control;
 use super::bill as bill_cmd;
+use super::vendor_payment as vendor_payment_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
 
@@ -32,12 +38,13 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "payvy.post_bill" => post_bill(cx, parse(input)?).await,
         "payvy.set_bill_document_link" => set_bill_document_link(cx, parse(input)?).await,
         "payvy.void_bill" => void_bill(cx, parse(input)?).await,
+        "payvy.post_vendor_payment" => post_vendor_payment(cx, parse(input)?).await,
+        "payvy.set_vendor_payment_bank_reference" => set_vendor_payment_bank_reference(cx, parse(input)?).await,
+        "payvy.void_vendor_payment" => void_vendor_payment(cx, parse(input)?).await,
         "payvy.list_accounts" => list_accounts(cx, parse(input)?).await,
         "payvy.list_periods" => list_periods(cx, parse(input)?).await,
         "payvy.list_contacts" => list_contacts(cx, parse(input)?).await,
         "payvy.list_segments" => list_segments(cx, parse(input)?).await,
-        // SEAM(#96): Route payvy.post_vendor_payment,
-        // payvy.set_vendor_payment_bank_reference, and payvy.void_vendor_payment here.
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -109,7 +116,7 @@ fn map_bill_write_err(e: BillWriteError) -> CommandError {
 /// who currently holds editor/post access (`Accountant`, `Admin`, or `Owner`,
 /// never `Viewer`) on this company.
 ///
-/// SEAM(#96): Reused by Payvy vendor-payment write commands.
+/// Shared by Payvy bill and vendor-payment write commands.
 pub(crate) async fn ensure_editor_access(cx: &mut Cx<'_>) -> Result<(), CommandError> {
     if let Actor::Agent { key_id, .. } = *cx.actor {
         let key = access::get_agent_key(&mut cx.tx, cx.company_id, key_id)
@@ -128,8 +135,8 @@ pub(crate) async fn ensure_editor_access(cx: &mut Cx<'_>) -> Result<(), CommandE
 
 /// Generic idempotency receipt claim helper for `(company_id, kind, external_id)`.
 ///
-/// SEAM(#96): Reused by vendor-payment recording with
-/// `PayvyReceiptKind::VendorPayment`.
+/// Shared by bill (`PayvyReceiptKind::Bill`) and vendor-payment
+/// (`PayvyReceiptKind::VendorPayment`) recording.
 pub(crate) async fn claim_idempotent_receipt(
     cx: &mut Cx<'_>,
     kind: PayvyReceiptKind,
@@ -810,5 +817,492 @@ async fn list_segments(cx: &mut Cx<'_>, input: PageInput) -> Result<Value, Comma
         "data": data,
         "page": page,
         "segmentation_enabled": company_settings.segmentation_enabled,
+    }))
+}
+
+// ── Vendor payment helpers & handlers (#96) ───────────────────────────────────
+
+fn vendor_payment_result(payment: &VendorPayment, external_id: &str) -> Value {
+    json!({
+        "id": payment.id,
+        "external_id": external_id,
+        "status": payment.status.as_str(),
+        "journal_entry_id": payment.journal_entry_id,
+    })
+}
+
+fn map_vendor_payment_write_err(e: VendorPaymentWriteError) -> CommandError {
+    match e {
+        VendorPaymentWriteError::DuplicateExternalId => payvy_err(
+            PayvyErrorCode::Conflict,
+            "An external record already exists; reconcile it before retrying",
+        ),
+        VendorPaymentWriteError::DuplicateActiveApplication | VendorPaymentWriteError::ImmutableApplication => {
+            payvy_err(PayvyErrorCode::Conflict, e.to_string())
+        }
+        VendorPaymentWriteError::Db(err) => map_anyhow_busy(err),
+    }
+}
+
+fn map_post_vendor_payment_error(err: CommandError) -> CommandError {
+    match err {
+        CommandError::Internal(e) if is_pg_busy_anyhow(&e) => {
+            payvy_err(PayvyErrorCode::Busy, "Ledger is busy; retry the same request")
+        }
+        CommandError::Internal(e) => CommandError::Internal(e),
+        other => match other.code() {
+            "period_closed" | "period_locked" | "period_not_open" | "ledger_start_date_missing" => {
+                payvy_err(PayvyErrorCode::PeriodClosed, "Choose an open accounting period")
+            }
+            "missing_required_segment"
+            | "closed_segment"
+            | "unknown_segment"
+            | "segment_wrong_type"
+            | "segment_not_found"
+            | "segment_inactive" => payvy_err(
+                PayvyErrorCode::MissingField,
+                "Journal accounts require open segment coding",
+            ),
+            "duplicate_external_id" | "application_already_exists" | "bill_not_payable" => payvy_err(
+                PayvyErrorCode::Conflict,
+                "An external record already exists; reconcile it before retrying",
+            ),
+            _ => payvy_err(PayvyErrorCode::ValidationError, other.to_string()),
+        },
+    }
+}
+
+fn map_void_vendor_payment_error(err: CommandError) -> CommandError {
+    match err {
+        CommandError::Internal(e) if is_pg_busy_anyhow(&e) => {
+            payvy_err(PayvyErrorCode::Busy, "Ledger is busy; retry the same request")
+        }
+        CommandError::Internal(e) => CommandError::Internal(e),
+        other => match other.code() {
+            "vendor_payment_settled" => payvy_err(
+                PayvyErrorCode::Conflict,
+                "Reconcile the bank clearing settlement before voiding this payment",
+            ),
+            "period_closed" | "period_locked" | "period_not_open" => {
+                payvy_err(PayvyErrorCode::PeriodClosed, "Choose an open accounting period")
+            }
+            _ => payvy_err(PayvyErrorCode::Conflict, other.to_string()),
+        },
+    }
+}
+
+/// Sets `payment_reference` on a locked vendor payment at most once:
+/// - If already set to a different non-empty string -> `409 BODY_MISMATCH`.
+/// - If already set to the same string -> returns `(payment, false)` (replay).
+/// - If absent/blank -> persists it and returns `(updated, true)`.
+async fn apply_bank_reference_once(
+    cx: &mut Cx<'_>,
+    payment: VendorPayment,
+    reference: &str,
+) -> Result<(VendorPayment, bool), CommandError> {
+    if let Some(existing) = payment.payment_reference.as_deref().filter(|s| !s.trim().is_empty()) {
+        if existing != reference {
+            return Err(payvy_err(
+                PayvyErrorCode::BodyMismatch,
+                "Bank reference is already recorded",
+            ));
+        }
+        return Ok((payment, false));
+    }
+
+    let updated = vendor_payments::set_payment_reference_if_blank(&mut cx.tx, payment.id, reference, cx.now)
+        .await
+        .map_err(map_vendor_payment_write_err)?
+        .ok_or_else(|| payvy_err(PayvyErrorCode::BodyMismatch, "Bank reference is already recorded"))?;
+    Ok((updated, true))
+}
+
+// ── payvy.post_vendor_payment ─────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostVendorPaymentInput {
+    external_id: String,
+    payment: Value,
+}
+
+async fn post_vendor_payment(cx: &mut Cx<'_>, input: PostVendorPaymentInput) -> Result<Value, CommandError> {
+    ensure_editor_access(cx).await?;
+    let external_id = domain_payvy::validate_external_id(&input.external_id)
+        .map_err(refusal_err)?
+        .to_owned();
+
+    let payment_obj = match input.payment {
+        Value::Object(map) => map,
+        _ => return Err(payvy_err(PayvyErrorCode::ValidationError, "Expected an object")),
+    };
+
+    // `bank_reference` is transport metadata excluded from the canonical body hash.
+    let body_hash = domain_payvy::compute_body_hash(PayvyReceiptKind::VendorPayment, &payment_obj);
+
+    let receipt = match claim_idempotent_receipt(cx, PayvyReceiptKind::VendorPayment, &external_id, &body_hash).await? {
+        ClaimOutcome::Replay(existing) => {
+            let resource_id = existing
+                .resource_id
+                .ok_or_else(|| payvy_err(PayvyErrorCode::Conflict, "Payvy receipt has no linked vendor payment"))?;
+            let mut payment = vendor_payments::get_for_update(&mut cx.tx, resource_id)
+                .await
+                .map_err(map_anyhow_busy)?
+                .ok_or(CommandError::NotFound("vendor_payment"))?;
+
+            let mut reference_filled = false;
+            if let Some(raw_ref) = payment_obj.get("bank_reference")
+                && !raw_ref.is_null()
+            {
+                let validated = domain_payvy::validate_bank_reference_value(raw_ref).map_err(refusal_err)?;
+                let (updated, changed) = apply_bank_reference_once(cx, payment, &validated).await?;
+                payment = updated;
+                reference_filled = changed;
+            }
+
+            cx.emit(
+                "payvy.vendor_payment_replayed",
+                Some(payment.id),
+                json!({
+                    "external_id": external_id,
+                    "resource_id": payment.id,
+                    "status": payment.status.as_str(),
+                    "payment_reference": payment.payment_reference,
+                    "reference_filled": reference_filled,
+                }),
+            )
+            .await?;
+
+            return Ok(json!({
+                "created": false,
+                "data": vendor_payment_result(&payment, &external_id),
+            }));
+        }
+        ClaimOutcome::Claimed(claimed) => claimed,
+        ClaimOutcome::BodyMismatch { .. } => unreachable!("handled by claim_idempotent_receipt"),
+    };
+
+    // Never adopt an existing payvy-keyed vendor payment that lacks a receipt.
+    if vendor_payments::exists_by_external(&mut cx.tx, EXTERNAL_SOURCE_PAYVY, &external_id)
+        .await
+        .map_err(map_anyhow_busy)?
+    {
+        return Err(payvy_err(
+            PayvyErrorCode::Conflict,
+            "An existing record needs an explicit import link",
+        ));
+    }
+
+    let parsed = domain_payvy::validate_vendor_payment_body(&payment_obj).map_err(refusal_err)?;
+
+    // Active vendor in this entity.
+    let vendor = contacts::get_by_id(&mut cx.tx, parsed.contact_id)
+        .await
+        .map_err(map_anyhow_busy)?;
+    let Some(vendor) =
+        vendor.filter(|c| c.archived_at.is_none() && matches!(c.contact_type, ContactType::Vendor | ContactType::Both))
+    else {
+        return Err(payvy_err(
+            PayvyErrorCode::VendorUnlinked,
+            "Choose an active vendor in this entity",
+        ));
+    };
+
+    // Active asset account with sub_type bank or cash (validated and stored on
+    // the receipt only; never selects the credit account or posts to bank).
+    let bank_acct = accounts::get_by_id(&mut cx.tx, parsed.bank_account_id)
+        .await
+        .map_err(map_anyhow_busy)?;
+    let Some(bank_acct) = bank_acct.filter(|a| {
+        a.active
+            && a.account_type == AccountType::Asset
+            && matches!(a.sub_type, Some(AccountSubType::Bank | AccountSubType::Cash))
+    }) else {
+        return Err(payvy_err(
+            PayvyErrorCode::UnknownAccount,
+            "Choose an active bank account in this entity",
+        ));
+    };
+
+    // Ledger start date and covering period for `paid_on`.
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id)
+        .await
+        .map_err(map_anyhow_busy)?;
+    let Some(ledger_start_date) = company_settings.ledger_start_date else {
+        return Err(payvy_err(
+            PayvyErrorCode::PeriodClosed,
+            "Opening balances must be saved before posting payments",
+        ));
+    };
+    if parsed.paid_on < ledger_start_date {
+        return Err(payvy_err(
+            PayvyErrorCode::PeriodClosed,
+            "Date precedes the ledger start",
+        ));
+    }
+    if let Some(period) = periods::find_covering_date_for_update(&mut cx.tx, parsed.paid_on)
+        .await
+        .map_err(map_sqlx_busy)?
+        && !period.status.accepts_edits()
+    {
+        return Err(payvy_err(PayvyErrorCode::PeriodClosed, "Period is closed"));
+    }
+
+    // Lock all referenced bills in ascending UUID order so concurrent payments
+    // against overlapping bills serialize without deadlocks or over-application.
+    let bill_ids: Vec<Uuid> = parsed.applications.iter().map(|a| a.bill_id).collect();
+    let locked_bills = bills::get_many_for_update(&mut cx.tx, &bill_ids)
+        .await
+        .map_err(map_anyhow_busy)?;
+    if locked_bills.len() != parsed.applications.len() {
+        return Err(payvy_err(
+            PayvyErrorCode::Conflict,
+            "All applications must name bills in this entity",
+        ));
+    }
+
+    let bill_by_id: HashMap<Uuid, &Bill> = locked_bills.iter().map(|b| (b.id, b)).collect();
+    let app_pairs: Vec<(Uuid, Cents)> = parsed
+        .applications
+        .iter()
+        .map(|a| (a.bill_id, a.amount_cents))
+        .collect();
+
+    let targets = vendor_payment_cmd::load_payable_bill_targets(cx, &bill_by_id, &app_pairs)
+        .await
+        .map_err(|err| match err {
+            CommandError::Internal(e) => map_anyhow_busy(e),
+            _ => payvy_err(
+                PayvyErrorCode::Conflict,
+                "All applications must name bills in this entity",
+            ),
+        })?;
+
+    for target in &targets {
+        let bill = bill_by_id[&target.bill_id];
+        if !bill.currency.eq_ignore_ascii_case("USD")
+            || vendor_payment_cmd::check_bill_payable_for_application(target, vendor.id).is_err()
+        {
+            return Err(payvy_err(
+                PayvyErrorCode::Conflict,
+                "Application exceeds the balance or names an ineligible bill",
+            ));
+        }
+    }
+
+    let evidence = json!({
+        "source": EXTERNAL_SOURCE_PAYVY,
+        "external_id": external_id,
+    });
+
+    // Record confirmed payment, apply to bills (no vendor email), and post the
+    // clearing GL entry (`Dr AP / Cr payment clearing`) atomically through the
+    // single existing vendor-payment path.
+    let posted = vendor_payment_cmd::record_apply_and_post_in_tx(
+        cx,
+        vendor_payment_cmd::RecordApplyAndPostParams {
+            contact_id: vendor.id,
+            vendor_name: &vendor.name,
+            paid_on: parsed.paid_on,
+            amount_cents: parsed.amount_cents,
+            currency: &parsed.currency,
+            method: parsed.method,
+            payment_reference: parsed.bank_reference.as_deref(),
+            external_source: Some(EXTERNAL_SOURCE_PAYVY),
+            external_id: Some(&external_id),
+            applications: &app_pairs,
+            locked_bills: &locked_bills,
+            evidence: &evidence,
+        },
+    )
+    .await
+    .map_err(map_post_vendor_payment_error)?;
+
+    payvy_store::attach_resource(&mut cx.tx, receipt.id, posted.id, Some(bank_acct.id), cx.now)
+        .await
+        .map_err(map_store_err)?;
+
+    cx.emit(
+        "payvy.vendor_payment_posted",
+        Some(posted.id),
+        json!({
+            "external_id": external_id,
+            "resource_id": posted.id,
+            "bank_account_id": bank_acct.id,
+            "journal_entry_id": posted.journal_entry_id,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "created": true,
+        "data": vendor_payment_result(&posted, &external_id),
+    }))
+}
+
+// ── payvy.set_vendor_payment_bank_reference ───────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetBankReferenceInput {
+    external_id: String,
+    bank_reference: String,
+}
+
+async fn set_vendor_payment_bank_reference(
+    cx: &mut Cx<'_>,
+    input: SetBankReferenceInput,
+) -> Result<Value, CommandError> {
+    ensure_editor_access(cx).await?;
+    let external_id = domain_payvy::validate_external_id(&input.external_id)
+        .map_err(refusal_err)?
+        .to_owned();
+
+    let receipt = payvy_store::get_by_external_id_for_update(&mut cx.tx, PayvyReceiptKind::VendorPayment, &external_id)
+        .await
+        .map_err(map_store_err)?
+        .ok_or(CommandError::NotFound("payvy_receipt"))?;
+
+    let resource_id = receipt.resource_id.ok_or(CommandError::NotFound("vendor_payment"))?;
+    let payment = vendor_payments::get_for_update(&mut cx.tx, resource_id)
+        .await
+        .map_err(map_anyhow_busy)?
+        .ok_or(CommandError::NotFound("vendor_payment"))?;
+
+    let validated_ref = domain_payvy::validate_bank_reference(&input.bank_reference).map_err(refusal_err)?;
+    let (updated, changed) = apply_bank_reference_once(cx, payment, &validated_ref).await?;
+
+    let event_kind = if changed {
+        "payvy.vendor_payment_bank_reference_set"
+    } else {
+        "payvy.vendor_payment_bank_reference_replayed"
+    };
+    cx.emit(
+        event_kind,
+        Some(updated.id),
+        json!({
+            "external_id": external_id,
+            "resource_id": updated.id,
+            "bank_reference": validated_ref,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "data": vendor_payment_result(&updated, &external_id),
+    }))
+}
+
+// ── payvy.void_vendor_payment ─────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoidVendorPaymentInput {
+    external_id: Option<String>,
+    vendor_payment_id: Option<Uuid>,
+}
+
+async fn void_vendor_payment(cx: &mut Cx<'_>, input: VoidVendorPaymentInput) -> Result<Value, CommandError> {
+    ensure_editor_access(cx).await?;
+
+    let receipt = match (input.external_id.as_deref(), input.vendor_payment_id) {
+        (Some(raw_ext), None) => {
+            let ext = domain_payvy::validate_external_id(raw_ext).map_err(refusal_err)?;
+            payvy_store::get_by_external_id_for_update(&mut cx.tx, PayvyReceiptKind::VendorPayment, ext)
+                .await
+                .map_err(map_store_err)?
+                .ok_or(CommandError::NotFound("payvy_receipt"))?
+        }
+        (None, Some(vp_id)) => {
+            payvy_store::get_by_resource_id_for_update(&mut cx.tx, PayvyReceiptKind::VendorPayment, vp_id)
+                .await
+                .map_err(map_store_err)?
+                .ok_or(CommandError::NotFound("payvy_receipt"))?
+        }
+        _ => {
+            return Err(payvy_err(
+                PayvyErrorCode::ValidationError,
+                "Provide exactly one of external_id or vendor_payment_id",
+            ));
+        }
+    };
+
+    let resource_id = receipt.resource_id.ok_or(CommandError::NotFound("vendor_payment"))?;
+    let payment = vendor_payments::get_for_update(&mut cx.tx, resource_id)
+        .await
+        .map_err(map_anyhow_busy)?
+        .ok_or(CommandError::NotFound("vendor_payment"))?;
+
+    if payment.status == VendorPaymentStatus::Void {
+        cx.emit(
+            "payvy.vendor_payment_void_replayed",
+            Some(payment.id),
+            json!({
+                "external_id": receipt.external_id,
+                "resource_id": payment.id,
+            }),
+        )
+        .await?;
+        return Ok(json!({
+            "data": vendor_payment_result(&payment, &receipt.external_id),
+        }));
+    }
+
+    if clearing::find_by_vendor_payment(&mut cx.tx, payment.id)
+        .await
+        .map_err(map_anyhow_busy)?
+        .is_some()
+    {
+        return Err(payvy_err(
+            PayvyErrorCode::Conflict,
+            "Reconcile the bank clearing settlement before voiding this payment",
+        ));
+    }
+
+    // Verify posted clearing journal exists before delegating to the single void path.
+    let Some(je_id) = payment.journal_entry_id else {
+        return Err(payvy_err(
+            PayvyErrorCode::Conflict,
+            "Missing posted journal; reconcile before voiding",
+        ));
+    };
+    let je = journal::get_for_update(&mut cx.tx, je_id)
+        .await
+        .map_err(map_anyhow_busy)?
+        .ok_or_else(|| {
+            payvy_err(
+                PayvyErrorCode::Conflict,
+                "Missing posted journal; reconcile before voiding",
+            )
+        })?;
+    if !matches!(je.status, EntryStatus::Posted | EntryStatus::Reversed) {
+        return Err(payvy_err(PayvyErrorCode::Conflict, "Journal is not posted"));
+    }
+
+    let outcome = vendor_payment_cmd::void_vendor_payment_in_tx(
+        cx,
+        payment.id,
+        PAYVY_END_REASON_PAYMENT_VOIDED,
+        PAYVY_END_REASON_PAYMENT_VOIDED,
+        None,
+    )
+    .await
+    .map_err(map_void_vendor_payment_error)?;
+
+    cx.emit(
+        "payvy.vendor_payment_voided",
+        Some(outcome.payment.id),
+        json!({
+            "external_id": receipt.external_id,
+            "resource_id": outcome.payment.id,
+            "journal_entry_id": outcome.payment.journal_entry_id,
+            "reversal_entry_id": outcome.reversal_entry_id,
+            "voided_application_count": outcome.voided_count,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "data": vendor_payment_result(&outcome.payment, &receipt.external_id),
     }))
 }
