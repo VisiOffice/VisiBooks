@@ -174,7 +174,7 @@ pub fn router(state: AppState) -> Router {
         .route("/public/invoices/{token}/pdf", get(public_invoice::pdf))
         .route(
             "/public/invoices/{token}/pause_reminders",
-            get(public_invoice::pause_reminders),
+            get(public_invoice::pause_reminders_confirm).post(public_invoice::pause_reminders),
         )
         .route("/public/pay/{token}", get(public_invoice::pay))
         .route("/public/pay/{token}/checkout", post(public_invoice::create_checkout))

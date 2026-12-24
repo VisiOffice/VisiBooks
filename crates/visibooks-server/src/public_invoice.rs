@@ -36,8 +36,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::attachment::sanitize_content_disposition_filename;
 use visibooks_domain::invoice::InvoiceStatus;
 use visibooks_domain::public_invoice::{
-    PublicInvoiceLine, PublicInvoiceMode, PublicInvoicePageInput, render_public_invoice_page,
-    render_reminders_paused_page, render_success_page, render_voided_page,
+    PublicInvoiceLine, PublicInvoiceMode, PublicInvoicePageInput, render_pause_reminders_confirm_page,
+    render_public_invoice_page, render_reminders_paused_page, render_success_page, render_voided_page,
 };
 use visibooks_domain::reminder::PAUSE_REMINDERS_TTL_DAYS;
 use visibooks_domain::stripe_connect::{is_available, resolve_checkout_payment_method_types};
@@ -745,33 +745,104 @@ fn plain_forbidden(msg: &'static str) -> Response {
         .into_response()
 }
 
+/// Verifies the 90-day HMAC pause token and that it names the path invoice.
+fn verify_pause_request(
+    state: &AppState,
+    raw_id: &str,
+    q: &PauseRemindersQuery,
+    now: DateTime<Utc>,
+) -> Result<(PauseRemindersClaims, String), Response> {
+    let Some(token) = q.t.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(plain_forbidden("This link has expired or is invalid."));
+    };
+    let claims = match state.pause_reminders_key.verify(token, now) {
+        Ok(c) => c,
+        Err(_) => return Err(plain_forbidden("This link has expired or is invalid.")),
+    };
+    let Ok(path_invoice_id) = raw_id.trim().parse::<Uuid>() else {
+        return Err(plain_forbidden("Invalid token."));
+    };
+    if claims.invoice_id != path_invoice_id {
+        return Err(plain_forbidden("Invalid token."));
+    }
+    Ok((claims, token.to_string()))
+}
+
 /// `GET /public/invoices/{id}/pause_reminders?t=<signed>`
+///
+/// Read-only: verifies the token and shows a confirmation page whose button
+/// POSTs back to the same URL. Opening the link (as mail scanners do) never
+/// pauses reminders. Already-paused invoices show the paused page.
+pub async fn pause_reminders_confirm(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Query(q): Query<PauseRemindersQuery>,
+) -> Response {
+    let now = (state.clock)();
+    let (claims, token) = match verify_pause_request(&state, &raw_id, &q, now) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let mut tx = match state.store.begin(claims.company_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::error!(error = ?err, "failed opening company tx for public pause_reminders");
+            return plain_internal_error();
+        }
+    };
+    let inv = invoices::get_by_id(&mut tx, claims.invoice_id)
+        .await
+        .map(|found| found.map(|w| w.invoice));
+    tx.rollback().await.ok();
+    let inv = match inv {
+        Ok(Some(inv)) => inv,
+        Ok(None) => return plain_not_found(),
+        Err(err) => {
+            tracing::error!(error = ?err, "failed loading invoice for public pause_reminders");
+            return plain_internal_error();
+        }
+    };
+    if inv.status == InvoiceStatus::Draft {
+        return plain_not_found();
+    }
+    if inv.status == InvoiceStatus::Void {
+        return html_response(StatusCode::GONE, render_voided_page());
+    }
+    let number = inv.invoice_number.as_deref().unwrap_or("Invoice");
+    if inv.reminders_paused {
+        return html_response(StatusCode::OK, render_reminders_paused_page(number));
+    }
+    let action = format!(
+        "/public/invoices/{}/pause_reminders?t={}",
+        inv.id,
+        urlencoding_component(&token)
+    );
+    html_response(StatusCode::OK, render_pause_reminders_confirm_page(number, &action))
+}
+
+/// Pause tokens are URL-safe base64 plus `.`, so only defensively escape.
+fn urlencoding_component(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+/// `POST /public/invoices/{id}/pause_reminders?t=<signed>`
 ///
 /// Verifies the 90-day HMAC token, confirms it matches the path invoice ID,
 /// pauses reminders on that invoice inside its company-scoped RLS transaction,
-/// and records `reminders_paused_by_recipient`. The rendered HTML page never
-/// claims that anyone was notified.
+/// and records `reminders_paused_by_recipient`. Idempotent. The rendered HTML
+/// page never claims that anyone was notified.
 pub async fn pause_reminders(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
     Query(q): Query<PauseRemindersQuery>,
 ) -> Response {
-    let Some(token) = q.t.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return plain_forbidden("This link has expired or is invalid.");
-    };
-
     let now = (state.clock)();
-    let claims = match state.pause_reminders_key.verify(token, now) {
-        Ok(c) => c,
-        Err(_) => return plain_forbidden("This link has expired or is invalid."),
+    let (claims, _token) = match verify_pause_request(&state, &raw_id, &q, now) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
-
-    let Ok(path_invoice_id) = raw_id.trim().parse::<Uuid>() else {
-        return plain_forbidden("Invalid token.");
-    };
-    if claims.invoice_id != path_invoice_id {
-        return plain_forbidden("Invalid token.");
-    }
 
     let mut tx = match state.store.begin(claims.company_id).await {
         Ok(tx) => tx,

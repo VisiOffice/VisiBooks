@@ -68,6 +68,15 @@ async fn get_http(app: &TestApp, uri: &str) -> (StatusCode, axum::http::HeaderMa
     (status, headers, body)
 }
 
+async fn post_http(app: &TestApp, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let req = Request::post(uri).body(Body::empty()).unwrap();
+    let res = visibooks_server::router(app.state.clone()).oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    (status, headers, body)
+}
+
 async fn setup_company_for_invoicing(app: &mut TestApp, owner: &Actor) -> (Uuid, Arc<RecordingMailer>) {
     let mailer = Arc::new(RecordingMailer::default());
     app.state.mailer = mailer.clone();
@@ -958,10 +967,39 @@ async fn pause_resume_public_pause_link_and_manual_send_reminder() {
     let (status, _, _) = get_http(&app, pause_path).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Valid token at 89 days -> 200 OK, pauses reminders, records `reminders_paused_by_recipient`,
-    // and NEVER claims anyone was notified!
+    // Tampered and expired tokens are refused on POST too.
+    let (status, _, _) = post_http(&app, &format!("{pause_path}tampered")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = post_http(&app, pause_path).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     app.set_now(Utc.with_ymd_and_hms(2026, 5, 1, 10, 0, 0).unwrap() + Duration::days(89));
-    let (status, headers, body) = get_http(&app, pause_path).await;
+
+    // Opening the link (as a mail scanner does) only shows a confirmation page:
+    // nothing is paused and no event is written.
+    let (status, _, confirm) = get_http(&app, pause_path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        confirm.contains("<form method=\"post\""),
+        "confirm page needs a POST form: {confirm}"
+    );
+    assert!(confirm.contains(pause_path.split_once('?').unwrap().1));
+    let still_active = TestApp::ok(app.run(&owner, c, "invoice.get", json!({ "id": inv_id })).await);
+    assert_eq!(still_active["invoice"]["reminders_paused"], false);
+    let no_events = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "event.list",
+            json!({ "kind": "reminders_paused_by_recipient" }),
+        )
+        .await,
+    );
+    assert_eq!(no_events["events"].as_array().unwrap().len(), 0);
+
+    // Pressing the button (POST) with a valid token at 89 days -> 200 OK, pauses reminders,
+    // records `reminders_paused_by_recipient`, and NEVER claims anyone was notified!
+    let (status, headers, body) = post_http(&app, pause_path).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         headers.get("x-robots-tag").and_then(|v| v.to_str().ok()),
@@ -992,9 +1030,13 @@ async fn pause_resume_public_pause_link_and_manual_send_reminder() {
     );
     assert_eq!(pause_events["events"].as_array().unwrap().len(), 1);
 
-    // Second GET is idempotent (still 200 OK, no duplicate event).
-    let (status2, _, _) = get_http(&app, pause_path).await;
+    // Second POST is idempotent (still 200 OK, no duplicate event), and opening the
+    // link again shows the paused page.
+    let (status2, _, _) = post_http(&app, pause_path).await;
     assert_eq!(status2, StatusCode::OK);
+    let (status3, _, reopened) = get_http(&app, pause_path).await;
+    assert_eq!(status3, StatusCode::OK);
+    assert!(reopened.contains("have been paused"));
     let pause_events2 = TestApp::ok(
         app.run(
             &owner,
