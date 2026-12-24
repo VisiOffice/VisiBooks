@@ -1111,7 +1111,10 @@ mod tests {
         ] {
             let mut m = valid.clone();
             m["method"] = json!(raw);
-            assert_eq!(validate_vendor_payment_body(m.as_object().unwrap()).unwrap().method, expected);
+            assert_eq!(
+                validate_vendor_payment_body(m.as_object().unwrap()).unwrap().method,
+                expected
+            );
         }
         for bad_method in ["cash", "domestic_wire", "real_time_payment", "unsupported"] {
             let mut m = valid.clone();
@@ -1134,7 +1137,9 @@ mod tests {
         let mut bad_sum = valid.clone();
         bad_sum["amount_cents"] = json!(50001);
         assert_eq!(
-            validate_vendor_payment_body(bad_sum.as_object().unwrap()).unwrap_err().code,
+            validate_vendor_payment_body(bad_sum.as_object().unwrap())
+                .unwrap_err()
+                .code,
             PayvyErrorCode::ValidationError
         );
 
@@ -1153,7 +1158,9 @@ mod tests {
         let mut empty = valid.clone();
         empty["applications"] = json!([]);
         assert_eq!(
-            validate_vendor_payment_body(empty.as_object().unwrap()).unwrap_err().code,
+            validate_vendor_payment_body(empty.as_object().unwrap())
+                .unwrap_err()
+                .code,
             PayvyErrorCode::ValidationError
         );
 
@@ -1184,7 +1191,12 @@ mod tests {
         );
 
         // Blank or over-length bank_reference -> VALIDATION_ERROR.
-        for bad_ref in [json!(""), json!("   "), json!(123), json!("x".repeat(MAX_REFERENCE_CHARS + 1))] {
+        for bad_ref in [
+            json!(""),
+            json!("   "),
+            json!(123),
+            json!("x".repeat(MAX_REFERENCE_CHARS + 1)),
+        ] {
             let mut b = valid.clone();
             b["bank_reference"] = bad_ref;
             assert_eq!(
@@ -1197,7 +1209,9 @@ mod tests {
         let mut unknown = valid.clone();
         unknown["extra"] = json!(1);
         assert_eq!(
-            validate_vendor_payment_body(unknown.as_object().unwrap()).unwrap_err().code,
+            validate_vendor_payment_body(unknown.as_object().unwrap())
+                .unwrap_err()
+                .code,
             PayvyErrorCode::ValidationError
         );
 
@@ -1205,7 +1219,9 @@ mod tests {
         let mut missing = valid.clone();
         missing.as_object_mut().unwrap().remove("paid_on");
         assert_eq!(
-            validate_vendor_payment_body(missing.as_object().unwrap()).unwrap_err().code,
+            validate_vendor_payment_body(missing.as_object().unwrap())
+                .unwrap_err()
+                .code,
             PayvyErrorCode::MissingField
         );
     }

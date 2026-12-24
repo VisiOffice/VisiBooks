@@ -434,7 +434,11 @@ async fn records_one_payment_across_three_bills_posts_clearing_once_and_replays(
     assert_eq!(detail["vendor_payment"]["external_id"], "pay-multi-1");
     assert_eq!(detail["vendor_payment"]["applications"].as_array().unwrap().len(), 3);
     for bid in [b1, b2, b3] {
-        let bd = TestApp::ok(fx.app.run(&fx.owner, fx.company, "bill.get", json!({ "id": bid })).await);
+        let bd = TestApp::ok(
+            fx.app
+                .run(&fx.owner, fx.company, "bill.get", json!({ "id": bid }))
+                .await,
+        );
         assert_eq!(bd["bill"]["balance_due_cents"], 0);
     }
 
@@ -563,9 +567,7 @@ async fn sets_bank_reference_once_through_dedicated_endpoint() {
     let Some(fx) = setup().await else { return };
 
     let bill_id = fx.posted_bill("bill-ref-1", "RF-REF-1", 28000).await;
-    let (status, resp) = fx
-        .put_payment("pay-ref-1", fx.payment_body(&[(bill_id, 28000)]))
-        .await;
+    let (status, resp) = fx.put_payment("pay-ref-1", fx.payment_body(&[(bill_id, 28000)])).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
     let payment_id = Uuid::parse_str(resp["data"]["id"].as_str().unwrap()).unwrap();
 
@@ -674,7 +676,12 @@ async fn validates_accounts_vendors_periods_applications_and_permissions_atomica
     let inactive_bank_id = Uuid::parse_str(inactive_bank["account"]["id"].as_str().unwrap()).unwrap();
     TestApp::ok(
         fx.app
-            .run(&fx.owner, fx.company, "account.deactivate", json!({ "id": inactive_bank_id }))
+            .run(
+                &fx.owner,
+                fx.company,
+                "account.deactivate",
+                json!({ "id": inactive_bank_id }),
+            )
             .await,
     );
 
@@ -1069,9 +1076,7 @@ async fn voids_payment_reverses_clearing_keeps_history_and_handles_closed_period
     let Some(fx) = setup().await else { return };
 
     let bill_id = fx.posted_bill("bill-v1", "RF-VOID-1", 37500).await;
-    let (status, resp) = fx
-        .put_payment("pay-v1", fx.payment_body(&[(bill_id, 37500)]))
-        .await;
+    let (status, resp) = fx.put_payment("pay-v1", fx.payment_body(&[(bill_id, 37500)])).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
     let payment_id = Uuid::parse_str(resp["data"]["id"].as_str().unwrap()).unwrap();
     let payment_je_id = Uuid::parse_str(resp["data"]["journal_entry_id"].as_str().unwrap()).unwrap();
@@ -1124,9 +1129,7 @@ async fn voids_payment_reverses_clearing_keeps_history_and_handles_closed_period
     assert_eq!(fx.count_entries().await, entries_after_void);
 
     // Replaying PUT after void returns 200 OK with the voided record (never reposts).
-    let (status, resp) = fx
-        .put_payment("pay-v1", fx.payment_body(&[(bill_id, 37500)]))
-        .await;
+    let (status, resp) = fx.put_payment("pay-v1", fx.payment_body(&[(bill_id, 37500)])).await;
     assert_eq!(status, StatusCode::OK, "{resp}");
     assert_eq!(resp["data"]["id"], payment_id.to_string());
     assert_eq!(resp["data"]["status"], "void");
@@ -1140,9 +1143,7 @@ async fn voids_payment_reverses_clearing_keeps_history_and_handles_closed_period
     // Void by returned UUID (`POST /api/v1/books/payvy/vendor_payments/:id/void`)
     // into today's open period when the original period is closed.
     let bill2 = fx.posted_bill("bill-v2", "RF-VOID-2", 18000).await;
-    let (status, resp) = fx
-        .put_payment("pay-v2", fx.payment_body(&[(bill2, 18000)]))
-        .await;
+    let (status, resp) = fx.put_payment("pay-v2", fx.payment_body(&[(bill2, 18000)])).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
     let pay2_id = Uuid::parse_str(resp["data"]["id"].as_str().unwrap()).unwrap();
     let pay2_je_id = Uuid::parse_str(resp["data"]["journal_entry_id"].as_str().unwrap()).unwrap();
@@ -1365,9 +1366,7 @@ async fn recorded_payment_cleared_by_bank_feed_nets_clearing_to_zero_and_blocks_
 
     // 1. Post bill & record Payvy vendor payment for $420.00.
     let bill_id = fx.posted_bill("bill-clr-1", "RF-CLR-1", 42000).await;
-    let (status, resp) = fx
-        .put_payment("pay-clr-1", fx.payment_body(&[(bill_id, 42000)]))
-        .await;
+    let (status, resp) = fx.put_payment("pay-clr-1", fx.payment_body(&[(bill_id, 42000)])).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
     let payment_id = Uuid::parse_str(resp["data"]["id"].as_str().unwrap()).unwrap();
 
@@ -1539,7 +1538,12 @@ async fn concurrent_payments_cannot_over_apply_last_bill_balance_and_same_key_se
         })
     };
 
-    let t1 = spawn_pay(fx.app.state.clone(), fx.key.clone(), "pay-race-first".into(), body.clone());
+    let t1 = spawn_pay(
+        fx.app.state.clone(),
+        fx.key.clone(),
+        "pay-race-first".into(),
+        body.clone(),
+    );
     let t2 = spawn_pay(
         fx.app.state.clone(),
         fx.key.clone(),
@@ -1597,8 +1601,18 @@ async fn concurrent_payments_cannot_over_apply_last_bill_balance_and_same_key_se
     let body2 = fx.payment_body(&[(bill2, 14000)]);
     let entries_before = fx.count_entries().await;
 
-    let r1 = spawn_pay(fx.app.state.clone(), fx.key.clone(), "pay-same-key".into(), body2.clone());
-    let r2 = spawn_pay(fx.app.state.clone(), fx.key.clone(), "pay-same-key".into(), body2.clone());
+    let r1 = spawn_pay(
+        fx.app.state.clone(),
+        fx.key.clone(),
+        "pay-same-key".into(),
+        body2.clone(),
+    );
+    let r2 = spawn_pay(
+        fx.app.state.clone(),
+        fx.key.clone(),
+        "pay-same-key".into(),
+        body2.clone(),
+    );
     let (res1, res2) = tokio::join!(r1, r2);
     let (s1, v1) = res1.unwrap();
     let (s2, v2) = res2.unwrap();

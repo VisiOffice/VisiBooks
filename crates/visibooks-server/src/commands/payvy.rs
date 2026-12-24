@@ -942,12 +942,9 @@ async fn post_vendor_payment(cx: &mut Cx<'_>, input: PostVendorPaymentInput) -> 
 
     let receipt = match claim_idempotent_receipt(cx, PayvyReceiptKind::VendorPayment, &external_id, &body_hash).await? {
         ClaimOutcome::Replay(existing) => {
-            let resource_id = existing.resource_id.ok_or_else(|| {
-                payvy_err(
-                    PayvyErrorCode::Conflict,
-                    "Payvy receipt has no linked vendor payment",
-                )
-            })?;
+            let resource_id = existing
+                .resource_id
+                .ok_or_else(|| payvy_err(PayvyErrorCode::Conflict, "Payvy receipt has no linked vendor payment"))?;
             let mut payment = vendor_payments::get_for_update(&mut cx.tx, resource_id)
                 .await
                 .map_err(map_anyhow_busy)?
@@ -1216,14 +1213,12 @@ async fn void_vendor_payment(cx: &mut Cx<'_>, input: VoidVendorPaymentInput) -> 
                 .map_err(map_store_err)?
                 .ok_or(CommandError::NotFound("payvy_receipt"))?
         }
-        (None, Some(vp_id)) => payvy_store::get_by_resource_id_for_update(
-            &mut cx.tx,
-            PayvyReceiptKind::VendorPayment,
-            vp_id,
-        )
-        .await
-        .map_err(map_store_err)?
-        .ok_or(CommandError::NotFound("payvy_receipt"))?,
+        (None, Some(vp_id)) => {
+            payvy_store::get_by_resource_id_for_update(&mut cx.tx, PayvyReceiptKind::VendorPayment, vp_id)
+                .await
+                .map_err(map_store_err)?
+                .ok_or(CommandError::NotFound("payvy_receipt"))?
+        }
         _ => {
             return Err(payvy_err(
                 PayvyErrorCode::ValidationError,
