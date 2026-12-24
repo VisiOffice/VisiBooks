@@ -1075,3 +1075,86 @@ async fn monthly_last_leap_year_weekly_clock_and_company_currency_and_background
     assert_eq!(agent_run["runs"][0]["next_run_on"], "2024-05-31");
     assert_eq!(mailer.sent().len(), 3);
 }
+
+#[tokio::test]
+async fn daily_cap_mid_run_is_not_advanced_and_resumes_without_duplicates() {
+    let Some(mut app) = TestApp::new().await else { return };
+    let mailer = Arc::new(RecordingMailer::default());
+    app.state.mailer = mailer.clone();
+
+    app.set_now(Utc.with_ymd_and_hms(2026, 4, 10, 9, 0, 0).unwrap());
+    let owner = app.person("Casey Owner").await;
+    let company = company_with_currency(&app, &owner, "Beacon Works", "USD").await;
+    setup_ar_books(&app, &owner, company).await;
+
+    for (name, email) in [("Alder Supply", "ar@alder.test"), ("Birch Goods", "ar@birch.test")] {
+        let cust = create_contact(&app, &owner, company, name, "customer", Some(email)).await;
+        post_invoice_in_currency(&app, &owner, company, cust, 10_000, "USD", "2026-04-01", "2026-04-30").await;
+    }
+
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "statement_schedule.create",
+            json!({
+                "name": "Friday Statements",
+                "frequency": "weekly",
+                "day_of_week": 5,
+                "start_on": "2026-04-01",
+                "lookback_days": 14,
+            }),
+        )
+        .await,
+    );
+
+    // Leave room for exactly one email today.
+    {
+        let mut tx = app.store.begin(company).await.unwrap();
+        sqlx::query(
+            "INSERT INTO email_daily_counts (company_id, sent_date, sent_count, updated_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(company)
+        .bind(app.now().date_naive())
+        .bind(DAILY_EMAIL_CAP_FREE - 1)
+        .bind(app.now())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let first = TestApp::ok(
+        app.run(&Actor::System, company, "statement_schedule.run_due", empty())
+            .await,
+    );
+    assert_eq!(first["sent_count"], 1);
+    assert_eq!(first["skipped_daily_cap_count"], 1);
+    assert_eq!(first["runs"][0]["status"], "skipped_daily_cap");
+    assert_eq!(first["runs"][0]["next_run_on"], "2026-04-10");
+    assert_eq!(mailer.sent().len(), 1);
+
+    // Next day: same occurrence key, so only the customer that was cut off is emailed.
+    app.set_now(Utc.with_ymd_and_hms(2026, 4, 11, 8, 0, 0).unwrap());
+    let second = TestApp::ok(
+        app.run(&Actor::System, company, "statement_schedule.run_due", empty())
+            .await,
+    );
+    assert_eq!(second["completed_count"], 1);
+    assert_eq!(second["sent_count"], 1);
+    assert_eq!(second["runs"][0]["run_key"], first["runs"][0]["run_key"]);
+    assert_eq!(second["runs"][0]["next_run_on"], "2026-04-17");
+    assert_eq!(mailer.sent().len(), 2);
+
+    // A future run_on is refused.
+    let future = app
+        .run(
+            &Actor::System,
+            company,
+            "statement_schedule.run_due",
+            json!({ "run_on": "2026-05-01" }),
+        )
+        .await;
+    assert!(future.is_err());
+}

@@ -579,7 +579,15 @@ async fn run_due_as_system(
         .await?
         .ok_or(CommandError::NotFound("company"))?;
     let currency = company.base_currency.clone();
-    let run_on = run_on_override.unwrap_or_else(|| cx.now.date_naive());
+    let today = cx.now.date_naive();
+    let run_on = run_on_override.unwrap_or(today);
+    // A future `run_on` would fire schedules early and advance them past
+    // periods that have not happened yet.
+    if run_on > today {
+        return Err(CommandError::Invalid(format!(
+            "run_on ({run_on}) cannot be after today ({today})"
+        )));
+    }
 
     let due_schedules = store_schedules::list_due_for_update(&mut cx.tx, run_on).await?;
 
@@ -641,7 +649,12 @@ async fn run_due_as_system(
             }
         };
 
-        let run_key = domain::schedule_run_key(schedule.id, run_on);
+        // Key the run on the occurrence being sent (`next_run_on`), not the day
+        // the run happens: a run cut short by the daily cap is not advanced and
+        // resumes under the same key the next day, so already-sent customers
+        // are skipped rather than emailed twice.
+        let occurrence = schedule.next_run_on.unwrap_or(run_on);
+        let run_key = domain::schedule_run_key(schedule.id, occurrence);
         let run_id = new_id();
         let contact_ids =
             store_schedules::list_eligible_customer_ids(&mut cx.tx, &schedule.excluded_contact_ids).await?;
@@ -673,6 +686,17 @@ async fn run_due_as_system(
                     )
                     .await?;
 
+                    // The daily cap can stop a batch part-way: those customers
+                    // were skipped, so the occurrence is not finished and must
+                    // not be advanced.
+                    let capped = batch
+                        .skipped
+                        .iter()
+                        .any(|item| item.get("code").and_then(Value::as_str) == Some("daily_email_cap_reached"));
+                    if capped {
+                        return Ok((batch, None));
+                    }
+
                     let next_run_on = domain::advance_next_run_on(
                         sched_clone.frequency,
                         sched_clone.day_of_week,
@@ -683,13 +707,22 @@ async fn run_due_as_system(
                     .map_err(|e| CommandError::Invalid(e.to_string()))?;
 
                     store_schedules::advance_after_run(&mut cx.tx, sched_clone.id, next_run_on, cx.now).await?;
-                    Ok((batch, next_run_on))
+                    Ok((batch, Some(next_run_on)))
                 })
             })
             .await;
 
         match sp_outcome {
-            Ok((batch, next_run_on)) => {
+            Ok((batch, advanced_to)) => {
+                let status = if advanced_to.is_some() {
+                    ScheduleRunStatus::Completed
+                } else {
+                    ScheduleRunStatus::SkippedDailyCap
+                };
+                let next_run_on = advanced_to.or(schedule.next_run_on);
+                let cap_note = advanced_to.is_none().then_some(
+                    "daily email limit reached part-way through the run; the rest will be sent on the next run",
+                );
                 for dispatch in batch.dispatches {
                     cx.defer_outbox_delivery_after_commit(dispatch);
                 }
@@ -710,18 +743,22 @@ async fn run_due_as_system(
                         from_date,
                         to_date,
                         currency: &currency,
-                        status: ScheduleRunStatus::Completed,
+                        status,
                         sent_count,
                         skipped_count,
                         skipped: &skipped_val,
-                        error: None,
+                        error: cap_note,
                     },
                     cx.now,
                 )
                 .await?;
 
                 emit_schedule_run_event(cx, &schedule, &run_row).await?;
-                completed_count += 1;
+                if advanced_to.is_some() {
+                    completed_count += 1;
+                } else {
+                    skipped_daily_cap_count += 1;
+                }
                 total_sent += batch.sent.len();
                 total_skipped += batch.skipped.len();
 
@@ -734,12 +771,12 @@ async fn run_due_as_system(
                     "from": from_date,
                     "to": to_date,
                     "currency": currency,
-                    "status": ScheduleRunStatus::Completed,
+                    "status": status,
                     "sent_count": batch.sent.len(),
                     "skipped_count": batch.skipped.len(),
                     "sent": batch.sent,
                     "skipped": batch.skipped,
-                    "error": Value::Null,
+                    "error": cap_note,
                     "next_run_on": next_run_on,
                 }));
             }
