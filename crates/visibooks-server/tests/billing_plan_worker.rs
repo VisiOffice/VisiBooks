@@ -209,8 +209,14 @@ async fn worker_posts_auto_post_plans_extends_open_ended_and_isolates_company_er
         app.run(&owner_a, company_a, "billing_plan.get", json!({ "id": enabled_id }))
             .await,
     );
-    assert_eq!(enabled_after["billing_plan"]["scheduled_invoices"][0]["status"], "posted");
-    assert_eq!(enabled_after["billing_plan"]["scheduled_invoices"][1]["status"], "pending");
+    assert_eq!(
+        enabled_after["billing_plan"]["scheduled_invoices"][0]["status"],
+        "posted"
+    );
+    assert_eq!(
+        enabled_after["billing_plan"]["scheduled_invoices"][1]["status"],
+        "pending"
+    );
 
     let disabled_after = TestApp::ok(
         app.run(&owner_a, company_a, "billing_plan.get", json!({ "id": disabled_id }))
@@ -225,7 +231,10 @@ async fn worker_posts_auto_post_plans_extends_open_ended_and_isolates_company_er
         app.run(&owner_b, company_b, "billing_plan.get", json!({ "id": broken_id }))
             .await,
     );
-    assert_eq!(broken_after["billing_plan"]["scheduled_invoices"][0]["status"], "failed");
+    assert_eq!(
+        broken_after["billing_plan"]["scheduled_invoices"][0]["status"],
+        "failed"
+    );
 
     // Advance clock to Feb 15 -> full pass extends Company A's open-ended plan (adds Apr 1)
     // and posts Feb 1 for Company A's auto-post plan!

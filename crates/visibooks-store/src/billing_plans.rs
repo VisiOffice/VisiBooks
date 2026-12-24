@@ -611,14 +611,18 @@ pub async fn get_scheduled_invoice_for_update(tx: &mut Tx, id: Uuid) -> anyhow::
     row.as_ref().map(scheduled_from_row).transpose()
 }
 
+pub struct NewPendingScheduledInvoice<'a> {
+    pub billing_plan_id: Uuid,
+    pub billing_plan_segment_id: Uuid,
+    pub scheduled_date: NaiveDate,
+    pub amount_cents: Cents,
+    pub line_description: &'a str,
+}
+
 pub async fn create_pending_scheduled_invoice(
     tx: &mut Tx,
     company_id: Uuid,
-    billing_plan_id: Uuid,
-    billing_plan_segment_id: Uuid,
-    scheduled_date: NaiveDate,
-    amount_cents: Cents,
-    line_description: &str,
+    item: &NewPendingScheduledInvoice<'_>,
     now: DateTime<Utc>,
 ) -> Result<ScheduledInvoice, WriteError> {
     let id = new_id();
@@ -633,11 +637,11 @@ pub async fn create_pending_scheduled_invoice(
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(company_id)
-        .bind(billing_plan_id)
-        .bind(billing_plan_segment_id)
-        .bind(scheduled_date)
-        .bind(amount_cents.0)
-        .bind(line_description)
+        .bind(item.billing_plan_id)
+        .bind(item.billing_plan_segment_id)
+        .bind(item.scheduled_date)
+        .bind(item.amount_cents.0)
+        .bind(item.line_description)
         .bind(now)
         .fetch_one(&mut **tx)
         .await
@@ -780,7 +784,7 @@ pub async fn list_due_pending_for_active_plans(
     billing_plan_id: Option<Uuid>,
     auto_post_only: bool,
 ) -> anyhow::Result<Vec<ScheduledInvoice>> {
-    let sql = format!(
+    let rows = sqlx::query(
         "SELECT si.id, si.company_id, si.billing_plan_id, si.billing_plan_segment_id,
                 si.invoice_id, si.status, si.scheduled_date, si.amount_cents,
                 si.line_description, si.failure_reason, si.created_at, si.updated_at
@@ -791,14 +795,13 @@ pub async fn list_due_pending_for_active_plans(
            AND si.scheduled_date <= $1
            AND ($2::uuid IS NULL OR si.billing_plan_id = $2)
            AND (NOT $3 OR bp.auto_post_due_invoices = true)
-         ORDER BY si.scheduled_date ASC, si.id ASC"
-    );
-    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(as_of)
-        .bind(billing_plan_id)
-        .bind(auto_post_only)
-        .fetch_all(&mut **tx)
-        .await?;
+         ORDER BY si.scheduled_date ASC, si.id ASC",
+    )
+    .bind(as_of)
+    .bind(billing_plan_id)
+    .bind(auto_post_only)
+    .fetch_all(&mut **tx)
+    .await?;
     rows.iter().map(scheduled_from_row).collect()
 }
 

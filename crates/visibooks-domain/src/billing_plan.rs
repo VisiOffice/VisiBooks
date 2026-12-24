@@ -793,8 +793,9 @@ pub fn billing_dates_for_segment(segment: &ScheduleSegmentInput, horizon_end: Na
         }
         Some(freq_months) => {
             let billing_day = u32::from(segment.billing_day.clamp(MIN_BILLING_DAY, MAX_BILLING_DAY));
-            let mut current = NaiveDate::from_ymd_opt(segment.start_date.year(), segment.start_date.month(), billing_day)
-                .expect("billing_day 1..=28 is always valid");
+            let mut current =
+                NaiveDate::from_ymd_opt(segment.start_date.year(), segment.start_date.month(), billing_day)
+                    .expect("billing_day 1..=28 is always valid");
             if current < segment.start_date {
                 current = add_months_clamped(current, freq_months);
             }
@@ -824,8 +825,8 @@ pub fn escalated_amount(segment: &ScheduleSegmentInput, billing_date: NaiveDate)
         return Err(BillingPlanError::InvalidEscalationInterval);
     }
 
-    let months_elapsed =
-        (billing_date.year() - segment.start_date.year()) * 12 + (billing_date.month() as i32 - segment.start_date.month() as i32);
+    let months_elapsed = (billing_date.year() - segment.start_date.year()) * 12
+        + (billing_date.month() as i32 - segment.start_date.month() as i32);
     if months_elapsed <= 0 {
         return Ok(segment.amount_cents);
     }
@@ -1084,7 +1085,10 @@ mod tests {
             ..base_segment()
         };
         let q_dates = billing_dates_for_segment(&q_seg, q_plan.effective_end.unwrap());
-        assert_eq!(q_dates, vec![d(2026, 1, 15), d(2026, 4, 15), d(2026, 7, 15), d(2026, 10, 15)]);
+        assert_eq!(
+            q_dates,
+            vec![d(2026, 1, 15), d(2026, 4, 15), d(2026, 7, 15), d(2026, 10, 15)]
+        );
 
         // Annually across 3 years
         let a_seg = ScheduleSegmentInput {
@@ -1106,7 +1110,10 @@ mod tests {
             ..base_segment()
         };
         let w_dates = billing_dates_for_segment(&w_seg, d(2026, 12, 31));
-        assert_eq!(w_dates, vec![d(2026, 1, 5), d(2026, 1, 12), d(2026, 1, 19), d(2026, 1, 26)]);
+        assert_eq!(
+            w_dates,
+            vec![d(2026, 1, 5), d(2026, 1, 12), d(2026, 1, 19), d(2026, 1, 26)]
+        );
     }
 
     #[test]

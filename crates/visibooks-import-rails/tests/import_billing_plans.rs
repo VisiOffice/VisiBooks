@@ -519,7 +519,10 @@ async fn imports_billing_plans_segments_and_scheduled_invoices_idempotently() {
         .unwrap();
     assert_eq!(scheduled.len(), 3);
     assert_eq!(scheduled[0].status, ScheduledInvoiceStatus::Posted);
-    assert_eq!(scheduled[0].scheduled_date, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+    assert_eq!(
+        scheduled[0].scheduled_date,
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+    );
     assert!(scheduled[0].invoice_id.is_some());
     assert_eq!(scheduled[1].status, ScheduledInvoiceStatus::Pending);
     assert_eq!(scheduled[2].status, ScheduledInvoiceStatus::Skipped);

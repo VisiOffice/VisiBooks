@@ -27,7 +27,8 @@ use visibooks_domain::billing_plan::{
 };
 use visibooks_domain::invoice as domain_invoice;
 use visibooks_store::billing_plans::{
-    self as store_bp, BillingPlan, BillingPlanSegment, NewBillingPlan, NewBillingPlanSegment, ScheduledInvoice,
+    self as store_bp, BillingPlan, BillingPlanSegment, NewBillingPlan, NewBillingPlanSegment,
+    NewPendingScheduledInvoice, ScheduledInvoice,
 };
 use visibooks_store::events::ActorKind;
 use visibooks_store::{access, accounts, contacts};
@@ -177,10 +178,7 @@ async fn ensure_contact(cx: &mut Cx<'_>, contact_id: Uuid, allow_archived: bool)
 
 async fn ensure_revenue_account(cx: &mut Cx<'_>, account_id: Uuid, allow_inactive: bool) -> Result<(), CommandError> {
     let Some(acct) = accounts::get_by_id(&mut cx.tx, account_id).await? else {
-        return Err(CommandError::refused(
-            "account_not_found",
-            "revenue account not found",
-        ));
+        return Err(CommandError::refused("account_not_found", "revenue account not found"));
     };
     if !allow_inactive && !acct.active {
         return Err(CommandError::refused(
@@ -264,7 +262,11 @@ struct PreparedSegment {
     escalation_interval_months: i32,
 }
 
-fn prepare_new_segment(idx: usize, raw: CreateSegmentInput, default_position: i32) -> Result<PreparedSegment, CommandError> {
+fn prepare_new_segment(
+    idx: usize,
+    raw: CreateSegmentInput,
+    default_position: i32,
+) -> Result<PreparedSegment, CommandError> {
     let seg_no = idx + 1;
     let position = raw.position.unwrap_or(default_position);
     let line_description = domain::normalize_segment_description(&raw.line_description)
@@ -540,8 +542,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     if let Some(seg_updates) = input.segments {
         let existing_list = store_bp::list_segments_for_plan(&mut cx.tx, before.id).await?;
         let mut max_pos = existing_list.iter().map(|s| s.position).max().unwrap_or(0);
-        let existing_by_id: HashMap<Uuid, BillingPlanSegment> =
-            existing_list.into_iter().map(|s| (s.id, s)).collect();
+        let existing_by_id: HashMap<Uuid, BillingPlanSegment> = existing_list.into_iter().map(|s| (s.id, s)).collect();
 
         for (idx, seg_in) in seg_updates.into_iter().enumerate() {
             match seg_in.id {
@@ -565,10 +566,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
                         ))
                     })?;
                     let start_date = seg_in.start_date.ok_or_else(|| {
-                        CommandError::Invalid(format!(
-                            "segment {}: start_date is required for new segments",
-                            idx + 1
-                        ))
+                        CommandError::Invalid(format!("segment {}: start_date is required for new segments", idx + 1))
                     })?;
                     max_pos += 1;
                     let prepared = prepare_new_segment(
@@ -644,9 +642,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
                     let escalation_amount_cents = seg_in
                         .escalation_amount_cents
                         .unwrap_or(existing.escalation_amount_cents);
-                    let escalation_percentage = seg_in
-                        .escalation_percentage
-                        .unwrap_or(existing.escalation_percentage);
+                    let escalation_percentage = seg_in.escalation_percentage.unwrap_or(existing.escalation_percentage);
                     let escalation_interval_months = seg_in
                         .escalation_interval_months
                         .unwrap_or(existing.escalation_interval_months);
@@ -762,7 +758,10 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     let detail = load_plan_detail(cx, &updated).await?;
     let mut body = json!({ "billing_plan": detail });
     if resumed && let Some(map) = body.as_object_mut() {
-        map.insert("skipped_while_paused_count".into(), json!(skipped_while_paused_ids.len()));
+        map.insert(
+            "skipped_while_paused_count".into(),
+            json!(skipped_while_paused_ids.len()),
+        );
     }
     Ok(body)
 }
@@ -946,11 +945,13 @@ async fn generate_schedule_for_plan_in_tx(
         store_bp::create_pending_scheduled_invoice(
             &mut cx.tx,
             cx.company_id,
-            plan.id,
-            item.segment_id,
-            item.scheduled_date,
-            item.amount_cents,
-            &item.line_description,
+            &NewPendingScheduledInvoice {
+                billing_plan_id: plan.id,
+                billing_plan_segment_id: item.segment_id,
+                scheduled_date: item.scheduled_date,
+                amount_cents: item.amount_cents,
+                line_description: &item.line_description,
+            },
             cx.now,
         )
         .await

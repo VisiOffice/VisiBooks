@@ -118,9 +118,7 @@ impl TableImporter for BillingPlansImporter {
                     outcome.flag(
                         rails_id,
                         "field_too_long",
-                        format!(
-                            "Rails billing_plan {rails_id} name exceeds {MAX_PLAN_NAME_CHARS} chars; truncated"
-                        ),
+                        format!("Rails billing_plan {rails_id} name exceeds {MAX_PLAN_NAME_CHARS} chars; truncated"),
                     );
                     trimmed_name.chars().take(MAX_PLAN_NAME_CHARS).collect::<String>()
                 } else {
@@ -425,9 +423,7 @@ impl TableImporter for BillingPlanSegmentsImporter {
                     outcome.flag(
                         rails_id,
                         "unknown_frequency",
-                        format!(
-                            "Rails billing_plan_segment {rails_id} has unknown frequency {raw_frequency}; skipped"
-                        ),
+                        format!("Rails billing_plan_segment {rails_id} has unknown frequency {raw_frequency}; skipped"),
                     );
                     continue;
                 };
@@ -653,7 +649,9 @@ impl TableImporter for ScheduledInvoicesImporter {
                             outcome.flag(
                                 rails_id,
                                 "missing_invoice",
-                                format!("Rails scheduled_invoice {rails_id} references unmapped invoice {iid}; cleared"),
+                                format!(
+                                    "Rails scheduled_invoice {rails_id} references unmapped invoice {iid}; cleared"
+                                ),
                             );
                             None
                         }

@@ -334,7 +334,10 @@ async fn billing_plan_crud_validations_and_nested_segments() {
     assert_eq!(active_only["billing_plans"][0]["id"], plan_id.to_string());
 
     // Get detail
-    let fetched = TestApp::ok(app.run(&owner, company, "billing_plan.get", json!({ "id": plan_id })).await);
+    let fetched = TestApp::ok(
+        app.run(&owner, company, "billing_plan.get", json!({ "id": plan_id }))
+            .await,
+    );
     assert_eq!(fetched["billing_plan"]["segments"].as_array().unwrap().len(), 1);
     assert!(fetched["billing_plan"]["scheduled_invoices"].is_array());
 
@@ -393,7 +396,10 @@ async fn billing_plan_crud_validations_and_nested_segments() {
     );
 
     // Delete plan without posted invoices succeeds with confirm
-    let del_res = TestApp::ok(app.confirm(&owner, company, "billing_plan.delete", json!({ "id": paused_id })).await);
+    let del_res = TestApp::ok(
+        app.confirm(&owner, company, "billing_plan.delete", json!({ "id": paused_id }))
+            .await,
+    );
     assert_eq!(del_res["deleted"], true);
 }
 
@@ -451,8 +457,13 @@ async fn generate_schedule_handles_inactive_segments_idempotency_and_pending_upd
 
     // First generate: 6 rows for active segment, 0 for inactive
     let gen1 = TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
     assert_eq!(gen1["generated_count"], 6);
     assert_eq!(gen1["updated_count"], 0);
@@ -462,8 +473,13 @@ async fn generate_schedule_handles_inactive_segments_idempotency_and_pending_upd
 
     // Idempotent second call: 0 generated, 0 updated
     let gen2 = TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
     assert_eq!(gen2["generated_count"], 0);
     assert_eq!(gen2["updated_count"], 0);
@@ -471,8 +487,14 @@ async fn generate_schedule_handles_inactive_segments_idempotency_and_pending_upd
     // Post the Jan 1 row and skip the Feb 1 row
     let jan_id: Uuid = scheduled[0]["id"].as_str().unwrap().parse().unwrap();
     let feb_id: Uuid = scheduled[1]["id"].as_str().unwrap().parse().unwrap();
-    TestApp::ok(app.run(&owner, company, "scheduled_invoice.post", json!({ "id": jan_id })).await);
-    TestApp::ok(app.run(&owner, company, "scheduled_invoice.skip", json!({ "id": feb_id })).await);
+    TestApp::ok(
+        app.run(&owner, company, "scheduled_invoice.post", json!({ "id": jan_id }))
+            .await,
+    );
+    TestApp::ok(
+        app.run(&owner, company, "scheduled_invoice.skip", json!({ "id": feb_id }))
+            .await,
+    );
 
     // Edit active segment's amount and description AND activate the inactive segment
     TestApp::ok(
@@ -501,8 +523,13 @@ async fn generate_schedule_handles_inactive_segments_idempotency_and_pending_upd
     // Regenerate: 6 new rows for newly-activated segment + 4 pending rows updated (Mar..Jun),
     // while posted (Jan) and skipped (Feb) rows stay completely untouched!
     let gen3 = TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
     assert_eq!(gen3["generated_count"], 6);
     assert_eq!(gen3["updated_count"], 4);
@@ -528,7 +555,10 @@ async fn generate_schedule_handles_inactive_segments_idempotency_and_pending_upd
 
     // Deleting a plan with posted invoices is refused
     assert_eq!(
-        code(app.confirm(&owner, company, "billing_plan.delete", json!({ "id": plan_id })).await),
+        code(
+            app.confirm(&owner, company, "billing_plan.delete", json!({ "id": plan_id }))
+                .await
+        ),
         "billing_plan_has_posted_invoices"
     );
     // Deleting the segment with posted invoices is also refused
@@ -591,8 +621,13 @@ async fn post_scheduled_auto_send_day_of_month_due_date_skip_and_delete() {
     let plan_id = id_of(&plan, "billing_plan");
 
     let generated = TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
     let rows = generated["billing_plan"]["scheduled_invoices"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
@@ -656,11 +691,17 @@ async fn post_scheduled_auto_send_day_of_month_due_date_skip_and_delete() {
 
     // Cannot post, skip, or delete an already posted scheduled invoice
     assert_eq!(
-        code(app.run(&owner, company, "scheduled_invoice.post", json!({ "id": apr_id })).await),
+        code(
+            app.run(&owner, company, "scheduled_invoice.post", json!({ "id": apr_id }))
+                .await
+        ),
         "scheduled_invoice_not_pending"
     );
     assert_eq!(
-        code(app.run(&owner, company, "scheduled_invoice.skip", json!({ "id": apr_id })).await),
+        code(
+            app.run(&owner, company, "scheduled_invoice.skip", json!({ "id": apr_id }))
+                .await
+        ),
         "scheduled_invoice_not_pending"
     );
     assert_eq!(
@@ -680,8 +721,13 @@ async fn post_scheduled_auto_send_day_of_month_due_date_skip_and_delete() {
 
     // Regenerate Jun 25 and skip it, then refuse skipping again
     TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
     let listed = TestApp::ok(
         app.run(
@@ -699,7 +745,10 @@ async fn post_scheduled_auto_send_day_of_month_due_date_skip_and_delete() {
     );
     assert_eq!(skipped["scheduled_invoice"]["status"], "skipped");
     assert_eq!(
-        code(app.run(&owner, company, "scheduled_invoice.skip", json!({ "id": jun2_id })).await),
+        code(
+            app.run(&owner, company, "scheduled_invoice.skip", json!({ "id": jun2_id }))
+                .await
+        ),
         "scheduled_invoice_not_pending"
     );
 }
@@ -761,8 +810,13 @@ async fn failed_posting_marks_row_failed_without_dangling_draft() {
     );
     let plan_id = id_of(&plan, "billing_plan");
     let generated = TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
     let si_jan: Uuid = generated["billing_plan"]["scheduled_invoices"][0]["id"]
         .as_str()
@@ -778,12 +832,7 @@ async fn failed_posting_marks_row_failed_without_dangling_draft() {
     assert_eq!(res["posted"], false);
     assert_eq!(res["scheduled_invoice"]["status"], "failed");
     assert!(res["scheduled_invoice"]["invoice_id"].is_null());
-    assert!(
-        !res["scheduled_invoice"]["failure_reason"]
-            .as_str()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!res["scheduled_invoice"]["failure_reason"].as_str().unwrap().is_empty());
     assert_eq!(res["error"]["code"], "ar_account_not_configured");
 
     // Zero dangling draft invoices!
@@ -834,12 +883,20 @@ async fn paused_plan_marks_past_due_rows_skipped_while_paused_on_resume() {
     );
     let plan_id = id_of(&plan, "billing_plan");
     TestApp::ok(
-        app.run(&owner, company, "billing_plan.generate_schedule", json!({ "id": plan_id }))
-            .await,
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
     );
 
     // Pause on Jan 1 before anything posts
-    TestApp::ok(app.run(&owner, company, "billing_plan.pause", json!({ "id": plan_id })).await);
+    TestApp::ok(
+        app.run(&owner, company, "billing_plan.pause", json!({ "id": plan_id }))
+            .await,
+    );
 
     // Advance clock to April 1 — while paused, post_due posts nothing
     app.set_now(Utc.with_ymd_and_hms(2026, 4, 1, 12, 0, 0).unwrap());
@@ -1035,4 +1092,119 @@ async fn permissions_and_rls_isolation_are_enforced() {
         assert_eq!(count, 0, "{table} leaked rows without company scope");
     }
     unscoped.rollback().await.ok();
+}
+
+#[tokio::test]
+async fn escalation_weekly_preview_and_reminder_scheduling_work_end_to_end() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).unwrap());
+
+    let owner = app.person("Owner").await;
+    let company = app.company(&owner).await;
+    let ar = setup_ar(&app, &owner, company).await;
+
+    // Create an active default reminder policy so posting through the single
+    // invoice pipeline schedules reminders automatically.
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "reminder_policy.create",
+            json!({
+                "name": "Standard Collections",
+                "is_default": true,
+                "active": true,
+                "steps": [
+                    {
+                        "position": 1,
+                        "offset_days": 7,
+                        "severity": "friendly",
+                        "subject_template": "Reminder for {{ invoice_number }}"
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+
+    // Plan with annual compounding percentage escalation (3% every 12 months)
+    // and a weekly segment.
+    let plan = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "billing_plan.create",
+            json!({
+                "contact_id": ar.contact_id,
+                "name": "Multi-Year Escalating Lease",
+                "effective_start": "2026-01-01",
+                "effective_end": "2028-01-31",
+                "revenue_account_id": ar.revenue_account_id,
+                "segments": [
+                    {
+                        "position": 1,
+                        "line_description": "Annual license",
+                        "amount_cents": 100_000,
+                        "frequency": "annually",
+                        "start_date": "2026-01-01",
+                        "end_date": "2028-01-31",
+                        "billing_day": 1,
+                        "escalation_type": "percentage",
+                        "escalation_percentage": "3",
+                        "escalation_interval_months": 12
+                    },
+                    {
+                        "position": 2,
+                        "line_description": "Weekly courier",
+                        "amount_cents": 10_000,
+                        "frequency": "weekly",
+                        "start_date": "2026-01-05",
+                        "end_date": "2026-01-19"
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let plan_id = id_of(&plan, "billing_plan");
+
+    let generated = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
+    );
+    // 3 annual rows (2026, 2027, 2028) + 3 weekly rows (Jan 5, Jan 12, Jan 19) = 6
+    assert_eq!(generated["generated_count"], 6);
+    let rows = generated["billing_plan"]["scheduled_invoices"].as_array().unwrap();
+    let annual_amounts: Vec<i64> = rows
+        .iter()
+        .filter(|r| r["line_description"] == "Annual license")
+        .map(|r| r["amount_cents"].as_i64().unwrap())
+        .collect();
+    assert_eq!(annual_amounts, vec![100_000, 103_000, 106_090]);
+
+    let first_id: Uuid = rows[0]["id"].as_str().unwrap().parse().unwrap();
+
+    // Preview of scheduled_invoice.post rolls back and leaves 0 invoices and row pending
+    let prev = TestApp::ok(
+        app.preview(&owner, company, "scheduled_invoice.post", json!({ "id": first_id }))
+            .await,
+    );
+    assert_eq!(prev["preview"], true);
+    assert_eq!(prev["posted"], true);
+    let invs_before = TestApp::ok(app.run(&owner, company, "invoice.list", empty()).await);
+    assert_eq!(invs_before["count"], 0);
+
+    // Commit post -> invoice posted AND reminder scheduled!
+    let committed = TestApp::ok(
+        app.run(&owner, company, "scheduled_invoice.post", json!({ "id": first_id }))
+            .await,
+    );
+    let inv_id: Uuid = committed["invoice_id"].as_str().unwrap().parse().unwrap();
+    let inv_detail = TestApp::ok(app.run(&owner, company, "invoice.get", json!({ "id": inv_id })).await);
+    assert_eq!(inv_detail["invoice"]["invoice_reminders"].as_array().unwrap().len(), 1);
 }
