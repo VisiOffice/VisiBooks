@@ -46,6 +46,8 @@ mod proposal;
 mod receipt;
 mod reconciliation;
 mod recurring;
+pub(crate) mod reminder;
+mod reminder_policy;
 mod report;
 pub mod rule;
 mod search;
@@ -272,6 +274,7 @@ pub struct Cx<'a> {
     pub stripe_payouts: &'a Arc<dyn StripePayouts>,
     pub stripe_connect: &'a Arc<dyn StripeConnect>,
     pub stripe_connect_return_url: Option<&'a str>,
+    pub pause_reminders_key: &'a crate::public_invoice::PauseRemindersKey,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -693,6 +696,7 @@ where
         stripe_payouts: &state.stripe_payouts,
         stripe_connect: &state.stripe_connect,
         stripe_connect_return_url: state.stripe_connect_return_url.as_deref(),
+        pause_reminders_key: &state.pause_reminders_key,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
@@ -833,6 +837,8 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "receipt" => receipt::run(cx, name, input).await,
         "reconciliation" => reconciliation::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,
+        "reminder" => reminder::run(cx, name, input).await,
+        "reminder_policy" => reminder_policy::run(cx, name, input).await,
         "segment" | "segment_type" | "segment_requirement" | "line_segment" => segment::run(cx, name, input).await,
         // Segment gap reports live with segments; every other report in report.rs.
         "report" if matches!(name, "report.missing_segments" | "report.unassigned_lines") => {

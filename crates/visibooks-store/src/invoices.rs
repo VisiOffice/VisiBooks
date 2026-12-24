@@ -257,6 +257,7 @@ pub struct NewDraftInvoice<'a> {
     pub total_cents: Cents,
     pub balance_due_cents: Cents,
     pub notes: Option<&'a str>,
+    pub reminder_policy_id: Option<Uuid>,
     pub source: Option<&'a str>,
     pub external_id: Option<&'a str>,
 }
@@ -274,6 +275,7 @@ pub struct UpdateDraftInvoice<'a> {
     pub total_cents: Cents,
     pub balance_due_cents: Cents,
     pub notes: Option<&'a str>,
+    pub reminder_policy_id: Option<Uuid>,
     pub source: Option<&'a str>,
     pub external_id: Option<&'a str>,
 }
@@ -442,13 +444,13 @@ pub async fn create_draft(
         "INSERT INTO invoices ( \
              id, company_id, contact_id, invoice_number, status, issue_date, due_date, \
              currency, default_tax_rate_id, subtotal_cents, discount_cents, tax_cents, \
-             total_cents, amount_paid_cents, balance_due_cents, notes, \
+             total_cents, amount_paid_cents, balance_due_cents, notes, reminder_policy_id, \
              source, external_id, created_at, updated_at \
          ) VALUES ( \
              $1, $2, $3, $4, 'draft', $5, $6, \
              $7, $8, $9, $10, $11, \
-             $12, 0, $13, $14, \
-             $15, $16, $17, $17 \
+             $12, 0, $13, $14, $15, \
+             $16, $17, $18, $18 \
          ) RETURNING {INVOICE_COLS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -466,6 +468,7 @@ pub async fn create_draft(
         .bind(new.total_cents.0)
         .bind(new.balance_due_cents.0)
         .bind(new.notes)
+        .bind(new.reminder_policy_id)
         .bind(new.source)
         .bind(new.external_id)
         .bind(now)
@@ -501,9 +504,10 @@ pub async fn update_draft(
              total_cents = $11, \
              balance_due_cents = $12, \
              notes = $13, \
-             source = $14, \
-             external_id = $15, \
-             updated_at = $16 \
+             reminder_policy_id = $14, \
+             source = $15, \
+             external_id = $16, \
+             updated_at = $17 \
          WHERE id = $1 AND status = 'draft' \
          RETURNING {INVOICE_COLS}"
     );
@@ -521,6 +525,7 @@ pub async fn update_draft(
         .bind(upd.total_cents.0)
         .bind(upd.balance_due_cents.0)
         .bind(upd.notes)
+        .bind(upd.reminder_policy_id)
         .bind(upd.source)
         .bind(upd.external_id)
         .bind(now)
@@ -580,6 +585,7 @@ pub struct ImportInvoice<'a> {
     pub voided_at: Option<DateTime<Utc>>,
     pub last_sent_at: Option<DateTime<Utc>>,
     pub payment_token: Option<&'a str>,
+    pub reminder_policy_id: Option<Uuid>,
     pub reminders_paused: bool,
     pub source: Option<&'a str>,
     pub external_id: Option<&'a str>,
@@ -634,6 +640,7 @@ fn header_all_fields_equal(cur: &Invoice, imp: &ImportInvoice<'_>) -> bool {
         && cur.voided_at == imp.voided_at
         && cur.last_sent_at == imp.last_sent_at
         && cur.payment_token.as_deref() == imp.payment_token
+        && cur.reminder_policy_id == imp.reminder_policy_id
         && cur.reminders_paused == imp.reminders_paused
         && cur.source.as_deref() == imp.source
         && cur.external_id.as_deref() == imp.external_id
@@ -755,9 +762,10 @@ async fn import_upsert_conn(
                          discount_cents = $9, tax_cents = $10, total_cents = $11, \
                          amount_paid_cents = $12, balance_due_cents = $13, notes = $14, \
                          journal_entry_id = $15, posted_at = $16, voided_at = $17, \
-                         last_sent_at = $18, payment_token = $19, reminders_paused = $20, \
-                         source = $21, external_id = $22, external_created_at = $23, \
-                         external_updated_at = $24, updated_at = $25 \
+                         last_sent_at = $18, payment_token = $19, reminder_policy_id = $20, \
+                         reminders_paused = $21, \
+                         source = $22, external_id = $23, external_created_at = $24, \
+                         external_updated_at = $25, updated_at = $26 \
                      WHERE id = $1 \
                      RETURNING {INVOICE_COLS}"
                 );
@@ -781,6 +789,7 @@ async fn import_upsert_conn(
                     .bind(imp.voided_at)
                     .bind(imp.last_sent_at)
                     .bind(imp.payment_token)
+                    .bind(imp.reminder_policy_id)
                     .bind(imp.reminders_paused)
                     .bind(imp.source)
                     .bind(imp.external_id)
@@ -826,12 +835,13 @@ async fn import_upsert_conn(
                      voided_at = $6, \
                      last_sent_at = $7, \
                      payment_token = $8, \
-                     reminders_paused = $9, \
-                     source = $10, \
-                     external_id = $11, \
-                     external_created_at = $12, \
-                     external_updated_at = $13, \
-                     updated_at = $14 \
+                     reminder_policy_id = $9, \
+                     reminders_paused = $10, \
+                     source = $11, \
+                     external_id = $12, \
+                     external_created_at = $13, \
+                     external_updated_at = $14, \
+                     updated_at = $15 \
                  WHERE id = $1 \
                  RETURNING {INVOICE_COLS}"
             );
@@ -844,6 +854,7 @@ async fn import_upsert_conn(
                 .bind(imp.voided_at)
                 .bind(imp.last_sent_at)
                 .bind(imp.payment_token)
+                .bind(imp.reminder_policy_id)
                 .bind(imp.reminders_paused)
                 .bind(imp.source)
                 .bind(imp.external_id)
@@ -866,7 +877,8 @@ async fn import_upsert_conn(
              id, company_id, contact_id, invoice_number, status, issue_date, due_date, \
              currency, default_tax_rate_id, subtotal_cents, discount_cents, tax_cents, \
              total_cents, amount_paid_cents, balance_due_cents, notes, journal_entry_id, \
-             posted_at, voided_at, last_sent_at, payment_token, reminders_paused, \
+             posted_at, voided_at, last_sent_at, payment_token, reminder_policy_id, \
+             reminders_paused, \
              source, external_id, external_created_at, external_updated_at, \
              created_at, updated_at \
          ) VALUES ( \
@@ -874,8 +886,9 @@ async fn import_upsert_conn(
              $7, $8, $9, $10, $11, \
              $12, $13, $14, $15, $16, \
              $17, $18, $19, $20, $21, \
-             $22, $23, $24, $25, \
-             $26, $27 \
+             $22, \
+             $23, $24, $25, $26, \
+             $27, $28 \
          ) RETURNING {INVOICE_COLS}"
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(insert_sql))
@@ -899,6 +912,7 @@ async fn import_upsert_conn(
         .bind(imp.voided_at)
         .bind(imp.last_sent_at)
         .bind(imp.payment_token)
+        .bind(imp.reminder_policy_id)
         .bind(imp.reminders_paused)
         .bind(imp.source)
         .bind(imp.external_id)
@@ -1437,4 +1451,56 @@ pub async fn list_open_posted_for_matching(
             })
         })
         .collect()
+}
+
+// ── Invoice reminder controls (#79) ───────────────────────────────────────────
+
+/// Updates `reminders_paused` on a draft or posted invoice (void invoices are
+/// rejected by `invoices_guard_immutable`).
+pub async fn set_reminders_paused(
+    tx: &mut Tx,
+    id: Uuid,
+    paused: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET reminders_paused = $2, \
+             updated_at = $3 \
+         WHERE id = $1 AND status IN ('draft', 'posted') \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(paused)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
+}
+
+/// Updates `reminder_policy_id` on a draft or posted invoice (void invoices
+/// are rejected by `invoices_guard_immutable`).
+pub async fn set_reminder_policy(
+    tx: &mut Tx,
+    id: Uuid,
+    reminder_policy_id: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET reminder_policy_id = $2, \
+             updated_at = $3 \
+         WHERE id = $1 AND status IN ('draft', 'posted') \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(reminder_policy_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
 }

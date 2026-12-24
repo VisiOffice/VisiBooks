@@ -751,7 +751,18 @@ async fn posted_and_void_immutability_trigger_and_allowed_payment_fields() {
     tx.rollback().await.unwrap();
 
     // Allowed payment, reminder, delivery, and external-sync fields succeed on a posted invoice.
-    let policy_id = Uuid::now_v7();
+    let policy_id = id_of(
+        &TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "reminder_policy.create",
+                json!({ "name": "Standard Reminders" }),
+            )
+            .await,
+        ),
+        "reminder_policy",
+    );
     let mut tx = app.store.begin(c).await.unwrap();
     sqlx::query(
         "UPDATE invoices

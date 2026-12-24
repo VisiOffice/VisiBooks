@@ -38,6 +38,7 @@ pub mod periods;
 pub mod receipt_documents;
 pub mod reconciliations;
 pub mod recurring;
+pub mod reminders;
 pub mod rules;
 pub mod segments;
 pub mod services;
@@ -145,7 +146,11 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(loans::LoanSchedulePeriodsImporter),
         Box::new(imported_transactions::ImportedTransactionsImporter),
         Box::new(imported_transactions::TransactionPostingsImporter),
+        // Reminder policies & steps before invoices so invoices can resolve reminder_policy_id (#79).
+        Box::new(reminders::ReminderPoliciesImporter),
+        Box::new(reminders::ReminderStepsImporter),
         Box::new(invoices::InvoicesImporter),
+        Box::new(reminders::InvoiceRemindersImporter),
         Box::new(invoice_sequences::InvoiceSequencesImporter),
         Box::new(escrow_changes_importer),
         Box::new(loan_payments::LoanPaymentsImporter),

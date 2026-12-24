@@ -14,6 +14,7 @@ pub mod outbox;
 pub mod payvy_api;
 pub mod provider;
 pub mod public_invoice;
+pub mod reminder_worker;
 pub mod ses_webhook;
 pub mod statement_scheduler;
 pub mod storage;
@@ -88,6 +89,8 @@ pub struct AppState {
     pub stripe_connect_webhook: Option<Arc<stripe_connect::StripeConnectWebhookConfig>>,
     /// Inbound AWS SES SNS webhook configuration (signature verifier + HTTP seam).
     pub ses_webhook: ses_webhook::SesWebhookConfig,
+    /// HMAC-SHA256 key signing 90-day public pause-reminders links (#79).
+    pub pause_reminders_key: public_invoice::PauseRemindersKey,
 }
 
 impl AppState {
@@ -96,6 +99,8 @@ impl AppState {
             storage::DownloadSigningKey::from_subkey(confirm.derive_subkey(b"visibooks-blob-download-v1"));
         let credential_cipher =
             credentials::CredentialCipher::from_subkey(confirm.derive_subkey(credentials::CREDENTIALS_KEY_PURPOSE));
+        let pause_reminders_key =
+            public_invoice::PauseRemindersKey::from_subkey(confirm.derive_subkey(b"visibooks-pause-reminders-v1"));
         let default_blob_dir = std::env::temp_dir().join(format!("visibooks-blobs-{}", std::process::id()));
         Self {
             store,
@@ -117,6 +122,7 @@ impl AppState {
             stripe_connect_return_url: None,
             stripe_connect_webhook: None,
             ses_webhook: ses_webhook::SesWebhookConfig::default(),
+            pause_reminders_key,
         }
     }
 
@@ -166,6 +172,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/public/invoices/{token}/view", get(public_invoice::view))
         .route("/public/invoices/{token}/pdf", get(public_invoice::pdf))
+        .route(
+            "/public/invoices/{token}/pause_reminders",
+            get(public_invoice::pause_reminders_confirm).post(public_invoice::pause_reminders),
+        )
         .route("/public/pay/{token}", get(public_invoice::pay))
         .route("/public/pay/{token}/checkout", post(public_invoice::create_checkout))
         .route("/public/pay/{token}/success", get(public_invoice::success))

@@ -38,6 +38,7 @@ use crate::ImportContext;
 use crate::importers::accounts::RAILS_TABLE_ACCOUNTS;
 use crate::importers::contacts::RAILS_TABLE_CONTACTS;
 use crate::importers::journal_entries::RAILS_TABLE_JOURNAL_ENTRIES;
+use crate::importers::reminders::RAILS_TABLE_REMINDER_POLICIES;
 use crate::importers::segments::RAILS_TABLE_SEGMENTS;
 use crate::importers::services::{RAILS_TABLE_SERVICES, RAILS_TABLE_TAX_RATES};
 use crate::importers::{BoxFuture, TableImporter};
@@ -140,27 +141,36 @@ impl TableImporter for InvoicesImporter {
                 return Ok(outcome);
             }
 
-            let invoice_rows = sqlx::query(
-                "SELECT id, contact_id, invoice_number, status, issue_date, due_date, currency,
-                        subtotal_cents, discount_cents, tax_cents, tax_rate_bps, total_cents,
-                        amount_paid_cents, balance_due_cents, notes, journal_entry_id,
-                        posted_at::timestamptz AS posted_at,
-                        voided_at::timestamptz AS voided_at,
-                        last_sent_at::timestamptz AS last_sent_at,
-                        payment_token, reminders_paused,
-                        external_source, external_id,
-                        external_created_at::timestamptz AS external_created_at,
-                        external_updated_at::timestamptz AS external_updated_at,
-                        created_at::timestamptz AS created_at,
-                        updated_at::timestamptz AS updated_at
-                 FROM books_invoices
-                 WHERE owner_type = $1 AND owner_id = $2
-                 ORDER BY id",
-            )
-            .bind(cx.rails_owner_type)
-            .bind(cx.rails_company_id)
-            .fetch_all(&mut *cx.rails_tx)
-            .await?;
+            let has_reminder_policy_col = cx
+                .rails_column_exists(RAILS_TABLE_INVOICES, "reminder_policy_id")
+                .await?;
+            let policy_select = if has_reminder_policy_col {
+                "reminder_policy_id"
+            } else {
+                "NULL::bigint AS reminder_policy_id"
+            };
+            let invoice_sql = format!(
+                "SELECT id, contact_id, invoice_number, status, issue_date, due_date, currency, \
+                        subtotal_cents, discount_cents, tax_cents, tax_rate_bps, total_cents, \
+                        amount_paid_cents, balance_due_cents, notes, journal_entry_id, \
+                        posted_at::timestamptz AS posted_at, \
+                        voided_at::timestamptz AS voided_at, \
+                        last_sent_at::timestamptz AS last_sent_at, \
+                        payment_token, {policy_select}, reminders_paused, \
+                        external_source, external_id, \
+                        external_created_at::timestamptz AS external_created_at, \
+                        external_updated_at::timestamptz AS external_updated_at, \
+                        created_at::timestamptz AS created_at, \
+                        updated_at::timestamptz AS updated_at \
+                 FROM books_invoices \
+                 WHERE owner_type = $1 AND owner_id = $2 \
+                 ORDER BY id"
+            );
+            let invoice_rows = sqlx::query(sqlx::AssertSqlSafe(invoice_sql))
+                .bind(cx.rails_owner_type)
+                .bind(cx.rails_company_id)
+                .fetch_all(&mut *cx.rails_tx)
+                .await?;
 
             if invoice_rows.is_empty() {
                 return Ok(outcome);
@@ -223,6 +233,7 @@ impl TableImporter for InvoicesImporter {
             let account_map = cx.load_id_map(RAILS_TABLE_ACCOUNTS).await?;
             let segment_map = cx.load_id_map(RAILS_TABLE_SEGMENTS).await?;
             let journal_entry_map = cx.load_id_map(RAILS_TABLE_JOURNAL_ENTRIES).await?;
+            let reminder_policy_map = cx.load_id_map(RAILS_TABLE_REMINDER_POLICIES).await?;
 
             let all_tax_rates = store_tax_rates::list(
                 &mut cx.target_tx,
@@ -265,6 +276,7 @@ impl TableImporter for InvoicesImporter {
                 let voided_at: Option<DateTime<Utc>> = row.get("voided_at");
                 let last_sent_at: Option<DateTime<Utc>> = row.get("last_sent_at");
                 let raw_payment_token: Option<String> = row.get("payment_token");
+                let rails_reminder_policy_id: Option<i64> = row.get("reminder_policy_id");
                 let reminders_paused: bool = row.get("reminders_paused");
                 let raw_source: Option<String> = row.get("external_source");
                 let raw_external_id: Option<String> = row.get("external_id");
@@ -588,6 +600,23 @@ impl TableImporter for InvoicesImporter {
                     });
                 }
 
+                let reminder_policy_id = match rails_reminder_policy_id {
+                    Some(pid) => match reminder_policy_map.get(&pid).copied() {
+                        Some(uuid) => Some(uuid),
+                        None => {
+                            outcome.flag(
+                                rails_id,
+                                "missing_reminder_policy",
+                                format!(
+                                    "Rails invoice {rails_id} references unimported reminder_policy_id {pid}; imported with reminder_policy_id cleared"
+                                ),
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+
                 let imp_invoice = ImportInvoice {
                     contact_id,
                     invoice_number: invoice_number.as_deref(),
@@ -608,6 +637,7 @@ impl TableImporter for InvoicesImporter {
                     voided_at,
                     last_sent_at,
                     payment_token: payment_token.as_deref(),
+                    reminder_policy_id,
                     reminders_paused,
                     source: source.as_deref(),
                     external_id: external_id.as_deref(),

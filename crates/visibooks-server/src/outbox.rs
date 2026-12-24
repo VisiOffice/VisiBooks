@@ -29,7 +29,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use visibooks_domain::mail::{InvoiceSendStatus, retry_backoff_seconds};
 use visibooks_store::events::{self, ActorKind, NewEvent};
-use visibooks_store::{Tx, invoices, mail as mail_store, statement_schedules as store_schedules};
+use visibooks_store::{
+    Tx, invoices, mail as mail_store, reminders as reminders_store, statement_schedules as store_schedules,
+};
 
 use crate::commands::CommandError;
 use crate::mailer::OutboundEmail;
@@ -169,6 +171,14 @@ pub struct PendingOutboxDispatch {
 pub enum OutboxDispatchKind {
     InvoiceSend,
     InvoiceAutoSend,
+    InvoiceReminderManual {
+        reminder_id: Uuid,
+        was_pending: bool,
+    },
+    InvoiceReminderProcessDue {
+        reminder_id: Uuid,
+        invoice_id: Uuid,
+    },
     ContactStatementSend,
     ContactStatementBulkItem {
         contact_id: Uuid,
@@ -368,6 +378,16 @@ async fn finalize_permanent_failure(
         .await?;
         emitted_event_id = Some(event_id);
     }
+    if claimed.related_record_type.as_deref() == Some("invoice_reminder")
+        && let Some(rem_id) = claimed.related_record_id
+    {
+        let reason = if suppressed {
+            "recipient_suppressed"
+        } else {
+            "delivery_failed"
+        };
+        let _ = reminders_store::mark_reminder_delivery_failed(&mut tx, rem_id, reason, now).await?;
+    }
     tx.commit().await?;
     Ok(OutboxDeliveryOutcome::Failed {
         outbox_id: claimed.id,
@@ -534,6 +554,119 @@ pub(crate) async fn dispatch_post_commit_outbox(
                 }
                 OutboxDeliveryOutcome::AlreadyHandled => {}
             },
+            OutboxDispatchKind::InvoiceReminderManual { .. } => match outcome {
+                OutboxDeliveryOutcome::Sent {
+                    provider_message_id, ..
+                } => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("sent".into(), json!(true));
+                        obj.insert("provider_message_id".into(), json!(provider_message_id));
+                    }
+                }
+                OutboxDeliveryOutcome::QueuedRetry {
+                    attempts,
+                    next_attempt_at,
+                    error,
+                    ..
+                } => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("sent".into(), json!(false));
+                        obj.insert("queued".into(), json!(true));
+                        obj.insert("status".into(), json!("pending"));
+                        obj.insert("attempts".into(), json!(attempts));
+                        obj.insert("next_attempt_at".into(), json!(next_attempt_at));
+                        obj.insert("error".into(), json!(error));
+                    }
+                }
+                OutboxDeliveryOutcome::Failed { error, suppressed, .. } => {
+                    let code = if suppressed {
+                        "recipient_suppressed"
+                    } else {
+                        "email_delivery_failed"
+                    };
+                    return Err(CommandError::refused(
+                        code,
+                        format!("failed to send invoice reminder: {error}"),
+                    ));
+                }
+                OutboxDeliveryOutcome::AlreadyHandled => {}
+            },
+            OutboxDispatchKind::InvoiceReminderProcessDue {
+                reminder_id,
+                invoice_id,
+            } => {
+                let target_id = dispatch.outbox_id.to_string();
+                match outcome {
+                    OutboxDeliveryOutcome::Sent {
+                        provider_message_id, ..
+                    } => {
+                        if let Some(arr) = value.get_mut("sent_reminders").and_then(Value::as_array_mut) {
+                            for item in arr.iter_mut() {
+                                if item.get("outbox_id").and_then(Value::as_str) == Some(target_id.as_str())
+                                    && let Some(obj) = item.as_object_mut()
+                                {
+                                    obj.insert("provider_message_id".into(), json!(provider_message_id));
+                                }
+                            }
+                        }
+                    }
+                    OutboxDeliveryOutcome::QueuedRetry {
+                        attempts,
+                        next_attempt_at,
+                        error,
+                        ..
+                    } => {
+                        if let Some(arr) = value.get_mut("sent_reminders").and_then(Value::as_array_mut) {
+                            for item in arr.iter_mut() {
+                                if item.get("outbox_id").and_then(Value::as_str) == Some(target_id.as_str())
+                                    && let Some(obj) = item.as_object_mut()
+                                {
+                                    obj.insert("queued".into(), json!(true));
+                                    obj.insert("status".into(), json!("pending"));
+                                    obj.insert("attempts".into(), json!(attempts));
+                                    obj.insert("next_attempt_at".into(), json!(next_attempt_at));
+                                    obj.insert("error".into(), json!(error));
+                                }
+                            }
+                        }
+                    }
+                    OutboxDeliveryOutcome::Failed { error, suppressed, .. } => {
+                        if let Some(arr) = value.get_mut("sent_reminders").and_then(Value::as_array_mut) {
+                            arr.retain(|item| {
+                                item.get("outbox_id").and_then(Value::as_str) != Some(target_id.as_str())
+                            });
+                        }
+                        if let Some(arr) = value.get_mut("failed_reminders").and_then(Value::as_array_mut) {
+                            arr.push(json!({
+                                "reminder_id": reminder_id,
+                                "invoice_id": invoice_id,
+                                "outbox_id": dispatch.outbox_id,
+                                "suppressed": suppressed,
+                                "error": error,
+                            }));
+                        }
+                        if let Some(obj) = value.as_object_mut() {
+                            let sent_len = obj
+                                .get("sent_reminders")
+                                .and_then(Value::as_array)
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            let failed_len = obj
+                                .get("failed_reminders")
+                                .and_then(Value::as_array)
+                                .map(Vec::len)
+                                .unwrap_or(0);
+                            obj.insert("sent".into(), json!(sent_len));
+                            obj.insert("failed".into(), json!(failed_len));
+                            if suppressed {
+                                let prev_skipped = obj.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+                                obj.insert("skipped".into(), json!(prev_skipped + 1));
+                            }
+                        }
+                    }
+                    OutboxDeliveryOutcome::AlreadyHandled => {}
+                }
+            }
             OutboxDispatchKind::ContactStatementSend => match outcome {
                 OutboxDeliveryOutcome::Sent {
                     provider_message_id, ..

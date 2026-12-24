@@ -60,6 +60,7 @@ pub mod public_invoice;
 pub mod receipt;
 pub mod reconciliation;
 pub mod recurring;
+pub mod reminder;
 pub mod rule;
 pub mod search;
 pub mod segment;

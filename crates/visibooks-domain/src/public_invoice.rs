@@ -393,6 +393,40 @@ pub fn render_success_page(company_name: &str, invoice_number: &str, view_url: &
     page_shell("Payment Received — VisiBooks", &body)
 }
 
+/// Renders the confirmation HTML page for
+/// `GET /public/invoices/{id}/pause_reminders?t=<signed>`.
+///
+/// Deliberately does NOT claim that anyone was notified (unlike legacy Rails):
+/// it only states that reminders for the invoice have been paused.
+pub fn render_reminders_paused_page(invoice_number: &str) -> String {
+    let number = escape_html(invoice_number.trim());
+    let body = format!(
+        r#"<h1>Reminders Paused</h1>
+<p class="text">Reminders for invoice <strong class="text-bright">{number}</strong> have been paused.</p>
+<p class="text-muted" style="margin-top: 12px;">You will no longer receive automated payment reminders for this invoice.</p>"#
+    );
+    page_shell("Reminders Paused — VisiBooks", &body)
+}
+
+/// Confirmation page for `GET /public/invoices/{id}/pause_reminders?t=...`.
+///
+/// Opening the link never pauses anything: mail security scanners (for example
+/// Outlook Safe Links) open every link in a message. Only the form's POST to
+/// `action` pauses reminders.
+pub fn render_pause_reminders_confirm_page(invoice_number: &str, action: &str) -> String {
+    let number = escape_html(invoice_number.trim());
+    let action = escape_html(action);
+    let body = format!(
+        r#"<h1>Pause Reminders?</h1>
+<p class="text">Stop automated payment reminders for invoice <strong class="text-bright">{number}</strong>?</p>
+<form method="post" action="{action}" style="margin-top: 16px;">
+<button type="submit">Pause reminders</button>
+</form>
+<p class="text-muted" style="margin-top: 12px;">Reminders keep coming until you press the button.</p>"#
+    );
+    page_shell("Pause Reminders — VisiBooks", &body)
+}
+
 // ── Online payment notification emails ────────────────────────────────────────
 
 /// Rendered payment email ready to dispatch via `Mailer` and record in
