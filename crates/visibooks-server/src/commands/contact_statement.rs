@@ -488,8 +488,7 @@ pub(crate) async fn send_statement_batch(
         )));
     }
 
-    let currency =
-        invoice::normalize_currency(Some(req.currency)).map_err(|e| CommandError::Invalid(e.to_string()))?;
+    let currency = invoice::normalize_currency(Some(req.currency)).map_err(|e| CommandError::Invalid(e.to_string()))?;
 
     // Deduplicate preserving input order.
     let mut seen = HashSet::with_capacity(req.contact_ids.len());

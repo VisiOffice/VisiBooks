@@ -396,8 +396,8 @@ pub fn compute_next_run_on(
             if candidate >= anchor {
                 Ok(candidate)
             } else {
-                let (ny, nm) = next_year_month(anchor.year(), anchor.month())
-                    .ok_or(ScheduleValidationError::DateOverflow)?;
+                let (ny, nm) =
+                    next_year_month(anchor.year(), anchor.month()).ok_or(ScheduleValidationError::DateOverflow)?;
                 monthly_candidate(ny, nm, dom).ok_or(ScheduleValidationError::DateOverflow)
             }
         }
@@ -418,7 +418,10 @@ pub fn advance_next_run_on(
 }
 
 /// Computes the inclusive statement window `[run_on - (lookback_days - 1), run_on]`.
-pub fn statement_window(run_on: NaiveDate, lookback_days: i32) -> Result<(NaiveDate, NaiveDate), ScheduleValidationError> {
+pub fn statement_window(
+    run_on: NaiveDate,
+    lookback_days: i32,
+) -> Result<(NaiveDate, NaiveDate), ScheduleValidationError> {
     if !(MIN_LOOKBACK_DAYS..=MAX_LOOKBACK_DAYS).contains(&lookback_days) {
         return Err(ScheduleValidationError::InvalidLookbackDays);
     }
@@ -466,7 +469,9 @@ pub struct RawScheduleFields<'a> {
 
 /// Validates and normalizes all schedule fields, applying day defaults from
 /// `start_on` and default `{{ x }}` templates when blank/omitted.
-pub fn validate_schedule_fields(raw: RawScheduleFields<'_>) -> Result<ValidatedScheduleFields, ScheduleValidationError> {
+pub fn validate_schedule_fields(
+    raw: RawScheduleFields<'_>,
+) -> Result<ValidatedScheduleFields, ScheduleValidationError> {
     let name = raw.name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
         return Err(ScheduleValidationError::InvalidName);
@@ -775,8 +780,14 @@ mod tests {
         assert_eq!(serde_json::to_string(&DayOfMonth::Last).unwrap(), "\"last\"");
 
         assert_eq!(serde_json::from_str::<DayOfMonth>("15").unwrap(), DayOfMonth::Day(15));
-        assert_eq!(serde_json::from_str::<DayOfMonth>("\"last\"").unwrap(), DayOfMonth::Last);
-        assert_eq!(serde_json::from_str::<DayOfMonth>("\"LAST\"").unwrap(), DayOfMonth::Last);
+        assert_eq!(
+            serde_json::from_str::<DayOfMonth>("\"last\"").unwrap(),
+            DayOfMonth::Last
+        );
+        assert_eq!(
+            serde_json::from_str::<DayOfMonth>("\"LAST\"").unwrap(),
+            DayOfMonth::Last
+        );
 
         assert!(serde_json::from_str::<DayOfMonth>("0").is_err());
         assert!(serde_json::from_str::<DayOfMonth>("29").is_err());

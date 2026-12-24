@@ -442,9 +442,10 @@ async fn pause(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         ));
     }
 
-    let updated = store_schedules::set_status_and_next_run(&mut cx.tx, existing.id, ScheduleStatus::Paused, None, cx.now)
-        .await?
-        .ok_or(CommandError::NotFound("statement_schedule"))?;
+    let updated =
+        store_schedules::set_status_and_next_run(&mut cx.tx, existing.id, ScheduleStatus::Paused, None, cx.now)
+            .await?
+            .ok_or(CommandError::NotFound("statement_schedule"))?;
 
     let serialized = serialize_schedule(&updated, &company.base_currency);
     cx.emit("statement_schedule.paused", Some(updated.id), serialized.clone())
@@ -642,7 +643,8 @@ async fn run_due_as_system(
 
         let run_key = domain::schedule_run_key(schedule.id, run_on);
         let run_id = new_id();
-        let contact_ids = store_schedules::list_eligible_customer_ids(&mut cx.tx, &schedule.excluded_contact_ids).await?;
+        let contact_ids =
+            store_schedules::list_eligible_customer_ids(&mut cx.tx, &schedule.excluded_contact_ids).await?;
         let cc_emails = sanitize_cc_for_run(&schedule.cc_emails);
 
         let sched_clone = schedule.clone();

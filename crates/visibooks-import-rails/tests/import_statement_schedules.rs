@@ -49,7 +49,11 @@ async fn setup_db() -> Option<TestDb> {
 
     let url = DB_URL
         .get_or_init(|| {
-            let name = format!("vbimp_stmtsched_{}_{}", std::process::id(), Utc::now().timestamp_millis());
+            let name = format!(
+                "vbimp_stmtsched_{}_{}",
+                std::process::id(),
+                Utc::now().timestamp_millis()
+            );
             let (prefix, _) = base.rsplit_once('/').expect("TEST_DATABASE_URL ends in /<db>");
             Some(format!("{prefix}/{name}"))
         })
@@ -419,18 +423,12 @@ async fn imports_statement_schedules_idempotently_and_flags_bad_rows() {
     );
     assert!(imported_monthly.last_run_at.is_some());
 
-    let imported_weekly = store_schedules::get_by_id(&mut tx, weekly_uuid)
-        .await
-        .unwrap()
-        .unwrap();
+    let imported_weekly = store_schedules::get_by_id(&mut tx, weekly_uuid).await.unwrap().unwrap();
     assert_eq!(imported_weekly.frequency, ScheduleFrequency::Weekly);
     assert_eq!(imported_weekly.day_of_week, Some(5));
     assert_eq!(imported_weekly.created_by_person_id, None);
 
-    let imported_paused = store_schedules::get_by_id(&mut tx, paused_uuid)
-        .await
-        .unwrap()
-        .unwrap();
+    let imported_paused = store_schedules::get_by_id(&mut tx, paused_uuid).await.unwrap().unwrap();
     assert_eq!(imported_paused.status, ScheduleStatus::Paused);
     assert_eq!(imported_paused.day_of_month, Some(DayOfMonth::Last));
     assert_eq!(imported_paused.next_run_on, None);

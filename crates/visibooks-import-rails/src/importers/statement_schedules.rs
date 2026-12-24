@@ -324,9 +324,7 @@ impl TableImporter for StatementSchedulesImporter {
                             outcome.flag(
                                 rails_id,
                                 "paused_schedule_had_next_run_on",
-                                format!(
-                                    "Rails paused statement_schedule {rails_id} had non-null next_run_on; cleared"
-                                ),
+                                format!("Rails paused statement_schedule {rails_id} had non-null next_run_on; cleared"),
                             );
                         }
                         None
@@ -374,7 +372,8 @@ impl TableImporter for StatementSchedulesImporter {
                 };
 
                 let (stored, upsert) =
-                    store_schedules::upsert_for_import(&mut cx.target_tx, cx.company_id, existing_id, &imported).await?;
+                    store_schedules::upsert_for_import(&mut cx.target_tx, cx.company_id, existing_id, &imported)
+                        .await?;
                 cx.record_id(RAILS_TABLE_STATEMENT_SCHEDULES, rails_id, stored.id)
                     .await?;
                 outcome.record_upsert(upsert);

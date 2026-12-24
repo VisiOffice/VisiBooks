@@ -112,6 +112,7 @@ async fn create_contact(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn post_invoice_in_currency(
     app: &TestApp,
     owner: &Actor,
@@ -250,13 +251,8 @@ async fn crud_pause_resume_delete_permissions_and_rls() {
     // Cross-company get returns not_found.
     assert_eq!(
         code(
-            app.run(
-                &owner,
-                company_b,
-                "statement_schedule.get",
-                json!({ "id": sched_a_id }),
-            )
-            .await
+            app.run(&owner, company_b, "statement_schedule.get", json!({ "id": sched_a_id }),)
+                .await
         ),
         "not_found"
     );
@@ -337,15 +333,25 @@ async fn crud_pause_resume_delete_permissions_and_rls() {
 
     // Pause clears next_run_on; double pause is conflict (ports pause spec).
     let paused = TestApp::ok(
-        app.run(&accountant, company_a, "statement_schedule.pause", json!({ "id": sched_a_id }))
-            .await,
+        app.run(
+            &accountant,
+            company_a,
+            "statement_schedule.pause",
+            json!({ "id": sched_a_id }),
+        )
+        .await,
     );
     assert_eq!(paused["statement_schedule"]["status"], "paused");
     assert!(paused["statement_schedule"]["next_run_on"].is_null());
     assert_eq!(
         code(
-            app.run(&accountant, company_a, "statement_schedule.pause", json!({ "id": sched_a_id }))
-                .await
+            app.run(
+                &accountant,
+                company_a,
+                "statement_schedule.pause",
+                json!({ "id": sched_a_id })
+            )
+            .await
         ),
         "already_paused"
     );
@@ -353,15 +359,25 @@ async fn crud_pause_resume_delete_permissions_and_rls() {
     // Advance clock to 2026-04-01 (Wednesday) and resume -> recomputes next_run_on from cx.now (Friday 2026-04-03).
     app.set_now(Utc.with_ymd_and_hms(2026, 4, 1, 10, 0, 0).unwrap());
     let resumed = TestApp::ok(
-        app.run(&accountant, company_a, "statement_schedule.resume", json!({ "id": sched_a_id }))
-            .await,
+        app.run(
+            &accountant,
+            company_a,
+            "statement_schedule.resume",
+            json!({ "id": sched_a_id }),
+        )
+        .await,
     );
     assert_eq!(resumed["statement_schedule"]["status"], "active");
     assert_eq!(resumed["statement_schedule"]["next_run_on"], "2026-04-03");
     assert_eq!(
         code(
-            app.run(&accountant, company_a, "statement_schedule.resume", json!({ "id": sched_a_id }))
-                .await
+            app.run(
+                &accountant,
+                company_a,
+                "statement_schedule.resume",
+                json!({ "id": sched_a_id })
+            )
+            .await
         ),
         "already_active"
     );
@@ -369,14 +385,24 @@ async fn crud_pause_resume_delete_permissions_and_rls() {
     // Viewer cannot delete; accountant can delete (ports DELETE spec).
     assert_eq!(
         code(
-            app.run(&viewer, company_a, "statement_schedule.delete", json!({ "id": sched_a_id }))
-                .await
+            app.run(
+                &viewer,
+                company_a,
+                "statement_schedule.delete",
+                json!({ "id": sched_a_id })
+            )
+            .await
         ),
         "forbidden"
     );
     let deleted = TestApp::ok(
-        app.run(&accountant, company_a, "statement_schedule.delete", json!({ "id": sched_a_id }))
-            .await,
+        app.run(
+            &accountant,
+            company_a,
+            "statement_schedule.delete",
+            json!({ "id": sched_a_id }),
+        )
+        .await,
     );
     assert_eq!(deleted["deleted"], true);
 
@@ -404,15 +430,7 @@ async fn run_due_sends_statements_honors_exclusions_cc_suppressions_bad_addresse
         Some("billing@pinecrest.test"),
     )
     .await;
-    let both_contact = create_contact(
-        &app,
-        &owner,
-        company,
-        "Summit Supply",
-        "both",
-        Some("ap@summit.test"),
-    )
-    .await;
+    let both_contact = create_contact(&app, &owner, company, "Summit Supply", "both", Some("ap@summit.test")).await;
     let excluded_cust = create_contact(
         &app,
         &owner,
@@ -610,9 +628,17 @@ async fn run_due_sends_statements_honors_exclusions_cc_suppressions_bad_addresse
             .any(|s| s["contact_id"] == suppressed_cust.to_string() && s["code"] != "recipient_suppressed")
     );
 
-    // Inspect recorded emails: exactly 2 sent, valid CC kept, suppressed CC stripped, headers present.
+    // Inspect recorded emails: exactly 2 sent (active_cust + both_contact), valid CC kept, suppressed CC stripped, headers present.
     let sent_emails = mailer.sent();
     assert_eq!(sent_emails.len(), 2);
+    assert!(
+        run["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["contact_id"] == both_contact.to_string())
+    );
+    assert!(sent_emails.iter().any(|m| m.to == vec!["ap@summit.test"]));
     let pinecrest_mail = sent_emails
         .iter()
         .find(|m| m.to == vec!["billing@pinecrest.test"])
@@ -627,7 +653,10 @@ async fn run_due_sends_statements_honors_exclusions_cc_suppressions_bad_addresse
     assert!(pinecrest_mail.text_body.contains("2026-03-26"));
     assert_eq!(pinecrest_mail.attachments.len(), 1);
     assert_eq!(
-        pinecrest_mail.headers.get(HEADER_STATEMENT_SCHEDULE_ID).map(String::as_str),
+        pinecrest_mail
+            .headers
+            .get(HEADER_STATEMENT_SCHEDULE_ID)
+            .map(String::as_str),
         Some(sched_id.to_string().as_str())
     );
     assert_eq!(
@@ -789,6 +818,17 @@ async fn run_due_sends_statements_honors_exclusions_cc_suppressions_bad_addresse
         .await,
     );
     assert_eq!(other_runs["runs"].as_array().unwrap().len(), 0);
+
+    // Deleting the schedule preserves run history with schedule_id cleared.
+    TestApp::ok(
+        app.run(&owner, company, "statement_schedule.delete", json!({ "id": sched_id }))
+            .await,
+    );
+    let all_runs_after_delete = TestApp::ok(app.run(&owner, company, "statement_schedule.runs", empty()).await);
+    let preserved = all_runs_after_delete["runs"].as_array().unwrap();
+    assert_eq!(preserved.len(), 2);
+    assert!(preserved[0]["schedule_id"].is_null());
+    assert_eq!(preserved[0]["schedule_name"], "Monthly AR Statements");
 }
 
 #[tokio::test]
@@ -859,7 +899,12 @@ async fn daily_cap_records_skipped_daily_cap_without_advancing_and_runs_next_day
     assert_eq!(capped["sent_count"], 0);
     assert_eq!(capped["runs"][0]["status"], "skipped_daily_cap");
     assert_eq!(capped["runs"][0]["next_run_on"], "2026-04-10");
-    assert!(capped["runs"][0]["error"].as_str().unwrap().contains("daily email limit"));
+    assert!(
+        capped["runs"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("daily email limit")
+    );
     assert_eq!(mailer.sent().len(), 0);
 
     let after_cap = TestApp::ok(
@@ -984,8 +1029,13 @@ async fn monthly_last_leap_year_weekly_clock_and_company_currency_and_background
 
     // Next run advanced to 2024-03-31!
     let after_feb29 = TestApp::ok(
-        app.run(&owner, company_eur, "statement_schedule.get", json!({ "id": sched_eur }))
-            .await,
+        app.run(
+            &owner,
+            company_eur,
+            "statement_schedule.get",
+            json!({ "id": sched_eur }),
+        )
+        .await,
     );
     assert_eq!(after_feb29["statement_schedule"]["next_run_on"], "2024-03-31");
 
@@ -1002,8 +1052,13 @@ async fn monthly_last_leap_year_weekly_clock_and_company_currency_and_background
 
     assert_eq!(mailer.sent().len(), 2);
     let after_mar31 = TestApp::ok(
-        app.run(&owner, company_eur, "statement_schedule.get", json!({ "id": sched_eur }))
-            .await,
+        app.run(
+            &owner,
+            company_eur,
+            "statement_schedule.get",
+            json!({ "id": sched_eur }),
+        )
+        .await,
     );
     // April has 30 days -> next_run_on is 2024-04-30!
     assert_eq!(after_mar31["statement_schedule"]["next_run_on"], "2024-04-30");
