@@ -48,6 +48,8 @@ mod proposal;
 mod receipt;
 mod reconciliation;
 mod recurring;
+mod reminder;
+mod reminder_policy;
 mod report;
 mod rule;
 mod search;
@@ -153,6 +155,8 @@ pub const AREAS: &[&[CommandSpec]] = &[
     receipt::COMMANDS,
     reconciliation::COMMANDS,
     recurring::COMMANDS,
+    reminder::COMMANDS,
+    reminder_policy::COMMANDS,
     report::COMMANDS,
     rule::COMMANDS,
     search::COMMANDS,

@@ -729,6 +729,7 @@ async fn apply_leaves_external_invoice_document_totals_untouched() {
                 voided_at: None,
                 last_sent_at: None,
                 payment_token: None,
+                reminder_policy_id: None,
                 reminders_paused: false,
                 source: Some("external_app"),
                 external_id: Some("inv_1"),

@@ -551,6 +551,7 @@ async fn main() -> anyhow::Result<()> {
         .then(|| MembershipReconciler::start(state.clone()));
     let outbox_worker = OutboxRetryWorker::start(state.clone());
     let statement_schedule_worker = StatementScheduleWorker::start(state.clone());
+    let reminder_worker = visibooks_server::reminder_worker::ReminderWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -559,6 +560,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     statement_schedule_worker.close().await;
+    reminder_worker.close().await;
     outbox_worker.close().await;
     if let Some(rec) = reconciler {
         rec.close().await;

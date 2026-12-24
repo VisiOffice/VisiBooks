@@ -393,6 +393,21 @@ pub fn render_success_page(company_name: &str, invoice_number: &str, view_url: &
     page_shell("Payment Received — VisiBooks", &body)
 }
 
+/// Renders the confirmation HTML page for
+/// `GET /public/invoices/{id}/pause_reminders?t=<signed>`.
+///
+/// Deliberately does NOT claim that anyone was notified (unlike legacy Rails):
+/// it only states that reminders for the invoice have been paused.
+pub fn render_reminders_paused_page(invoice_number: &str) -> String {
+    let number = escape_html(invoice_number.trim());
+    let body = format!(
+        r#"<h1>Reminders Paused</h1>
+<p class="text">Reminders for invoice <strong class="text-bright">{number}</strong> have been paused.</p>
+<p class="text-muted" style="margin-top: 12px;">You will no longer receive automated payment reminders for this invoice.</p>"#
+    );
+    page_shell("Reminders Paused — VisiBooks", &body)
+}
+
 // ── Online payment notification emails ────────────────────────────────────────
 
 /// Rendered payment email ready to dispatch via `Mailer` and record in

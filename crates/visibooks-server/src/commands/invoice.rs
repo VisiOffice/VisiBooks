@@ -25,10 +25,13 @@ use visibooks_store::invoices::{
     PostInvoiceUpdate, UpdateDraftInvoice, WriteError,
 };
 use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry, QueuedOutboxEntry};
-use visibooks_store::{access, accounts, contacts, journal, periods, segments, services, settings, tax_rates};
+use visibooks_store::{
+    access, accounts, contacts, journal, periods, reminders as store_rem, segments, services, settings, tax_rates,
+};
 
 use super::journal as journal_cmd;
 use super::period as period_cmd;
+use super::reminder as reminder_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
 use crate::mailer::{MailAttachment, OutboundEmail};
@@ -48,6 +51,10 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "invoice.void" => void(cx, parse(input)?).await,
         "invoice.pdf" => pdf(cx, parse(input)?).await,
         "invoice.send" => send(cx, parse(input)?).await,
+        "invoice.pause_reminders" => pause_reminders(cx, parse(input)?).await,
+        "invoice.resume_reminders" => resume_reminders(cx, parse(input)?).await,
+        "invoice.set_reminder_policy" => set_reminder_policy(cx, parse(input)?).await,
+        "invoice.send_reminder" => send_reminder(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -124,6 +131,7 @@ struct SerializedInvoice {
     notes: Option<String>,
     reminder_policy_id: Option<Uuid>,
     reminders_paused: bool,
+    next_reminder_date: Option<NaiveDate>,
     source: Option<String>,
     external_id: Option<String>,
     created_at: DateTime<Utc>,
@@ -156,9 +164,10 @@ struct SerializedInvoiceDetail {
     #[serde(flatten)]
     invoice: SerializedInvoice,
     lines: Vec<SerializedInvoiceLine>,
+    invoice_reminders: Vec<reminder_cmd::SerializedInvoiceReminder>,
 }
 
-fn serialize_invoice(inv: Invoice, contact_name: String) -> SerializedInvoice {
+fn serialize_invoice(inv: Invoice, contact_name: String, next_reminder_date: Option<NaiveDate>) -> SerializedInvoice {
     let gl_recorded = inv.journal_entry_id.is_some();
     SerializedInvoice {
         id: inv.id,
@@ -185,6 +194,7 @@ fn serialize_invoice(inv: Invoice, contact_name: String) -> SerializedInvoice {
         notes: inv.notes,
         reminder_policy_id: inv.reminder_policy_id,
         reminders_paused: inv.reminders_paused,
+        next_reminder_date,
         source: inv.source,
         external_id: inv.external_id,
         created_at: inv.created_at,
@@ -192,6 +202,37 @@ fn serialize_invoice(inv: Invoice, contact_name: String) -> SerializedInvoice {
         last_send_status: inv.last_send_status,
         last_send_error: inv.last_send_error,
     }
+}
+
+async fn build_invoice_detail(
+    cx: &mut Cx<'_>,
+    inv: Invoice,
+    contact_name: String,
+    lines: Vec<InvoiceLine>,
+    rate_lookup: &HashMap<Uuid, i32>,
+) -> Result<SerializedInvoiceDetail, CommandError> {
+    let reminders = store_rem::list_reminders_for_invoice(&mut cx.tx, inv.id).await?;
+    let next_reminder_date = reminders
+        .iter()
+        .filter(|r| r.reminder.status.is_pending())
+        .map(|r| r.reminder.scheduled_date)
+        .min();
+    Ok(SerializedInvoiceDetail {
+        invoice: serialize_invoice(inv, contact_name, next_reminder_date),
+        lines: lines.into_iter().map(|l| serialize_line(l, rate_lookup)).collect(),
+        invoice_reminders: reminders.into_iter().map(reminder_cmd::serialize_reminder).collect(),
+    })
+}
+
+async fn ensure_reminder_policy(cx: &mut Cx<'_>, policy_id: Uuid) -> Result<(), CommandError> {
+    let found = store_rem::get_policy_by_id(&mut cx.tx, policy_id).await?;
+    if found.is_none() {
+        return Err(CommandError::refused(
+            "reminder_policy_not_found",
+            "reminder policy not found",
+        ));
+    }
+    Ok(())
 }
 
 fn serialize_line(line: InvoiceLine, rate_lookup: &HashMap<Uuid, i32>) -> SerializedInvoiceLine {
@@ -317,6 +358,9 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
     )
     .await?;
 
+    let invoice_ids: Vec<Uuid> = rows.iter().map(|r| r.invoice.id).collect();
+    let next_dates = store_rem::next_pending_reminder_dates(&mut cx.tx, &invoice_ids).await?;
+
     let mut total_cents = Cents::ZERO;
     let mut balance_due_cents = Cents::ZERO;
     let mut without_ledger_entry = 0usize;
@@ -332,7 +376,8 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
         if row.invoice.journal_entry_id.is_none() {
             without_ledger_entry += 1;
         }
-        serialized.push(serialize_invoice(row.invoice, row.contact_name));
+        let next_date = next_dates.get(&row.invoice.id).copied();
+        serialized.push(serialize_invoice(row.invoice, row.contact_name, next_date));
     }
 
     Ok(json!({
@@ -358,10 +403,7 @@ async fn get(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         .ok_or(CommandError::NotFound("invoice"))?;
     let lines = invoices::list_lines(&mut cx.tx, found.invoice.id).await?;
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
-    let detail = SerializedInvoiceDetail {
-        invoice: serialize_invoice(found.invoice, found.contact_name),
-        lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
-    };
+    let detail = build_invoice_detail(cx, found.invoice, found.contact_name, lines, &rate_lookup).await?;
     Ok(json!({ "invoice": detail }))
 }
 
@@ -617,6 +659,7 @@ struct CreateInput {
     #[serde(default)]
     discount_cents: Cents,
     notes: Option<String>,
+    reminder_policy_id: Option<Uuid>,
     source: Option<String>,
     external_id: Option<String>,
     #[serde(default)]
@@ -640,6 +683,9 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         .map_err(validation_err)?;
 
     let contact_name = ensure_contact(cx, input.contact_id, false).await?;
+    if let Some(pid) = input.reminder_policy_id {
+        ensure_reminder_policy(cx, pid).await?;
+    }
     let mut rate_cache = HashMap::new();
     if let Some(tid) = input.default_tax_rate_id {
         ensure_sales_tax_rate(cx, tid, false, &mut rate_cache).await?;
@@ -690,6 +736,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             total_cents: totals.total,
             balance_due_cents: totals.balance_due,
             notes: notes.as_deref(),
+            reminder_policy_id: input.reminder_policy_id,
             source: source.as_deref(),
             external_id: external_id.as_deref(),
         },
@@ -699,13 +746,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     .await
     .map_err(write_err)?;
 
-    let detail = SerializedInvoiceDetail {
-        invoice: serialize_invoice(created.clone(), contact_name),
-        lines: stored_lines
-            .into_iter()
-            .map(|l| serialize_line(l, &rate_cache))
-            .collect(),
-    };
+    let detail = build_invoice_detail(cx, created.clone(), contact_name, stored_lines, &rate_cache).await?;
 
     cx.emit(
         "invoice.created",
@@ -738,6 +779,8 @@ struct UpdateInput {
     discount_cents: Option<Cents>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     notes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    reminder_policy_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     source: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
@@ -839,6 +882,12 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         }
         None => before.notes.clone(),
     };
+    let reminder_policy_id = input.reminder_policy_id.unwrap_or(before.reminder_policy_id);
+    if let Some(pid) = reminder_policy_id
+        && reminder_policy_id != before.reminder_policy_id
+    {
+        ensure_reminder_policy(cx, pid).await?;
+    }
     let source = match input.source {
         Some(raw) => {
             invoice::normalize_optional_text(raw.as_deref(), "source", MAX_EXTERNAL_CHARS).map_err(validation_err)?
@@ -949,6 +998,12 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         &totals.balance_due,
     );
     record_change(&mut changes, "notes", &before.notes, &notes);
+    record_change(
+        &mut changes,
+        "reminder_policy_id",
+        &before.reminder_policy_id,
+        &reminder_policy_id,
+    );
     record_change(&mut changes, "source", &before.source, &source);
     record_change(&mut changes, "external_id", &before.external_id, &external_id);
     if lines_changed {
@@ -999,6 +1054,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             total_cents: totals.total,
             balance_due_cents: totals.balance_due,
             notes: notes.as_deref(),
+            reminder_policy_id,
             source: source.as_deref(),
             external_id: external_id.as_deref(),
         },
@@ -1009,13 +1065,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     .map_err(write_err)?
     .ok_or_else(|| CommandError::conflict_with("invoice_not_draft", "invoice is no longer a draft", Map::new()))?;
 
-    let detail = SerializedInvoiceDetail {
-        invoice: serialize_invoice(updated.clone(), contact_name),
-        lines: stored_lines
-            .into_iter()
-            .map(|l| serialize_line(l, &rate_cache))
-            .collect(),
-    };
+    let detail = build_invoice_detail(cx, updated.clone(), contact_name, stored_lines, &rate_cache).await?;
 
     cx.emit(
         "invoice.updated",
@@ -1420,6 +1470,9 @@ pub(crate) async fn post_invoice_in_tx(
     )
     .await?;
 
+    // Schedule invoice reminders from the invoice's policy or active default (#79).
+    let _scheduled_reminders = reminder_cmd::schedule_for_invoice_in_tx(cx, &posted).await?;
+
     let auto_send = if company_settings.auto_send_on_post {
         let (updated_inv, summary) =
             auto_send_posted_invoice(cx, &posted, &stored_lines, &contact, &rate_lookup).await?;
@@ -1429,14 +1482,8 @@ pub(crate) async fn post_invoice_in_tx(
         None
     };
 
-    let detail = serde_json::to_value(SerializedInvoiceDetail {
-        invoice: serialize_invoice(posted.clone(), contact.name),
-        lines: stored_lines
-            .into_iter()
-            .map(|l| serialize_line(l, &rate_lookup))
-            .collect(),
-    })
-    .map_err(|e| CommandError::Internal(e.into()))?;
+    let detail_struct = build_invoice_detail(cx, posted.clone(), contact.name, stored_lines, &rate_lookup).await?;
+    let detail = serde_json::to_value(detail_struct).map_err(|e| CommandError::Internal(e.into()))?;
 
     Ok(PostedInvoiceOutcome {
         invoice: posted,
@@ -1519,10 +1566,7 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         .unwrap_or_default();
     let lines = invoices::list_lines(&mut cx.tx, voided.id).await?;
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
-    let detail = SerializedInvoiceDetail {
-        invoice: serialize_invoice(voided.clone(), contact_name),
-        lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
-    };
+    let detail = build_invoice_detail(cx, voided.clone(), contact_name, lines, &rate_lookup).await?;
 
     cx.emit(
         "invoice.voided",
@@ -1887,10 +1931,7 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         )
         .await?;
 
-        let detail = SerializedInvoiceDetail {
-            invoice: serialize_invoice(updated.clone(), contact.name),
-            lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
-        };
+        let detail = build_invoice_detail(cx, updated.clone(), contact.name, lines, &rate_lookup).await?;
 
         return Ok(json!({
             "sent": false,
@@ -1950,10 +1991,7 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         kind: crate::outbox::OutboxDispatchKind::InvoiceSend,
     });
 
-    let detail = SerializedInvoiceDetail {
-        invoice: serialize_invoice(inv.clone(), contact.name),
-        lines: lines.into_iter().map(|l| serialize_line(l, &rate_lookup)).collect(),
-    };
+    let detail = build_invoice_detail(cx, inv.clone(), contact.name, lines, &rate_lookup).await?;
 
     Ok(json!({
         "sent": false,
@@ -2296,4 +2334,341 @@ pub(crate) async fn render_public_invoice_pdf_in_tx(
     let bytes = render_invoice_pdf_with_context(&render_ctx);
     let filename = mail::invoice_pdf_filename(inv.id, inv.invoice_number.as_deref());
     Ok((bytes, filename))
+}
+
+// ── Invoice reminder controls (#79) ───────────────────────────────────────────
+
+async fn pause_reminders(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let before = invoices::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if before.status == InvoiceStatus::Void {
+        return Err(CommandError::conflict_with(
+            "invoice_void",
+            "cannot pause reminders on a void invoice",
+            Map::new(),
+        ));
+    }
+    if before.reminders_paused {
+        return Err(CommandError::NoChange("invoice.pause_reminders"));
+    }
+
+    let updated = invoices::set_reminders_paused(&mut cx.tx, before.id, true, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or_else(|| CommandError::conflict_with("invoice_void", "invoice is void", Map::new()))?;
+
+    let contact_name = contacts::get_by_id(&mut cx.tx, updated.contact_id)
+        .await?
+        .map(|c| c.name)
+        .unwrap_or_default();
+    let lines = invoices::list_lines(&mut cx.tx, updated.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let detail = build_invoice_detail(cx, updated.clone(), contact_name, lines, &rate_lookup).await?;
+
+    cx.emit(
+        "invoice.reminders_paused",
+        Some(updated.id),
+        json!({
+            "invoice_id": updated.id,
+            "invoice_number": updated.invoice_number,
+        }),
+    )
+    .await?;
+
+    Ok(json!({ "invoice": detail }))
+}
+
+async fn resume_reminders(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let before = invoices::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if before.status == InvoiceStatus::Void {
+        return Err(CommandError::conflict_with(
+            "invoice_void",
+            "cannot resume reminders on a void invoice",
+            Map::new(),
+        ));
+    }
+    if !before.reminders_paused {
+        return Err(CommandError::NoChange("invoice.resume_reminders"));
+    }
+
+    let updated = invoices::set_reminders_paused(&mut cx.tx, before.id, false, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or_else(|| CommandError::conflict_with("invoice_void", "invoice is void", Map::new()))?;
+
+    let contact_name = contacts::get_by_id(&mut cx.tx, updated.contact_id)
+        .await?
+        .map(|c| c.name)
+        .unwrap_or_default();
+    let lines = invoices::list_lines(&mut cx.tx, updated.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let detail = build_invoice_detail(cx, updated.clone(), contact_name, lines, &rate_lookup).await?;
+
+    cx.emit(
+        "invoice.reminders_resumed",
+        Some(updated.id),
+        json!({
+            "invoice_id": updated.id,
+            "invoice_number": updated.invoice_number,
+        }),
+    )
+    .await?;
+
+    Ok(json!({ "invoice": detail }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetReminderPolicyInput {
+    id: Uuid,
+    reminder_policy_id: Option<Uuid>,
+}
+
+async fn set_reminder_policy(cx: &mut Cx<'_>, input: SetReminderPolicyInput) -> Result<Value, CommandError> {
+    let before = invoices::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if before.status == InvoiceStatus::Void {
+        return Err(CommandError::conflict_with(
+            "invoice_void",
+            "cannot change reminder policy on a void invoice",
+            Map::new(),
+        ));
+    }
+
+    if let Some(pid) = input.reminder_policy_id {
+        ensure_reminder_policy(cx, pid).await?;
+    }
+
+    if before.reminder_policy_id == input.reminder_policy_id {
+        return Err(CommandError::NoChange("invoice.set_reminder_policy"));
+    }
+
+    let updated = invoices::set_reminder_policy(&mut cx.tx, before.id, input.reminder_policy_id, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or_else(|| CommandError::conflict_with("invoice_void", "invoice is void", Map::new()))?;
+
+    // Unlike legacy Rails, setting or changing a policy on a posted invoice
+    // reschedules its still-pending reminders while keeping sent/skipped/
+    // suppressed reminders intact.
+    let (removed_pending, scheduled) = if updated.status == InvoiceStatus::Posted {
+        reminder_cmd::reschedule_pending_for_invoice_in_tx(cx, &updated).await?
+    } else {
+        (0, Vec::new())
+    };
+
+    let contact_name = contacts::get_by_id(&mut cx.tx, updated.contact_id)
+        .await?
+        .map(|c| c.name)
+        .unwrap_or_default();
+    let lines = invoices::list_lines(&mut cx.tx, updated.id).await?;
+    let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
+    let detail = build_invoice_detail(cx, updated.clone(), contact_name, lines, &rate_lookup).await?;
+
+    cx.emit(
+        "invoice.reminder_policy_updated",
+        Some(updated.id),
+        json!({
+            "invoice_id": updated.id,
+            "invoice_number": updated.invoice_number,
+            "from_policy_id": before.reminder_policy_id,
+            "to_policy_id": updated.reminder_policy_id,
+            "removed_pending": removed_pending,
+            "scheduled_count": scheduled.len(),
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "invoice": detail,
+        "removed_pending": removed_pending,
+        "scheduled_count": scheduled.len(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendReminderInput {
+    id: Uuid,
+    reminder_step_id: Option<Uuid>,
+}
+
+async fn send_reminder(cx: &mut Cx<'_>, input: SendReminderInput) -> Result<Value, CommandError> {
+    let inv = invoices::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+
+    if inv.status != InvoiceStatus::Posted {
+        return Err(CommandError::conflict_with(
+            "invoice_not_posted",
+            format!(
+                "only posted invoices can receive reminders (current status: {})",
+                inv.status
+            ),
+            Map::new(),
+        ));
+    }
+
+    let step = match input.reminder_step_id {
+        Some(step_id) => store_rem::get_step_by_id(&mut cx.tx, step_id)
+            .await?
+            .ok_or(CommandError::NotFound("reminder_step"))?,
+        None => {
+            let policy = match inv.reminder_policy_id {
+                Some(pid) => store_rem::get_policy_by_id(&mut cx.tx, pid).await?,
+                None => store_rem::get_default_policy(&mut cx.tx, false).await?,
+            };
+            let steps = match policy {
+                Some(p) => store_rem::list_steps_for_policy(&mut cx.tx, p.id).await?,
+                None => Vec::new(),
+            };
+            steps
+                .into_iter()
+                .next()
+                .ok_or_else(|| CommandError::refused("no_reminder_step", "no reminder step found"))?
+        }
+    };
+
+    let company = access::get_company(&mut cx.tx, cx.company_id)
+        .await?
+        .ok_or(CommandError::NotFound("company"))?;
+    let contact = contacts::get_by_id(&mut cx.tx, inv.contact_id)
+        .await?
+        .ok_or(CommandError::NotFound("contact"))?;
+
+    let raw_recipients = mail::resolve_contact_recipients(contact.email.as_deref(), &contact.email_recipients)
+        .map_err(|e| CommandError::Invalid(e.to_string()))?;
+    if raw_recipients.is_empty() {
+        return Err(CommandError::refused(
+            "no_recipients",
+            "no email recipients available for this invoice",
+        ));
+    }
+
+    let filtered = crate::outbox::filter_suppressed_recipients(&mut cx.tx, &raw_recipients, &[], &[]).await?;
+    if filtered.to.is_empty() {
+        return Err(CommandError::refused(
+            "recipient_suppressed",
+            format!(
+                "all recipient addresses are suppressed due to a previous bounce or complaint ({})",
+                filtered.suppressed.join(", ")
+            ),
+        ));
+    }
+    let recipients = filtered.to;
+
+    let cap = mail::daily_email_cap_for_plan(cx.entitlement_plan.as_deref());
+    let sent_date = cx.now.date_naive();
+    let cap_result = mail_store::try_consume_daily_cap(&mut cx.tx, cx.company_id, sent_date, cap, cx.now).await?;
+    let new_daily_count = match cap_result {
+        CapAttempt::Allowed { new_count, .. } => new_count,
+        CapAttempt::Exceeded { cap, .. } => {
+            return Err(CommandError::refused(
+                "daily_email_cap_reached",
+                format!("daily email limit reached ({cap}); try again tomorrow"),
+            ));
+        }
+    };
+
+    let mut reminder =
+        store_rem::find_or_create_reminder_for_step(&mut cx.tx, cx.company_id, inv.id, step.id, sent_date, cx.now)
+            .await?;
+    let was_pending = reminder.status.is_pending();
+    if was_pending && let Some(updated) = store_rem::mark_reminder_sent(&mut cx.tx, reminder.id, cx.now).await? {
+        reminder = updated;
+    }
+
+    let (outbound, _pause_url) =
+        reminder_cmd::build_outbound_reminder_email(cx, &company.name, &inv, &contact, &step, sent_date, recipients)
+            .await?;
+
+    let outbox_row = if cx.preview {
+        mail_store::record_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            NewOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("invoice_reminder"),
+                related_record_id: Some(reminder.id),
+                status: OutboxStatus::Pending,
+                error: None,
+                provider_message_id: None,
+                sent_at: None,
+            },
+            cx.now,
+        )
+        .await?
+    } else {
+        let payload = serde_json::to_value(&outbound).map_err(|e| CommandError::Internal(e.into()))?;
+        let row = mail_store::enqueue_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            QueuedOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("invoice_reminder"),
+                related_record_id: Some(reminder.id),
+                payload: &payload,
+                sent_date: Some(sent_date),
+                auto_send: false,
+                attach_pdf: true,
+                max_attempts: None,
+            },
+            cx.now,
+        )
+        .await?;
+        cx.defer_outbox_delivery_after_commit(crate::outbox::PendingOutboxDispatch {
+            outbox_id: row.id,
+            kind: crate::outbox::OutboxDispatchKind::InvoiceReminderManual {
+                reminder_id: reminder.id,
+                was_pending,
+            },
+        });
+        row
+    };
+
+    cx.emit(
+        "invoice_reminder_sent",
+        Some(inv.id),
+        json!({
+            "invoice_id": inv.id,
+            "invoice_number": inv.invoice_number,
+            "reminder_id": reminder.id,
+            "reminder_step_id": step.id,
+            "reminder_step_position": step.position,
+            "severity": step.severity,
+            "recipients": outbound.to,
+            "suppressed_recipients": filtered.suppressed,
+            "outbox_id": outbox_row.id,
+            "manual": true,
+        }),
+    )
+    .await?;
+
+    let serialized_rem = reminder_cmd::serialize_reminder(store_rem::InvoiceReminderWithStep { reminder, step });
+
+    Ok(json!({
+        "sent": false,
+        "recipients": outbound.to,
+        "suppressed_recipients": filtered.suppressed,
+        "from": outbound.from,
+        "subject": outbound.subject,
+        "outbox_id": outbox_row.id,
+        "provider_message_id": Value::Null,
+        "daily_emails_sent": new_daily_count,
+        "daily_email_cap": cap,
+        "reminder": serialized_rem,
+    }))
 }

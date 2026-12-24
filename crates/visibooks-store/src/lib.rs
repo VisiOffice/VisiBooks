@@ -47,6 +47,7 @@ pub mod proposals;
 pub mod receipts;
 pub mod reconciliations;
 pub mod recurring;
+pub mod reminders;
 pub mod reports;
 pub mod rules;
 pub mod search;

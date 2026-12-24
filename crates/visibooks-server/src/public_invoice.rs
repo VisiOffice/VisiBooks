@@ -16,21 +16,30 @@
 //! - All HTML responses escape every interpolated value and include
 //!   `noindex, nofollow` and `Referrer-Policy: no-referrer`.
 
+use std::fmt;
 use std::net::IpAddr;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Duration, Utc};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::attachment::sanitize_content_disposition_filename;
 use visibooks_domain::invoice::InvoiceStatus;
 use visibooks_domain::public_invoice::{
-    PublicInvoiceLine, PublicInvoiceMode, PublicInvoicePageInput, render_public_invoice_page, render_success_page,
-    render_voided_page,
+    PublicInvoiceLine, PublicInvoiceMode, PublicInvoicePageInput, render_public_invoice_page,
+    render_reminders_paused_page, render_success_page, render_voided_page,
 };
+use visibooks_domain::reminder::PAUSE_REMINDERS_TTL_DAYS;
 use visibooks_domain::stripe_connect::{is_available, resolve_checkout_payment_method_types};
 use visibooks_store::events::{self, ActorKind, NewEvent};
 use visibooks_store::{access, contacts, invoices, settings};
@@ -613,4 +622,224 @@ pub async fn success(State(state): State<AppState>, Path(token): Path<String>) -
         StatusCode::OK,
         render_success_page(&loaded.company_name, number, &view_url, &pdf_url),
     )
+}
+
+// ── Signed pause-reminders tokens & public pause route (#79) ──────────────────
+
+type HmacSha256 = Hmac<Sha256>;
+
+const PAUSE_TOKEN_DOMAIN: &[u8] = b"visibooks-pause-reminders-token-v1\0";
+
+/// HMAC-SHA256 signing key derived from [`crate::confirm::ConfirmKey`] for
+/// 90-day signed `GET /public/invoices/{id}/pause_reminders?t=<token>` links.
+#[derive(Clone)]
+pub struct PauseRemindersKey([u8; 32]);
+
+impl fmt::Debug for PauseRemindersKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PauseRemindersKey(<redacted>)")
+    }
+}
+
+/// Verified claims inside a signed pause-reminders token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseRemindersClaims {
+    pub company_id: Uuid,
+    pub invoice_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseTokenError {
+    Malformed,
+    InvalidSignature,
+    Expired,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PauseTokenPayload {
+    c: Uuid,
+    i: Uuid,
+    exp: i64,
+}
+
+impl PauseRemindersKey {
+    pub fn from_subkey(subkey: [u8; 32]) -> Self {
+        Self(subkey)
+    }
+
+    fn sign(&self, payload_b64: &str) -> String {
+        let mut mac = HmacSha256::new_from_slice(&self.0).expect("hmac key");
+        mac.update(PAUSE_TOKEN_DOMAIN);
+        mac.update(payload_b64.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// Mints a signed token valid for [`PAUSE_REMINDERS_TTL_DAYS`] (90 days).
+    pub fn issue(&self, company_id: Uuid, invoice_id: Uuid, now: DateTime<Utc>) -> String {
+        let exp = (now + Duration::days(PAUSE_REMINDERS_TTL_DAYS)).timestamp();
+        let payload = PauseTokenPayload {
+            c: company_id,
+            i: invoice_id,
+            exp,
+        };
+        let raw = serde_json::to_vec(&payload).expect("serialize pause token payload");
+        let payload_b64 = URL_SAFE_NO_PAD.encode(raw);
+        let sig = self.sign(&payload_b64);
+        format!("{payload_b64}.{sig}")
+    }
+
+    /// Builds the full signed pause URL for inclusion in reminder emails.
+    pub fn pause_url(&self, public_origin: &str, company_id: Uuid, invoice_id: Uuid, now: DateTime<Utc>) -> String {
+        let origin = public_origin.trim().trim_end_matches('/');
+        let token = self.issue(company_id, invoice_id, now);
+        format!("{origin}/public/invoices/{invoice_id}/pause_reminders?t={token}")
+    }
+
+    pub fn verify(&self, token: &str, now: DateTime<Utc>) -> Result<PauseRemindersClaims, PauseTokenError> {
+        let trimmed = token.trim();
+        let (payload_b64, sig) = trimmed.split_once('.').ok_or(PauseTokenError::Malformed)?;
+        if payload_b64.is_empty() || sig.is_empty() || sig.contains('.') {
+            return Err(PauseTokenError::Malformed);
+        }
+        let want = self.sign(payload_b64);
+        if !bool::from(want.as_bytes().ct_eq(sig.as_bytes())) {
+            return Err(PauseTokenError::InvalidSignature);
+        }
+        let raw = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| PauseTokenError::Malformed)?;
+        let payload: PauseTokenPayload = serde_json::from_slice(&raw).map_err(|_| PauseTokenError::Malformed)?;
+        if now.timestamp() > payload.exp {
+            return Err(PauseTokenError::Expired);
+        }
+        let expires_at = DateTime::<Utc>::from_timestamp(payload.exp, 0).ok_or(PauseTokenError::Malformed)?;
+        Ok(PauseRemindersClaims {
+            company_id: payload.c,
+            invoice_id: payload.i,
+            expires_at,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PauseRemindersQuery {
+    pub t: Option<String>,
+}
+
+fn plain_forbidden(msg: &'static str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+            (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+            (X_ROBOTS_TAG.clone(), HeaderValue::from_static("noindex, nofollow")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+        ],
+        msg,
+    )
+        .into_response()
+}
+
+/// `GET /public/invoices/{id}/pause_reminders?t=<signed>`
+///
+/// Verifies the 90-day HMAC token, confirms it matches the path invoice ID,
+/// pauses reminders on that invoice inside its company-scoped RLS transaction,
+/// and records `reminders_paused_by_recipient`. The rendered HTML page never
+/// claims that anyone was notified.
+pub async fn pause_reminders(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Query(q): Query<PauseRemindersQuery>,
+) -> Response {
+    let Some(token) = q.t.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return plain_forbidden("This link has expired or is invalid.");
+    };
+
+    let now = (state.clock)();
+    let claims = match state.pause_reminders_key.verify(token, now) {
+        Ok(c) => c,
+        Err(_) => return plain_forbidden("This link has expired or is invalid."),
+    };
+
+    let Ok(path_invoice_id) = raw_id.trim().parse::<Uuid>() else {
+        return plain_forbidden("Invalid token.");
+    };
+    if claims.invoice_id != path_invoice_id {
+        return plain_forbidden("Invalid token.");
+    }
+
+    let mut tx = match state.store.begin(claims.company_id).await {
+        Ok(tx) => tx,
+        Err(err) => {
+            tracing::error!(error = ?err, "failed opening company tx for public pause_reminders");
+            return plain_internal_error();
+        }
+    };
+
+    let inv = match invoices::get_for_update(&mut tx, claims.invoice_id).await {
+        Ok(Some(inv)) => inv,
+        Ok(None) => {
+            tx.rollback().await.ok();
+            return plain_not_found();
+        }
+        Err(err) => {
+            tx.rollback().await.ok();
+            tracing::error!(error = ?err, "failed loading invoice for public pause_reminders");
+            return plain_internal_error();
+        }
+    };
+
+    if inv.status == InvoiceStatus::Draft {
+        tx.rollback().await.ok();
+        return plain_not_found();
+    }
+    if inv.status == InvoiceStatus::Void {
+        tx.rollback().await.ok();
+        return html_response(StatusCode::GONE, render_voided_page());
+    }
+
+    if !inv.reminders_paused {
+        if let Err(err) = invoices::set_reminders_paused(&mut tx, inv.id, true, now).await {
+            tx.rollback().await.ok();
+            tracing::error!(error = ?err, invoice_id = %inv.id, "failed pausing reminders");
+            return plain_internal_error();
+        }
+        if let Err(err) = events::append(
+            &mut tx,
+            NewEvent {
+                company_id: claims.company_id,
+                kind: "reminders_paused_by_recipient",
+                entity_id: Some(inv.id),
+                actor_kind: ActorKind::System,
+                actor_id: None,
+                command: None,
+                mutation_decision_id: None,
+                payload: &json!({
+                    "invoice_id": inv.id,
+                    "invoice_number": inv.invoice_number,
+                }),
+                at: now,
+            },
+        )
+        .await
+        {
+            tx.rollback().await.ok();
+            tracing::error!(error = ?err, invoice_id = %inv.id, "failed recording reminders_paused_by_recipient");
+            return plain_internal_error();
+        }
+        if let Err(err) = tx.commit().await {
+            tracing::error!(error = ?err, invoice_id = %inv.id, "failed committing public pause_reminders");
+            return plain_internal_error();
+        }
+    } else {
+        tx.rollback().await.ok();
+    }
+
+    let number = inv.invoice_number.as_deref().unwrap_or("Invoice");
+    html_response(StatusCode::OK, render_reminders_paused_page(number))
 }
