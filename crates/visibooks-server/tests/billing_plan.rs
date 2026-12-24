@@ -553,6 +553,45 @@ async fn generate_schedule_handles_inactive_segments_idempotency_and_pending_upd
     assert_eq!(mar_active["amount_cents"], 165_000);
     assert_eq!(mar_active["line_description"], "Revised base rent");
 
+    // Deactivating that segment again: regenerating removes its 6 pending rows
+    // (they have no invoice yet) so they never post; the other segment's rows stay.
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "billing_plan.update",
+            json!({
+                "id": plan_id,
+                "segments": [
+                    {
+                        "id": inactive_seg_id,
+                        "status": "inactive"
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let gen4 = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id }),
+        )
+        .await,
+    );
+    assert_eq!(gen4["generated_count"], 0);
+    assert_eq!(gen4["updated_count"], 0);
+    assert_eq!(gen4["removed_count"], 6);
+    let after_deactivate = gen4["billing_plan"]["scheduled_invoices"].as_array().unwrap();
+    assert!(
+        after_deactivate
+            .iter()
+            .all(|r| r["billing_plan_segment_id"] != inactive_seg_id.to_string())
+    );
+    assert_eq!(after_deactivate.len(), 6);
+
     // Deleting a plan with posted invoices is refused
     assert_eq!(
         code(

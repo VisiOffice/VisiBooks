@@ -891,6 +891,7 @@ struct ScheduleGenerationOutcome {
     horizon_end: NaiveDate,
     generated_count: usize,
     updated_count: usize,
+    removed_count: usize,
 }
 
 async fn generate_schedule_for_plan_in_tx(
@@ -939,6 +940,7 @@ async fn generate_schedule_for_plan_in_tx(
         .collect();
 
     let diff = domain::reconcile_schedule(&generated.items, &existing_snapshots);
+    let stale_ids = domain::stale_pending_ids(&plan_input, &seg_inputs, &existing_snapshots);
 
     let mut generated_count = 0usize;
     for item in diff.to_create {
@@ -975,10 +977,21 @@ async fn generate_schedule_for_plan_in_tx(
         }
     }
 
+    // Pending rows the plan no longer generates (segment deactivated or
+    // deleted, dates or end changed) have no invoice yet: remove them so they
+    // never post.
+    let mut removed_count = 0usize;
+    for id in stale_ids {
+        if store_bp::delete_pending_scheduled_invoice(&mut cx.tx, id).await? {
+            removed_count += 1;
+        }
+    }
+
     Ok(ScheduleGenerationOutcome {
         horizon_end: generated.horizon_end,
         generated_count,
         updated_count,
+        removed_count,
     })
 }
 
@@ -1006,6 +1019,7 @@ async fn generate_schedule(cx: &mut Cx<'_>, input: GenerateScheduleInput) -> Res
             "horizon_end": outcome.horizon_end,
             "generated_count": outcome.generated_count,
             "updated_count": outcome.updated_count,
+            "removed_count": outcome.removed_count,
         }),
     )
     .await?;
@@ -1015,6 +1029,7 @@ async fn generate_schedule(cx: &mut Cx<'_>, input: GenerateScheduleInput) -> Res
         "billing_plan": detail,
         "generated_count": outcome.generated_count,
         "updated_count": outcome.updated_count,
+        "removed_count": outcome.removed_count,
         "horizon_end": outcome.horizon_end,
     }))
 }
@@ -1035,6 +1050,7 @@ async fn extend_schedules(cx: &mut Cx<'_>, input: ExtendSchedulesInput) -> Resul
     let mut plans_extended = 0usize;
     let mut generated_count = 0usize;
     let mut updated_count = 0usize;
+    let mut removed_count = 0usize;
     let mut errors: Vec<Value> = Vec::new();
 
     for plan_id in &plan_ids {
@@ -1056,11 +1072,12 @@ async fn extend_schedules(cx: &mut Cx<'_>, input: ExtendSchedulesInput) -> Resul
 
         match sp {
             Ok(Some(outcome)) => {
-                if outcome.generated_count > 0 || outcome.updated_count > 0 {
+                if outcome.generated_count > 0 || outcome.updated_count > 0 || outcome.removed_count > 0 {
                     plans_extended += 1;
                 }
                 generated_count += outcome.generated_count;
                 updated_count += outcome.updated_count;
+                removed_count += outcome.removed_count;
             }
             Ok(None) => {}
             Err(err) => {
@@ -1082,6 +1099,7 @@ async fn extend_schedules(cx: &mut Cx<'_>, input: ExtendSchedulesInput) -> Resul
             "plans_extended": plans_extended,
             "generated_count": generated_count,
             "updated_count": updated_count,
+            "removed_count": removed_count,
             "error_count": errors.len(),
             "triggered_by_kind": triggered_by_kind,
             "triggered_by_id": triggered_by_id,
@@ -1095,6 +1113,7 @@ async fn extend_schedules(cx: &mut Cx<'_>, input: ExtendSchedulesInput) -> Resul
         "plans_extended": plans_extended,
         "generated_count": generated_count,
         "updated_count": updated_count,
+        "removed_count": removed_count,
         "errors": errors,
         "error_count": errors.len(),
     }))
@@ -1257,7 +1276,16 @@ struct PostDueInput {
 }
 
 async fn post_due(cx: &mut Cx<'_>, input: PostDueInput) -> Result<Value, CommandError> {
-    let as_of = input.as_of.unwrap_or_else(|| domain::company_today(cx.now, None));
+    let today = domain::company_today(cx.now, None);
+    let as_of = input.as_of.unwrap_or(today);
+    // Agents can call this command: a future `as_of` would post (and maybe
+    // email) invoices before their scheduled date.
+    if as_of > today {
+        return Err(CommandError::refused(
+            "as_of_in_future",
+            "as_of may not be later than today",
+        ));
+    }
     let (triggered_by_kind, triggered_by_id) = caller_identity(cx.actor);
 
     if let Some(pid) = input.billing_plan_id

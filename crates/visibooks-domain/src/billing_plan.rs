@@ -954,6 +954,35 @@ pub fn reconcile_schedule(
     plan
 }
 
+/// Returns the ids of `pending` rows the plan would no longer generate: the
+/// segment was deleted or made inactive, its dates or billing day/frequency
+/// changed, its end date moved before the row, or the plan's `effective_end`
+/// moved before the row. Such rows have no invoice yet, so the caller removes
+/// them instead of letting them post. Rows beyond the current horizon that the
+/// plan would still generate later are kept (each row is checked against its
+/// own date, not the horizon).
+pub fn stale_pending_ids(
+    plan: &SchedulePlanInput,
+    segments: &[ScheduleSegmentInput],
+    existing: &[ExistingScheduledInvoice],
+) -> Vec<Uuid> {
+    let by_id: HashMap<Uuid, &ScheduleSegmentInput> = segments.iter().map(|s| (s.id, s)).collect();
+    existing
+        .iter()
+        .filter(|row| row.status.is_pending())
+        .filter(|row| {
+            if plan.effective_end.is_some_and(|end| row.scheduled_date > end) {
+                return true;
+            }
+            let Some(segment) = by_id.get(&row.segment_id) else {
+                return true;
+            };
+            !billing_dates_for_segment(segment, row.scheduled_date).contains(&row.scheduled_date)
+        })
+        .map(|row| row.id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,6 +1007,52 @@ mod tests {
             escalation_percentage: EscalationPercentage::ZERO,
             escalation_interval_months: 12,
         }
+    }
+
+    #[test]
+    fn stale_pending_ids_flags_rows_the_plan_no_longer_generates() {
+        let plan = SchedulePlanInput {
+            effective_start: d(2026, 1, 1),
+            effective_end: None,
+            schedule_horizon_months: 3,
+        };
+        let seg = base_segment();
+        let row = |id: u128, date: NaiveDate, status: ScheduledInvoiceStatus| ExistingScheduledInvoice {
+            id: Uuid::from_u128(id),
+            segment_id: seg.id,
+            scheduled_date: date,
+            status,
+            amount_cents: seg.amount_cents,
+            line_description: seg.line_description.clone(),
+        };
+        let existing = vec![
+            row(1, d(2026, 3, 1), ScheduledInvoiceStatus::Pending),
+            row(2, d(2026, 3, 15), ScheduledInvoiceStatus::Pending),
+            row(3, d(2026, 9, 1), ScheduledInvoiceStatus::Pending),
+            row(4, d(2026, 8, 1), ScheduledInvoiceStatus::Posted),
+        ];
+        // Mar 1 is still a billing date; Mar 15 never was; Sep 1 is after the
+        // segment's Jun 30 end; posted rows are never flagged.
+        let stale = stale_pending_ids(&plan, std::slice::from_ref(&seg), &existing);
+        assert_eq!(stale, vec![Uuid::from_u128(2), Uuid::from_u128(3)]);
+
+        // Segment made inactive: every pending row is stale.
+        let mut inactive = seg.clone();
+        inactive.status = SegmentStatus::Inactive;
+        let stale = stale_pending_ids(&plan, std::slice::from_ref(&inactive), &existing);
+        assert_eq!(stale, vec![Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)]);
+
+        // Segment deleted: every pending row is stale.
+        let stale = stale_pending_ids(&plan, &[], &existing);
+        assert_eq!(stale.len(), 3);
+
+        // Plan effective_end moved before a row.
+        let ended = SchedulePlanInput {
+            effective_end: Some(d(2026, 2, 28)),
+            ..plan.clone()
+        };
+        let stale = stale_pending_ids(&ended, std::slice::from_ref(&seg), &existing[..1]);
+        assert_eq!(stale, vec![Uuid::from_u128(1)]);
     }
 
     #[test]
