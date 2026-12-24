@@ -23,6 +23,7 @@ use crate::vendor_payment::{MAX_REFERENCE_CHARS, VendorPaymentMethod};
 pub const EXTERNAL_SOURCE_PAYVY: &str = "payvy";
 pub const PAYVY_END_REASON_PAYMENT_VOIDED: &str = "payvy_payment_voided";
 pub const MAX_EXTERNAL_ID_LEN: usize = 200;
+pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 pub const MAX_DOCUMENT_URL_BYTES: usize = 2048;
 pub const MAX_NOTES_BYTES: usize = 4000;
 pub const MAX_DESCRIPTION_BYTES: usize = 4000;
@@ -40,6 +41,7 @@ pub const MAX_CATALOG_PAGE_LIMIT: i64 = 100;
 pub enum PayvyReceiptKind {
     Bill,
     VendorPayment,
+    HttpIdempotency,
 }
 
 impl PayvyReceiptKind {
@@ -47,6 +49,7 @@ impl PayvyReceiptKind {
         match self {
             PayvyReceiptKind::Bill => "bill",
             PayvyReceiptKind::VendorPayment => "vendor_payment",
+            PayvyReceiptKind::HttpIdempotency => "http_idempotency",
         }
     }
 
@@ -54,6 +57,7 @@ impl PayvyReceiptKind {
         Some(match s {
             "bill" => PayvyReceiptKind::Bill,
             "vendor_payment" => PayvyReceiptKind::VendorPayment,
+            "http_idempotency" => PayvyReceiptKind::HttpIdempotency,
             _ => return None,
         })
     }
@@ -74,10 +78,12 @@ impl PayvyReceiptKind {
     ///   never part of the financial body.
     /// - For [`PayvyReceiptKind::VendorPayment`]: `bank_reference` is transport
     ///   metadata learned after posting and excluded from the financial hash.
+    /// - For [`PayvyReceiptKind::HttpIdempotency`]: raw body bytes are hashed verbatim.
     pub const fn excluded_hash_fields(self) -> &'static [&'static str] {
         match self {
             PayvyReceiptKind::Bill => &["document_url"],
             PayvyReceiptKind::VendorPayment => &["bank_reference"],
+            PayvyReceiptKind::HttpIdempotency => &[],
         }
     }
 }
@@ -234,6 +240,19 @@ impl PayvyRefusal {
             message: message.into(),
         }
     }
+}
+
+/// Validates an HTTP `Idempotency-Key` header value (trimmed 1..=255 bytes,
+/// no ASCII control characters).
+pub fn validate_idempotency_key(raw: &str) -> Result<&str, PayvyRefusal> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_LEN || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PayvyRefusal::new(
+            PayvyErrorCode::ValidationError,
+            "Idempotency-Key must be 1 to 255 printable characters",
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Validates a Payvy external ID against `^[A-Za-z0-9:_-]{1,200}$`.
@@ -1284,6 +1303,18 @@ mod tests {
                 compute_body_hash(PayvyReceiptKind::Bill, &nested),
                 compute_body_hash(PayvyReceiptKind::Bill, &flat)
             );
+        }
+
+        #[test]
+        fn idempotency_key_accepts_non_blank_printable_up_to_255_bytes(
+            raw in "[a-zA-Z0-9._:/-]{1,255}",
+        ) {
+            let validated = validate_idempotency_key(&raw).unwrap();
+            prop_assert_eq!(validated, raw.as_str());
+            prop_assert!(validate_idempotency_key("").is_err());
+            prop_assert!(validate_idempotency_key("   ").is_err());
+            prop_assert!(validate_idempotency_key(&"x".repeat(256)).is_err());
+            prop_assert!(validate_idempotency_key("bad\nkey").is_err());
         }
     }
 }

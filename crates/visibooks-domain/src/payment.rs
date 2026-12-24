@@ -373,6 +373,55 @@ pub fn validate_gross_amount(gross: Option<Cents>) -> Result<Option<Cents>, Paym
     Ok(gross)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SplitPaymentValidationError {
+    #[error("amount_cents must be greater than zero")]
+    NonPositiveNet,
+    #[error("gross_amount_cents must be greater than zero")]
+    NonPositiveGross,
+    #[error("fee_cents cannot be negative")]
+    NegativeFee,
+    #[error("gross_amount_cents ({gross}) must equal amount_cents ({net}) + fee_cents ({fee})")]
+    GrossMismatch { gross: i64, net: i64, fee: i64 },
+    #[error("fee_account_id is required when fee_cents > 0")]
+    MissingFeeAccount,
+    #[error("monetary calculation overflow")]
+    Overflow,
+}
+
+/// Validates a split payment payload (`gross_amount_cents` = `amount_cents`
+/// (net) + `fee_cents`, with `fee_account_id` required whenever `fee_cents > 0`).
+pub fn validate_split_payment(
+    net_amount: Cents,
+    gross_amount: Cents,
+    fee_cents: Cents,
+    fee_account_id: Option<Uuid>,
+) -> Result<(), SplitPaymentValidationError> {
+    if net_amount <= Cents::ZERO {
+        return Err(SplitPaymentValidationError::NonPositiveNet);
+    }
+    if gross_amount <= Cents::ZERO {
+        return Err(SplitPaymentValidationError::NonPositiveGross);
+    }
+    if fee_cents < Cents::ZERO {
+        return Err(SplitPaymentValidationError::NegativeFee);
+    }
+    let expected_gross = net_amount
+        .checked_add(fee_cents)
+        .ok_or(SplitPaymentValidationError::Overflow)?;
+    if gross_amount != expected_gross {
+        return Err(SplitPaymentValidationError::GrossMismatch {
+            gross: gross_amount.0,
+            net: net_amount.0,
+            fee: fee_cents.0,
+        });
+    }
+    if fee_cents > Cents::ZERO && fee_account_id.is_none() {
+        return Err(SplitPaymentValidationError::MissingFeeAccount);
+    }
+    Ok(())
+}
+
 pub fn validate_fee(
     amount: Cents,
     fee: Cents,
@@ -1686,5 +1735,58 @@ mod tests {
         assert_eq!(plan[1].invoice_id, older_inv);
         assert_eq!(plan[1].unapply_cents, Cents(3_000));
         assert_eq!(plan[1].remainder_cents, Some(Cents(3_000)));
+    }
+
+    #[test]
+    fn split_payment_validation_enforces_gross_eq_net_plus_fee_and_fee_account() {
+        let fee_acct = Some(Uuid::now_v7());
+        assert_eq!(
+            validate_split_payment(Cents(9_700), Cents(10_000), Cents(300), fee_acct),
+            Ok(())
+        );
+        assert_eq!(
+            validate_split_payment(Cents(10_000), Cents(10_000), Cents::ZERO, None),
+            Ok(())
+        );
+        assert_eq!(
+            validate_split_payment(Cents(9_700), Cents(10_000), Cents(300), None),
+            Err(SplitPaymentValidationError::MissingFeeAccount)
+        );
+        assert_eq!(
+            validate_split_payment(Cents(9_600), Cents(10_000), Cents(300), fee_acct),
+            Err(SplitPaymentValidationError::GrossMismatch {
+                gross: 10_000,
+                net: 9_600,
+                fee: 300,
+            })
+        );
+        assert_eq!(
+            validate_split_payment(Cents::ZERO, Cents(300), Cents(300), fee_acct),
+            Err(SplitPaymentValidationError::NonPositiveNet)
+        );
+        assert_eq!(
+            validate_split_payment(Cents(10_000), Cents(9_900), Cents(-100), fee_acct),
+            Err(SplitPaymentValidationError::NegativeFee)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn split_payment_accepts_iff_positive_net_nonneg_fee_exact_sum_and_fee_account_when_fee_positive(
+            net in -1_000i64..1_000_000i64,
+            fee in -1_000i64..100_000i64,
+            delta in -5i64..=5i64,
+            has_fee_account in any::<bool>(),
+        ) {
+            let gross = net.saturating_add(fee).saturating_add(delta);
+            let fee_acct = has_fee_account.then(Uuid::now_v7);
+            let res = validate_split_payment(Cents(net), Cents(gross), Cents(fee), fee_acct);
+            let should_ok = net > 0
+                && gross > 0
+                && fee >= 0
+                && net.checked_add(fee) == Some(gross)
+                && (fee == 0 || has_fee_account);
+            prop_assert_eq!(res.is_ok(), should_ok);
+        }
     }
 }

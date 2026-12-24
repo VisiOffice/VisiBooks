@@ -114,6 +114,7 @@ impl TableImporter for PayvyReceiptsImporter {
                         let mapped = match kind {
                             PayvyReceiptKind::Bill => bill_map.get(&rid).copied(),
                             PayvyReceiptKind::VendorPayment => vendor_payment_map.get(&rid).copied(),
+                            PayvyReceiptKind::HttpIdempotency => None,
                         };
                         let Some(target_id) = mapped else {
                             outcome.record_skipped();

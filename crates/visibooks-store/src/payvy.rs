@@ -48,6 +48,10 @@ pub struct PayvyReceipt {
     pub body_hash: String,
     pub resource_id: Option<Uuid>,
     pub bank_account_id: Option<Uuid>,
+    pub request_method: Option<String>,
+    pub request_path: Option<String>,
+    pub response_status: Option<i16>,
+    pub response_body: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -102,7 +106,8 @@ fn map_err(e: sqlx::Error) -> PayvyStoreError {
     PayvyStoreError::Db(e.into())
 }
 
-const COLS: &str = "id, company_id, kind, external_id, body_hash, resource_id, bank_account_id, created_at, updated_at";
+const COLS: &str = "id, company_id, kind, external_id, body_hash, resource_id, bank_account_id, \
+    request_method, request_path, response_status, response_body, created_at, updated_at";
 
 fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<PayvyReceipt> {
     let raw_kind: &str = r.get("kind");
@@ -116,6 +121,10 @@ fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<PayvyReceipt> {
         body_hash: r.get("body_hash"),
         resource_id: r.get("resource_id"),
         bank_account_id: r.get("bank_account_id"),
+        request_method: r.get("request_method"),
+        request_path: r.get("request_path"),
+        response_status: r.get("response_status"),
+        response_body: r.get("response_body"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -207,6 +216,42 @@ pub async fn attach_resource(
         .bind(receipt_id)
         .bind(resource_id)
         .bind(bank_account_id)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    from_row(&row).map_err(PayvyStoreError::Db)
+}
+
+/// Attaches a cached non-5xx HTTP response onto a claimed `http_idempotency`
+/// receipt inside the same transaction. Refuses 5xx statuses.
+pub async fn attach_http_response(
+    tx: &mut Tx,
+    receipt_id: Uuid,
+    request_method: &str,
+    request_path: &str,
+    response_status: u16,
+    response_body: &str,
+    now: DateTime<Utc>,
+) -> Result<PayvyReceipt, PayvyStoreError> {
+    if !(100..500).contains(&response_status) {
+        return Err(PayvyStoreError::Db(anyhow::anyhow!(
+            "cannot cache HTTP status {response_status} on idempotency receipt"
+        )));
+    }
+    let sql = format!(
+        "UPDATE payvy_receipts \
+         SET request_method = $2, request_path = $3, response_status = $4, \
+             response_body = $5, updated_at = $6 \
+         WHERE id = $1 \
+         RETURNING {COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(receipt_id)
+        .bind(request_method)
+        .bind(request_path)
+        .bind(response_status as i16)
+        .bind(response_body)
         .bind(now)
         .fetch_one(&mut **tx)
         .await

@@ -6,7 +6,7 @@
 //! and one line in [`execute`]. The registry entry lives in
 //! `visibooks_domain::commands::<area>`.
 
-mod access_control;
+pub(crate) mod access_control;
 mod account;
 mod agent;
 mod agent_session;
@@ -15,6 +15,7 @@ pub mod automation;
 mod bank_transaction;
 mod bill;
 mod billing_plan;
+mod books_api;
 mod business_context;
 mod chart;
 mod clearing;
@@ -810,6 +811,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "business_context" => business_context::run(cx, name, input).await,
         "bill" => bill::run(cx, name, input).await,
         "billing_plan" | "scheduled_invoice" => billing_plan::run(cx, name, input).await,
+        "books_api" => books_api::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "clearing" => clearing::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,

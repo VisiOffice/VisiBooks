@@ -959,3 +959,87 @@ pub async fn list_page_by_id(
         .await?;
     rows.iter().map(from_row).collect()
 }
+
+/// Fetches the first contact in the current company matching `external_id`
+/// (ordered by `id ASC`).
+pub async fn get_by_external_id(tx: &mut Tx, external_id: &str) -> anyhow::Result<Option<Contact>> {
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM contacts \
+         WHERE external_id = $1 \
+         ORDER BY id ASC \
+         LIMIT 1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(external_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Locks and fetches the contact in the current company matching `(source, external_id)`.
+pub async fn get_by_source_and_external_id_for_update(
+    tx: &mut Tx,
+    source: &str,
+    external_id: &str,
+) -> anyhow::Result<Option<Contact>> {
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM contacts \
+         WHERE source = $1 AND external_id = $2 \
+         FOR UPDATE"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(source)
+        .bind(external_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Inserts a contact inside a Postgres savepoint so a unique constraint
+/// violation on `(company_id, source, external_id)` rolls back only the insert
+/// without poisoning the enclosing transaction.
+pub async fn create_in_savepoint(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewContact<'_>,
+    now: DateTime<Utc>,
+) -> Result<Contact, WriteError> {
+    let mut sp = tx.begin().await.map_err(|e| WriteError::Db(e.into()))?;
+    let id = new_id();
+    let sql = format!(
+        "INSERT INTO contacts ( \
+             id, company_id, name, contact_type, email, email_recipients, phone, \
+             billing_address, tax_id, is_1099_eligible, default_expense_account_id, \
+             source, external_id, archived_at, created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NULL, $14, $14 \
+         ) RETURNING {SELECT_COLS}"
+    );
+    let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(new.name)
+        .bind(new.contact_type.as_str())
+        .bind(new.email)
+        .bind(new.email_recipients)
+        .bind(new.phone)
+        .bind(new.billing_address)
+        .bind(new.tax_id)
+        .bind(new.is_1099_eligible)
+        .bind(new.default_expense_account_id)
+        .bind(new.source)
+        .bind(new.external_id)
+        .bind(now)
+        .fetch_one(&mut *sp)
+        .await;
+    match res {
+        Ok(row) => {
+            sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
+            from_row(&row).map_err(WriteError::Db)
+        }
+        Err(e) => {
+            sp.rollback().await.ok();
+            Err(map_write_err(e))
+        }
+    }
+}

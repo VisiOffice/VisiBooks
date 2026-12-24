@@ -1635,3 +1635,230 @@ pub async fn find_processing_fee_account(tx: &mut Tx) -> anyhow::Result<Option<A
     .await?;
     row.as_ref().map(account_from_row).transpose()
 }
+
+// ── Public v1 API pagination, external lookup & enrichment helpers (#84) ──────
+
+/// Stored payment paired with its contact's display name and external id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentWithContactExt {
+    pub payment: Payment,
+    pub contact_name: String,
+    pub contact_external_id: Option<String>,
+}
+
+/// Active payment application joined with payment metadata (for invoice detail views).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoicePaymentApplicationSummary {
+    pub id: Uuid,
+    pub payment_id: Uuid,
+    pub payment_external_id: Option<String>,
+    pub amount_cents: Cents,
+    pub payment_received_at: DateTime<Utc>,
+}
+
+/// Active payment application joined with invoice number and external id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentApplicationWithInvoiceExt {
+    pub application: PaymentApplication,
+    pub invoice_number: Option<String>,
+    pub invoice_external_id: Option<String>,
+}
+
+/// Filter parameters for cursor-paged v1 payment lists.
+#[derive(Debug, Default)]
+pub struct PaymentPageFilter<'a> {
+    pub contact_id: Option<Uuid>,
+    pub status: Option<PaymentStatus>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub query: Option<&'a str>,
+}
+
+/// Lists one cursor page of payments ordered strictly by `id ASC`. Fetches up
+/// to `limit + 1` rows so the caller can determine `has_more`.
+pub async fn list_page_by_id(
+    tx: &mut Tx,
+    filter: PaymentPageFilter<'_>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> anyhow::Result<Vec<PaymentWithContactExt>> {
+    let from_ts: Option<DateTime<Utc>> = filter
+        .from
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|ndt| Utc.from_utc_datetime(&ndt));
+    let to_exclusive_ts: Option<DateTime<Utc>> = filter
+        .to
+        .and_then(|d| d.succ_opt())
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|ndt| Utc.from_utc_datetime(&ndt));
+    let query_pattern = filter
+        .query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(visibooks_domain::search::like_substring_pattern);
+    let fetch_limit = limit.clamp(1, 100) + 1;
+
+    let sql = format!(
+        "SELECT {PAYMENT_COLS_ALIASED}, c.name AS contact_name, c.external_id AS contact_external_id \
+         FROM payments p \
+         JOIN contacts c ON c.id = p.contact_id \
+         WHERE ($1::uuid IS NULL OR p.contact_id = $1) \
+           AND ($2::text IS NULL OR p.status = $2) \
+           AND ($3::timestamptz IS NULL OR p.received_at >= $3) \
+           AND ($4::timestamptz IS NULL OR p.received_at < $4) \
+           AND ($5::text IS NULL OR COALESCE(p.payment_reference, '') ILIKE $5 ESCAPE '\\' OR c.name ILIKE $5 ESCAPE '\\') \
+           AND ($6::uuid IS NULL OR p.id > $6) \
+         ORDER BY p.id ASC \
+         LIMIT $7"
+    );
+
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.contact_id)
+        .bind(filter.status.map(PaymentStatus::as_str))
+        .bind(from_ts)
+        .bind(to_exclusive_ts)
+        .bind(query_pattern)
+        .bind(after)
+        .bind(fetch_limit)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            Ok(PaymentWithContactExt {
+                payment: payment_from_row(r)?,
+                contact_name: r.get("contact_name"),
+                contact_external_id: r.get("contact_external_id"),
+            })
+        })
+        .collect()
+}
+
+pub async fn get_by_id_with_contact_ext(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<PaymentWithContactExt>> {
+    let sql = format!(
+        "SELECT {PAYMENT_COLS_ALIASED}, c.name AS contact_name, c.external_id AS contact_external_id \
+         FROM payments p \
+         JOIN contacts c ON c.id = p.contact_id \
+         WHERE p.id = $1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref()
+        .map(|r| {
+            Ok(PaymentWithContactExt {
+                payment: payment_from_row(r)?,
+                contact_name: r.get("contact_name"),
+                contact_external_id: r.get("contact_external_id"),
+            })
+        })
+        .transpose()
+}
+
+pub async fn get_by_external_id_with_contact_ext(
+    tx: &mut Tx,
+    external_id: &str,
+) -> anyhow::Result<Option<PaymentWithContactExt>> {
+    let sql = format!(
+        "SELECT {PAYMENT_COLS_ALIASED}, c.name AS contact_name, c.external_id AS contact_external_id \
+         FROM payments p \
+         JOIN contacts c ON c.id = p.contact_id \
+         WHERE p.external_id = $1 \
+         ORDER BY p.id ASC \
+         LIMIT 1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(external_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref()
+        .map(|r| {
+            Ok(PaymentWithContactExt {
+                payment: payment_from_row(r)?,
+                contact_name: r.get("contact_name"),
+                contact_external_id: r.get("contact_external_id"),
+            })
+        })
+        .transpose()
+}
+
+pub async fn list_active_applications_for_invoice(
+    tx: &mut Tx,
+    invoice_id: Uuid,
+) -> anyhow::Result<Vec<InvoicePaymentApplicationSummary>> {
+    let rows = sqlx::query(
+        "SELECT pa.id, pa.payment_id, p.external_id AS payment_external_id, \
+                pa.amount_cents, p.received_at AS payment_received_at \
+         FROM payment_applications pa \
+         JOIN payments p ON p.id = pa.payment_id \
+         WHERE pa.invoice_id = $1 AND pa.status = 'active' \
+         ORDER BY pa.created_at ASC, pa.id ASC",
+    )
+    .bind(invoice_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| InvoicePaymentApplicationSummary {
+            id: r.get("id"),
+            payment_id: r.get("payment_id"),
+            payment_external_id: r.get("payment_external_id"),
+            amount_cents: Cents(r.get("amount_cents")),
+            payment_received_at: r.get("payment_received_at"),
+        })
+        .collect())
+}
+
+pub async fn list_active_applications_with_invoice_external_for_payment(
+    tx: &mut Tx,
+    payment_id: Uuid,
+) -> anyhow::Result<Vec<PaymentApplicationWithInvoiceExt>> {
+    let sql = format!(
+        "SELECT {APP_COLS_ALIASED}, i.invoice_number, i.external_id AS invoice_external_id \
+         FROM payment_applications pa \
+         JOIN invoices i ON i.id = pa.invoice_id \
+         WHERE pa.payment_id = $1 AND pa.status = 'active' \
+         ORDER BY pa.created_at ASC, pa.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(payment_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(PaymentApplicationWithInvoiceExt {
+                application: application_from_row(r)?,
+                invoice_number: r.get("invoice_number"),
+                invoice_external_id: r.get("invoice_external_id"),
+            })
+        })
+        .collect()
+}
+
+pub async fn pending_stripe_payment_cents_for_contacts(
+    tx: &mut Tx,
+    contact_ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, Cents>> {
+    if contact_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT contact_id, COALESCE(SUM(amount_cents), 0)::bigint AS pending_cents \
+         FROM payments \
+         WHERE contact_id = ANY($1) \
+           AND status = 'pending' \
+           AND processor = 'stripe_connect' \
+         GROUP BY contact_id",
+    )
+    .bind(contact_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
+    for r in rows {
+        out.insert(r.get("contact_id"), Cents(r.get("pending_cents")));
+    }
+    Ok(out)
+}

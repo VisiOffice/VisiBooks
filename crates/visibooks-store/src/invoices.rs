@@ -1504,3 +1504,242 @@ pub async fn set_reminder_policy(
         .map_err(map_write_err)?;
     row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
 }
+
+// ── Public v1 API pagination, external lookup & single-line helpers (#84) ─────
+
+/// Stored invoice header paired with its contact's display name and external id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceWithContactExt {
+    pub invoice: Invoice,
+    pub contact_name: String,
+    pub contact_external_id: Option<String>,
+}
+
+/// Filter parameters for cursor-paged v1 invoice lists.
+#[derive(Debug, Default)]
+pub struct InvoicePageFilter<'a> {
+    pub status: Option<InvoiceStatus>,
+    pub contact_id: Option<Uuid>,
+    pub invoice_number: Option<&'a str>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub query: Option<&'a str>,
+}
+
+/// Lists one cursor page of invoices ordered strictly by `id ASC`. Fetches up
+/// to `limit + 1` rows so the caller can determine `has_more`.
+pub async fn list_page_by_id(
+    tx: &mut Tx,
+    filter: InvoicePageFilter<'_>,
+    after: Option<Uuid>,
+    limit: i64,
+) -> anyhow::Result<Vec<InvoiceWithContactExt>> {
+    let invoice_number = filter.invoice_number.map(str::trim).filter(|s| !s.is_empty());
+    let query_pattern = filter
+        .query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(like_substring_pattern);
+    let fetch_limit = limit.clamp(1, 100) + 1;
+
+    let sql = format!(
+        "SELECT {INVOICE_COLS_ALIASED}, c.name AS contact_name, c.external_id AS contact_external_id \
+         FROM invoices i \
+         JOIN contacts c ON c.id = i.contact_id \
+         WHERE ($1::text IS NULL OR i.status = $1) \
+           AND ($2::uuid IS NULL OR i.contact_id = $2) \
+           AND ($3::text IS NULL OR i.invoice_number = $3) \
+           AND ($4::date IS NULL OR i.issue_date >= $4) \
+           AND ($5::date IS NULL OR i.issue_date <= $5) \
+           AND ($6::text IS NULL OR COALESCE(i.invoice_number, '') ILIKE $6 ESCAPE '\\' OR c.name ILIKE $6 ESCAPE '\\') \
+           AND ($7::uuid IS NULL OR i.id > $7) \
+         ORDER BY i.id ASC \
+         LIMIT $8"
+    );
+
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(filter.status.map(InvoiceStatus::as_str))
+        .bind(filter.contact_id)
+        .bind(invoice_number)
+        .bind(filter.from)
+        .bind(filter.to)
+        .bind(query_pattern)
+        .bind(after)
+        .bind(fetch_limit)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            Ok(InvoiceWithContactExt {
+                invoice: invoice_from_row(r)?,
+                contact_name: r.get("contact_name"),
+                contact_external_id: r.get("contact_external_id"),
+            })
+        })
+        .collect()
+}
+
+pub async fn get_by_id_with_contact_ext(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<InvoiceWithContactExt>> {
+    let sql = format!(
+        "SELECT {INVOICE_COLS_ALIASED}, c.name AS contact_name, c.external_id AS contact_external_id \
+         FROM invoices i \
+         JOIN contacts c ON c.id = i.contact_id \
+         WHERE i.id = $1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref()
+        .map(|r| {
+            Ok(InvoiceWithContactExt {
+                invoice: invoice_from_row(r)?,
+                contact_name: r.get("contact_name"),
+                contact_external_id: r.get("contact_external_id"),
+            })
+        })
+        .transpose()
+}
+
+pub async fn get_by_external_id_with_contact_ext(
+    tx: &mut Tx,
+    external_id: &str,
+) -> anyhow::Result<Option<InvoiceWithContactExt>> {
+    let sql = format!(
+        "SELECT {INVOICE_COLS_ALIASED}, c.name AS contact_name, c.external_id AS contact_external_id \
+         FROM invoices i \
+         JOIN contacts c ON c.id = i.contact_id \
+         WHERE i.external_id = $1 \
+         ORDER BY i.id ASC \
+         LIMIT 1"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(external_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref()
+        .map(|r| {
+            Ok(InvoiceWithContactExt {
+                invoice: invoice_from_row(r)?,
+                contact_name: r.get("contact_name"),
+                contact_external_id: r.get("contact_external_id"),
+            })
+        })
+        .transpose()
+}
+
+pub async fn get_line_by_id(tx: &mut Tx, invoice_id: Uuid, line_id: Uuid) -> anyhow::Result<Option<InvoiceLine>> {
+    let sql = format!(
+        "SELECT {LINE_COLS} \
+         FROM invoice_lines \
+         WHERE invoice_id = $1 AND id = $2"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(invoice_id)
+        .bind(line_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(line_from_row).transpose()
+}
+
+pub async fn insert_single_line(
+    tx: &mut Tx,
+    company_id: Uuid,
+    invoice_id: Uuid,
+    line: &NewInvoiceLine<'_>,
+    now: DateTime<Utc>,
+) -> Result<InvoiceLine, WriteError> {
+    let conn = tx.acquire().await.map_err(|e| WriteError::Db(e.into()))?;
+    let mut inserted = insert_lines_conn(conn, company_id, invoice_id, std::slice::from_ref(line), now).await?;
+    Ok(inserted.pop().expect("inserted single invoice line"))
+}
+
+pub async fn update_single_line(
+    tx: &mut Tx,
+    invoice_id: Uuid,
+    line_id: Uuid,
+    line: &NewInvoiceLine<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<InvoiceLine>, WriteError> {
+    let sql = format!(
+        "UPDATE invoice_lines \
+         SET position = $3, \
+             description = $4, \
+             quantity = $5::numeric, \
+             unit_price_cents = $6, \
+             amount_cents = $7, \
+             tax_rate_id = $8, \
+             tax_amount_cents = $9, \
+             service_id = $10, \
+             revenue_account_id = $11, \
+             segment_id = $12, \
+             source = $13, \
+             external_id = $14, \
+             updated_at = $15 \
+         WHERE invoice_id = $1 AND id = $2 \
+         RETURNING {LINE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(invoice_id)
+        .bind(line_id)
+        .bind(line.position)
+        .bind(line.description)
+        .bind(line.quantity.to_string())
+        .bind(line.unit_price_cents.0)
+        .bind(line.amount_cents.0)
+        .bind(line.tax_rate_id)
+        .bind(line.tax_amount_cents.0)
+        .bind(line.service_id)
+        .bind(line.revenue_account_id)
+        .bind(line.segment_id)
+        .bind(line.source)
+        .bind(line.external_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(line_from_row).transpose().map_err(WriteError::Db)
+}
+
+pub async fn delete_single_line(tx: &mut Tx, invoice_id: Uuid, line_id: Uuid) -> Result<bool, WriteError> {
+    let res = sqlx::query("DELETE FROM invoice_lines WHERE invoice_id = $1 AND id = $2")
+        .bind(invoice_id)
+        .bind(line_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn update_draft_totals(
+    tx: &mut Tx,
+    invoice_id: Uuid,
+    subtotal_cents: Cents,
+    tax_cents: Cents,
+    total_cents: Cents,
+    balance_due_cents: Cents,
+    now: DateTime<Utc>,
+) -> Result<Option<Invoice>, WriteError> {
+    let sql = format!(
+        "UPDATE invoices \
+         SET subtotal_cents = $2, \
+             tax_cents = $3, \
+             total_cents = $4, \
+             balance_due_cents = $5, \
+             updated_at = $6 \
+         WHERE id = $1 AND status = 'draft' \
+         RETURNING {INVOICE_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(invoice_id)
+        .bind(subtotal_cents.0)
+        .bind(tax_cents.0)
+        .bind(total_cents.0)
+        .bind(balance_due_cents.0)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_write_err)?;
+    row.as_ref().map(invoice_from_row).transpose().map_err(WriteError::Db)
+}

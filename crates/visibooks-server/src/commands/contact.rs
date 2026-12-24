@@ -30,6 +30,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "contact.delete" => delete(cx, parse(input)?).await,
         "contact.duplicates" => duplicates(cx, parse(input)?).await,
         "contact.merge" => merge(cx, parse(input)?).await,
+        "contact.get_by_external_id" => get_by_external_id(cx, parse(input)?).await,
+        "contact.upsert_by_external" => upsert_by_external(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -317,8 +319,18 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     .map_err(write_err)?;
 
     let view = ContactView::from(&created);
-    cx.emit("contact.created", Some(created.id), json!({ "contact": &view }))
-        .await?;
+    // SEAM(#85): Outbound webhook `books.contact.created` derives from `contact.created`.
+    cx.emit(
+        "contact.created",
+        Some(created.id),
+        json!({
+            "contact": &view,
+            "contact_id": created.id,
+            "external_source": created.source,
+            "external_id": created.external_id,
+        }),
+    )
+    .await?;
     Ok(json!({ "contact": view }))
 }
 
@@ -837,5 +849,299 @@ async fn merge(cx: &mut Cx<'_>, input: MergeInput) -> Result<Value, CommandError
 fn record_change<T: PartialEq + Serialize>(changes: &mut Map<String, Value>, field: &str, before: &T, after: &T) {
     if before != after {
         changes.insert(field.to_owned(), json!({ "from": before, "to": after }));
+    }
+}
+
+// ── Public v1 API external lookup & upsert (#84) ──────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetByExternalIdInput {
+    external_id: String,
+}
+
+async fn get_by_external_id(cx: &mut Cx<'_>, input: GetByExternalIdInput) -> Result<Value, CommandError> {
+    let ext = contact::normalize_optional_text(Some(&input.external_id), "external_id", MAX_EXTERNAL_CHARS)
+        .map_err(validation_err)?
+        .ok_or_else(|| CommandError::Invalid("external_id must not be blank".into()))?;
+    let c = contacts::get_by_external_id(&mut cx.tx, &ext)
+        .await?
+        .ok_or(CommandError::NotFound("contact"))?;
+    Ok(json!({ "contact": ContactView::from(&c) }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertByExternalInput {
+    external_source: String,
+    external_id: String,
+    name: Option<String>,
+    contact_type: Option<ContactType>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    email: Option<Option<String>>,
+    email_recipients: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    phone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    billing_address: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    tax_id: Option<Option<String>>,
+    is_1099_eligible: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    default_expense_account_id: Option<Option<Uuid>>,
+}
+
+async fn apply_upsert_update(
+    cx: &mut Cx<'_>,
+    before: Contact,
+    input: &UpsertByExternalInput,
+) -> Result<Value, CommandError> {
+    let name = match input.name {
+        Some(ref raw) => contact::normalize_name(raw).map_err(validation_err)?,
+        None => before.name.as_str(),
+    };
+    // Never change contact_type on an existing synced contact.
+    let contact_type = before.contact_type;
+    let email = match input.email {
+        Some(ref raw) => {
+            contact::normalize_optional_text(raw.as_deref(), "email", MAX_EMAIL_CHARS).map_err(validation_err)?
+        }
+        None => before.email.clone(),
+    };
+    let email_recipients = match input.email_recipients {
+        Some(ref raw) => contact::normalize_email_recipients(raw).map_err(validation_err)?,
+        None => before.email_recipients.clone(),
+    };
+    let phone = match input.phone {
+        Some(ref raw) => {
+            contact::normalize_optional_text(raw.as_deref(), "phone", MAX_PHONE_CHARS).map_err(validation_err)?
+        }
+        None => before.phone.clone(),
+    };
+    let billing_address = match input.billing_address {
+        Some(ref raw) => contact::normalize_billing_address(raw.clone()).map_err(validation_err)?,
+        None => before.billing_address.clone(),
+    };
+    let tax_id = match input.tax_id {
+        Some(ref raw) => {
+            contact::normalize_optional_text(raw.as_deref(), "tax_id", MAX_TAX_ID_CHARS).map_err(validation_err)?
+        }
+        None => before.tax_id.clone(),
+    };
+    let is_1099_eligible = input.is_1099_eligible.unwrap_or(before.is_1099_eligible);
+    let default_expense_account_id = input
+        .default_expense_account_id
+        .unwrap_or(before.default_expense_account_id);
+
+    if default_expense_account_id != before.default_expense_account_id
+        && let Some(acct_id) = default_expense_account_id
+        && accounts::get_by_id(&mut cx.tx, acct_id).await?.is_none()
+    {
+        return Err(CommandError::refused(
+            "account_not_found",
+            "default expense account not found",
+        ));
+    }
+
+    let mut changes = Map::new();
+    record_change(&mut changes, "name", &before.name, &name.to_owned());
+    record_change(&mut changes, "email", &before.email, &email);
+    record_change(
+        &mut changes,
+        "email_recipients",
+        &before.email_recipients,
+        &email_recipients,
+    );
+    record_change(&mut changes, "phone", &before.phone, &phone);
+    record_change(
+        &mut changes,
+        "billing_address",
+        &before.billing_address,
+        &billing_address,
+    );
+    if before.tax_id != tax_id {
+        changes.insert(
+            "tax_id".into(),
+            json!({
+                "from": contact::mask_optional_tax_id(before.tax_id.as_deref()),
+                "to": contact::mask_optional_tax_id(tax_id.as_deref()),
+            }),
+        );
+    }
+    record_change(
+        &mut changes,
+        "is_1099_eligible",
+        &before.is_1099_eligible,
+        &is_1099_eligible,
+    );
+    record_change(
+        &mut changes,
+        "default_expense_account_id",
+        &before.default_expense_account_id,
+        &default_expense_account_id,
+    );
+
+    if changes.is_empty() {
+        let view = ContactView::from(&before);
+        cx.emit(
+            "contact.upsert_unchanged",
+            Some(before.id),
+            json!({
+                "contact_id": before.id,
+                "external_source": before.source,
+                "external_id": before.external_id,
+            }),
+        )
+        .await?;
+        return Ok(json!({ "contact": view, "created": false }));
+    }
+
+    let updated = contacts::update(
+        &mut cx.tx,
+        before.id,
+        UpdateContact {
+            name,
+            contact_type,
+            email: email.as_deref(),
+            email_recipients: &email_recipients,
+            phone: phone.as_deref(),
+            billing_address: &billing_address,
+            tax_id: tax_id.as_deref(),
+            is_1099_eligible,
+            default_expense_account_id,
+            source: before.source.as_deref(),
+            external_id: before.external_id.as_deref(),
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or(CommandError::NotFound("contact"))?;
+
+    let view = ContactView::from(&updated);
+    cx.emit(
+        "contact.updated",
+        Some(updated.id),
+        json!({ "contact_id": updated.id, "changes": changes }),
+    )
+    .await?;
+    Ok(json!({ "contact": view, "created": false }))
+}
+
+async fn upsert_by_external(cx: &mut Cx<'_>, input: UpsertByExternalInput) -> Result<Value, CommandError> {
+    let source = contact::normalize_optional_text(Some(&input.external_source), "external_source", MAX_EXTERNAL_CHARS)
+        .map_err(validation_err)?
+        .ok_or_else(|| CommandError::Invalid("external_source must not be blank".into()))?;
+    let external_id = contact::normalize_optional_text(Some(&input.external_id), "external_id", MAX_EXTERNAL_CHARS)
+        .map_err(validation_err)?
+        .ok_or_else(|| CommandError::Invalid("external_id must not be blank".into()))?;
+
+    if let Some(existing) =
+        contacts::get_by_source_and_external_id_for_update(&mut cx.tx, &source, &external_id).await?
+    {
+        return apply_upsert_update(cx, existing, &input).await;
+    }
+
+    // Creating requires explicit contact_type (never default silently).
+    let Some(contact_type) = input.contact_type else {
+        return Err(CommandError::refused(
+            "CONTACT_TYPE_REQUIRED",
+            "contact_type is required when creating a contact (vendor, customer, or both)",
+        ));
+    };
+
+    let raw_name = input
+        .name
+        .as_deref()
+        .ok_or_else(|| CommandError::Invalid("name is required when creating a contact".into()))?;
+    let name = contact::normalize_name(raw_name).map_err(validation_err)?;
+    let email = match input.email {
+        Some(ref raw) => {
+            contact::normalize_optional_text(raw.as_deref(), "email", MAX_EMAIL_CHARS).map_err(validation_err)?
+        }
+        None => None,
+    };
+    let email_recipients = match input.email_recipients {
+        Some(ref raw) => contact::normalize_email_recipients(raw).map_err(validation_err)?,
+        None => Vec::new(),
+    };
+    let phone = match input.phone {
+        Some(ref raw) => {
+            contact::normalize_optional_text(raw.as_deref(), "phone", MAX_PHONE_CHARS).map_err(validation_err)?
+        }
+        None => None,
+    };
+    let billing_address = match input.billing_address {
+        Some(ref raw) => contact::normalize_billing_address(raw.clone()).map_err(validation_err)?,
+        None => json!({}),
+    };
+    let tax_id = match input.tax_id {
+        Some(ref raw) => {
+            contact::normalize_optional_text(raw.as_deref(), "tax_id", MAX_TAX_ID_CHARS).map_err(validation_err)?
+        }
+        None => None,
+    };
+    let is_1099_eligible = input.is_1099_eligible.unwrap_or(false);
+    let default_expense_account_id = input.default_expense_account_id.flatten();
+
+    if let Some(acct_id) = default_expense_account_id
+        && accounts::get_by_id(&mut cx.tx, acct_id).await?.is_none()
+    {
+        return Err(CommandError::refused(
+            "account_not_found",
+            "default expense account not found",
+        ));
+    }
+
+    match contacts::create_in_savepoint(
+        &mut cx.tx,
+        cx.company_id,
+        NewContact {
+            name,
+            contact_type,
+            email: email.as_deref(),
+            email_recipients: &email_recipients,
+            phone: phone.as_deref(),
+            billing_address: &billing_address,
+            tax_id: tax_id.as_deref(),
+            is_1099_eligible,
+            default_expense_account_id,
+            source: Some(&source),
+            external_id: Some(&external_id),
+        },
+        cx.now,
+    )
+    .await
+    {
+        Ok(created) => {
+            let view = ContactView::from(&created);
+            // SEAM(#85): Outbound webhook `books.contact.created` derives from `contact.created`.
+            cx.emit(
+                "contact.created",
+                Some(created.id),
+                json!({
+                    "contact": &view,
+                    "contact_id": created.id,
+                    "external_source": created.source,
+                    "external_id": created.external_id,
+                }),
+            )
+            .await?;
+            Ok(json!({ "contact": view, "created": true }))
+        }
+        Err(WriteError::DuplicateExternalId) => {
+            // Concurrent insert of the same (source, external_id): re-lock and update.
+            if let Some(existing) =
+                contacts::get_by_source_and_external_id_for_update(&mut cx.tx, &source, &external_id).await?
+            {
+                return apply_upsert_update(cx, existing, &input).await;
+            }
+            Err(CommandError::conflict_with(
+                "EXTERNAL_ID_TAKEN",
+                format!("external_id {external_id} already belongs to a different source in this entity"),
+                Map::new(),
+            ))
+        }
+        Err(e) => Err(write_err(e)),
     }
 }
