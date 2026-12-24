@@ -8,6 +8,7 @@ pub mod agent_proposals;
 pub mod agent_sessions;
 pub mod attachments;
 pub mod bill_sequences;
+pub mod billing_plans;
 pub mod bills;
 pub mod business_contexts;
 pub mod clearing_settlements;
@@ -184,5 +185,8 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(clearing_settlements::ClearingSettlementsImporter),
         Box::new(payvy_receipts::PayvyReceiptsImporter),
         Box::new(statement_schedules::StatementSchedulesImporter),
+        Box::new(billing_plans::BillingPlansImporter),
+        Box::new(billing_plans::BillingPlanSegmentsImporter),
+        Box::new(billing_plans::ScheduledInvoicesImporter),
     ]
 }

@@ -14,6 +14,7 @@ mod attachment;
 pub mod automation;
 mod bank_transaction;
 mod bill;
+mod billing_plan;
 mod business_context;
 mod chart;
 mod clearing;
@@ -808,6 +809,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "bank_transaction" => bank_transaction::run(cx, name, input).await,
         "business_context" => business_context::run(cx, name, input).await,
         "bill" => bill::run(cx, name, input).await,
+        "billing_plan" | "scheduled_invoice" => billing_plan::run(cx, name, input).await,
         "chart" => chart::run(cx, name, input).await,
         "clearing" => clearing::run(cx, name, input).await,
         "company" | "event" => company::run(cx, name, input).await,

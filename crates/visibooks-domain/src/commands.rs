@@ -16,6 +16,7 @@ mod attachment;
 mod automation;
 mod bank_transaction;
 mod bill;
+mod billing_plan;
 mod business_context;
 mod chart;
 mod clearing;
@@ -52,6 +53,7 @@ mod reminder;
 mod reminder_policy;
 mod report;
 mod rule;
+mod scheduled_invoice;
 mod search;
 mod segment;
 mod service;
@@ -123,6 +125,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     automation::COMMANDS,
     bank_transaction::COMMANDS,
     bill::COMMANDS,
+    billing_plan::COMMANDS,
     business_context::COMMANDS,
     chart::COMMANDS,
     clearing::COMMANDS,
@@ -159,6 +162,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     reminder_policy::COMMANDS,
     report::COMMANDS,
     rule::COMMANDS,
+    scheduled_invoice::COMMANDS,
     search::COMMANDS,
     segment::COMMANDS,
     service::COMMANDS,

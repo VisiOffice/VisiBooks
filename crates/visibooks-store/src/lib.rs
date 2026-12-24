@@ -12,6 +12,7 @@ pub mod ar_aging;
 pub mod attachments;
 pub mod automation;
 pub mod bank_transactions;
+pub mod billing_plans;
 pub mod bills;
 pub mod business_contexts;
 pub mod clearing;
