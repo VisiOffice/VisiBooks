@@ -67,6 +67,7 @@ pub mod service;
 pub mod ses_sns;
 pub mod settings;
 pub mod sigv4;
+pub mod statement_schedule;
 pub mod stripe_connect;
 pub mod stripe_payout;
 pub mod suite_membership;

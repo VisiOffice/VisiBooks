@@ -8,6 +8,7 @@ use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::outbox::OutboxRetryWorker;
+use visibooks_server::statement_scheduler::StatementScheduleWorker;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::stripe_connect::{
     DEFAULT_STRIPE_CONNECT_BASE_URL, HttpStripeConnect, StripeConnect, StripeConnectHttpConfig,
@@ -549,6 +550,7 @@ async fn main() -> anyhow::Result<()> {
         .is_some()
         .then(|| MembershipReconciler::start(state.clone()));
     let outbox_worker = OutboxRetryWorker::start(state.clone());
+    let statement_schedule_worker = StatementScheduleWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -556,6 +558,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    statement_schedule_worker.close().await;
     outbox_worker.close().await;
     if let Some(rec) = reconciler {
         rec.close().await;

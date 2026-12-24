@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use visibooks_domain::mail::{InvoiceSendStatus, retry_backoff_seconds};
 use visibooks_store::events::{self, ActorKind, NewEvent};
-use visibooks_store::{Tx, invoices, mail as mail_store};
+use visibooks_store::{Tx, invoices, mail as mail_store, statement_schedules as store_schedules};
 
 use crate::commands::CommandError;
 use crate::mailer::OutboundEmail;
@@ -170,7 +170,16 @@ pub enum OutboxDispatchKind {
     InvoiceSend,
     InvoiceAutoSend,
     ContactStatementSend,
-    ContactStatementBulkItem { contact_id: Uuid, contact_name: String },
+    ContactStatementBulkItem {
+        contact_id: Uuid,
+        contact_name: String,
+    },
+    ContactStatementScheduleItem {
+        run_id: Uuid,
+        schedule_id: Uuid,
+        contact_id: Uuid,
+        contact_name: String,
+    },
 }
 
 /// Summary of one [`process_due_outbox`] pass.
@@ -403,6 +412,7 @@ pub(crate) async fn dispatch_post_commit_outbox(
     events_list: &mut Vec<i64>,
 ) -> Result<(), CommandError> {
     let mut bulk_refunded = false;
+    let mut schedule_refunded = false;
 
     for dispatch in dispatches {
         let outcome = deliver_outbox_row(state, company_id, dispatch.outbox_id, now, actor)
@@ -624,7 +634,119 @@ pub(crate) async fn dispatch_post_commit_outbox(
                     OutboxDeliveryOutcome::AlreadyHandled => {}
                 }
             }
+            OutboxDispatchKind::ContactStatementScheduleItem {
+                run_id,
+                schedule_id: _,
+                contact_id,
+                contact_name,
+            } => {
+                let target_outbox = dispatch.outbox_id.to_string();
+                let target_run = run_id.to_string();
+                match outcome {
+                    OutboxDeliveryOutcome::Sent {
+                        provider_message_id, ..
+                    } => {
+                        if let Some(runs) = value.get_mut("runs").and_then(Value::as_array_mut) {
+                            for run in runs.iter_mut() {
+                                if run.get("id").and_then(Value::as_str) == Some(target_run.as_str())
+                                    && let Some(arr) = run.get_mut("sent").and_then(Value::as_array_mut)
+                                {
+                                    for item in arr.iter_mut() {
+                                        if item.get("outbox_id").and_then(Value::as_str) == Some(target_outbox.as_str())
+                                            && let Some(obj) = item.as_object_mut()
+                                        {
+                                            obj.insert("provider_message_id".into(), json!(provider_message_id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutboxDeliveryOutcome::QueuedRetry {
+                        attempts,
+                        next_attempt_at,
+                        error,
+                        ..
+                    } => {
+                        if let Some(runs) = value.get_mut("runs").and_then(Value::as_array_mut) {
+                            for run in runs.iter_mut() {
+                                if run.get("id").and_then(Value::as_str) == Some(target_run.as_str())
+                                    && let Some(arr) = run.get_mut("sent").and_then(Value::as_array_mut)
+                                {
+                                    for item in arr.iter_mut() {
+                                        if item.get("outbox_id").and_then(Value::as_str) == Some(target_outbox.as_str())
+                                            && let Some(obj) = item.as_object_mut()
+                                        {
+                                            obj.insert("queued".into(), json!(true));
+                                            obj.insert("status".into(), json!("pending"));
+                                            obj.insert("attempts".into(), json!(attempts));
+                                            obj.insert("next_attempt_at".into(), json!(next_attempt_at));
+                                            obj.insert("error".into(), json!(error));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutboxDeliveryOutcome::Failed { error, suppressed, .. } => {
+                        schedule_refunded = true;
+                        let code = if suppressed {
+                            "recipient_suppressed"
+                        } else {
+                            "email_delivery_failed"
+                        };
+                        let skipped_entry = json!({
+                            "contact_id": contact_id,
+                            "contact_name": contact_name,
+                            "code": code,
+                            "reason": error,
+                        });
+                        let mut tx = state.store.begin(company_id).await?;
+                        store_schedules::record_post_commit_delivery_failure(&mut tx, run_id, &skipped_entry, now)
+                            .await?;
+                        tx.commit().await?;
+
+                        if let Some(runs) = value.get_mut("runs").and_then(Value::as_array_mut) {
+                            for run in runs.iter_mut() {
+                                if run.get("id").and_then(Value::as_str) == Some(target_run.as_str()) {
+                                    if let Some(arr) = run.get_mut("sent").and_then(Value::as_array_mut) {
+                                        arr.retain(|item| {
+                                            item.get("outbox_id").and_then(Value::as_str)
+                                                != Some(target_outbox.as_str())
+                                        });
+                                    }
+                                    if let Some(arr) = run.get_mut("skipped").and_then(Value::as_array_mut) {
+                                        arr.push(skipped_entry.clone());
+                                    }
+                                    if let Some(obj) = run.as_object_mut() {
+                                        let sent_len =
+                                            obj.get("sent").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+                                        let skipped_len =
+                                            obj.get("skipped").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+                                        obj.insert("sent_count".into(), json!(sent_len));
+                                        obj.insert("skipped_count".into(), json!(skipped_len));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutboxDeliveryOutcome::AlreadyHandled => {}
+                }
+            }
         }
+    }
+
+    if schedule_refunded && let Some(obj) = value.as_object_mut() {
+        let mut total_sent = 0usize;
+        let mut total_skipped = 0usize;
+        if let Some(runs) = obj.get("runs").and_then(Value::as_array) {
+            for run in runs {
+                total_sent += run.get("sent_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                total_skipped += run.get("skipped_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+            }
+        }
+        obj.insert("sent_count".into(), json!(total_sent));
+        obj.insert("skipped_count".into(), json!(total_skipped));
     }
 
     if bulk_refunded && let Some(obj) = value.as_object_mut() {

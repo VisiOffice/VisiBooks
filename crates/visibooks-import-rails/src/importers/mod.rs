@@ -42,6 +42,7 @@ pub mod rules;
 pub mod segments;
 pub mod services;
 pub mod settings;
+pub mod statement_schedules;
 pub mod tax_documents;
 pub mod tax_rates;
 pub mod transaction_matches;
@@ -177,5 +178,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(credit_notes::CreditNoteApplicationsImporter),
         Box::new(clearing_settlements::ClearingSettlementsImporter),
         Box::new(payvy_receipts::PayvyReceiptsImporter),
+        Box::new(statement_schedules::StatementSchedulesImporter),
     ]
 }
