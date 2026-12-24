@@ -35,6 +35,7 @@ pub mod insurance_policy;
 pub mod invariants;
 pub mod inventory;
 pub mod invoice;
+pub mod invoice_payment_match;
 pub mod invoice_pdf;
 pub mod job_transactions;
 pub mod ledger;

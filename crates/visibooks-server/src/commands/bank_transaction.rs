@@ -11,7 +11,8 @@ use visibooks_domain::bank_transaction::{
     TransactionSuggestions, UNIMPLEMENTED_SUGGESTION_ENGINES,
 };
 use visibooks_domain::categorization::{
-    self, BankRowInput, CategorizationAccount, CategorizationError, CategorizationSpec, SplitLineSpec,
+    self, BankRowInput, CategorizationAccount, CategorizationError, CategorizationSpec, ControlAccountPolicy,
+    SplitLineSpec,
 };
 use visibooks_domain::connection::Provider;
 use visibooks_domain::feed_health as domain_feed_health;
@@ -52,6 +53,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "bank_transaction.match_candidates" | "bank_transaction.match" => {
             super::existing_entry_match::run(cx, name, input).await
         }
+        "bank_transaction.invoice_candidates"
+        | "bank_transaction.apply_invoice_payment"
+        | "bank_transaction.apply_payment_return" => super::invoice_payment_match::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1110,6 +1114,20 @@ pub(crate) async fn categorize_row(
     categorization: Categorization,
     lineage: CategorizationLineage,
 ) -> Result<CategorizeOutcome, CommandError> {
+    categorize_row_with_policy(cx, row, categorization, lineage, ControlAccountPolicy::Refused).await
+}
+
+/// Same single posting path as [`categorize_row`], parameterized by
+/// [`ControlAccountPolicy`] so invoice-payment and payment-return matchers
+/// post through the exact same categorizer and lineage recorder while direct
+/// categorization keeps refusing AR/AP control accounts.
+pub(crate) async fn categorize_row_with_policy(
+    cx: &mut Cx<'_>,
+    row: &ImportedTransaction,
+    categorization: Categorization,
+    lineage: CategorizationLineage,
+    control_policy: ControlAccountPolicy,
+) -> Result<CategorizeOutcome, CommandError> {
     if row.status != TransactionStatus::Pending {
         return Err(cat_err(CategorizationError::NotPending(row.status)));
     }
@@ -1171,8 +1189,13 @@ pub(crate) async fn categorize_row(
         feed_gl_account: Some(to_cat_account(bank_acct)),
         description: row.description.as_deref(),
     };
-    let built =
-        categorization::build_categorization(&bank_row, &spec, categorization.memo.as_deref()).map_err(cat_err)?;
+    let built = categorization::build_categorization_with_policy(
+        &bank_row,
+        &spec,
+        categorization.memo.as_deref(),
+        control_policy,
+    )
+    .map_err(cat_err)?;
 
     if let Some(cid) = categorization.contact_id {
         contact::ensure_active_contacts(cx, [cid]).await?;

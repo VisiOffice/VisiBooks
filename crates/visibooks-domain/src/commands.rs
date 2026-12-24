@@ -34,6 +34,7 @@ mod fixed_asset;
 mod insurance_policy;
 mod inventory_item;
 mod invoice;
+mod invoice_payment_match;
 mod journal;
 mod ledger;
 mod ledger_export;
@@ -137,6 +138,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     insurance_policy::COMMANDS,
     inventory_item::COMMANDS,
     invoice::COMMANDS,
+    invoice_payment_match::COMMANDS,
     journal::COMMANDS,
     ledger::COMMANDS,
     ledger_export::COMMANDS,

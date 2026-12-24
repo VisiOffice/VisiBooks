@@ -143,11 +143,37 @@ pub const fn is_ar_or_ap_sub_type(sub_type: Option<AccountSubType>) -> bool {
     )
 }
 
+/// Policy governing whether AR/AP control accounts may appear as categorization
+/// targets.
+///
+/// Direct bank categorization (`bank_transaction.categorize`, rules, proposals,
+/// bulk categorize) ALWAYS uses [`ControlAccountPolicy::Refused`] so control
+/// accounts never move without subledger payment applications.
+/// [`ControlAccountPolicy::AllowAccountsReceivable`] is reserved strictly for
+/// invoice-payment and payment-return matchers (`bank_transaction.apply_invoice_payment`,
+/// `bank_transaction.apply_payment_return`) that record payment applications in
+/// the same transaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ControlAccountPolicy {
+    #[default]
+    Refused,
+    AllowAccountsReceivable,
+}
+
 /// Validates a target category account against activity, self-posting, and
 /// AR/AP control-account rules.
 pub fn validate_target_account(
     account: CategorizationAccount,
     feed_gl_account_id: Uuid,
+) -> Result<(), CategorizationError> {
+    validate_target_account_with_policy(account, feed_gl_account_id, ControlAccountPolicy::Refused)
+}
+
+/// Validates a target category account under an explicit [`ControlAccountPolicy`].
+pub fn validate_target_account_with_policy(
+    account: CategorizationAccount,
+    feed_gl_account_id: Uuid,
+    policy: ControlAccountPolicy,
 ) -> Result<(), CategorizationError> {
     if !account.active {
         return Err(CategorizationError::AccountInactive);
@@ -155,10 +181,14 @@ pub fn validate_target_account(
     if account.id == feed_gl_account_id {
         return Err(CategorizationError::SameAsFeedAccount);
     }
-    if let Some(sub_type) = account.sub_type
-        && is_ar_or_ap_sub_type(Some(sub_type))
-    {
-        return Err(CategorizationError::ControlAccountNotAllowed { sub_type });
+    if let Some(sub_type) = account.sub_type {
+        let refused = match policy {
+            ControlAccountPolicy::Refused => is_ar_or_ap_sub_type(Some(sub_type)),
+            ControlAccountPolicy::AllowAccountsReceivable => sub_type == AccountSubType::AccountsPayable,
+        };
+        if refused {
+            return Err(CategorizationError::ControlAccountNotAllowed { sub_type });
+        }
     }
     Ok(())
 }
@@ -203,6 +233,16 @@ pub fn build_categorization(
     spec: &CategorizationSpec<'_>,
     explicit_memo: Option<&str>,
 ) -> Result<BuiltCategorization, CategorizationError> {
+    build_categorization_with_policy(row, spec, explicit_memo, ControlAccountPolicy::Refused)
+}
+
+/// Same as [`build_categorization`] with an explicit [`ControlAccountPolicy`].
+pub fn build_categorization_with_policy(
+    row: &BankRowInput<'_>,
+    spec: &CategorizationSpec<'_>,
+    explicit_memo: Option<&str>,
+    policy: ControlAccountPolicy,
+) -> Result<BuiltCategorization, CategorizationError> {
     if row.status != TransactionStatus::Pending {
         return Err(CategorizationError::NotPending(row.status));
     }
@@ -231,7 +271,7 @@ pub fn build_categorization(
 
     match spec {
         CategorizationSpec::Single { account, segments } => {
-            validate_target_account(*account, feed_gl.id)?;
+            validate_target_account_with_policy(*account, feed_gl.id, policy)?;
             lines.push(BuiltLine {
                 position: 2,
                 account_id: account.id,
@@ -251,7 +291,7 @@ pub fn build_categorization(
 
             let mut signed_sum: i128 = 0;
             for (idx, split) in splits.iter().enumerate() {
-                validate_target_account(split.account, feed_gl.id)?;
+                validate_target_account_with_policy(split.account, feed_gl.id, policy)?;
                 if split.amount == Cents::ZERO {
                     return Err(CategorizationError::ZeroSplitAmount { line: idx + 1 });
                 }
@@ -831,5 +871,70 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn allow_ar_policy_permits_ar_but_still_refuses_ap_and_self_posting() {
+        let bank = acct(Some(AccountSubType::Bank));
+        let ar = acct(Some(AccountSubType::AccountsReceivable));
+        let ap = acct(Some(AccountSubType::AccountsPayable));
+        let fee = acct(Some(AccountSubType::OtherExpense));
+
+        // AR allowed in single mode under AllowAccountsReceivable.
+        let built = build_categorization_with_policy(
+            &pending_row(10_000, bank, Some("Customer ACH")),
+            &CategorizationSpec::Single {
+                account: ar,
+                segments: Vec::new(),
+            },
+            Some("Payment for Invoice INV-0001"),
+            ControlAccountPolicy::AllowAccountsReceivable,
+        )
+        .unwrap();
+        assert_eq!(built.lines[0].side, Side::Debit);
+        assert_eq!(built.lines[1].account_id, ar.id);
+        assert_eq!(built.lines[1].side, Side::Credit);
+
+        // AR + negative fee split (short payment write-off) balances cleanly.
+        let short_built = build_categorization_with_policy(
+            &pending_row(9_500, bank, Some("Wire net of fee")),
+            &CategorizationSpec::Splits {
+                lines: vec![
+                    SplitLineSpec {
+                        account: ar,
+                        amount: Cents(10_000),
+                        memo: Some("Applied to INV-0001"),
+                        segments: Vec::new(),
+                    },
+                    SplitLineSpec {
+                        account: fee,
+                        amount: Cents(-500),
+                        memo: Some("Wire fee write-off"),
+                        segments: Vec::new(),
+                    },
+                ],
+                default_segments: Vec::new(),
+            },
+            None,
+            ControlAccountPolicy::AllowAccountsReceivable,
+        )
+        .unwrap();
+        assert_eq!(short_built.total_debits, Cents(10_000));
+        assert_eq!(short_built.total_credits, Cents(10_000));
+        assert_eq!(short_built.lines[1].side, Side::Credit);
+        assert_eq!(short_built.lines[2].side, Side::Debit);
+
+        // AP is STILL refused even under AllowAccountsReceivable.
+        let ap_err = build_categorization_with_policy(
+            &pending_row(-5_000, bank, None),
+            &CategorizationSpec::Single {
+                account: ap,
+                segments: Vec::new(),
+            },
+            None,
+            ControlAccountPolicy::AllowAccountsReceivable,
+        )
+        .unwrap_err();
+        assert_eq!(ap_err.code(), "control_account_not_allowed");
     }
 }
