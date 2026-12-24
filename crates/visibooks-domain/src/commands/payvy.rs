@@ -58,6 +58,28 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":100},"after":{"type":"string","format":"uuid"}}}"#,
     },
-    // SEAM(#96): Add payvy.post_vendor_payment, payvy.set_vendor_payment_bank_reference,
-    // and payvy.void_vendor_payment here in #96.
+    CommandSpec {
+        name: "payvy.post_vendor_payment",
+        summary: "Idempotently record, apply, and post a confirmed Payvy vendor payment keyed by external_id.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["external_id","payment"],"properties":{"external_id":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[A-Za-z0-9:_-]+$"},"payment":{"type":"object"}}}"#,
+    },
+    CommandSpec {
+        name: "payvy.set_vendor_payment_bank_reference",
+        summary: "Set the bank reference once on a Payvy-recorded vendor payment without replacing a different existing reference.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["external_id","bank_reference"],"properties":{"external_id":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[A-Za-z0-9:_-]+$"},"bank_reference":{"type":"string","minLength":1,"maxLength":200}}}"#,
+    },
+    CommandSpec {
+        name: "payvy.void_vendor_payment",
+        summary: "Idempotently void a Payvy-recorded vendor payment by external_id or vendor_payment_id, reversing its clearing journal and voiding its bill applications.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"external_id":{"type":"string","minLength":1,"maxLength":200,"pattern":"^[A-Za-z0-9:_-]+$"},"vendor_payment_id":{"type":"string","format":"uuid"}}}"#,
+    },
 ];

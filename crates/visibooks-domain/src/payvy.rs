@@ -18,13 +18,16 @@ use uuid::Uuid;
 use crate::Cents;
 use crate::account::ParseEnumError;
 use crate::bill::{MAX_DESCRIPTION_CHARS, MAX_VENDOR_INVOICE_NUMBER_CHARS};
+use crate::vendor_payment::{MAX_REFERENCE_CHARS, VendorPaymentMethod};
 
 pub const EXTERNAL_SOURCE_PAYVY: &str = "payvy";
+pub const PAYVY_END_REASON_PAYMENT_VOIDED: &str = "payvy_payment_voided";
 pub const MAX_EXTERNAL_ID_LEN: usize = 200;
 pub const MAX_DOCUMENT_URL_BYTES: usize = 2048;
 pub const MAX_NOTES_BYTES: usize = 4000;
 pub const MAX_DESCRIPTION_BYTES: usize = 4000;
 pub const MAX_BILL_LINES: usize = 500;
+pub const MAX_PAYMENT_APPLICATIONS: usize = 500;
 pub const DEFAULT_CATALOG_PAGE_LIMIT: i64 = 25;
 pub const MAX_CATALOG_PAGE_LIMIT: i64 = 100;
 
@@ -69,9 +72,8 @@ impl PayvyReceiptKind {
     ///
     /// - For [`PayvyReceiptKind::Bill`]: `document_url` is rotating evidence,
     ///   never part of the financial body.
-    /// - SEAM(#96): For [`PayvyReceiptKind::VendorPayment`]: `bank_reference`
-    ///   is transport metadata learned after posting and excluded from the
-    ///   financial hash.
+    /// - For [`PayvyReceiptKind::VendorPayment`]: `bank_reference` is transport
+    ///   metadata learned after posting and excluded from the financial hash.
     pub const fn excluded_hash_fields(self) -> &'static [&'static str] {
         match self {
             PayvyReceiptKind::Bill => &["document_url"],
@@ -679,6 +681,191 @@ pub fn validate_bill_body(body: &Map<String, Value>) -> Result<ParsedPayvyBill, 
     })
 }
 
+/// Validated, normalized vendor-payment payload ready for ledger lookups,
+/// application, and clearing GL posting.
+///
+/// `applications` is guaranteed non-empty (`1..=500`), sorted ascending by
+/// `bill_id` (matching canonical lock ordering), deduplicated, and summing
+/// exactly to `amount_cents`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPayvyVendorPayment {
+    pub contact_id: Uuid,
+    pub bank_account_id: Uuid,
+    pub method: VendorPaymentMethod,
+    pub paid_on: NaiveDate,
+    pub currency: String,
+    pub amount_cents: Cents,
+    pub bank_reference: Option<String>,
+    pub applications: Vec<ParsedPayvyPaymentApplication>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPayvyPaymentApplication {
+    pub bill_id: Uuid,
+    pub amount_cents: Cents,
+}
+
+const PAYMENT_ALLOWED_FIELDS: &[&str] = &[
+    "contact_id",
+    "bank_account_id",
+    "method",
+    "paid_on",
+    "currency",
+    "amount_cents",
+    "bank_reference",
+    "applications",
+];
+
+const PAYMENT_REQUIRED_FIELDS: &[&str] = &[
+    "contact_id",
+    "bank_account_id",
+    "method",
+    "paid_on",
+    "currency",
+    "amount_cents",
+    "applications",
+];
+
+const APPLICATION_ALLOWED_FIELDS: &[&str] = &["bill_id", "amount_cents"];
+const APPLICATION_REQUIRED_FIELDS: &[&str] = &["bill_id", "amount_cents"];
+
+/// Parses the Payvy ledger payment method (`ach`, `check`, `wire`, `card`,
+/// `other`). Payvy maps domestic wire to `wire` and real-time payment to
+/// `other`; `cash` and unknown values are refused.
+pub fn parse_payvy_payment_method(raw: &str) -> Result<VendorPaymentMethod, PayvyRefusal> {
+    match raw {
+        "ach" => Ok(VendorPaymentMethod::Ach),
+        "check" => Ok(VendorPaymentMethod::Check),
+        "wire" => Ok(VendorPaymentMethod::Wire),
+        "card" => Ok(VendorPaymentMethod::Card),
+        "other" => Ok(VendorPaymentMethod::Other),
+        _ => Err(PayvyRefusal::new(
+            PayvyErrorCode::ValidationError,
+            "Unsupported payment method",
+        )),
+    }
+}
+
+/// Validates a non-null Payvy `bank_reference` string: must be a non-blank
+/// string within [`MAX_REFERENCE_CHARS`] characters.
+pub fn validate_bank_reference_value(val: &Value) -> Result<String, PayvyRefusal> {
+    let Some(s) = val.as_str() else {
+        return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid text field"));
+    };
+    validate_bank_reference(s)
+}
+
+/// Validates a Payvy `bank_reference` string: must be non-blank and within
+/// [`MAX_REFERENCE_CHARS`] characters (matching the `vendor_payments` schema).
+pub fn validate_bank_reference(raw: &str) -> Result<String, PayvyRefusal> {
+    if raw.chars().count() > MAX_REFERENCE_CHARS {
+        return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Invalid text field"));
+    }
+    if raw.trim().is_empty() {
+        return Err(PayvyRefusal::new(
+            PayvyErrorCode::ValidationError,
+            "Bank reference cannot be blank",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Validates a Payvy vendor-payment body.
+///
+/// Enforces exact allowed/required fields, USD-only currency, Payvy payment
+/// methods (`ach`, `check`, `wire`, `card`, `other`), ISO `paid_on`, positive
+/// integer `amount_cents`, optional non-blank `bank_reference`, and 1..=500
+/// unique bill applications summing exactly to `amount_cents` (returned sorted
+/// ascending by `bill_id`).
+pub fn validate_vendor_payment_body(body: &Map<String, Value>) -> Result<ParsedPayvyVendorPayment, PayvyRefusal> {
+    check_fields(body, PAYMENT_ALLOWED_FIELDS, PAYMENT_REQUIRED_FIELDS)?;
+
+    let contact_id = parse_uuid_field(&body["contact_id"], "contact_id")?;
+    let bank_account_id = parse_uuid_field(&body["bank_account_id"], "bank_account_id")?;
+
+    let currency = match body["currency"].as_str() {
+        Some("USD") => "USD".to_owned(),
+        _ => {
+            return Err(PayvyRefusal::new(
+                PayvyErrorCode::Currency,
+                "This integration currently supports USD only",
+            ));
+        }
+    };
+
+    let method = match body["method"].as_str() {
+        Some(raw) => parse_payvy_payment_method(raw)?,
+        None => {
+            return Err(PayvyRefusal::new(
+                PayvyErrorCode::ValidationError,
+                "Unsupported payment method",
+            ));
+        }
+    };
+
+    let paid_on = parse_iso_date(&body["paid_on"])?;
+    let amount_cents = parse_positive_cents(&body["amount_cents"], "amount_cents")?;
+
+    let bank_reference = match body.get("bank_reference") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(validate_bank_reference_value(v)?),
+    };
+
+    let raw_apps = body["applications"].as_array().ok_or_else(|| {
+        PayvyRefusal::new(
+            PayvyErrorCode::ValidationError,
+            format!("Provide 1 to {MAX_PAYMENT_APPLICATIONS} applications"),
+        )
+    })?;
+    if raw_apps.is_empty() || raw_apps.len() > MAX_PAYMENT_APPLICATIONS {
+        return Err(PayvyRefusal::new(
+            PayvyErrorCode::ValidationError,
+            format!("Provide 1 to {MAX_PAYMENT_APPLICATIONS} applications"),
+        ));
+    }
+
+    let mut applications = Vec::with_capacity(raw_apps.len());
+    let mut app_sum = Cents::ZERO;
+    for raw_app in raw_apps {
+        let Some(app_obj) = raw_app.as_object() else {
+            return Err(PayvyRefusal::new(PayvyErrorCode::ValidationError, "Expected an object"));
+        };
+        check_fields(app_obj, APPLICATION_ALLOWED_FIELDS, APPLICATION_REQUIRED_FIELDS)?;
+        let bill_id = parse_uuid_field(&app_obj["bill_id"], "bill_id")?;
+        let app_amount = parse_positive_cents(&app_obj["amount_cents"], "amount_cents")?;
+        app_sum = app_sum.checked_add(app_amount).ok_or_else(|| {
+            PayvyRefusal::new(
+                PayvyErrorCode::ValidationError,
+                "Applications must be unique and total the payment",
+            )
+        })?;
+        applications.push(ParsedPayvyPaymentApplication {
+            bill_id,
+            amount_cents: app_amount,
+        });
+    }
+
+    applications.sort_by_key(|a| a.bill_id);
+    let has_duplicate = applications.windows(2).any(|w| w[0].bill_id == w[1].bill_id);
+    if has_duplicate || app_sum != amount_cents {
+        return Err(PayvyRefusal::new(
+            PayvyErrorCode::ValidationError,
+            "Applications must be unique and total the payment",
+        ));
+    }
+
+    Ok(ParsedPayvyVendorPayment {
+        contact_id,
+        bank_account_id,
+        method,
+        paid_on,
+        currency,
+        amount_cents,
+        bank_reference,
+        applications,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,6 +1070,143 @@ mod tests {
         assert_eq!(
             validate_bill_body(bad_sp.as_object().unwrap()).unwrap_err().code,
             PayvyErrorCode::ValidationError
+        );
+    }
+
+    #[test]
+    fn vendor_payment_validation_enforces_methods_currency_reference_and_applications() {
+        let vendor = Uuid::now_v7();
+        let bank = Uuid::now_v7();
+        let bill_a = Uuid::from_u128(10);
+        let bill_b = Uuid::from_u128(20);
+
+        let valid = json!({
+            "contact_id": vendor,
+            "bank_account_id": bank,
+            "method": "ach",
+            "paid_on": "2026-11-12",
+            "currency": "USD",
+            "amount_cents": 50000,
+            "applications": [
+                { "bill_id": bill_b, "amount_cents": 20000 },
+                { "bill_id": bill_a, "amount_cents": 30000 }
+            ]
+        });
+
+        let parsed = validate_vendor_payment_body(valid.as_object().unwrap()).unwrap();
+        assert_eq!(parsed.method, VendorPaymentMethod::Ach);
+        assert_eq!(parsed.amount_cents, Cents(50_000));
+        assert_eq!(parsed.bank_reference, None);
+        // Sorted ascending by bill_id.
+        assert_eq!(parsed.applications[0].bill_id, bill_a);
+        assert_eq!(parsed.applications[1].bill_id, bill_b);
+
+        // All five supported methods pass; cash and unknown fail.
+        for (raw, expected) in [
+            ("ach", VendorPaymentMethod::Ach),
+            ("check", VendorPaymentMethod::Check),
+            ("wire", VendorPaymentMethod::Wire),
+            ("card", VendorPaymentMethod::Card),
+            ("other", VendorPaymentMethod::Other),
+        ] {
+            let mut m = valid.clone();
+            m["method"] = json!(raw);
+            assert_eq!(validate_vendor_payment_body(m.as_object().unwrap()).unwrap().method, expected);
+        }
+        for bad_method in ["cash", "domestic_wire", "real_time_payment", "unsupported"] {
+            let mut m = valid.clone();
+            m["method"] = json!(bad_method);
+            assert_eq!(
+                validate_vendor_payment_body(m.as_object().unwrap()).unwrap_err().code,
+                PayvyErrorCode::ValidationError
+            );
+        }
+
+        // Non-USD -> CURRENCY.
+        let mut eur = valid.clone();
+        eur["currency"] = json!("EUR");
+        assert_eq!(
+            validate_vendor_payment_body(eur.as_object().unwrap()).unwrap_err().code,
+            PayvyErrorCode::Currency
+        );
+
+        // Sum mismatch -> VALIDATION_ERROR.
+        let mut bad_sum = valid.clone();
+        bad_sum["amount_cents"] = json!(50001);
+        assert_eq!(
+            validate_vendor_payment_body(bad_sum.as_object().unwrap()).unwrap_err().code,
+            PayvyErrorCode::ValidationError
+        );
+
+        // Duplicate bill_id -> VALIDATION_ERROR.
+        let mut dup = valid.clone();
+        dup["applications"] = json!([
+            { "bill_id": bill_a, "amount_cents": 25000 },
+            { "bill_id": bill_a, "amount_cents": 25000 }
+        ]);
+        assert_eq!(
+            validate_vendor_payment_body(dup.as_object().unwrap()).unwrap_err().code,
+            PayvyErrorCode::ValidationError
+        );
+
+        // Empty or >500 applications -> VALIDATION_ERROR.
+        let mut empty = valid.clone();
+        empty["applications"] = json!([]);
+        assert_eq!(
+            validate_vendor_payment_body(empty.as_object().unwrap()).unwrap_err().code,
+            PayvyErrorCode::ValidationError
+        );
+
+        let apps_500: Vec<Value> = (1..=500u128)
+            .map(|i| json!({ "bill_id": Uuid::from_u128(1000 + i), "amount_cents": 100 }))
+            .collect();
+        let mut max_ok = valid.clone();
+        max_ok["amount_cents"] = json!(50000);
+        max_ok["applications"] = Value::Array(apps_500.clone());
+        assert_eq!(
+            validate_vendor_payment_body(max_ok.as_object().unwrap())
+                .unwrap()
+                .applications
+                .len(),
+            500
+        );
+
+        let mut apps_501 = apps_500;
+        apps_501.push(json!({ "bill_id": Uuid::from_u128(2000), "amount_cents": 100 }));
+        let mut too_many = valid.clone();
+        too_many["amount_cents"] = json!(50100);
+        too_many["applications"] = Value::Array(apps_501);
+        assert_eq!(
+            validate_vendor_payment_body(too_many.as_object().unwrap())
+                .unwrap_err()
+                .code,
+            PayvyErrorCode::ValidationError
+        );
+
+        // Blank or over-length bank_reference -> VALIDATION_ERROR.
+        for bad_ref in [json!(""), json!("   "), json!(123), json!("x".repeat(MAX_REFERENCE_CHARS + 1))] {
+            let mut b = valid.clone();
+            b["bank_reference"] = bad_ref;
+            assert_eq!(
+                validate_vendor_payment_body(b.as_object().unwrap()).unwrap_err().code,
+                PayvyErrorCode::ValidationError
+            );
+        }
+
+        // Unknown top-level or application field -> VALIDATION_ERROR.
+        let mut unknown = valid.clone();
+        unknown["extra"] = json!(1);
+        assert_eq!(
+            validate_vendor_payment_body(unknown.as_object().unwrap()).unwrap_err().code,
+            PayvyErrorCode::ValidationError
+        );
+
+        // Missing required field -> MISSING_FIELD.
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("paid_on");
+        assert_eq!(
+            validate_vendor_payment_body(missing.as_object().unwrap()).unwrap_err().code,
+            PayvyErrorCode::MissingField
         );
     }
 

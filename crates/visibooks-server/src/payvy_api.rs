@@ -45,12 +45,26 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/books/payvy/bills/{id}/void",
             post(post_void_bill_by_id).layer(DefaultBodyLimit::max(MAX_PAYVY_BODY_BYTES)),
         )
+        .route(
+            "/api/v1/books/vendor_payments/by_external/payvy/{external_id}",
+            put(put_vendor_payment).layer(DefaultBodyLimit::max(MAX_PAYVY_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/books/vendor_payments/by_external/payvy/{external_id}/bank_reference",
+            put(put_vendor_payment_bank_reference).layer(DefaultBodyLimit::max(MAX_PAYVY_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/books/vendor_payments/by_external/payvy/{external_id}/void",
+            post(post_void_vendor_payment_by_external).layer(DefaultBodyLimit::max(MAX_PAYVY_BODY_BYTES)),
+        )
+        .route(
+            "/api/v1/books/payvy/vendor_payments/{id}/void",
+            post(post_void_vendor_payment_by_id).layer(DefaultBodyLimit::max(MAX_PAYVY_BODY_BYTES)),
+        )
         .route("/api/v1/books/accounts", get(get_accounts))
         .route("/api/v1/books/periods", get(get_periods))
         .route("/api/v1/books/contacts", get(get_contacts))
         .route("/api/v1/books/segments", get(get_segments))
-    // SEAM(#96): Mount PUT /api/v1/books/vendor_payments/by_external/payvy/{external_id},
-    // PUT .../bank_reference, POST .../void, and POST /api/v1/books/payvy/vendor_payments/{id}/void here.
 }
 
 fn api_error(status: StatusCode, code: &str, message: impl Into<String>, details: Value) -> Response {
@@ -465,4 +479,144 @@ async fn get_segments(
         Err(resp) => return resp,
     };
     run_read(&state, &auth, "payvy.list_segments", input).await
+}
+
+// ── Vendor payment write endpoints (#96) ──────────────────────────────────────
+
+async fn put_vendor_payment(
+    State(state): State<AppState>,
+    auth: PayvyAuth,
+    Path(external_id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = match parse_json_body(&bytes) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(mut top) = body.as_object().cloned() else {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Expected an object");
+    };
+    let Some(payment) = top.remove("payment") else {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Missing required 'payment' payload");
+    };
+    if !top.is_empty() {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Unknown fields");
+    }
+
+    let input = json!({
+        "external_id": external_id,
+        "payment": payment,
+    });
+
+    match commands::run(
+        &state,
+        &auth.actor,
+        auth.company_id,
+        "payvy.post_vendor_payment",
+        input,
+        Mode::Commit { confirm_token: None },
+    )
+    .await
+    {
+        Ok(v) => {
+            let status = if v["created"].as_bool() == Some(true) {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(json!({ "data": v["data"] }))).into_response()
+        }
+        Err(e) => map_command_error(&e),
+    }
+}
+
+async fn put_vendor_payment_bank_reference(
+    State(state): State<AppState>,
+    auth: PayvyAuth,
+    Path(external_id): Path<String>,
+    bytes: Bytes,
+) -> Response {
+    let body = match parse_json_body(&bytes) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(mut top) = body.as_object().cloned() else {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Expected an object");
+    };
+    let Some(ref_val) = top.remove("bank_reference") else {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Bank reference is required");
+    };
+    if !top.is_empty() {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Unknown fields");
+    }
+    if ref_val.is_null() {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Bank reference is required");
+    }
+    let Some(bank_reference) = ref_val.as_str() else {
+        return payvy_code_error(PayvyErrorCode::ValidationError, "Invalid text field");
+    };
+
+    let input = json!({
+        "external_id": external_id,
+        "bank_reference": bank_reference,
+    });
+
+    match commands::run(
+        &state,
+        &auth.actor,
+        auth.company_id,
+        "payvy.set_vendor_payment_bank_reference",
+        input,
+        Mode::Commit { confirm_token: None },
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(json!({ "data": v["data"] }))).into_response(),
+        Err(e) => map_command_error(&e),
+    }
+}
+
+async fn post_void_vendor_payment_by_external(
+    State(state): State<AppState>,
+    auth: PayvyAuth,
+    Path(external_id): Path<String>,
+) -> Response {
+    let input = json!({ "external_id": external_id });
+    match commands::run(
+        &state,
+        &auth.actor,
+        auth.company_id,
+        "payvy.void_vendor_payment",
+        input,
+        Mode::Commit { confirm_token: None },
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(json!({ "data": v["data"] }))).into_response(),
+        Err(e) => map_command_error(&e),
+    }
+}
+
+async fn post_void_vendor_payment_by_id(
+    State(state): State<AppState>,
+    auth: PayvyAuth,
+    Path(raw_id): Path<String>,
+) -> Response {
+    let Ok(vendor_payment_id) = Uuid::parse_str(&raw_id) else {
+        return payvy_code_error(PayvyErrorCode::NotFound, "Record not found");
+    };
+    let input = json!({ "vendor_payment_id": vendor_payment_id });
+    match commands::run(
+        &state,
+        &auth.actor,
+        auth.company_id,
+        "payvy.void_vendor_payment",
+        input,
+        Mode::Commit { confirm_token: None },
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(json!({ "data": v["data"] }))).into_response(),
+        Err(e) => map_command_error(&e),
+    }
 }

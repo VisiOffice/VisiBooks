@@ -514,6 +514,108 @@ async fn resolve_ap_account(cx: &mut Cx<'_>, configured_id: Option<Uuid>) -> Res
     Ok(vendor_payments::find_default_ap_account(&mut cx.tx).await?)
 }
 
+/// Posts the clearing GL entry (`Dr A/P / Cr payment clearing`) for a vendor
+/// payment inside the caller's transaction, failing atomically on any rule or
+/// journal posting refusal. Shared by [`post_clearing_gl_in_savepoint`] and
+/// Payvy vendor-payment recording (`payvy.post_vendor_payment`).
+pub(crate) async fn post_clearing_gl_entry_in_tx(
+    cx: &mut Cx<'_>,
+    vendor_payment_id: Uuid,
+    contact_id: Uuid,
+    vendor_name: &str,
+    paid_on: NaiveDate,
+    applied_amount: Cents,
+) -> Result<Option<Uuid>, CommandError> {
+    if applied_amount <= Cents::ZERO {
+        return Ok(None);
+    }
+
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    let Some(ledger_start_date) = company_settings.ledger_start_date else {
+        return Err(CommandError::refused(
+            "ledger_start_date_missing",
+            "opening balances must be saved before posting vendor payment entries",
+        ));
+    };
+
+    if paid_on < ledger_start_date {
+        return Err(CommandError::refused(
+            "period_closed",
+            format!("payment date {paid_on} precedes the ledger start date {ledger_start_date}"),
+        ));
+    }
+
+    let ap_account = resolve_ap_account(cx, company_settings.ap_account_id).await?;
+    let ap_account_id = ap_account.map(|a| a.id);
+    if ap_account_id.is_none() {
+        return Err(CommandError::refused(
+            "ap_account_missing",
+            "No accounts payable account",
+        ));
+    }
+
+    // Reuse the single payment clearing resolver so customer and
+    // vendor payments always share the exact same clearing account.
+    let clearing = payment_cmd::resolve_clearing_account(cx, company_settings.payment_clearing_account_id).await?;
+
+    let built = vendor_payment::build_vendor_payment_gl_entry(&VendorPaymentGlInput {
+        vendor_payment_id,
+        contact_id,
+        vendor_name,
+        paid_on,
+        applied_amount,
+        ap_account_id,
+        clearing_account_id: Some(clearing.id),
+        clearing_account_sub_type: clearing.sub_type,
+    })
+    .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    let Some(built) = built else {
+        return Ok(None);
+    };
+
+    let period = period_cmd::find_or_create_open_period_for_date(cx, built.entry_date)
+        .await
+        .map_err(map_period_closed)?;
+
+    let je_lines: Vec<journal_cmd::LineInput> = built
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| journal_cmd::LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: Some(l.memo.clone()),
+            contact_id: None,
+            position: Some((idx as i32) + 1),
+            segments: Vec::new(),
+        })
+        .collect();
+
+    let entry_source = if matches!(cx.actor, Actor::System) {
+        EntrySource::Import
+    } else {
+        EntrySource::Manual
+    };
+
+    let (posted_je, _totals) = journal_cmd::create_and_post_entry_in_tx(
+        cx,
+        journal_cmd::PostEntryParams {
+            period,
+            entry_date: built.entry_date,
+            memo: Some(built.memo),
+            entry_type: EntryType::Standard,
+            source: entry_source,
+            contact_id: Some(built.contact_id),
+            lines: je_lines,
+        },
+    )
+    .await?;
+
+    Ok(Some(posted_je.id))
+}
+
 /// Attempts to post the clearing GL entry (`Dr A/P / Cr payment clearing`) for
 /// `payment_row` inside a Postgres savepoint. On business failure (closed
 /// period, missing AP account, missing/bank clearing account, missing ledger
@@ -543,91 +645,15 @@ async fn post_clearing_gl_in_savepoint(
     let attempt = cx
         .in_savepoint("vendor_payment_post_gl", |cx| {
             Box::pin(async move {
-                let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
-                let Some(ledger_start_date) = company_settings.ledger_start_date else {
-                    return Err(CommandError::refused(
-                        "ledger_start_date_missing",
-                        "opening balances must be saved before posting vendor payment entries",
-                    ));
-                };
-
-                if paid_on < ledger_start_date {
-                    return Err(CommandError::refused(
-                        "period_closed",
-                        format!("payment date {paid_on} precedes the ledger start date {ledger_start_date}"),
-                    ));
-                }
-
-                let ap_account = resolve_ap_account(cx, company_settings.ap_account_id).await?;
-                let ap_account_id = ap_account.map(|a| a.id);
-                if ap_account_id.is_none() {
-                    return Err(CommandError::refused(
-                        "ap_account_missing",
-                        "No accounts payable account",
-                    ));
-                }
-
-                // Reuse the single payment clearing resolver so customer and
-                // vendor payments always share the exact same clearing account.
-                let clearing =
-                    payment_cmd::resolve_clearing_account(cx, company_settings.payment_clearing_account_id).await?;
-
-                let built = vendor_payment::build_vendor_payment_gl_entry(&VendorPaymentGlInput {
+                post_clearing_gl_entry_in_tx(
+                    cx,
                     vendor_payment_id,
                     contact_id,
-                    vendor_name: &vendor_owned,
+                    &vendor_owned,
                     paid_on,
                     applied_amount,
-                    ap_account_id,
-                    clearing_account_id: Some(clearing.id),
-                    clearing_account_sub_type: clearing.sub_type,
-                })
-                .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
-
-                let Some(built) = built else {
-                    return Ok(None);
-                };
-
-                let period = period_cmd::find_or_create_open_period_for_date(cx, built.entry_date)
-                    .await
-                    .map_err(map_period_closed)?;
-
-                let je_lines: Vec<journal_cmd::LineInput> = built
-                    .lines
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, l)| journal_cmd::LineInput {
-                        account_id: l.account_id,
-                        side: l.side,
-                        amount: l.amount,
-                        memo: Some(l.memo.clone()),
-                        contact_id: None,
-                        position: Some((idx as i32) + 1),
-                        segments: Vec::new(),
-                    })
-                    .collect();
-
-                let entry_source = if matches!(cx.actor, Actor::System) {
-                    EntrySource::Import
-                } else {
-                    EntrySource::Manual
-                };
-
-                let (posted_je, _totals) = journal_cmd::create_and_post_entry_in_tx(
-                    cx,
-                    journal_cmd::PostEntryParams {
-                        period,
-                        entry_date: built.entry_date,
-                        memo: Some(built.memo),
-                        entry_type: EntryType::Standard,
-                        source: entry_source,
-                        contact_id: Some(built.contact_id),
-                        lines: je_lines,
-                    },
                 )
-                .await?;
-
-                Ok(Some(posted_je.id))
+                .await
             })
         })
         .await;
@@ -1382,8 +1408,8 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         ));
     }
 
-    // SEAM(#96): Vendor remittance confirmation emails belong to Payvy.
-    // Refuse `notify_vendor: true` clearly rather than silently ignoring it.
+    // Vendor remittance confirmation emails belong to Payvy; refuse
+    // `notify_vendor: true` clearly rather than silently ignoring it.
     if input.notify_vendor == Some(true) {
         return Err(CommandError::refused(
             "notify_vendor_unsupported",
@@ -2025,12 +2051,200 @@ struct VoidInput {
     reversal_date: Option<NaiveDate>,
 }
 
-async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> {
-    let audit_reason = vendor_payment::normalize_optional_text(input.reason.as_deref(), "reason", MAX_REASON_CHARS)
-        .map_err(validation_err)?
-        .unwrap_or_else(|| "voided".to_owned());
+pub(crate) struct RecordApplyAndPostParams<'a> {
+    pub contact_id: Uuid,
+    pub vendor_name: &'a str,
+    pub paid_on: NaiveDate,
+    pub amount_cents: Cents,
+    pub currency: &'a str,
+    pub method: VendorPaymentMethod,
+    pub payment_reference: Option<&'a str>,
+    pub external_source: Option<&'a str>,
+    pub external_id: Option<&'a str>,
+    pub applications: &'a [(Uuid, Cents)],
+    pub locked_bills: &'a [Bill],
+    pub evidence: &'a Value,
+}
 
-    let before = vendor_payments::get_for_update(&mut cx.tx, input.id)
+/// Records a confirmed vendor payment, applies it to the already-locked bills
+/// (no vendor email), recomputes bill balances, and posts the clearing GL entry
+/// (`Dr A/P / Cr payment clearing`) atomically inside the caller's transaction.
+///
+/// Any refusal (including clearing GL posting failures) returns `Err` so the
+/// caller's outer transaction rolls back cleanly with no orphan rows.
+pub(crate) async fn record_apply_and_post_in_tx(
+    cx: &mut Cx<'_>,
+    params: RecordApplyAndPostParams<'_>,
+) -> Result<VendorPayment, CommandError> {
+    let paid_at = params
+        .paid_on
+        .and_hms_opt(0, 0, 0)
+        .map(|ndt| Utc.from_utc_datetime(&ndt))
+        .expect("valid midnight UTC");
+
+    let created = vendor_payments::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewVendorPayment {
+            contact_id: params.contact_id,
+            paid_at,
+            amount_cents: params.amount_cents,
+            currency: params.currency,
+            method: params.method,
+            status: VendorPaymentStatus::Confirmed,
+            payment_reference: params.payment_reference,
+            notes: None,
+            duplicate_of_vendor_payment_id: None,
+            originated_from: None,
+            external_source: params.external_source,
+            external_id: params.external_id,
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    cx.emit(
+        "vendor_payment.recorded",
+        Some(created.id),
+        json!({
+            "payment_id": created.id,
+            "vendor_payment_id": created.id,
+            "contact_id": created.contact_id,
+            "amount_cents": created.amount_cents,
+            "currency": created.currency,
+            "method": created.method,
+            "status": created.status,
+            "paid_on": created.paid_at.date_naive().to_string(),
+            "paid_at": created.paid_at.to_rfc3339(),
+        }),
+    )
+    .await?;
+
+    let bill_by_id: HashMap<Uuid, &Bill> = params.locked_bills.iter().map(|b| (b.id, b)).collect();
+    let (actor_kind, actor_id) = actor_identity(cx.actor);
+
+    let mut event_apps = Vec::with_capacity(params.applications.len());
+    let mut paid_bills_payloads = Vec::new();
+
+    for &(bill_id, amount_cents) in params.applications {
+        let bill = bill_by_id[&bill_id];
+        let created_app = vendor_payments::create_application(
+            &mut cx.tx,
+            cx.company_id,
+            NewBillApplication {
+                vendor_payment_id: created.id,
+                bill_id: bill.id,
+                amount_cents,
+                applied_on: params.paid_on,
+                created_by_kind: actor_kind,
+                created_by_id: actor_id,
+                mutation_decision_id: cx.mutation_decision_id,
+                evidence: params.evidence,
+            },
+            cx.now,
+        )
+        .await
+        .map_err(write_err)?;
+
+        let (updated_bill, _state) = recompute_and_save_bill_balances(cx, bill).await?;
+        if updated_bill.balance_due_cents <= Cents::ZERO {
+            paid_bills_payloads.push(vendor_payment::build_bill_paid_payload(
+                updated_bill.id,
+                updated_bill.bill_number.as_deref(),
+                updated_bill.vendor_invoice_number.as_deref(),
+                updated_bill.external_id.as_deref(),
+                updated_bill.external_source.as_deref(),
+                updated_bill.total_cents,
+                updated_bill.contact_id,
+                created.paid_at,
+            ));
+        }
+
+        event_apps.push(json!({
+            "application_id": created_app.id,
+            "bill_id": updated_bill.id,
+            "amount_cents": amount_cents,
+            "applied_on": params.paid_on,
+        }));
+    }
+
+    if !event_apps.is_empty() {
+        cx.emit(
+            "vendor_payment_applied",
+            Some(created.id),
+            json!({
+                "payment_id": created.id,
+                "vendor_payment_id": created.id,
+                "contact_id": created.contact_id,
+                "paid_on": created.paid_at.date_naive().to_string(),
+                "paid_at": created.paid_at.to_rfc3339(),
+                "amount_cents": created.amount_cents,
+                "applied_cents": params.amount_cents,
+                "drew_down_existing": false,
+                "duplicate_of_vendor_payment_id": Option::<Uuid>::None,
+                "imported_transaction_id": Option::<Uuid>::None,
+                "applications": event_apps,
+                "paid_bills": paid_bills_payloads,
+            }),
+        )
+        .await?;
+    }
+
+    let je_id = post_clearing_gl_entry_in_tx(
+        cx,
+        created.id,
+        created.contact_id,
+        params.vendor_name,
+        params.paid_on,
+        params.amount_cents,
+    )
+    .await?
+    .ok_or_else(|| CommandError::refused("gl_posting_failed", "Payment journal could not be posted"))?;
+
+    let posted = vendor_payments::record_gl_posted(&mut cx.tx, created.id, je_id, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or(CommandError::NotFound("vendor_payment"))?;
+
+    cx.emit(
+        "vendor_payment.gl_posted",
+        Some(posted.id),
+        json!({
+            "payment_id": posted.id,
+            "vendor_payment_id": posted.id,
+            "journal_entry_id": je_id,
+            "applied_cents": params.amount_cents,
+        }),
+    )
+    .await?;
+
+    Ok(posted)
+}
+
+pub(crate) struct VoidedVendorPaymentOutcome {
+    pub payment: VendorPayment,
+    pub voided_count: usize,
+    pub reversal_entry_id: Option<Uuid>,
+    pub bills_out: Vec<Value>,
+}
+
+/// Voids a vendor payment inside the caller's transaction:
+/// - refuses if a clearing settlement exists (`vendor_payment_settled`),
+/// - locks affected bills in ascending ID order,
+/// - reverses any posted clearing journal entry using the single period rule,
+/// - voids each active bill application with `application_void_reason` (setting
+///   `voided_on` and retaining full append-only history),
+/// - marks the payment void, recomputes affected bills, and emits
+///   `vendor_payment_voided`.
+pub(crate) async fn void_vendor_payment_in_tx(
+    cx: &mut Cx<'_>,
+    payment_id: Uuid,
+    audit_reason: &str,
+    application_void_reason: &str,
+    reversal_date: Option<NaiveDate>,
+) -> Result<VoidedVendorPaymentOutcome, CommandError> {
+    let before = vendor_payments::get_for_update(&mut cx.tx, payment_id)
         .await?
         .ok_or(CommandError::NotFound("vendor_payment"))?;
 
@@ -2075,12 +2289,12 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
                 let orig_period = periods::get_for_update(&mut cx.tx, je.period_id)
                     .await?
                     .ok_or(CommandError::NotFound("period"))?;
-                if orig_period.status.accepts_edits() && input.reversal_date.is_none() {
+                if orig_period.status.accepts_edits() && reversal_date.is_none() {
                     let (_updated_orig, rev) = journal_cmd::reverse_entry_in_tx(cx, je, &orig_period, None).await?;
                     reversal_entry_id = Some(rev.id);
                     reversal_date_used = Some(rev.entry_date);
                 } else {
-                    let rev_date = input.reversal_date.unwrap_or_else(|| cx.now.date_naive());
+                    let rev_date = reversal_date.unwrap_or_else(|| cx.now.date_naive());
                     if let Some(start) = journal::ledger_start_date(&mut cx.tx).await?
                         && rev_date < start
                     {
@@ -2114,7 +2328,7 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     let mut voided_count = 0usize;
     for app in &active_apps {
         let raw_void_date = reversal_date_used
-            .or(input.reversal_date)
+            .or(reversal_date)
             .unwrap_or_else(|| cx.now.date_naive());
         let voided_on = raw_void_date.max(app.applied_on);
         if reversal_date_used.is_none() {
@@ -2125,7 +2339,7 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
             app.id,
             voided_by_kind,
             voided_by_id,
-            END_REASON_VENDOR_PAYMENT_VOIDED,
+            application_void_reason,
             voided_on,
             cx.now,
         )
@@ -2158,7 +2372,10 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     let mut bills_out = Vec::with_capacity(bills_by_id.len());
     for bill in bills_by_id.values() {
         let (updated_bill, state) = recompute_and_save_bill_balances(cx, bill).await?;
-        bills_out.push(serialize_affected_bill(&updated_bill, state));
+        bills_out.push(
+            serde_json::to_value(serialize_affected_bill(&updated_bill, state))
+                .map_err(|e| CommandError::Internal(e.into()))?,
+        );
     }
 
     cx.emit(
@@ -2183,12 +2400,34 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     // `!cx.preview` and
     // `payment::should_emit_webhook_for_source(voided.originated_from.as_deref(), subscriber_source)`.
 
-    let detail = load_payment_detail(cx, voided.id).await?;
+    Ok(VoidedVendorPaymentOutcome {
+        payment: voided,
+        voided_count,
+        reversal_entry_id,
+        bills_out,
+    })
+}
+
+async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> {
+    let audit_reason = vendor_payment::normalize_optional_text(input.reason.as_deref(), "reason", MAX_REASON_CHARS)
+        .map_err(validation_err)?
+        .unwrap_or_else(|| "voided".to_owned());
+
+    let outcome = void_vendor_payment_in_tx(
+        cx,
+        input.id,
+        &audit_reason,
+        END_REASON_VENDOR_PAYMENT_VOIDED,
+        input.reversal_date,
+    )
+    .await?;
+
+    let detail = load_payment_detail(cx, outcome.payment.id).await?;
     Ok(json!({
         "vendor_payment": detail,
-        "voided_application_count": voided_count,
-        "reversal_entry_id": reversal_entry_id,
-        "bills": bills_out,
+        "voided_application_count": outcome.voided_count,
+        "reversal_entry_id": outcome.reversal_entry_id,
+        "bills": outcome.bills_out,
     }))
 }
 
