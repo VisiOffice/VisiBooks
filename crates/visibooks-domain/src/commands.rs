@@ -17,6 +17,7 @@ mod automation;
 mod bank_transaction;
 mod bill;
 mod billing_plan;
+mod books_api;
 mod business_context;
 mod chart;
 mod clearing;
@@ -126,6 +127,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     bank_transaction::COMMANDS,
     bill::COMMANDS,
     billing_plan::COMMANDS,
+    books_api::COMMANDS,
     business_context::COMMANDS,
     chart::COMMANDS,
     clearing::COMMANDS,

@@ -45,6 +45,9 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "payment.post_gl" => post_gl(cx, parse(input)?).await,
         "payment.refund" => refund(cx, parse(input)?).await,
         "payment.refund_void" => refund_void(cx, parse(input)?).await,
+        "payment.list_page" => list_page(cx, parse(input)?).await,
+        "payment.get_by_external_id" => get_by_external_id(cx, parse(input)?).await,
+        "payment.record_with_split" => record_with_split(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -803,6 +806,7 @@ async fn record(cx: &mut Cx<'_>, input: RecordInput) -> Result<Value, CommandErr
     .await
     .map_err(write_err)?;
 
+    // SEAM(#85): Outbound webhook `books.payment.created` derives from `payment.recorded`.
     cx.emit(
         "payment.recorded",
         Some(created.id),
@@ -815,6 +819,8 @@ async fn record(cx: &mut Cx<'_>, input: RecordInput) -> Result<Value, CommandErr
             "status": created.status,
             "receipt_mode": created.receipt_mode,
             "received_at": created.received_at,
+            "external_source": created.external_source,
+            "external_id": created.external_id,
         }),
     )
     .await?;
@@ -1819,6 +1825,7 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
         .map_err(write_err)?
         .ok_or_else(|| CommandError::conflict_with("payment_already_void", "payment is already void", Map::new()))?;
 
+    // SEAM(#85): Outbound webhook `books.payment.voided` derives from `payment_voided`.
     cx.emit(
         "payment_voided",
         Some(voided.id),
@@ -1829,6 +1836,8 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
             "voided_application_count": voided_count,
             "journal_entry_id": voided.journal_entry_id,
             "reversal_entry_id": reversal_entry_id,
+            "external_source": voided.external_source,
+            "external_id": voided.external_id,
         }),
     )
     .await?;
@@ -2600,4 +2609,479 @@ pub(crate) async fn void_in_tx(
         },
     )
     .await
+}
+
+// ── Public v1 API pagination, external lookup & split recording (#84) ─────────
+
+fn format_v1_payment_header(
+    p: &Payment,
+    contact_name: &str,
+    contact_external_id: Option<&str>,
+    active_applied: Cents,
+) -> Map<String, Value> {
+    let unapplied = payment::net_unapplied_cents(p.amount_cents, p.refunded_cents, active_applied);
+    let mut map = Map::new();
+    map.insert("id".into(), json!(p.id));
+    map.insert("external_id".into(), json!(p.external_id));
+    map.insert("external_source".into(), json!(p.external_source));
+    map.insert("contact_id".into(), json!(p.contact_id));
+    map.insert("contact_external_id".into(), json!(contact_external_id));
+    map.insert("contact_name".into(), json!(contact_name));
+    map.insert("payment_reference".into(), json!(p.payment_reference));
+    map.insert("method".into(), json!(p.method));
+    map.insert("received_at".into(), json!(p.received_at));
+    map.insert("currency".into(), json!(p.currency));
+    map.insert("amount_cents".into(), json!(p.amount_cents));
+    map.insert("gross_amount_cents".into(), json!(p.gross_amount_cents));
+    map.insert("fee_cents".into(), json!(p.fee_cents));
+    map.insert("fee_description".into(), json!(p.fee_description));
+    map.insert("unapplied_cents".into(), json!(unapplied));
+    map.insert("status".into(), json!(p.status));
+    map.insert("notes".into(), json!(p.notes));
+    map.insert("journal_entry_id".into(), json!(p.journal_entry_id));
+    map.insert("created_at".into(), json!(p.created_at));
+    map.insert("updated_at".into(), json!(p.updated_at));
+    map
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListPageInput {
+    contact_id: Option<Uuid>,
+    status: Option<PaymentStatus>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    q: Option<String>,
+    limit: Option<i64>,
+    after: Option<Uuid>,
+}
+
+async fn list_page(cx: &mut Cx<'_>, input: ListPageInput) -> Result<Value, CommandError> {
+    let limit = match input.limit {
+        None => 25,
+        Some(n) if (1..=100).contains(&n) => n,
+        Some(_) => return Err(CommandError::Invalid("limit must be between 1 and 100".into())),
+    };
+    if let (Some(from), Some(to)) = (input.from, input.to)
+        && from > to
+    {
+        return Err(CommandError::Invalid("from must be on or before to".into()));
+    }
+
+    let mut rows = payments::list_page_by_id(
+        &mut cx.tx,
+        payments::PaymentPageFilter {
+            contact_id: input.contact_id,
+            status: input.status,
+            from: input.from,
+            to: input.to,
+            query: input.q.as_deref(),
+        },
+        input.after,
+        limit,
+    )
+    .await?;
+
+    let cap = limit as usize;
+    let has_more = rows.len() > cap;
+    rows.truncate(cap);
+    let next_cursor = if has_more {
+        rows.last().map(|r| r.payment.id.to_string())
+    } else {
+        None
+    };
+
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.payment.id).collect();
+    let apps = payments::list_active_applications_for_payments(&mut cx.tx, &ids).await?;
+    let mut applied_by_payment: HashMap<Uuid, Cents> = HashMap::new();
+    for app in apps {
+        let entry = applied_by_payment
+            .entry(app.application.payment_id)
+            .or_insert(Cents::ZERO);
+        *entry = Cents(entry.0 + app.application.amount_cents.0);
+    }
+
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let applied = applied_by_payment.get(&row.payment.id).copied().unwrap_or(Cents::ZERO);
+            Value::Object(format_v1_payment_header(
+                &row.payment,
+                &row.contact_name,
+                row.contact_external_id.as_deref(),
+                applied,
+            ))
+        })
+        .collect();
+
+    Ok(json!({
+        "data": data,
+        "page": {
+            "limit": limit,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetByExternalIdInput {
+    external_id: String,
+}
+
+async fn get_by_external_id(cx: &mut Cx<'_>, input: GetByExternalIdInput) -> Result<Value, CommandError> {
+    let ext = payment::normalize_optional_text(Some(&input.external_id), "external_id", MAX_EXTERNAL_CHARS)
+        .map_err(validation_err)?
+        .ok_or_else(|| CommandError::Invalid("external_id must not be blank".into()))?;
+    let found = payments::get_by_external_id_with_contact_ext(&mut cx.tx, &ext)
+        .await?
+        .ok_or(CommandError::NotFound("payment"))?;
+    let active_apps =
+        payments::list_active_applications_with_invoice_external_for_payment(&mut cx.tx, found.payment.id).await?;
+    let active_applied = Cents(active_apps.iter().map(|a| a.application.amount_cents.0).sum());
+
+    let mut obj = format_v1_payment_header(
+        &found.payment,
+        &found.contact_name,
+        found.contact_external_id.as_deref(),
+        active_applied,
+    );
+    obj.insert(
+        "applications".into(),
+        Value::Array(
+            active_apps
+                .iter()
+                .map(|a| {
+                    json!({
+                        "id": a.application.id,
+                        "invoice_id": a.application.invoice_id,
+                        "invoice_external_id": a.invoice_external_id,
+                        "invoice_number": a.invoice_number,
+                        "amount_cents": a.application.amount_cents,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    Ok(json!({ "payment": Value::Object(obj) }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordWithSplitInput {
+    contact_id: Uuid,
+    received_at: String,
+    amount_cents: Cents,
+    gross_amount_cents: Cents,
+    #[serde(default)]
+    fee_cents: Cents,
+    fee_account_id: Option<Uuid>,
+    fee_description: Option<String>,
+    currency: Option<String>,
+    method: Option<PaymentMethod>,
+    status: Option<PaymentStatus>,
+    payment_reference: Option<String>,
+    notes: Option<String>,
+    external_source: Option<String>,
+    external_id: Option<String>,
+    #[serde(default)]
+    applications: Vec<ApplyItemInput>,
+}
+
+async fn record_with_split(cx: &mut Cx<'_>, input: RecordWithSplitInput) -> Result<Value, CommandError> {
+    let received_at = parse_received_at(&input.received_at)?;
+    payment::validate_split_payment(
+        input.amount_cents,
+        input.gross_amount_cents,
+        input.fee_cents,
+        input.fee_account_id,
+    )
+    .map_err(|e| CommandError::Invalid(e.to_string()))?;
+
+    let gross = input.gross_amount_cents;
+    let fee_cents = input.fee_cents;
+    let currency = payment::normalize_currency(input.currency.as_deref()).map_err(validation_err)?;
+    let method = input.method.unwrap_or_default();
+    let status = input.status.unwrap_or(PaymentStatus::Confirmed);
+    // A split payment posts its clearing journal entry immediately, and a
+    // pending payment must never reach the ledger (`payment.post_gl` refuses
+    // `payment_pending`), so only confirmed split payments are accepted.
+    if status != PaymentStatus::Confirmed {
+        return Err(CommandError::Invalid(
+            "a payment with gross_amount_cents posts to the ledger immediately and must be recorded as confirmed"
+                .into(),
+        ));
+    }
+
+    let payment_reference = payment::normalize_optional_text(
+        input.payment_reference.as_deref(),
+        "payment_reference",
+        MAX_REFERENCE_CHARS,
+    )
+    .map_err(validation_err)?;
+    let notes =
+        payment::normalize_optional_text(input.notes.as_deref(), "notes", MAX_NOTES_CHARS).map_err(validation_err)?;
+    let fee_description = payment::normalize_optional_text(
+        input.fee_description.as_deref(),
+        "fee_description",
+        MAX_FEE_DESCRIPTION_CHARS,
+    )
+    .map_err(validation_err)?;
+    let external_source =
+        payment::normalize_optional_text(input.external_source.as_deref(), "external_source", MAX_EXTERNAL_CHARS)
+            .map_err(validation_err)?;
+    let external_id = payment::normalize_optional_text(input.external_id.as_deref(), "external_id", MAX_EXTERNAL_CHARS)
+        .map_err(validation_err)?;
+
+    let contact_name = ensure_contact(cx, input.contact_id, false).await?;
+    if let Some(fee_acct_id) = input.fee_account_id {
+        ensure_fee_account(cx, fee_acct_id, false).await?;
+    }
+
+    // Store payment with receipt_mode = clearing and amount_cents = gross so
+    // clearing receives (gross - fee) = net, fee account receives fee, and A/R
+    // is credited gross (matching stripe_connect_checkout and build_payment_gl_entry).
+    let created = payments::create(
+        &mut cx.tx,
+        cx.company_id,
+        NewPayment {
+            contact_id: input.contact_id,
+            received_at,
+            amount_cents: gross,
+            currency: &currency,
+            method,
+            status,
+            receipt_mode: ReceiptMode::Clearing,
+            payment_reference: payment_reference.as_deref(),
+            notes: notes.as_deref(),
+            gross_amount_cents: Some(gross),
+            fee_cents,
+            fee_account_id: input.fee_account_id,
+            fee_description: fee_description.as_deref(),
+            processor: None,
+            processor_id: None,
+            originated_from: None,
+            external_source: external_source.as_deref(),
+            external_id: external_id.as_deref(),
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    // Post Dr Clearing (net) / Dr Fee (fee) / Cr A/R (gross) immediately
+    // through the single clearing-account resolver (never straight to bank).
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+    if company_settings.ledger_start_date.is_none() {
+        return Err(CommandError::refused(
+            "ledger_start_date_missing",
+            "opening balances must be saved before posting payment entries",
+        ));
+    }
+    let ar_account = resolve_ar_account(cx, company_settings.ar_account_id).await?;
+    let ar_account_id = ar_account.map(|a| a.id);
+    if ar_account_id.is_none() {
+        return Err(CommandError::refused(
+            "ar_account_missing",
+            "No accounts receivable account",
+        ));
+    }
+    let clearing = resolve_clearing_account(cx, company_settings.payment_clearing_account_id).await?;
+
+    let built = payment::build_payment_gl_entry(&PaymentGlInput {
+        payment_id: created.id,
+        receipt_mode: ReceiptMode::Clearing,
+        contact_id: created.contact_id,
+        customer_name: &contact_name,
+        received_on: created.received_at.date_naive(),
+        applied_amount: gross,
+        fee_cents,
+        fee_account_id: input.fee_account_id,
+        fee_description: fee_description.as_deref(),
+        clearing_account_id: Some(clearing.id),
+        ar_account_id,
+    })
+    .map_err(|e| CommandError::refused(e.code(), e.to_string()))?
+    .ok_or_else(|| CommandError::Invalid("split payment produced no journal lines".into()))?;
+
+    let period = period_cmd::find_or_create_open_period_for_date(cx, built.entry_date).await?;
+    let je_lines: Vec<journal_cmd::LineInput> = built
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| journal_cmd::LineInput {
+            account_id: l.account_id,
+            side: l.side,
+            amount: l.amount,
+            memo: Some(l.memo.clone()),
+            contact_id: None,
+            position: Some((idx as i32) + 1),
+            segments: Vec::new(),
+        })
+        .collect();
+
+    let entry_source = if external_id.is_some() {
+        EntrySource::Import
+    } else {
+        EntrySource::Manual
+    };
+
+    let (posted_je, _totals) = journal_cmd::create_and_post_entry_in_tx(
+        cx,
+        journal_cmd::PostEntryParams {
+            period,
+            entry_date: built.entry_date,
+            memo: Some(built.memo),
+            entry_type: EntryType::Standard,
+            source: entry_source,
+            contact_id: Some(built.contact_id),
+            lines: je_lines,
+        },
+    )
+    .await?;
+
+    payments::record_gl_posted(&mut cx.tx, created.id, posted_je.id, cx.now)
+        .await
+        .map_err(write_err)?
+        .ok_or(CommandError::NotFound("payment"))?;
+
+    // SEAM(#85): Outbound webhook `books.payment.created` derives from `payment.recorded`.
+    cx.emit(
+        "payment.recorded",
+        Some(created.id),
+        json!({
+            "payment_id": created.id,
+            "contact_id": created.contact_id,
+            "amount_cents": created.amount_cents,
+            "gross_amount_cents": created.gross_amount_cents,
+            "fee_cents": created.fee_cents,
+            "currency": created.currency,
+            "method": created.method,
+            "status": created.status,
+            "receipt_mode": created.receipt_mode,
+            "received_at": created.received_at,
+            "external_source": created.external_source,
+            "external_id": created.external_id,
+        }),
+    )
+    .await?;
+
+    cx.emit(
+        "payment.gl_posted",
+        Some(created.id),
+        json!({
+            "payment_id": created.id,
+            "journal_entry_id": posted_je.id,
+            "applied_cents": gross,
+        }),
+    )
+    .await?;
+
+    // Apply any provided invoice applications atomically in the same transaction.
+    if !input.applications.is_empty() {
+        let mut unique_ids = Vec::with_capacity(input.applications.len());
+        let mut seen = HashSet::with_capacity(input.applications.len());
+        for item in &input.applications {
+            if !seen.insert(item.invoice_id) {
+                return Err(app_err(ApplicationError::DuplicateInvoice {
+                    invoice_id: item.invoice_id,
+                }));
+            }
+            if item.amount_cents <= Cents::ZERO {
+                return Err(app_err(ApplicationError::NonPositiveAmount));
+            }
+            unique_ids.push(item.invoice_id);
+        }
+        unique_ids.sort();
+
+        let locked_invoices = invoices::get_many_for_update(&mut cx.tx, &unique_ids).await?;
+        let by_id: HashMap<Uuid, &Invoice> = locked_invoices.iter().map(|i| (i.id, i)).collect();
+        let mut missing = Vec::new();
+        for item in &input.applications {
+            if !by_id.contains_key(&item.invoice_id) {
+                missing.push(item.invoice_id.to_string());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(CommandError::refused(
+                "INVOICE_NOT_FOUND",
+                format!("invoice(s) not found: {}", missing.join(", ")),
+            ));
+        }
+
+        let targets: Vec<ApplicationTarget> = input
+            .applications
+            .iter()
+            .map(|item| {
+                let inv = by_id[&item.invoice_id];
+                ApplicationTarget {
+                    invoice_id: inv.id,
+                    amount: item.amount_cents,
+                    invoice_status: inv.status,
+                    invoice_contact_id: inv.contact_id,
+                    invoice_balance_due: inv.balance_due_cents,
+                }
+            })
+            .collect();
+
+        let empty_set = HashSet::new();
+        let batch_applied =
+            payment::validate_application_batch(status, created.contact_id, gross, Cents::ZERO, &empty_set, &targets)
+                .map_err(app_err)?;
+
+        let applied_on = created.received_at.date_naive();
+        let (actor_kind, actor_id) = actor_identity(cx.actor);
+        let evidence = json!({});
+        let mut event_apps = Vec::with_capacity(input.applications.len());
+
+        for item in &input.applications {
+            let inv = by_id[&item.invoice_id];
+            let created_app = payments::create_application(
+                &mut cx.tx,
+                cx.company_id,
+                NewPaymentApplication {
+                    payment_id: created.id,
+                    invoice_id: inv.id,
+                    amount_cents: item.amount_cents,
+                    applied_on,
+                    created_by_kind: actor_kind,
+                    created_by_id: actor_id,
+                    mutation_decision_id: cx.mutation_decision_id,
+                    evidence: &evidence,
+                },
+                cx.now,
+            )
+            .await
+            .map_err(write_err)?;
+
+            recompute_and_save_invoice_balances(cx, inv).await?;
+            event_apps.push(json!({
+                "application_id": created_app.id,
+                "invoice_id": inv.id,
+                "amount_cents": item.amount_cents,
+                "applied_on": applied_on,
+            }));
+        }
+
+        cx.emit(
+            "payment_applied",
+            Some(created.id),
+            json!({
+                "payment_id": created.id,
+                "contact_id": created.contact_id,
+                "amount_cents": created.amount_cents,
+                "applied_cents": batch_applied,
+                "receipt_mode": created.receipt_mode,
+                "applications": event_apps,
+            }),
+        )
+        .await?;
+    }
+
+    let detail = load_payment_detail(cx, created.id).await?;
+    Ok(json!({
+        "payment": detail,
+        "journal_entry_id": posted_je.id,
+    }))
 }

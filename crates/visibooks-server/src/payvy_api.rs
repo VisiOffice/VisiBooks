@@ -5,14 +5,12 @@
 //! command input, invokes [`crate::commands::run`], and formats the Payvy
 //! `{data}` / `{error: {code, message, details}}` response envelope.
 
-use std::collections::HashMap;
-
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{post, put};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -61,10 +59,6 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/books/payvy/vendor_payments/{id}/void",
             post(post_void_vendor_payment_by_id).layer(DefaultBodyLimit::max(MAX_PAYVY_BODY_BYTES)),
         )
-        .route("/api/v1/books/accounts", get(get_accounts))
-        .route("/api/v1/books/periods", get(get_periods))
-        .route("/api/v1/books/contacts", get(get_contacts))
-        .route("/api/v1/books/segments", get(get_segments))
 }
 
 fn api_error(status: StatusCode, code: &str, message: impl Into<String>, details: Value) -> Response {
@@ -388,97 +382,6 @@ async fn post_void_bill_by_id(State(state): State<AppState>, auth: PayvyAuth, Pa
         Ok(v) => (StatusCode::OK, Json(json!({ "data": v["data"] }))).into_response(),
         Err(e) => map_command_error(&e),
     }
-}
-
-// ── Cached catalog read endpoints ─────────────────────────────────────────────
-
-fn parse_page_query(params: &HashMap<String, String>) -> Result<serde_json::Map<String, Value>, Response> {
-    let mut input = serde_json::Map::new();
-    if let Some(raw_limit) = params.get("limit").filter(|s| !s.is_empty()) {
-        let n: i64 = raw_limit
-            .parse()
-            .map_err(|_| payvy_code_error(PayvyErrorCode::ValidationError, "limit must be an integer"))?;
-        input.insert("limit".to_owned(), json!(n));
-    }
-    if let Some(raw_after) = params.get("after").filter(|s| !s.is_empty()) {
-        let after = Uuid::parse_str(raw_after)
-            .map_err(|_| payvy_code_error(PayvyErrorCode::ValidationError, "after must be a valid UUID"))?;
-        input.insert("after".to_owned(), json!(after));
-    }
-    Ok(input)
-}
-
-async fn run_read(state: &AppState, auth: &PayvyAuth, command: &str, input: Value) -> Response {
-    match commands::run(
-        state,
-        &auth.actor,
-        auth.company_id,
-        command,
-        input,
-        Mode::Commit { confirm_token: None },
-    )
-    .await
-    {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => map_command_error(&e),
-    }
-}
-
-async fn get_accounts(
-    State(state): State<AppState>,
-    auth: PayvyAuth,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let input = match parse_page_query(&params) {
-        Ok(m) => Value::Object(m),
-        Err(resp) => return resp,
-    };
-    run_read(&state, &auth, "payvy.list_accounts", input).await
-}
-
-async fn get_periods(
-    State(state): State<AppState>,
-    auth: PayvyAuth,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let input = match parse_page_query(&params) {
-        Ok(m) => Value::Object(m),
-        Err(resp) => return resp,
-    };
-    run_read(&state, &auth, "payvy.list_periods", input).await
-}
-
-async fn get_contacts(
-    State(state): State<AppState>,
-    auth: PayvyAuth,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let mut input = match parse_page_query(&params) {
-        Ok(m) => m,
-        Err(resp) => return resp,
-    };
-    if let Some(ct) = params.get("contact_type").filter(|s| !s.is_empty()) {
-        input.insert("contact_type".to_owned(), json!(ct));
-    }
-    if let Some(email) = params.get("email").filter(|s| !s.is_empty()) {
-        input.insert("email".to_owned(), json!(email));
-    }
-    if let Some(q) = params.get("q").filter(|s| !s.is_empty()) {
-        input.insert("q".to_owned(), json!(q));
-    }
-    run_read(&state, &auth, "payvy.list_contacts", Value::Object(input)).await
-}
-
-async fn get_segments(
-    State(state): State<AppState>,
-    auth: PayvyAuth,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
-    let input = match parse_page_query(&params) {
-        Ok(m) => Value::Object(m),
-        Err(resp) => return resp,
-    };
-    run_read(&state, &auth, "payvy.list_segments", input).await
 }
 
 // ── Vendor payment write endpoints (#96) ──────────────────────────────────────

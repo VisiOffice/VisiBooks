@@ -21,12 +21,13 @@ use visibooks_domain::mail::{
 use visibooks_domain::service::InvoiceLineOverrides;
 use visibooks_domain::tax_rate::{self, TaxAccountDestination, TaxRateAccounts, TaxSide};
 use visibooks_store::invoices::{
-    self, Invoice, InvoiceFilter, InvoiceLine, InvoiceLinePostUpdate, NewDraftInvoice, NewInvoiceLine,
-    PostInvoiceUpdate, UpdateDraftInvoice, WriteError,
+    self, Invoice, InvoiceFilter, InvoiceLine, InvoiceLinePostUpdate, InvoicePageFilter, NewDraftInvoice,
+    NewInvoiceLine, PostInvoiceUpdate, UpdateDraftInvoice, WriteError,
 };
 use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry, QueuedOutboxEntry};
 use visibooks_store::{
-    access, accounts, contacts, journal, periods, reminders as store_rem, segments, services, settings, tax_rates,
+    access, accounts, contacts, journal, payments, periods, reminders as store_rem, segments, services, settings,
+    tax_rates,
 };
 
 use super::journal as journal_cmd;
@@ -55,6 +56,11 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "invoice.resume_reminders" => resume_reminders(cx, parse(input)?).await,
         "invoice.set_reminder_policy" => set_reminder_policy(cx, parse(input)?).await,
         "invoice.send_reminder" => send_reminder(cx, parse(input)?).await,
+        "invoice.list_page" => list_page(cx, parse(input)?).await,
+        "invoice.get_by_external_id" => get_by_external_id(cx, parse(input)?).await,
+        "invoice.add_line" => add_line(cx, parse(input)?).await,
+        "invoice.update_line" => update_line(cx, parse(input)?).await,
+        "invoice.delete_line" => delete_line(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -748,6 +754,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 
     let detail = build_invoice_detail(cx, created.clone(), contact_name, stored_lines, &rate_cache).await?;
 
+    // SEAM(#85): Outbound webhook `books.invoice.created` derives from `invoice.created`.
     cx.emit(
         "invoice.created",
         Some(created.id),
@@ -757,6 +764,8 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             "invoice_number": created.invoice_number,
             "total_cents": created.total_cents,
             "line_count": detail.lines.len(),
+            "source": created.source,
+            "external_id": created.external_id,
         }),
     )
     .await?;
@@ -1568,6 +1577,7 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
     let detail = build_invoice_detail(cx, voided.clone(), contact_name, lines, &rate_lookup).await?;
 
+    // SEAM(#85): Outbound webhook `books.invoice.voided` derives from `invoice.voided`.
     cx.emit(
         "invoice.voided",
         Some(voided.id),
@@ -1578,6 +1588,8 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
             "journal_entry_id": voided.journal_entry_id,
             "reversal_entry_id": reversal_entry_id,
             "voided_at": voided.voided_at,
+            "source": voided.source,
+            "external_id": voided.external_id,
         }),
     )
     .await?;
@@ -2689,4 +2701,487 @@ pub(crate) async fn auto_send_posted_invoice_by_id(cx: &mut Cx<'_>, invoice_id: 
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
     let (_updated, summary) = auto_send_posted_invoice(cx, &posted, &lines, &contact, &rate_lookup).await?;
     Ok(summary)
+}
+
+// ── Public v1 API helpers, pagination, external lookup & line CRUD (#84) ──────
+
+/// Machine-API entrypoint to `invoice.void` inside an active company-scoped
+/// [`Cx`], keeping `invoice.void` `person_only: true` for human/MCP callers.
+pub(crate) async fn void_in_tx(cx: &mut Cx<'_>, id: Uuid) -> Result<Value, CommandError> {
+    void(cx, IdInput { id }).await
+}
+
+fn format_v1_invoice_line(line: &InvoiceLine) -> Value {
+    json!({
+        "id": line.id,
+        "external_id": line.external_id,
+        "position": line.position,
+        "description": line.description,
+        "quantity": line.quantity,
+        "unit_price_cents": line.unit_price_cents,
+        "amount_cents": line.amount_cents,
+        "service_id": line.service_id,
+        "revenue_account_id": line.revenue_account_id,
+        "tax_rate_id": line.tax_rate_id,
+        "tax_amount_cents": line.tax_amount_cents,
+    })
+}
+
+fn format_v1_invoice_header(
+    inv: &Invoice,
+    contact_name: &str,
+    contact_external_id: Option<&str>,
+    pending_payment_cents: Cents,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("id".into(), json!(inv.id));
+    map.insert("external_id".into(), json!(inv.external_id));
+    map.insert("external_source".into(), json!(inv.source));
+    map.insert("invoice_number".into(), json!(inv.invoice_number));
+    map.insert("status".into(), json!(inv.status));
+    map.insert("contact_id".into(), json!(inv.contact_id));
+    map.insert("contact_external_id".into(), json!(contact_external_id));
+    map.insert("contact_name".into(), json!(contact_name));
+    map.insert("issue_date".into(), json!(inv.issue_date));
+    map.insert("due_date".into(), json!(inv.due_date));
+    map.insert("currency".into(), json!(inv.currency));
+    map.insert("subtotal_cents".into(), json!(inv.subtotal_cents));
+    map.insert("discount_cents".into(), json!(inv.discount_cents));
+    map.insert("tax_cents".into(), json!(inv.tax_cents));
+    map.insert("total_cents".into(), json!(inv.total_cents));
+    map.insert("amount_paid_cents".into(), json!(inv.amount_paid_cents));
+    map.insert("balance_due_cents".into(), json!(inv.balance_due_cents));
+    map.insert("pending_payment_cents".into(), json!(pending_payment_cents));
+    map.insert("notes".into(), json!(inv.notes));
+    map.insert("posted_at".into(), json!(inv.posted_at));
+    map.insert("voided_at".into(), json!(inv.voided_at));
+    map.insert("created_at".into(), json!(inv.created_at));
+    map.insert("updated_at".into(), json!(inv.updated_at));
+    map
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListPageInput {
+    status: Option<InvoiceStatus>,
+    contact_id: Option<Uuid>,
+    invoice_number: Option<String>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    q: Option<String>,
+    limit: Option<i64>,
+    after: Option<Uuid>,
+}
+
+async fn list_page(cx: &mut Cx<'_>, input: ListPageInput) -> Result<Value, CommandError> {
+    let limit = match input.limit {
+        None => 25,
+        Some(n) if (1..=100).contains(&n) => n,
+        Some(_) => return Err(CommandError::Invalid("limit must be between 1 and 100".into())),
+    };
+    if let (Some(from), Some(to)) = (input.from, input.to)
+        && from > to
+    {
+        return Err(CommandError::Invalid("from must be on or before to".into()));
+    }
+
+    let mut rows = invoices::list_page_by_id(
+        &mut cx.tx,
+        InvoicePageFilter {
+            status: input.status,
+            contact_id: input.contact_id,
+            invoice_number: input.invoice_number.as_deref(),
+            from: input.from,
+            to: input.to,
+            query: input.q.as_deref(),
+        },
+        input.after,
+        limit,
+    )
+    .await?;
+
+    let cap = limit as usize;
+    let has_more = rows.len() > cap;
+    rows.truncate(cap);
+    let next_cursor = if has_more {
+        rows.last().map(|r| r.invoice.id.to_string())
+    } else {
+        None
+    };
+
+    let mut contact_ids: Vec<Uuid> = rows.iter().map(|r| r.invoice.contact_id).collect();
+    contact_ids.sort();
+    contact_ids.dedup();
+    let pending_by_contact = payments::pending_stripe_payment_cents_for_contacts(&mut cx.tx, &contact_ids).await?;
+
+    let data: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let pending = pending_by_contact
+                .get(&row.invoice.contact_id)
+                .copied()
+                .unwrap_or(Cents::ZERO);
+            Value::Object(format_v1_invoice_header(
+                &row.invoice,
+                &row.contact_name,
+                row.contact_external_id.as_deref(),
+                pending,
+            ))
+        })
+        .collect();
+
+    Ok(json!({
+        "data": data,
+        "page": {
+            "limit": limit,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetByExternalIdInput {
+    external_id: String,
+}
+
+async fn get_by_external_id(cx: &mut Cx<'_>, input: GetByExternalIdInput) -> Result<Value, CommandError> {
+    let ext = invoice::normalize_optional_text(Some(&input.external_id), "external_id", MAX_EXTERNAL_CHARS)
+        .map_err(validation_err)?
+        .ok_or_else(|| CommandError::Invalid("external_id must not be blank".into()))?;
+    let found = invoices::get_by_external_id_with_contact_ext(&mut cx.tx, &ext)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    let lines = invoices::list_lines(&mut cx.tx, found.invoice.id).await?;
+    let apps = payments::list_active_applications_for_invoice(&mut cx.tx, found.invoice.id).await?;
+    let pending_map =
+        payments::pending_stripe_payment_cents_for_contacts(&mut cx.tx, &[found.invoice.contact_id]).await?;
+    let pending = pending_map
+        .get(&found.invoice.contact_id)
+        .copied()
+        .unwrap_or(Cents::ZERO);
+
+    let mut obj = format_v1_invoice_header(
+        &found.invoice,
+        &found.contact_name,
+        found.contact_external_id.as_deref(),
+        pending,
+    );
+    obj.insert(
+        "invoice_lines".into(),
+        Value::Array(lines.iter().map(format_v1_invoice_line).collect()),
+    );
+    obj.insert(
+        "payment_applications".into(),
+        Value::Array(
+            apps.iter()
+                .map(|a| {
+                    json!({
+                        "id": a.id,
+                        "payment_id": a.payment_id,
+                        "payment_external_id": a.payment_external_id,
+                        "amount_cents": a.amount_cents,
+                        "payment_received_at": a.payment_received_at,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    Ok(json!({ "invoice": Value::Object(obj) }))
+}
+
+async fn recompute_draft_invoice_totals(cx: &mut Cx<'_>, draft: &Invoice) -> Result<Invoice, CommandError> {
+    let lines = invoices::list_lines(&mut cx.tx, draft.id).await?;
+    let mut rate_cache = HashMap::new();
+    let mut calc_inputs = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let rate = match line.tax_rate_id {
+            Some(tid) => Some(ensure_sales_tax_rate(cx, tid, true, &mut rate_cache).await?),
+            None => None,
+        };
+        calc_inputs.push(InvoiceLineCalcInput {
+            quantity: line.quantity,
+            unit_price: line.unit_price_cents,
+            tax_rate_millipercent: rate,
+        });
+    }
+    let totals = invoice::calculate_totals(&calc_inputs, draft.discount_cents, Cents::ZERO, InvoiceStatus::Draft)
+        .map_err(calc_err)?;
+    invoices::update_draft_totals(
+        &mut cx.tx,
+        draft.id,
+        totals.subtotal,
+        totals.tax,
+        totals.total,
+        totals.balance_due,
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or_else(|| CommandError::conflict_with("invoice_not_draft", "invoice is no longer a draft", Map::new()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddLineInput {
+    invoice_id: Uuid,
+    description: String,
+    quantity: Option<String>,
+    unit_price_cents: Option<Cents>,
+    position: Option<i32>,
+    service_id: Option<Uuid>,
+    tax_rate_id: Option<Uuid>,
+    revenue_account_id: Option<Uuid>,
+    segment_id: Option<Uuid>,
+    source: Option<String>,
+    external_id: Option<String>,
+}
+
+async fn add_line(cx: &mut Cx<'_>, input: AddLineInput) -> Result<Value, CommandError> {
+    let draft = invoices::get_for_update(&mut cx.tx, input.invoice_id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    if !draft.status.is_draft() {
+        return Err(CommandError::conflict_with(
+            "invoice_not_draft",
+            "only draft invoices can be modified",
+            Map::new(),
+        ));
+    }
+
+    let existing_lines = invoices::list_lines(&mut cx.tx, draft.id).await?;
+    let next_position = existing_lines
+        .iter()
+        .map(|l| l.position)
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+
+    let raw_line = LineInput {
+        description: input.description,
+        quantity: input.quantity,
+        unit_price_cents: input.unit_price_cents,
+        position: Some(input.position.unwrap_or(next_position)),
+        service_id: input.service_id,
+        tax_rate_id: input.tax_rate_id,
+        revenue_account_id: input.revenue_account_id,
+        segment_id: input.segment_id,
+        source: input.source,
+        external_id: input.external_id,
+    };
+
+    let existing_refs = ExistingRefs::default();
+    let mut rate_cache = HashMap::new();
+    let (mut prepared, _) = resolve_and_compute_lines(
+        cx,
+        vec![raw_line],
+        draft.default_tax_rate_id,
+        Cents::ZERO,
+        &existing_refs,
+        &mut rate_cache,
+    )
+    .await?;
+    let pl = prepared.pop().expect("single prepared line");
+
+    let inserted = invoices::insert_single_line(
+        &mut cx.tx,
+        cx.company_id,
+        draft.id,
+        &NewInvoiceLine {
+            position: pl.position,
+            description: &pl.description,
+            quantity: pl.quantity,
+            unit_price_cents: pl.unit_price_cents,
+            amount_cents: pl.amount_cents,
+            tax_rate_id: pl.tax_rate_id,
+            tax_amount_cents: pl.tax_amount_cents,
+            service_id: pl.service_id,
+            revenue_account_id: pl.revenue_account_id,
+            segment_id: pl.segment_id,
+            source: pl.source.as_deref(),
+            external_id: pl.external_id.as_deref(),
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?;
+
+    let updated_inv = recompute_draft_invoice_totals(cx, &draft).await?;
+
+    cx.emit(
+        "invoice.line_added",
+        Some(draft.id),
+        json!({
+            "invoice_id": draft.id,
+            "line_id": inserted.id,
+            "total_cents": updated_inv.total_cents,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "line": serialize_line(inserted, &rate_cache),
+        "invoice_id": updated_inv.id,
+        "total_cents": updated_inv.total_cents,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateLineInput {
+    invoice_id: Uuid,
+    line_id: Uuid,
+    description: Option<String>,
+    quantity: Option<String>,
+    unit_price_cents: Option<Cents>,
+    position: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    service_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    tax_rate_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    revenue_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    segment_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    source: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    external_id: Option<Option<String>>,
+}
+
+async fn update_line(cx: &mut Cx<'_>, input: UpdateLineInput) -> Result<Value, CommandError> {
+    let draft = invoices::get_for_update(&mut cx.tx, input.invoice_id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    if !draft.status.is_draft() {
+        return Err(CommandError::conflict_with(
+            "invoice_not_draft",
+            "only draft invoices can be modified",
+            Map::new(),
+        ));
+    }
+
+    let before = invoices::get_line_by_id(&mut cx.tx, draft.id, input.line_id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice_line"))?;
+
+    let existing_refs = ExistingRefs::from_lines(std::slice::from_ref(&before));
+    let merged = LineInput {
+        description: input.description.unwrap_or_else(|| before.description.clone()),
+        quantity: Some(input.quantity.unwrap_or_else(|| before.quantity.to_string())),
+        unit_price_cents: Some(input.unit_price_cents.unwrap_or(before.unit_price_cents)),
+        position: Some(input.position.unwrap_or(before.position)),
+        service_id: input.service_id.unwrap_or(before.service_id),
+        tax_rate_id: input.tax_rate_id.unwrap_or(before.tax_rate_id),
+        revenue_account_id: input.revenue_account_id.unwrap_or(before.revenue_account_id),
+        segment_id: input.segment_id.unwrap_or(before.segment_id),
+        source: input.source.unwrap_or_else(|| before.source.clone()),
+        external_id: input.external_id.unwrap_or_else(|| before.external_id.clone()),
+    };
+
+    let mut rate_cache = HashMap::new();
+    let (mut prepared, _) = resolve_and_compute_lines(
+        cx,
+        vec![merged],
+        draft.default_tax_rate_id,
+        Cents::ZERO,
+        &existing_refs,
+        &mut rate_cache,
+    )
+    .await?;
+    let pl = prepared.pop().expect("single prepared line");
+
+    if comparable_from_stored(&before) == comparable_from_prepared(&pl) {
+        return Err(CommandError::NoChange("invoice.update_line"));
+    }
+
+    let updated = invoices::update_single_line(
+        &mut cx.tx,
+        draft.id,
+        before.id,
+        &NewInvoiceLine {
+            position: pl.position,
+            description: &pl.description,
+            quantity: pl.quantity,
+            unit_price_cents: pl.unit_price_cents,
+            amount_cents: pl.amount_cents,
+            tax_rate_id: pl.tax_rate_id,
+            tax_amount_cents: pl.tax_amount_cents,
+            service_id: pl.service_id,
+            revenue_account_id: pl.revenue_account_id,
+            segment_id: pl.segment_id,
+            source: pl.source.as_deref(),
+            external_id: pl.external_id.as_deref(),
+        },
+        cx.now,
+    )
+    .await
+    .map_err(write_err)?
+    .ok_or(CommandError::NotFound("invoice_line"))?;
+
+    let updated_inv = recompute_draft_invoice_totals(cx, &draft).await?;
+
+    cx.emit(
+        "invoice.line_updated",
+        Some(draft.id),
+        json!({
+            "invoice_id": draft.id,
+            "line_id": updated.id,
+            "total_cents": updated_inv.total_cents,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "line": serialize_line(updated, &rate_cache),
+        "invoice_id": updated_inv.id,
+        "total_cents": updated_inv.total_cents,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteLineInput {
+    invoice_id: Uuid,
+    line_id: Uuid,
+}
+
+async fn delete_line(cx: &mut Cx<'_>, input: DeleteLineInput) -> Result<Value, CommandError> {
+    let draft = invoices::get_for_update(&mut cx.tx, input.invoice_id)
+        .await?
+        .ok_or(CommandError::NotFound("invoice"))?;
+    if !draft.status.is_draft() {
+        return Err(CommandError::conflict_with(
+            "invoice_not_draft",
+            "only draft invoices can be modified",
+            Map::new(),
+        ));
+    }
+
+    let deleted = invoices::delete_single_line(&mut cx.tx, draft.id, input.line_id)
+        .await
+        .map_err(write_err)?;
+    if !deleted {
+        return Err(CommandError::NotFound("invoice_line"));
+    }
+
+    let updated_inv = recompute_draft_invoice_totals(cx, &draft).await?;
+
+    cx.emit(
+        "invoice.line_deleted",
+        Some(draft.id),
+        json!({
+            "invoice_id": draft.id,
+            "line_id": input.line_id,
+            "total_cents": updated_inv.total_cents,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "deleted": true,
+        "invoice_id": draft.id,
+        "line_id": input.line_id,
+        "total_cents": updated_inv.total_cents,
+    }))
 }

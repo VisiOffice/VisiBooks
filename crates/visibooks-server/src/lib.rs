@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod billing_plan_worker;
+pub mod books_v1_api;
 pub mod commands;
 pub mod confirm;
 pub mod credentials;
@@ -189,7 +190,8 @@ pub fn router(state: AppState) -> Router {
             ses_webhook::SES_WEBHOOK_PATH,
             post(ses_webhook::handle_webhook).layer(DefaultBodyLimit::max(ses_webhook::MAX_SES_WEBHOOK_BODY_BYTES)),
         )
-        .merge(payvy_api::routes());
+        .merge(payvy_api::routes())
+        .merge(books_v1_api::routes());
     if mount_membership_webhook {
         app = app.route(
             suite_membership::MEMBERSHIP_WEBHOOK_PATH,

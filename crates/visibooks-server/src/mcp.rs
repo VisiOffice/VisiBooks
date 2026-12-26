@@ -981,7 +981,9 @@ fn tool_for_verb(spec: &CommandSpec, mapping: &VerbMapping) -> Value {
 
 pub fn tools_for(actor: &Actor) -> Vec<Value> {
     let mut out = Vec::new();
-    for spec in commands::all().filter(|s| allowed(actor, None, s) && !s.name.starts_with("payvy.")) {
+    for spec in commands::all()
+        .filter(|s| allowed(actor, None, s) && !s.name.starts_with("payvy.") && !s.name.starts_with("books_api."))
+    {
         let mut had_mapping = false;
         for mapping in verb_map::for_command(spec.name) {
             had_mapping = true;
@@ -1041,7 +1043,10 @@ fn resolve_tool(name: &str) -> Result<ResolvedTool, String> {
         };
     }
 
-    let Some(spec) = commands::all().find(|s| tool_name(s) == name) else {
+    let Some(spec) = commands::all()
+        .filter(|s| !s.name.starts_with("payvy.") && !s.name.starts_with("books_api."))
+        .find(|s| tool_name(s) == name)
+    else {
         return Err(format!("unknown tool {name}"));
     };
     let mut mappings = verb_map::for_command(spec.name);

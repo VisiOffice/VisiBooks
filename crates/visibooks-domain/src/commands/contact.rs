@@ -74,4 +74,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["survivor_contact_id","merged_contact_id"],"properties":{"survivor_contact_id":{"type":"string","format":"uuid","description":"The contact that stays."},"merged_contact_id":{"type":"string","format":"uuid","description":"The contact that is folded into the survivor and deleted."}}}"#,
     },
+    CommandSpec {
+        name: "contact.get_by_external_id",
+        summary: "Fetch one contact in the company by external_id with masked tax_id.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["external_id"],"properties":{"external_id":{"type":"string","minLength":1,"maxLength":200}}}"#,
+    },
+    CommandSpec {
+        name: "contact.upsert_by_external",
+        summary: "Idempotently upsert a contact keyed on (external_source, external_id). Updates mutable fields without changing contact_type; creating requires contact_type explicitly.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["external_source","external_id"],"properties":{"external_source":{"type":"string","minLength":1,"maxLength":200},"external_id":{"type":"string","minLength":1,"maxLength":200},"name":{"type":"string","minLength":1,"maxLength":200},"contact_type":{"type":["string","null"],"enum":["customer","vendor","both",null]},"email":{"type":["string","null"],"maxLength":254},"email_recipients":{"type":"array","items":{"type":"string","maxLength":254}},"phone":{"type":["string","null"],"maxLength":64},"billing_address":{"type":["object","null"]},"tax_id":{"type":["string","null"],"maxLength":64},"is_1099_eligible":{"type":"boolean"},"default_expense_account_id":{"type":["string","null"],"format":"uuid"}}}"#,
+    },
 ];

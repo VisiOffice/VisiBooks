@@ -82,4 +82,28 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Control,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["refund_id"],"properties":{"refund_id":{"type":"string","format":"uuid"},"reason":{"type":["string","null"],"maxLength":200,"description":"Optional audit reason (defaults to \"refund_voided\")."}}}"#,
     },
+    CommandSpec {
+        name: "payment.list_page",
+        summary: "Cursor-page customer payments ordered by id ascending (limit 1..=100, default 25) with optional contact_id, status, from/to received_at range, and q filters.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"contact_id":{"type":"string","format":"uuid"},"status":{"type":"string","enum":["pending","confirmed","partially_refunded","refunded","void"]},"from":{"type":"string","format":"date"},"to":{"type":"string","format":"date"},"q":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"after":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "payment.get_by_external_id",
+        summary: "Fetch one customer payment by external_id with its active applications and invoice external_ids.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["external_id"],"properties":{"external_id":{"type":"string","minLength":1,"maxLength":200}}}"#,
+    },
+    CommandSpec {
+        name: "payment.record_with_split",
+        summary: "Atomically record a customer payment with processor fee split (gross_amount_cents = amount_cents + fee_cents; fee_account_id required when fee_cents > 0), post Dr clearing (net) / Dr fee / Cr A/R (gross) immediately, and apply any provided invoice applications.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Post,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["contact_id","received_at","amount_cents","gross_amount_cents"],"properties":{"contact_id":{"type":"string","format":"uuid"},"received_at":{"type":"string"},"amount_cents":{"type":"integer","minimum":1,"description":"Net cash amount received after processor fee in integer cents."},"gross_amount_cents":{"type":"integer","minimum":1,"description":"Gross customer payment amount; must equal amount_cents + fee_cents."},"fee_cents":{"type":"integer","minimum":0,"description":"Processor fee in integer cents (defaults to 0)."},"fee_account_id":{"type":["string","null"],"format":"uuid","description":"Expense account for processor fee; required when fee_cents > 0."},"fee_description":{"type":["string","null"],"maxLength":200},"currency":{"type":"string","pattern":"^[A-Za-z]{3}$"},"method":{"type":"string","enum":["cash","check","ach","wire","card","other"]},"status":{"type":"string","enum":["pending","confirmed"]},"payment_reference":{"type":["string","null"],"maxLength":200},"notes":{"type":["string","null"],"maxLength":10000},"external_source":{"type":["string","null"],"maxLength":200},"external_id":{"type":["string","null"],"maxLength":200},"applications":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["invoice_id","amount_cents"],"properties":{"invoice_id":{"type":"string","format":"uuid"},"amount_cents":{"type":"integer","minimum":1}}}}}}"#,
+    },
 ];
