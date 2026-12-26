@@ -81,5 +81,6 @@ pub mod vendor_credit;
 pub mod vendor_payment;
 pub mod vendor_resolver;
 pub mod verb_map;
+pub mod webhook;
 
 pub use money::Cents;

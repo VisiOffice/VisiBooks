@@ -70,6 +70,8 @@ pub mod transfer;
 mod vendor;
 mod vendor_credit;
 mod vendor_payment;
+mod webhook_delivery;
+mod webhook_endpoint;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -92,6 +94,7 @@ use crate::provider::ProviderRegistry;
 use crate::storage::BlobStore;
 use crate::stripe_connect::StripeConnect;
 use crate::stripe_payouts::StripePayouts;
+use crate::webhook_client::WebhookHttpClient;
 use crate::{Actor, AppState};
 
 #[derive(Debug, thiserror::Error)]
@@ -277,6 +280,7 @@ pub struct Cx<'a> {
     pub stripe_connect: &'a Arc<dyn StripeConnect>,
     pub stripe_connect_return_url: Option<&'a str>,
     pub pause_reminders_key: &'a crate::public_invoice::PauseRemindersKey,
+    pub webhook_http: &'a Arc<dyn WebhookHttpClient>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -699,6 +703,7 @@ where
         stripe_connect: &state.stripe_connect,
         stripe_connect_return_url: state.stripe_connect_return_url.as_deref(),
         pause_reminders_key: &state.pause_reminders_key,
+        webhook_http: &state.webhook_http,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
@@ -863,6 +868,8 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "vendor" => vendor::run(cx, name, input).await,
         "vendor_credit" => vendor_credit::run(cx, name, input).await,
         "vendor_payment" => vendor_payment::run(cx, name, input).await,
+        "webhook_delivery" => webhook_delivery::run(cx, name, input).await,
+        "webhook_endpoint" => webhook_endpoint::run(cx, name, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }

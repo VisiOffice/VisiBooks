@@ -874,10 +874,8 @@ async fn record(cx: &mut Cx<'_>, input: RecordInput) -> Result<Value, CommandErr
     )
     .await?;
 
-    // SEAM(#85): Enqueue `books.vendor_payment.created` webhook carrying
-    // `{ payment_id, vendor_payment_id, contact_id, amount_cents, paid_on, paid_at }`
-    // when `!cx.preview` and
-    // `payment::should_emit_webhook_for_source(created.originated_from.as_deref(), subscriber_source)`.
+    // Outbound `books.vendor_payment.created` webhooks are dispatched
+    // post-commit from the committed `vendor_payment.recorded` event row.
 
     let detail = load_payment_detail(cx, created.id).await?;
     Ok(json!({ "vendor_payment": detail }))
@@ -1189,9 +1187,25 @@ async fn confirm(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError>
     )
     .await?;
 
-    // SEAM(#85): Enqueue `books.bill.paid` webhook for each entry in
-    // `paid_bills_payloads` when `!cx.preview` and
-    // `payment::should_emit_webhook_for_source(confirmed.originated_from.as_deref(), subscriber_source)`.
+    let origin = confirmed
+        .originated_from
+        .as_deref()
+        .or(confirmed.external_source.as_deref());
+    for paid_bill in &paid_bills_payloads {
+        let bill_id = paid_bill["bill_id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+        cx.emit(
+            "bill.paid",
+            bill_id,
+            json!({
+                "bill_paid": paid_bill,
+                "originated_from": origin,
+            }),
+        )
+        .await?;
+    }
+
+    // Outbound `books.bill.paid` webhooks are dispatched post-commit from the
+    // committed `bill.paid` event-log rows (`webhook_worker`).
 
     let detail = load_payment_detail(cx, confirmed.id).await?;
     Ok(json!({
@@ -1881,11 +1895,25 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         .await?;
     }
 
-    // SEAM(#85): Enqueue `books.vendor_payment.applied` (carrying `payment_id`,
-    // `vendor_payment_id`, `contact_id`, `paid_on`, `paid_at`, `applications`)
-    // and `books.bill.paid` (for each entry in `paid_bills_payloads`, with null
-    // fields already compacted out) when `!cx.preview` and
-    // `payment::should_emit_webhook_for_source(payment_row.originated_from.as_deref(), subscriber_source)`.
+    let origin = payment_row
+        .originated_from
+        .as_deref()
+        .or(payment_row.external_source.as_deref());
+    for paid_bill in &paid_bills_payloads {
+        let bill_id = paid_bill["bill_id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+        cx.emit(
+            "bill.paid",
+            bill_id,
+            json!({
+                "bill_paid": paid_bill,
+                "originated_from": origin,
+            }),
+        )
+        .await?;
+    }
+
+    // Outbound `books.vendor_payment.applied` and `books.bill.paid` webhooks
+    // are dispatched post-commit from the committed event log (`webhook_worker`).
 
     let total_active_applied = already_applied
         .checked_add(batch_applied)
@@ -2191,6 +2219,23 @@ pub(crate) async fn record_apply_and_post_in_tx(
         .await?;
     }
 
+    let origin = created
+        .originated_from
+        .as_deref()
+        .or(created.external_source.as_deref());
+    for paid_bill in &paid_bills_payloads {
+        let bill_id = paid_bill["bill_id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+        cx.emit(
+            "bill.paid",
+            bill_id,
+            json!({
+                "bill_paid": paid_bill,
+                "originated_from": origin,
+            }),
+        )
+        .await?;
+    }
+
     let je_id = post_clearing_gl_entry_in_tx(
         cx,
         created.id,
@@ -2395,10 +2440,8 @@ pub(crate) async fn void_vendor_payment_in_tx(
     )
     .await?;
 
-    // SEAM(#85): Enqueue `books.vendor_payment.voided` webhook carrying
-    // `{ payment_id, vendor_payment_id, contact_id, paid_on, paid_at }` when
-    // `!cx.preview` and
-    // `payment::should_emit_webhook_for_source(voided.originated_from.as_deref(), subscriber_source)`.
+    // Outbound `books.vendor_payment.voided` webhooks are dispatched
+    // post-commit from the committed `vendor_payment_voided` event row.
 
     Ok(VoidedVendorPaymentOutcome {
         payment: voided,

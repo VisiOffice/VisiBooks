@@ -1653,9 +1653,22 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     )
     .await?;
 
-    // SEAM(#85): Outbound `books.bill.paid` webhooks (carrying `paid_via: "debit_note"`
-    // from `paid_bills_payloads`) are dispatched strictly post-commit from the
-    // committed event log (never enqueued inside the transaction, skipped when `cx.preview`).
+    for paid_bill in &paid_bills_payloads {
+        let bill_id = paid_bill["bill_id"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+        cx.emit(
+            "bill.paid",
+            bill_id,
+            json!({
+                "bill_paid": paid_bill,
+                "originated_from": Option::<&str>::None,
+            }),
+        )
+        .await?;
+    }
+
+    // Outbound `books.bill.paid` webhooks (carrying `paid_via: "debit_note"`)
+    // are dispatched strictly post-commit from the committed `bill.paid`
+    // event-log rows (`webhook_worker`).
 
     let detail = load_debit_note_detail(cx, dn.id).await?;
     Ok(json!({

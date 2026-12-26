@@ -68,6 +68,8 @@ mod transfer;
 mod vendor;
 mod vendor_credit;
 mod vendor_payment;
+mod webhook_delivery;
+mod webhook_endpoint;
 
 /// How much ceremony a command needs before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -178,6 +180,8 @@ pub const AREAS: &[&[CommandSpec]] = &[
     vendor::COMMANDS,
     vendor_credit::COMMANDS,
     vendor_payment::COMMANDS,
+    webhook_delivery::COMMANDS,
+    webhook_endpoint::COMMANDS,
 ];
 
 pub fn all() -> impl Iterator<Item = &'static CommandSpec> {

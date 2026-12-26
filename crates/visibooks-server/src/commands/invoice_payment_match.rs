@@ -324,6 +324,7 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
     let mut applied_rows = Vec::with_capacity(input.applications.len());
     let mut event_apps = Vec::with_capacity(input.applications.len());
     let mut application_ids = Vec::with_capacity(input.applications.len());
+    let mut paid_invoices = Vec::new();
 
     for item in &input.applications {
         let inv = by_id[&item.invoice_id];
@@ -347,6 +348,13 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
         .map_err(payment_write_err)?;
 
         let updated_inv = payment_cmd::recompute_and_save_invoice_balances(cx, inv).await?;
+        if balance_before > Cents::ZERO && updated_inv.balance_due_cents == Cents::ZERO {
+            paid_invoices.push((
+                updated_inv.id,
+                updated_inv.external_id.clone(),
+                updated_inv.invoice_number.clone(),
+            ));
+        }
         application_ids.push(created_app.id);
         applied_rows.push(json!({
             "id": created_app.id,
@@ -465,6 +473,9 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
     )
     .await?;
 
+    let active_applications =
+        visibooks_store::webhooks::list_active_payment_applications_for_webhook(&mut cx.tx, created_payment.id).await?;
+
     cx.emit(
         "payment_applied",
         Some(created_payment.id),
@@ -482,12 +493,28 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
             "imported_transaction_id": row.id,
             "journal_entry_id": outcome.journal_entry.id,
             "applications": event_apps,
+            "active_applications": active_applications,
         }),
     )
     .await?;
 
-    // SEAM(webhooks): Enqueue `books.payment.applied` and `books.invoice.paid`
-    // webhooks when `!cx.preview`.
+    for (inv_id, inv_ext_id, inv_number) in paid_invoices {
+        cx.emit(
+            "invoice.paid",
+            Some(inv_id),
+            json!({
+                "invoice_id": inv_id,
+                "external_id": inv_ext_id,
+                "invoice_number": inv_number,
+                "payment_id": created_payment.id,
+                "originated_from": created_payment.originated_from.as_deref().or(created_payment.external_source.as_deref()),
+            }),
+        )
+        .await?;
+    }
+
+    // Outbound `books.payment.applied` and `books.invoice.paid` webhooks are
+    // dispatched post-commit from the committed event log (`webhook_worker`).
 
     let transaction = bank_txn_cmd::serialize_transaction_view(outcome.transaction)?;
     let journal_entry = journal_cmd::serialize_detail(cx, outcome.journal_entry).await?;
@@ -681,9 +708,8 @@ async fn apply_payment_return(cx: &mut Cx<'_>, input: ApplyPaymentReturnInput) -
     )
     .await?;
 
-    // SEAM(webhooks): Enqueue `books.payment.voided` webhook carrying
-    // `{ payment_id, external_id, reason: "returned" }` when `!cx.preview`
-    // and `payment_domain::should_emit_webhook_for_source(voided_payment.originated_from.as_deref(), subscriber_source)`.
+    // Outbound `books.payment.voided` webhooks (with `reason: "returned"`) are
+    // dispatched post-commit from the committed event log (`webhook_worker`).
 
     let transaction = bank_txn_cmd::serialize_transaction_view(outcome.transaction)?;
     let journal_entry = journal_cmd::serialize_detail(cx, outcome.journal_entry).await?;

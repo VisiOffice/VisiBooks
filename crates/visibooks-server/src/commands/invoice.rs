@@ -754,7 +754,8 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 
     let detail = build_invoice_detail(cx, created.clone(), contact_name, stored_lines, &rate_cache).await?;
 
-    // SEAM(#85): Outbound webhook `books.invoice.created` derives from `invoice.created`.
+    // Outbound `books.invoice.created` webhooks are dispatched post-commit from
+    // this committed `invoice.created` event row (`webhook_worker`).
     cx.emit(
         "invoice.created",
         Some(created.id),
@@ -1577,7 +1578,8 @@ async fn void(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     let rate_lookup = load_tax_rates_for_lines(cx, &lines).await?;
     let detail = build_invoice_detail(cx, voided.clone(), contact_name, lines, &rate_lookup).await?;
 
-    // SEAM(#85): Outbound webhook `books.invoice.voided` derives from `invoice.voided`.
+    // Outbound `books.invoice.voided` webhooks are dispatched post-commit from
+    // this committed `invoice.voided` event row (`webhook_worker`).
     cx.emit(
         "invoice.voided",
         Some(voided.id),

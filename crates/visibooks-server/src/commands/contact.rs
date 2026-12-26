@@ -319,7 +319,8 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     .map_err(write_err)?;
 
     let view = ContactView::from(&created);
-    // SEAM(#85): Outbound webhook `books.contact.created` derives from `contact.created`.
+    // Outbound `books.contact.created` webhooks are dispatched post-commit from
+    // this committed `contact.created` event row (`webhook_worker`).
     cx.emit(
         "contact.created",
         Some(created.id),
@@ -1115,7 +1116,8 @@ async fn upsert_by_external(cx: &mut Cx<'_>, input: UpsertByExternalInput) -> Re
     {
         Ok(created) => {
             let view = ContactView::from(&created);
-            // SEAM(#85): Outbound webhook `books.contact.created` derives from `contact.created`.
+            // Outbound `books.contact.created` webhooks are dispatched post-commit from
+            // this committed `contact.created` event row (`webhook_worker`).
             cx.emit(
                 "contact.created",
                 Some(created.id),

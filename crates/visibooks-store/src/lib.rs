@@ -65,6 +65,7 @@ pub mod transfers;
 pub mod vendor_1099;
 pub mod vendor_credits;
 pub mod vendor_payments;
+pub mod webhooks;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
