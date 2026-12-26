@@ -24,6 +24,8 @@ pub mod stripe_connect;
 mod stripe_connect_checkout;
 pub mod stripe_payouts;
 pub mod suite_membership;
+pub mod webhook_client;
+pub mod webhook_worker;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,6 +95,8 @@ pub struct AppState {
     pub ses_webhook: ses_webhook::SesWebhookConfig,
     /// HMAC-SHA256 key signing 90-day public pause-reminders links (#79).
     pub pause_reminders_key: public_invoice::PauseRemindersKey,
+    /// Outbound HTTP + DNS transport for books webhooks (#85).
+    pub webhook_http: Arc<dyn webhook_client::WebhookHttpClient>,
 }
 
 impl AppState {
@@ -125,6 +129,7 @@ impl AppState {
             stripe_connect_webhook: None,
             ses_webhook: ses_webhook::SesWebhookConfig::default(),
             pause_reminders_key,
+            webhook_http: Arc::new(webhook_client::RecordingWebhookHttpClient::new()),
         }
     }
 

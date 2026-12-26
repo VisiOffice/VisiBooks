@@ -1448,6 +1448,7 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     let mut applied_rows = Vec::with_capacity(input.applications.len());
     let mut invoices_without_ledger_entry = 0usize;
     let mut event_apps = Vec::with_capacity(input.applications.len());
+    let mut paid_invoices = Vec::new();
 
     for item in &input.applications {
         let inv = invoice_by_id[&item.invoice_id];
@@ -1478,9 +1479,18 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         let updated_inv = recompute_and_save_invoice_balances(cx, inv).await?;
         let balance_after = updated_inv.balance_due_cents;
 
-        // SEAM(webhooks, mobile_push): When `balance_after == Cents::ZERO`,
-        // enqueue `books.invoice.paid` webhook and mobile push "Invoice paid"
-        // (skipped when `cx.preview`).
+        if balance_before > Cents::ZERO && balance_after == Cents::ZERO {
+            paid_invoices.push((
+                updated_inv.id,
+                updated_inv.external_id.clone(),
+                updated_inv.invoice_number.clone(),
+            ));
+        }
+
+        // SEAM(mobile_push): When `balance_after == Cents::ZERO`,
+        // enqueue mobile push "Invoice paid" (skipped when `cx.preview`).
+        // Outbound `books.invoice.paid` webhooks are dispatched post-commit
+        // from the `invoice.paid` event-log row emitted below.
 
         let warning = if !gl_recorded {
             Some("applying closes it but the control account will not move")
@@ -1533,6 +1543,9 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         .await?;
     }
 
+    let active_applications =
+        visibooks_store::webhooks::list_active_payment_applications_for_webhook(&mut cx.tx, payment_row.id).await?;
+
     cx.emit(
         "payment_applied",
         Some(payment_row.id),
@@ -1544,9 +1557,25 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
             "receipt_mode": payment_row.receipt_mode,
             "imported_transaction_id": input.imported_transaction_id,
             "applications": event_apps,
+            "active_applications": active_applications,
         }),
     )
     .await?;
+
+    for (inv_id, inv_ext_id, inv_number) in paid_invoices {
+        cx.emit(
+            "invoice.paid",
+            Some(inv_id),
+            json!({
+                "invoice_id": inv_id,
+                "external_id": inv_ext_id,
+                "invoice_number": inv_number,
+                "payment_id": payment_row.id,
+                "originated_from": payment_row.originated_from.as_deref().or(payment_row.external_source.as_deref()),
+            }),
+        )
+        .await?;
+    }
 
     // GL posting is strictly a property of the payment (`receipt_mode`),
     // never of which caller invoked apply.
@@ -1560,9 +1589,8 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     let (final_payment, journal_entry_id, gl_error) =
         post_clearing_gl_in_savepoint(cx, &payment_row, &contact_name, total_active_applied).await?;
 
-    // SEAM(webhooks): Enqueue `books.payment.applied` webhook carrying all
-    // active applications when `!cx.preview` and
-    // `payment::should_emit_webhook_for_source(final_payment.originated_from.as_deref(), subscriber_source)`.
+    // Outbound `books.payment.applied` and `books.invoice.paid` webhooks are
+    // dispatched post-commit from the committed event log (`webhook_worker`).
 
     let detail = load_payment_detail(cx, final_payment.id).await?;
     let unapplied_after = payment::unapplied_cents(final_payment.amount_cents, total_active_applied);
@@ -1842,9 +1870,8 @@ async fn void(cx: &mut Cx<'_>, input: VoidInput) -> Result<Value, CommandError> 
     )
     .await?;
 
-    // SEAM(webhooks): Enqueue `books.payment.voided` webhook carrying
-    // `{ payment_id, external_id, reason: audit_reason }` when `!cx.preview`
-    // and `payment::should_emit_webhook_for_source(voided.originated_from.as_deref(), subscriber_source)`.
+    // Outbound `books.payment.voided` webhooks are dispatched post-commit from
+    // the committed `payment_voided` event-log row (`webhook_worker`).
 
     let detail = load_payment_detail(cx, voided.id).await?;
     Ok(json!({

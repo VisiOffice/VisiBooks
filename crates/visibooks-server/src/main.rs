@@ -498,6 +498,7 @@ async fn main() -> anyhow::Result<()> {
     state.stripe_connect_return_url = stripe_connect_return_url;
     state.stripe_connect_webhook = stripe_connect_webhook.map(Arc::new);
     state.ses_webhook.allowed_topic_arns = parse_ses_sns_topic_arns(&args);
+    state.webhook_http = Arc::new(visibooks_server::webhook_client::ReqwestWebhookHttpClient::new());
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
@@ -553,6 +554,7 @@ async fn main() -> anyhow::Result<()> {
     let statement_schedule_worker = StatementScheduleWorker::start(state.clone());
     let reminder_worker = visibooks_server::reminder_worker::ReminderWorker::start(state.clone());
     let billing_plan_worker = visibooks_server::billing_plan_worker::BillingPlanWorker::start(state.clone());
+    let webhook_worker = visibooks_server::webhook_worker::WebhookWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -560,6 +562,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    webhook_worker.close().await;
     statement_schedule_worker.close().await;
     reminder_worker.close().await;
     billing_plan_worker.close().await;
