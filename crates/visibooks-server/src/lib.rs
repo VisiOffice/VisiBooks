@@ -97,7 +97,7 @@ pub struct AppState {
     pub pause_reminders_key: public_invoice::PauseRemindersKey,
     /// Outbound HTTP + DNS transport for books webhooks (#85).
     pub webhook_http: Arc<dyn webhook_client::WebhookHttpClient>,
-    /// Configured Payvy inbound email domain (e.g. `in.payvy.com`). `None`
+    /// Configured Payvy inbound email domain (e.g. `in.payvy.example`). `None`
     /// until explicitly configured; never hard-coded (#97).
     pub payvy_inbound_domain: Option<String>,
 }

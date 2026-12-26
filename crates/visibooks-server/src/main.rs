@@ -221,7 +221,7 @@ struct Args {
     #[arg(long, env = "VISIBOOKS_SES_SNS_TOPIC_ARN")]
     ses_sns_topic_arn: Option<String>,
     /// Domain permitted for company `payvy_inbound_address` values (e.g.
-    /// `in.payvy.com`). Must be explicitly configured to enable switching
+    /// `in.payvy.example`). Must be explicitly configured to enable switching
     /// vendors to Payvy AP ownership; never hard-coded.
     #[arg(long, env = "VISIBOOKS_PAYVY_INBOUND_DOMAIN")]
     payvy_inbound_domain: Option<String>,

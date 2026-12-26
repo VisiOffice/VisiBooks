@@ -195,7 +195,7 @@ fn is_valid_domain_label(label: &str) -> bool {
 }
 
 /// Validates and canonicalizes a configured Payvy inbound domain
-/// (e.g. `"in.payvy.com"`). Must have at least two valid DNS labels.
+/// (e.g. `"in.payvy.example"`). Must have at least two valid DNS labels.
 pub fn validate_inbound_domain(raw: &str) -> Result<String, ApOwnershipError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INBOUND_DOMAIN_LEN {
