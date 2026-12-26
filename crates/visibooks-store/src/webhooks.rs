@@ -435,8 +435,27 @@ pub async fn advance_cursor(
     Ok(())
 }
 
-/// Reads up to `limit` event-log rows strictly after `after_event_id`, oldest first.
-pub async fn list_events_after_cursor(tx: &mut Tx, after_event_id: i64, limit: i64) -> anyhow::Result<Vec<Event>> {
+/// The highest event id that is safe to advance the cursor to, or `None` while
+/// a transaction that inserts this company's events is still in flight.
+///
+/// Event ids are assigned at insert, not at commit, so the highest VISIBLE id
+/// can be above a lower id that commits a moment later; scanning past it would
+/// skip that event forever. See `webhook_safe_event_bound` in the migration.
+pub async fn safe_event_upper_bound(tx: &mut Tx) -> anyhow::Result<Option<i64>> {
+    let bound: Option<i64> = sqlx::query_scalar("SELECT webhook_safe_event_bound()")
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(bound)
+}
+
+/// Reads up to `limit` event-log rows strictly after `after_event_id` and at or
+/// below `upper_bound` (from [`safe_event_upper_bound`]), oldest first.
+pub async fn list_events_after_cursor(
+    tx: &mut Tx,
+    after_event_id: i64,
+    upper_bound: i64,
+    limit: i64,
+) -> anyhow::Result<Vec<Event>> {
     let limit = limit.clamp(1, 500);
     let rows = sqlx::query(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id, \
@@ -444,12 +463,13 @@ pub async fn list_events_after_cursor(tx: &mut Tx, after_event_id: i64, limit: i
                 e.command, e.mutation_decision_id, e.payload, e.created_at \
          FROM events e \
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id \
-         WHERE e.id > $1 \
+         WHERE e.id > $1 AND e.id <= $3 \
          ORDER BY e.id ASC \
          LIMIT $2",
     )
     .bind(after_event_id)
     .bind(limit)
+    .bind(upper_bound)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(event_from_row).collect())
@@ -567,7 +587,18 @@ pub async fn get_delivery_by_id(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<
     row.as_ref().map(delivery_from_row).transpose()
 }
 
-/// Lists due `pending` delivery IDs for this company whose endpoint is `active`.
+/// A claimed (`sending`) delivery whose worker died between the claim commit
+/// and recording the result would otherwise stay `sending` forever. After this
+/// lease (far longer than the HTTP timeout) it may be claimed again; the
+/// receiver de-duplicates on the stable `event_id`.
+pub const SENDING_LEASE_SECS: i64 = 300;
+
+fn stale_sending_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::seconds(SENDING_LEASE_SECS)
+}
+
+/// Lists due `pending` delivery IDs (and `sending` ones whose lease expired)
+/// for this company whose endpoint is `active`.
 pub async fn list_due_delivery_ids_for_company(
     tx: &mut Tx,
     now: DateTime<Utc>,
@@ -578,14 +609,17 @@ pub async fn list_due_delivery_ids_for_company(
         "SELECT d.id \
          FROM webhook_deliveries d \
          JOIN webhook_endpoints e ON e.id = d.webhook_endpoint_id \
-         WHERE d.status = 'pending' \
-           AND e.status = 'active' \
-           AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= $1) \
+         WHERE e.status = 'active' \
+           AND ( \
+               (d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= $1)) \
+               OR (d.status = 'sending' AND d.last_attempt_at <= $3) \
+           ) \
          ORDER BY COALESCE(d.next_attempt_at, d.created_at) ASC, d.id ASC \
          LIMIT $2",
     )
     .bind(now)
     .bind(limit)
+    .bind(stale_sending_cutoff(now))
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.into_iter().map(|r| r.get("id")).collect())
@@ -610,10 +644,12 @@ pub async fn claim_delivery_for_sending(
          FROM webhook_endpoints e \
          WHERE d.id = $1 \
            AND e.id = d.webhook_endpoint_id \
-           AND d.status = 'pending' \
            AND d.suppressed_at IS NULL \
            AND e.status = 'active' \
-           AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= $2) \
+           AND ( \
+               (d.status = 'pending' AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= $2)) \
+               OR (d.status = 'sending' AND d.last_attempt_at <= $3) \
+           ) \
          RETURNING {DELIVERY_COLS_ALIASED}, \
                    e.url AS endpoint_url, \
                    e.secret_ciphertext AS endpoint_secret_ciphertext"
@@ -621,6 +657,7 @@ pub async fn claim_delivery_for_sending(
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(delivery_id)
         .bind(now)
+        .bind(stale_sending_cutoff(now))
         .fetch_optional(&mut **tx)
         .await?;
     let Some(r) = row else {

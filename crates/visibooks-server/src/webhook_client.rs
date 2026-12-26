@@ -293,6 +293,9 @@ impl WebhookHttpClient for ReqwestWebhookHttpClient {
             let parsed = url::Url::parse(&normalized_url).expect("validated URL parses");
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                // A proxy from the environment would resolve the host itself
+                // and bypass the pinned, SSRF-checked addresses.
+                .no_proxy()
                 .timeout(req.timeout);
             if let Some(url::Host::Domain(domain)) = parsed.host() {
                 builder = builder.resolve_to_addrs(domain, &pinned_addrs);

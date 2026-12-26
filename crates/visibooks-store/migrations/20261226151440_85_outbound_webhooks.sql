@@ -119,3 +119,44 @@ CREATE POLICY webhook_deliveries_due_worker_lookup ON webhook_deliveries
         current_setting('visibooks.webhook_worker', true) = '1'
         AND status = 'pending'
     );
+
+-- Event ids come from one sequence and are assigned when a writer inserts,
+-- not when it commits, so a cursor that jumps to the highest VISIBLE id can
+-- skip a lower id whose transaction commits a moment later. Every statement
+-- that inserts events takes a transaction-scoped SHARED advisory lock keyed by
+-- the company before any id is assigned; the dispatcher briefly takes the
+-- EXCLUSIVE lock (try only, never waits) to read a safe upper bound: once it
+-- holds the lock, every id of this company at or below the current maximum
+-- belongs to a transaction that has already committed or rolled back.
+CREATE FUNCTION visibooks_events_company_lock_key() RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT hashtextextended('visibooks_events:' || coalesce(current_setting('visibooks.company_id', true), ''), 0)
+$$;
+
+CREATE FUNCTION events_lock_company_writers() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(visibooks_events_company_lock_key());
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER events_lock_company_writers BEFORE INSERT ON events
+    FOR EACH STATEMENT EXECUTE FUNCTION events_lock_company_writers();
+
+-- Returns NULL when a writer of this company is still in flight (try again on
+-- the next pass), else the highest event id that is safe to scan up to.
+CREATE FUNCTION webhook_safe_event_bound() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+    k bigint := visibooks_events_company_lock_key();
+    bound bigint;
+BEGIN
+    IF NOT pg_try_advisory_lock(k) THEN
+        RETURN NULL;
+    END IF;
+    BEGIN
+        SELECT COALESCE(MAX(id), 0) INTO bound FROM events;
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM pg_advisory_unlock(k);
+        RAISE;
+    END;
+    PERFORM pg_advisory_unlock(k);
+    RETURN bound;
+END $$;

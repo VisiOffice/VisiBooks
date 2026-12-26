@@ -2207,3 +2207,135 @@ async fn dispatch_limit_does_not_skip_events_and_resume_does_not_replay_paused_e
     let post_env: Value = serde_json::from_str(&post_reqs[0].body).unwrap();
     assert_eq!(post_env["data"]["contact_id"], after_resume_id);
 }
+
+// ── Reviewer: in-flight writers and interrupted sends ────────────────────────
+
+/// An event id is assigned at insert, not at commit. A writer still in flight
+/// with a LOWER id than an already-committed event must not be skipped: the
+/// dispatcher scans nothing until that writer finishes.
+#[tokio::test]
+async fn in_flight_writer_holds_back_the_cursor_so_no_event_is_skipped() {
+    let Some(mut app) = TestApp::new().await else {
+        return;
+    };
+    let http = attach_fake_http(&mut app);
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "webhook_endpoint.create",
+            json!({ "url": "https://inflight.example.test/hook", "events": ["books.contact.created"] }),
+        )
+        .await,
+    );
+
+    // A writer takes an event id and has not committed yet.
+    let mut writer = app.store.begin(c).await.unwrap();
+    sqlx::query(
+        "INSERT INTO events (company_id, kind, actor_kind, payload, created_at) \
+         VALUES ($1, 'test.writer_in_flight', 'system', '{}'::jsonb, now())",
+    )
+    .bind(c)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+
+    // A later writer commits a higher id.
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Late Commit Co", "contact_type": "customer" }),
+        )
+        .await,
+    );
+
+    let held = TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    assert_eq!(held["events_scanned"], 0, "must not scan past an in-flight writer");
+    assert!(http.requests().is_empty());
+
+    writer.commit().await.unwrap();
+
+    let disp = TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    assert_eq!(disp["succeeded"], 1);
+    assert_eq!(http.requests().len(), 1);
+}
+
+/// A worker that dies after committing its claim leaves the row `sending`.
+/// Once the lease expires the delivery is claimed and sent again.
+#[tokio::test]
+async fn interrupted_send_is_reclaimed_after_the_lease() {
+    let Some(mut app) = TestApp::new().await else {
+        return;
+    };
+    let http = attach_fake_http(&mut app);
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 10, 0, 0).unwrap();
+    app.set_now(t0);
+
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "webhook_endpoint.create",
+            json!({ "url": "https://lease.example.test/hook", "events": ["books.contact.created"] }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Lease Test Co", "contact_type": "customer" }),
+        )
+        .await,
+    );
+
+    let mut tx = app.store.begin(c).await.unwrap();
+    let (_, enqueued) = webhook_worker::enqueue_company_events_in_tx(&mut tx, c, t0, 50)
+        .await
+        .unwrap();
+    assert_eq!(enqueued, 1);
+    let del_id: Uuid = sqlx::query_scalar("SELECT id FROM webhook_deliveries")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Simulate the crash: the claim commits and nothing else happens.
+    let mut claim = app.store.begin(c).await.unwrap();
+    assert!(
+        visibooks_store::webhooks::claim_delivery_for_sending(&mut claim, del_id, t0)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    claim.commit().await.unwrap();
+
+    // Still inside the lease: nobody else may send it.
+    let soon = t0 + Duration::seconds(60);
+    let outcome = webhook_worker::deliver_one_webhook(
+        &app.store,
+        &app.state.credential_cipher,
+        &app.state.webhook_http,
+        c,
+        del_id,
+        soon,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, DeliveryAttemptOutcome::AlreadyHandled));
+    assert!(http.requests().is_empty());
+
+    // After the lease it is reclaimed and delivered.
+    app.set_now(t0 + Duration::seconds(visibooks_store::webhooks::SENDING_LEASE_SECS + 1));
+    let disp = TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    assert_eq!(disp["succeeded"], 1);
+    assert_eq!(http.requests().len(), 1);
+}

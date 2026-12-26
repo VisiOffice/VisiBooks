@@ -803,7 +803,12 @@ pub async fn enqueue_company_events_in_tx(
     limit: i64,
 ) -> anyhow::Result<(usize, usize)> {
     let last_event_id = store_wh::lock_or_get_cursor(tx, company_id, now).await?;
-    let events = store_wh::list_events_after_cursor(tx, last_event_id, limit).await?;
+    // A writer of this company still in flight may hold an id below the visible
+    // maximum; scan nothing this pass rather than skip its event forever.
+    let Some(upper_bound) = store_wh::safe_event_upper_bound(tx).await? else {
+        return Ok((0, 0));
+    };
+    let events = store_wh::list_events_after_cursor(tx, last_event_id, upper_bound, limit).await?;
     if events.is_empty() {
         return Ok((0, 0));
     }
@@ -886,6 +891,20 @@ pub async fn deliver_one_webhook(
         claim_tx.rollback().await.ok();
         return Ok(DeliveryAttemptOutcome::AlreadyHandled);
     };
+
+    // A reclaimed delivery whose final attempt was interrupted (worker died
+    // after the claim) is failed rather than sent beyond `max_attempts`.
+    if claimed.delivery.attempt > claimed.delivery.max_attempts {
+        let error = "delivery interrupted during its final attempt".to_owned();
+        store_wh::mark_delivery_failed(&mut claim_tx, delivery_id, None, None, &error, now).await?;
+        claim_tx.commit().await?;
+        return Ok(DeliveryAttemptOutcome::Failed {
+            delivery_id,
+            http_status: None,
+            error,
+            endpoint_disabled: false,
+        });
+    }
 
     // SEAM(#97): Re-check AP ownership right before send so a vendor switched
     // to Payvy between enqueue and retry is suppressed rather than sent
