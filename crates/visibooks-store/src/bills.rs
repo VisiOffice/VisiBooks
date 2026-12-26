@@ -1509,3 +1509,23 @@ pub async fn update_metadata(
         .map_err(map_write_err)?;
     row.as_ref().map(bill_from_row).transpose().map_err(WriteError::Db)
 }
+
+/// Returns `true` if `contact_id` has any non-void Payvy-posted bill with a
+/// positive remaining balance (`external_source = 'payvy'`, `status <> 'void'`,
+/// `balance_due_cents > 0`).
+pub async fn has_open_payvy_bills_for_contact(tx: &mut Tx, contact_id: Uuid) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM bills
+             WHERE contact_id = $1
+               AND external_source = 'payvy'
+               AND status <> 'void'
+               AND balance_due_cents > 0
+         )",
+    )
+    .bind(contact_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}

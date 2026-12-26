@@ -220,6 +220,11 @@ struct Args {
     /// `POST /webhooks/ses`.
     #[arg(long, env = "VISIBOOKS_SES_SNS_TOPIC_ARN")]
     ses_sns_topic_arn: Option<String>,
+    /// Domain permitted for company `payvy_inbound_address` values (e.g.
+    /// `in.payvy.example`). Must be explicitly configured to enable switching
+    /// vendors to Payvy AP ownership; never hard-coded.
+    #[arg(long, env = "VISIBOOKS_PAYVY_INBOUND_DOMAIN")]
+    payvy_inbound_domain: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -490,6 +495,7 @@ async fn main() -> anyhow::Result<()> {
     let (stripe_connect, stripe_connect_summary) = parse_stripe_connect(&args, |name| std::env::var(name))?;
     let stripe_connect_return_url = parse_stripe_connect_return_url(&args)?;
     let stripe_connect_webhook = parse_stripe_connect_webhook(&args, |name| std::env::var(name))?;
+    let payvy_inbound_domain = parse_payvy_inbound_domain(&args)?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
@@ -499,6 +505,7 @@ async fn main() -> anyhow::Result<()> {
     state.stripe_connect_webhook = stripe_connect_webhook.map(Arc::new);
     state.ses_webhook.allowed_topic_arns = parse_ses_sns_topic_arns(&args);
     state.webhook_http = Arc::new(visibooks_server::webhook_client::ReqwestWebhookHttpClient::new());
+    state.payvy_inbound_domain = payvy_inbound_domain;
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
@@ -790,6 +797,18 @@ fn parse_stripe_connect_webhook(
     Ok(Some(cfg))
 }
 
+fn parse_payvy_inbound_domain(args: &Args) -> anyhow::Result<Option<String>> {
+    let Some(raw) = non_empty(args.payvy_inbound_domain.as_deref()) else {
+        return Ok(None);
+    };
+    let domain = visibooks_domain::ap_ownership::validate_inbound_domain(&raw).map_err(|_| {
+        anyhow::anyhow!(
+            "--payvy-inbound-domain (VISIBOOKS_PAYVY_INBOUND_DOMAIN) must be a valid domain name (got {raw:?})"
+        )
+    })?;
+    Ok(Some(domain))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,7 +863,23 @@ mod tests {
             ses_session_token_env: None,
             ses_session_token_file: None,
             ses_sns_topic_arn: None,
+            payvy_inbound_domain: None,
         }
+    }
+
+    #[test]
+    fn payvy_inbound_domain_is_none_when_unset_and_validated_when_set() {
+        assert_eq!(parse_payvy_inbound_domain(&base_args()).unwrap(), None);
+
+        let mut args = base_args();
+        args.payvy_inbound_domain = Some("  IN.PAYVY.EXAMPLE  ".into());
+        assert_eq!(
+            parse_payvy_inbound_domain(&args).unwrap().as_deref(),
+            Some("in.payvy.example")
+        );
+
+        args.payvy_inbound_domain = Some("not a domain".into());
+        assert!(parse_payvy_inbound_domain(&args).is_err());
     }
 
     #[test]

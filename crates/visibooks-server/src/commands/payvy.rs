@@ -759,7 +759,6 @@ async fn list_contacts(cx: &mut Cx<'_>, input: ListContactsInput) -> Result<Valu
         .into_iter()
         .map(|c| {
             // Never emit raw `tax_id` in list projections.
-            // SEAM(#97): Include `ap_owner` here once #97 adds AP ownership to contacts.
             json!({
                 "id": c.id,
                 "external_id": c.external_id,
@@ -769,6 +768,7 @@ async fn list_contacts(cx: &mut Cx<'_>, input: ListContactsInput) -> Result<Valu
                 "email": c.email,
                 "phone": c.phone,
                 "contact_type": c.contact_type.as_str(),
+                "ap_owner": c.ap_owner.as_str(),
                 "billing_address": c.billing_address,
                 "is_1099_eligible": c.is_1099_eligible,
                 "default_expense_account_id": c.default_expense_account_id,
@@ -995,8 +995,9 @@ async fn post_vendor_payment(cx: &mut Cx<'_>, input: PostVendorPaymentInput) -> 
 
     let parsed = domain_payvy::validate_vendor_payment_body(&payment_obj).map_err(refusal_err)?;
 
-    // Active vendor in this entity.
-    let vendor = contacts::get_by_id(&mut cx.tx, parsed.contact_id)
+    // Lock the vendor row `FOR UPDATE` so Payvy payment recording serializes
+    // with `contact.set_ap_ownership` rollback checks.
+    let vendor = contacts::get_for_update(&mut cx.tx, parsed.contact_id)
         .await
         .map_err(map_anyhow_busy)?;
     let Some(vendor) =

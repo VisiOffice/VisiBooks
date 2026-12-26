@@ -1294,3 +1294,44 @@ pub async fn set_payment_reference_if_blank(
         .transpose()
         .map_err(WriteError::Db)
 }
+
+/// Returns `true` if `contact_id` has any pending vendor payment in the
+/// current company.
+pub async fn has_pending_for_contact(tx: &mut Tx, contact_id: Uuid) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM vendor_payments
+             WHERE contact_id = $1
+               AND status = 'pending'
+         )",
+    )
+    .bind(contact_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}
+
+/// Returns `true` if `contact_id` has any non-void Payvy-recorded vendor
+/// payment that does not yet have a `clearing_settlements` row.
+pub async fn has_uncleared_payvy_payments_for_contact(tx: &mut Tx, contact_id: Uuid) -> anyhow::Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM vendor_payments vp
+             WHERE vp.contact_id = $1
+               AND vp.external_source = 'payvy'
+               AND vp.status <> 'void'
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM clearing_settlements cs
+                   WHERE cs.payment_kind = 'vendor'
+                     AND cs.vendor_payment_id = vp.id
+               )
+         )",
+    )
+    .bind(contact_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(exists)
+}

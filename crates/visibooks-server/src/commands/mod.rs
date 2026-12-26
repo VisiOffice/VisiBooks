@@ -10,6 +10,7 @@ pub(crate) mod access_control;
 mod account;
 mod agent;
 mod agent_session;
+pub(crate) mod ap_ownership;
 mod attachment;
 pub mod automation;
 mod bank_transaction;
@@ -281,6 +282,7 @@ pub struct Cx<'a> {
     pub stripe_connect_return_url: Option<&'a str>,
     pub pause_reminders_key: &'a crate::public_invoice::PauseRemindersKey,
     pub webhook_http: &'a Arc<dyn WebhookHttpClient>,
+    pub payvy_inbound_domain: Option<&'a str>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -704,6 +706,7 @@ where
         stripe_connect_return_url: state.stripe_connect_return_url.as_deref(),
         pause_reminders_key: &state.pause_reminders_key,
         webhook_http: &state.webhook_http,
+        payvy_inbound_domain: state.payvy_inbound_domain.as_deref(),
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),

@@ -6,13 +6,16 @@
 //! and before `books_journal_entries` and recurring entries so their
 //! `contact_id` lookups resolve to real `contacts(id)` rows.
 //!
-//! Deliberately drops Rails `vendor_settings`, `ap_owner`, and all insurance
-//! fields (out of scope / not carried over). Invalid or conflicting rows are
-//! skipped and flagged without aborting the company import.
+//! Deliberately drops Rails `vendor_settings` and insurance fields (out of
+//! scope / not carried over). Carries `ap_owner` (`visibooks` default or
+//! `payvy`) for vendor/both contacts; invalid values or `payvy` on a
+//! customer-only contact are flagged and defaulted to `visibooks` without
+//! aborting the company import.
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use sqlx::Row;
+use visibooks_domain::ap_ownership::ApOwner;
 use visibooks_domain::contact::{
     ContactType, MAX_EMAIL_CHARS, MAX_EXTERNAL_CHARS, MAX_NAME_CHARS, MAX_PHONE_CHARS, MAX_TAX_ID_CHARS,
     normalize_email_recipients, normalize_optional_text,
@@ -63,21 +66,30 @@ impl TableImporter for ContactsImporter {
                 return Ok(outcome);
             }
 
-            let rows = sqlx::query(
+            let has_ap_owner = cx.rails_column_exists(RAILS_TABLE_CONTACTS, "ap_owner").await?;
+            let ap_owner_expr = if has_ap_owner {
+                "COALESCE(ap_owner, 'visibooks') AS ap_owner"
+            } else {
+                "'visibooks'::text AS ap_owner"
+            };
+            let select_sql = format!(
                 "SELECT id, name, contact_type, email, email_recipients, phone,
                         billing_address, tax_id, is_1099_eligible,
                         default_expense_account_id, external_source, external_id,
                         archived_at::timestamptz AS archived_at,
                         created_at::timestamptz AS created_at,
-                        updated_at::timestamptz AS updated_at
+                        updated_at::timestamptz AS updated_at,
+                        {ap_owner_expr}
                  FROM books_contacts
                  WHERE owner_type = $1 AND owner_id = $2
-                 ORDER BY id",
-            )
-            .bind(cx.rails_owner_type)
-            .bind(cx.rails_company_id)
-            .fetch_all(&mut *cx.rails_tx)
-            .await?;
+                 ORDER BY id"
+            );
+
+            let rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
+                .bind(cx.rails_owner_type)
+                .bind(cx.rails_company_id)
+                .fetch_all(&mut *cx.rails_tx)
+                .await?;
 
             if rows.is_empty() {
                 return Ok(outcome);
@@ -102,6 +114,7 @@ impl TableImporter for ContactsImporter {
                 let archived_at: Option<DateTime<Utc>> = row.get("archived_at");
                 let created_at: DateTime<Utc> = row.get("created_at");
                 let updated_at: DateTime<Utc> = row.get("updated_at");
+                let raw_ap_owner: String = row.get("ap_owner");
 
                 let name = raw_name.as_deref().unwrap_or("").trim();
                 let name_len = name.chars().count();
@@ -210,6 +223,32 @@ impl TableImporter for ContactsImporter {
                     },
                 };
 
+                let ap_owner = match ApOwner::parse(raw_ap_owner.trim()) {
+                    Some(ApOwner::Payvy) if !contact_type.is_vendor() => {
+                        outcome.flag(
+                            rails_id,
+                            "customer_payvy_ap_owner_defaulted",
+                            format!(
+                                "Rails contact {rails_id} is a customer-only contact with ap_owner='payvy'; \
+                                 defaulted to 'visibooks'"
+                            ),
+                        );
+                        ApOwner::Visibooks
+                    }
+                    Some(owner) => owner,
+                    None => {
+                        outcome.flag(
+                            rails_id,
+                            "invalid_ap_owner_defaulted",
+                            format!(
+                                "Rails contact {rails_id} has unknown ap_owner {raw_ap_owner:?}; \
+                                 defaulted to 'visibooks'"
+                            ),
+                        );
+                        ApOwner::Visibooks
+                    }
+                };
+
                 let existing_id = existing_map.get(&rails_id).copied();
                 let res = contacts::import_upsert_in_savepoint(
                     &mut cx.target_tx,
@@ -230,6 +269,7 @@ impl TableImporter for ContactsImporter {
                         archived_at,
                         created_at,
                         updated_at,
+                        ap_owner,
                     },
                 )
                 .await;

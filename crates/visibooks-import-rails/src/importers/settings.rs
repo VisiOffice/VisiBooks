@@ -7,6 +7,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::Row;
+use visibooks_domain::ap_ownership::validate_imported_inbound_address;
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_domain::stripe_connect::{default_accepted_payment_methods, sanitize_imported_payment_methods};
 use visibooks_store::import::UpsertOutcome;
@@ -82,6 +83,9 @@ impl TableImporter for SettingsImporter {
             let has_accepted_payment_methods = cx
                 .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "accepted_payment_methods")
                 .await?;
+            let has_payvy_inbound_address = cx
+                .rails_column_exists(RAILS_TABLE_BOOKS_SETTINGS, "payvy_inbound_address")
+                .await?;
             let gain_loss_expr = if has_default_gain_loss {
                 "default_gain_loss_account_id"
             } else {
@@ -122,6 +126,11 @@ impl TableImporter for SettingsImporter {
             } else {
                 "'[\"card\"]'::jsonb AS accepted_payment_methods"
             };
+            let payvy_inbound_expr = if has_payvy_inbound_address {
+                "payvy_inbound_address"
+            } else {
+                "NULL::text AS payvy_inbound_address"
+            };
             let select_sql = format!(
                 "SELECT id,
                         default_basis,
@@ -142,6 +151,7 @@ impl TableImporter for SettingsImporter {
                         {stripe_onboarded_expr},
                         {online_payments_expr},
                         {accepted_methods_expr},
+                        {payvy_inbound_expr},
                         inbox_token,
                         created_at::timestamptz AS created_at,
                         updated_at::timestamptz AS updated_at
@@ -195,6 +205,7 @@ impl TableImporter for SettingsImporter {
             let mut stripe_connect_onboarded_at: Option<DateTime<Utc>> = row.get("stripe_connect_onboarded_at");
             let mut online_payments_enabled: bool = row.get("online_payments_enabled");
             let raw_accepted_payment_methods: Option<Value> = row.get("accepted_payment_methods");
+            let raw_payvy_inbound_address: Option<String> = row.get("payvy_inbound_address");
             let raw_inbox_token: Option<String> = row.get("inbox_token");
             let created_at: DateTime<Utc> = row.get("created_at");
             let updated_at: DateTime<Utc> = row.get("updated_at");
@@ -381,6 +392,22 @@ impl TableImporter for SettingsImporter {
                 }
             };
 
+            let payvy_inbound_address = match validate_imported_inbound_address(raw_payvy_inbound_address.as_deref()) {
+                Ok(addr) => addr,
+                Err(_) => {
+                    outcome.flag(
+                        rails_id,
+                        "invalid_payvy_inbound_address",
+                        format!(
+                            "Rails books_settings {rails_id} has invalid payvy_inbound_address {:?}; \
+                             cleared on import",
+                            raw_payvy_inbound_address
+                        ),
+                    );
+                    None
+                }
+            };
+
             let imported = ImportSettings {
                 default_basis,
                 books_kept_elsewhere,
@@ -401,6 +428,7 @@ impl TableImporter for SettingsImporter {
                 stripe_connect_onboarded_at,
                 online_payments_enabled,
                 accepted_payment_methods,
+                payvy_inbound_address,
                 created_at,
                 updated_at,
             };

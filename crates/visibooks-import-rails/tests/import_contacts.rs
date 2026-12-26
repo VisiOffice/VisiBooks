@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use serde_json::json;
 use sqlx::PgPool;
+use visibooks_domain::ap_ownership::ApOwner;
 use visibooks_domain::contact::ContactType;
 use visibooks_import_rails::importers::contacts::RAILS_TABLE_CONTACTS;
 use visibooks_import_rails::{DEFAULT_ISSUER, ImportOptions, default_importers, run_import_on_pools};
@@ -519,6 +520,7 @@ async fn imports_contacts_before_journal_entries_flags_bad_rows_and_is_idempoten
         let cust = contacts::get_by_id(&mut tx, cust_id).await.unwrap().unwrap();
         assert_eq!(cust.name, "Acme Client");
         assert_eq!(cust.contact_type, ContactType::Customer);
+        assert_eq!(cust.ap_owner, ApOwner::Visibooks);
         assert_eq!(cust.email.as_deref(), Some("ar@acme.test"));
         assert_eq!(cust.email_recipients, vec!["billing@acme.test"]);
         assert_eq!(cust.billing_address, json!({ "city": "Denver" }));
@@ -528,6 +530,7 @@ async fn imports_contacts_before_journal_entries_flags_bad_rows_and_is_idempoten
         let vend = contacts::get_by_id(&mut tx, vend_id).await.unwrap().unwrap();
         assert_eq!(vend.name, "Supply House");
         assert_eq!(vend.contact_type, ContactType::Vendor);
+        assert_eq!(vend.ap_owner, ApOwner::Payvy);
         assert_eq!(vend.tax_id.as_deref(), Some("12-3456789"));
         assert!(vend.is_1099_eligible);
         assert_eq!(vend.default_expense_account_id, Some(exp_uuid));
