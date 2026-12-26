@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType};
+use visibooks_domain::ap_ownership::{GuardAction, RecordingContext};
 use visibooks_domain::ledger::{EntrySource, EntryStatus, EntryType};
 use visibooks_domain::payment::{ApplicationStatus, GlStatus};
 use visibooks_domain::vendor_payment::{
@@ -23,6 +24,7 @@ use visibooks_store::vendor_payments::{
 };
 use visibooks_store::{contacts, debit_notes, journal, periods, settings};
 
+use super::ap_ownership::{self, GuardTarget};
 use super::journal as journal_cmd;
 use super::payment as payment_cmd;
 use super::period as period_cmd;
@@ -444,9 +446,14 @@ pub async fn load_payable_bill_targets(
         });
     }
 
-    // SEAM(#96, #97): Payvy AP ownership guard (`refuse_payvy_bill!`) belongs to
-    // Payvy; when Payvy AP ownership lands, enforce that Payvy-posted bills only
-    // accept applications made inside the Payvy recording context.
+    let bill_ids: Vec<Uuid> = items.iter().map(|&(bill_id, _)| bill_id).collect();
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Bills(&bill_ids),
+        GuardAction::BillSettle,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
 
     Ok(targets)
 }
@@ -1843,8 +1850,8 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
             paid_bills_payloads.push(bill_paid);
         }
 
-        // SEAM(#96, #97): Claiming matching PaymentAuthorizations and sending
-        // vendor remittance confirmation emails belong to Payvy.
+        // PaymentAuthorizations and vendor remittance emails do not exist in
+        // the VisiBooks rebuild (they live in Payvy).
 
         applied_rows.push(json!({
             "id": created_app.id,
@@ -2104,6 +2111,15 @@ pub(crate) async fn record_apply_and_post_in_tx(
     cx: &mut Cx<'_>,
     params: RecordApplyAndPostParams<'_>,
 ) -> Result<VendorPayment, CommandError> {
+    let app_bill_ids: Vec<Uuid> = params.applications.iter().map(|&(id, _)| id).collect();
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Bills(&app_bill_ids),
+        GuardAction::BillSettle,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
+
     let paid_at = params
         .paid_on
         .and_hms_opt(0, 0, 0)

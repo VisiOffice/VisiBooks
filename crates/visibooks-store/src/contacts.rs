@@ -11,6 +11,7 @@ use sqlx::{Acquire, PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::AccountType;
+use visibooks_domain::ap_ownership::ApOwner;
 use visibooks_domain::contact::{self, ContactType, MergeProfile};
 use visibooks_domain::ledger::{EntryStatus, Side};
 use visibooks_domain::search::like_substring_pattern;
@@ -38,16 +39,20 @@ pub struct Contact {
     pub archived_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub ap_owner: ApOwner,
 }
 
 const SELECT_COLS: &str = "id, name, contact_type, email, email_recipients, phone, \
      billing_address, tax_id, is_1099_eligible, default_expense_account_id, \
-     source, external_id, archived_at, created_at, updated_at";
+     source, external_id, archived_at, created_at, updated_at, ap_owner";
 
 fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Contact> {
     let raw_type: &str = r.get("contact_type");
     let contact_type =
         ContactType::parse(raw_type).ok_or_else(|| anyhow::anyhow!("invalid contact_type in db: {raw_type}"))?;
+    let raw_ap_owner: &str = r.get("ap_owner");
+    let ap_owner =
+        ApOwner::parse(raw_ap_owner).ok_or_else(|| anyhow::anyhow!("invalid ap_owner in db: {raw_ap_owner}"))?;
 
     Ok(Contact {
         id: r.get("id"),
@@ -65,6 +70,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<Contact> {
         archived_at: r.get("archived_at"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
+        ap_owner,
     })
 }
 
@@ -165,6 +171,7 @@ pub struct ImportContact<'a> {
     pub archived_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub ap_owner: ApOwner,
 }
 
 /// One posted/reversed journal line tagged to a contact (either on the line
@@ -825,7 +832,8 @@ pub async fn import_upsert_in_savepoint(
             && current.default_expense_account_id == input.default_expense_account_id
             && current.source.as_deref() == input.source
             && current.external_id.as_deref() == input.external_id
-            && current.archived_at == input.archived_at;
+            && current.archived_at == input.archived_at
+            && current.ap_owner == input.ap_owner;
         if unchanged {
             sp.commit().await.map_err(|e| WriteError::Db(e.into()))?;
             return Ok((current, UpsertOutcome::Unchanged));
@@ -836,7 +844,7 @@ pub async fn import_upsert_in_savepoint(
              SET name = $2, contact_type = $3, email = $4, email_recipients = $5, \
                  phone = $6, billing_address = $7, tax_id = $8, is_1099_eligible = $9, \
                  default_expense_account_id = $10, source = $11, external_id = $12, \
-                 archived_at = $13, updated_at = $14 \
+                 archived_at = $13, updated_at = $14, ap_owner = $15 \
              WHERE id = $1 \
              RETURNING {SELECT_COLS}"
         );
@@ -855,6 +863,7 @@ pub async fn import_upsert_in_savepoint(
             .bind(input.external_id)
             .bind(input.archived_at)
             .bind(input.updated_at)
+            .bind(input.ap_owner.as_str())
             .fetch_one(&mut *sp)
             .await;
         match res {
@@ -875,9 +884,9 @@ pub async fn import_upsert_in_savepoint(
         "INSERT INTO contacts ( \
              id, company_id, name, contact_type, email, email_recipients, phone, \
              billing_address, tax_id, is_1099_eligible, default_expense_account_id, \
-             source, external_id, archived_at, created_at, updated_at \
+             source, external_id, archived_at, created_at, updated_at, ap_owner \
          ) VALUES ( \
-             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16 \
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17 \
          ) RETURNING {SELECT_COLS}"
     );
     let res = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -897,6 +906,7 @@ pub async fn import_upsert_in_savepoint(
         .bind(input.archived_at)
         .bind(input.created_at)
         .bind(input.updated_at)
+        .bind(input.ap_owner.as_str())
         .fetch_one(&mut *sp)
         .await;
     match res {
@@ -990,6 +1000,28 @@ pub async fn get_by_source_and_external_id_for_update(
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(source)
         .bind(external_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Updates `ap_owner` on a contact (caller must hold a `FOR UPDATE` lock on the row).
+pub async fn set_ap_owner(
+    tx: &mut Tx,
+    id: Uuid,
+    ap_owner: ApOwner,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Contact>> {
+    let sql = format!(
+        "UPDATE contacts \
+         SET ap_owner = $2, updated_at = $3 \
+         WHERE id = $1 \
+         RETURNING {SELECT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(ap_owner.as_str())
+        .bind(now)
         .fetch_optional(&mut **tx)
         .await?;
     row.as_ref().map(from_row).transpose()

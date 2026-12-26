@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::ap_ownership::ApOwner;
 use visibooks_domain::bill::BillStatus;
 use visibooks_domain::contact::ContactType;
 use visibooks_domain::merchant_mapping;
@@ -56,6 +57,7 @@ struct VendorView {
     external_id: Option<String>,
     default_expense_account: Option<DefaultExpenseAccountView>,
     archived: bool,
+    ap_owner: ApOwner,
 }
 
 #[derive(Serialize)]
@@ -362,6 +364,7 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
         external_id: contact.external_id,
         default_expense_account,
         archived: contact.archived_at.is_some(),
+        ap_owner: contact.ap_owner,
     };
 
     Ok(json!({

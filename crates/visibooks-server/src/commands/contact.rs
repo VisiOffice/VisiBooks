@@ -4,18 +4,23 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+use visibooks_domain::ap_ownership::{
+    self as domain_ap, ApOwner, ApOwnershipError, GuardAction, RecordingContext, SwitchPreconditions,
+};
 use visibooks_domain::contact::{
     self, ContactJournalLineInput, ContactType, ContactValidationError, DuplicateCandidate, MAX_EMAIL_CHARS,
     MAX_EXTERNAL_CHARS, MAX_PHONE_CHARS, MAX_TAX_ID_CHARS, MergeProfile,
 };
+use visibooks_domain::permissions::Role;
 use visibooks_domain::vendor_credit;
-use visibooks_store::accounts;
 use visibooks_store::contacts::{
     self, Contact, ContactFilter, ContactMatch, DeleteError, NewContact, UpdateContact, WriteError,
 };
-use visibooks_store::vendor_credits;
+use visibooks_store::{access, accounts, bills, settings, vendor_credits, vendor_payments};
 
+use super::ap_ownership::{self, GuardTarget};
 use super::{CommandError, Cx, parse};
+use crate::Actor;
 
 const MAX_RECENT_LINES: usize = 50;
 
@@ -32,6 +37,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "contact.merge" => merge(cx, parse(input)?).await,
         "contact.get_by_external_id" => get_by_external_id(cx, parse(input)?).await,
         "contact.upsert_by_external" => upsert_by_external(cx, parse(input)?).await,
+        "contact.set_ap_ownership" => set_ap_ownership(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -112,6 +118,7 @@ struct ContactListItem {
     archived_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    ap_owner: ApOwner,
 }
 
 impl From<Contact> for ContactListItem {
@@ -131,6 +138,7 @@ impl From<Contact> for ContactListItem {
             archived_at: c.archived_at,
             created_at: c.created_at,
             updated_at: c.updated_at,
+            ap_owner: c.ap_owner,
         }
     }
 }
@@ -153,6 +161,7 @@ struct ContactView {
     archived_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    ap_owner: ApOwner,
 }
 
 impl From<&Contact> for ContactView {
@@ -173,6 +182,7 @@ impl From<&Contact> for ContactView {
             archived_at: c.archived_at,
             created_at: c.created_at,
             updated_at: c.updated_at,
+            ap_owner: c.ap_owner,
         }
     }
 }
@@ -369,6 +379,15 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         None => before.name.as_str(),
     };
     let contact_type = input.contact_type.unwrap_or(before.contact_type);
+    if !contact_type.is_vendor() && contact_type != before.contact_type {
+        ap_ownership::guard(
+            cx,
+            GuardTarget::Contacts(&[before.id]),
+            GuardAction::ContactDestructive,
+            RecordingContext::for_command(cx.spec.name),
+        )
+        .await?;
+    }
     let email = match input.email {
         Some(raw) => {
             contact::normalize_optional_text(raw.as_deref(), "email", MAX_EMAIL_CHARS).map_err(validation_err)?
@@ -544,9 +563,17 @@ async fn unarchive(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandErro
 }
 
 async fn delete(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
-    let before = contacts::get_by_id(&mut cx.tx, input.id)
+    let before = contacts::get_for_update(&mut cx.tx, input.id)
         .await?
         .ok_or(CommandError::NotFound("contact"))?;
+
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Contacts(&[before.id]),
+        GuardAction::ContactDestructive,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
 
     if contacts::is_in_use(&mut cx.tx, before.id).await? {
         return Err(contact_in_use_err());
@@ -596,6 +623,7 @@ struct DuplicateContactRow {
     source: Option<String>,
     external_id: Option<String>,
     archived: bool,
+    ap_owner: ApOwner,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "match")]
     match_kind: Option<ContactMatch>,
@@ -616,6 +644,7 @@ fn to_duplicate_row(
         source: c.source.clone(),
         external_id: c.external_id.clone(),
         archived: c.archived_at.is_some(),
+        ap_owner: c.ap_owner,
         match_kind,
         counts,
     }
@@ -760,6 +789,14 @@ async fn merge(cx: &mut Cx<'_>, input: MergeInput) -> Result<Value, CommandError
             "cannot merge a contact into itself",
         ));
     }
+
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Contacts(&[survivor.id, merged.id]),
+        GuardAction::ContactDestructive,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
 
     if contact::is_externally_sourced(merged.source.as_deref(), merged.external_id.as_deref()) {
         let ext_label = format_external_label(merged.source.as_deref(), merged.external_id.as_deref());
@@ -1146,4 +1183,139 @@ async fn upsert_by_external(cx: &mut Cx<'_>, input: UpsertByExternalInput) -> Re
         }
         Err(e) => Err(write_err(e)),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetApOwnershipInput {
+    id: Uuid,
+    ap_owner: ApOwner,
+    payvy_inbound_address: Option<String>,
+}
+
+async fn ensure_ap_ownership_admin(cx: &mut Cx<'_>) -> Result<Uuid, CommandError> {
+    let Actor::Person { person_id } = *cx.actor else {
+        return Err(CommandError::PersonOnly("contact.set_ap_ownership"));
+    };
+    if !matches!(cx.role, Some(Role::Owner | Role::Admin)) {
+        return Err(ap_ownership::map_err(ApOwnershipError::AdminRequired));
+    }
+    if cx.hosted
+        && let Some(company) = access::get_company(&mut cx.tx, cx.company_id).await?
+        && let Some(org_id) = company.organisation_id
+    {
+        let person = access::get_person(&mut cx.tx, person_id)
+            .await?
+            .ok_or_else(|| ap_ownership::map_err(ApOwnershipError::AdminRequired))?;
+        let org_client = cx
+            .organisations
+            .as_ref()
+            .ok_or(CommandError::OrganisationsUnavailable)?;
+        let membership = org_client
+            .membership(&person.subject, org_id, cx.now)
+            .await
+            .map_err(|err| {
+                tracing::error!(
+                    error = %err,
+                    organisation_id = %org_id,
+                    "organisations membership check failed during ap ownership switch"
+                );
+                CommandError::OrganisationsUnavailable
+            })?;
+        let is_direct_workspace_admin = membership
+            .filter(|m| m.app_enabled)
+            .is_some_and(|m| m.role.can_manage_companies());
+        if !is_direct_workspace_admin {
+            return Err(ap_ownership::map_err(ApOwnershipError::AdminRequired));
+        }
+    }
+    Ok(person_id)
+}
+
+async fn set_ap_ownership(cx: &mut Cx<'_>, input: SetApOwnershipInput) -> Result<Value, CommandError> {
+    let actor_person_id = ensure_ap_ownership_admin(cx).await?;
+
+    // Lock the contact row first, then company_settings, matching the shared
+    // boundary lock order used by guarded AP mutations.
+    let contact = contacts::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("contact"))?;
+
+    if !contact.contact_type.is_vendor() {
+        return Err(ap_ownership::map_err(ApOwnershipError::VendorRequired));
+    }
+
+    let current_settings = settings::lock_or_create_for_update(&mut cx.tx, cx.company_id, cx.now).await?;
+
+    let has_pending_vendor_payments = if input.ap_owner == ApOwner::Payvy {
+        vendor_payments::has_pending_for_contact(&mut cx.tx, contact.id).await?
+    } else {
+        false
+    };
+
+    let (has_open_payvy_bills, has_uncleared_payvy_payments) =
+        if contact.ap_owner == ApOwner::Payvy && input.ap_owner == ApOwner::Visibooks {
+            let open_bills = bills::has_open_payvy_bills_for_contact(&mut cx.tx, contact.id).await?;
+            let uncleared_payments =
+                vendor_payments::has_uncleared_payvy_payments_for_contact(&mut cx.tx, contact.id).await?;
+            (open_bills, uncleared_payments)
+        } else {
+            (false, false)
+        };
+
+    let decision = domain_ap::evaluate_switch(&SwitchPreconditions {
+        contact_type: contact.contact_type,
+        current_owner: contact.ap_owner,
+        target_owner: input.ap_owner,
+        configured_inbound_domain: cx.payvy_inbound_domain,
+        existing_inbound_address: current_settings.payvy_inbound_address.as_deref(),
+        requested_inbound_address: input.payvy_inbound_address.as_deref(),
+        has_pending_vendor_payments,
+        has_open_payvy_bills,
+        has_uncleared_payvy_payments,
+    })
+    .map_err(ap_ownership::map_err)?;
+
+    if !decision.owner_changed && !decision.inbound_address_changed {
+        return Err(CommandError::NoChange("contact.set_ap_ownership"));
+    }
+
+    let before_owner = contact.ap_owner;
+
+    if decision.inbound_address_changed {
+        settings::set_payvy_inbound_address(
+            &mut cx.tx,
+            cx.company_id,
+            decision.effective_inbound_address.as_deref(),
+            cx.now,
+        )
+        .await?;
+    }
+
+    let updated = if decision.owner_changed {
+        contacts::set_ap_owner(&mut cx.tx, contact.id, input.ap_owner, cx.now)
+            .await?
+            .ok_or(CommandError::NotFound("contact"))?
+    } else {
+        contact
+    };
+
+    let view = ContactView::from(&updated);
+    cx.emit(
+        "vendor_ap_owner_changed",
+        Some(updated.id),
+        json!({
+            "contact_id": updated.id,
+            "actor_id": actor_person_id,
+            "previous": before_owner.as_str(),
+            "ap_owner": updated.ap_owner.as_str(),
+            "payvy_inbound_address": decision.effective_inbound_address,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "contact": view,
+        "payvy_inbound_address": decision.effective_inbound_address,
+    }))
 }

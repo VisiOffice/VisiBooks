@@ -46,6 +46,7 @@ pub struct CompanySettings {
     pub stripe_connect_onboarded_at: Option<DateTime<Utc>>,
     pub online_payments_enabled: bool,
     pub accepted_payment_methods: Vec<AcceptedPaymentMethod>,
+    pub payvy_inbound_address: Option<String>,
 }
 
 impl Default for CompanySettings {
@@ -77,6 +78,7 @@ impl Default for CompanySettings {
             stripe_connect_onboarded_at: None,
             online_payments_enabled: false,
             accepted_payment_methods: default_accepted_payment_methods(),
+            payvy_inbound_address: None,
         }
     }
 }
@@ -149,6 +151,7 @@ pub struct ImportSettings {
     pub stripe_connect_onboarded_at: Option<DateTime<Utc>>,
     pub online_payments_enabled: bool,
     pub accepted_payment_methods: Vec<AcceptedPaymentMethod>,
+    pub payvy_inbound_address: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -192,6 +195,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         stripe_connect_onboarded_at: r.get("stripe_connect_onboarded_at"),
         online_payments_enabled: r.get("online_payments_enabled"),
         accepted_payment_methods,
+        payvy_inbound_address: r.get("payvy_inbound_address"),
     })
 }
 
@@ -222,7 +226,8 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.stripe_connect_account_id,
            cs.stripe_connect_onboarded_at,
            cs.online_payments_enabled,
-           cs.accepted_payment_methods
+           cs.accepted_payment_methods,
+           cs.payvy_inbound_address
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -425,7 +430,8 @@ pub async fn upsert_imported_settings(
             && existing.stripe_connect_account_id == input.stripe_connect_account_id
             && existing.stripe_connect_onboarded_at == input.stripe_connect_onboarded_at
             && existing.online_payments_enabled == input.online_payments_enabled
-            && existing.accepted_payment_methods == input.accepted_payment_methods;
+            && existing.accepted_payment_methods == input.accepted_payment_methods
+            && existing.payvy_inbound_address == input.payvy_inbound_address;
         if same {
             return Ok(UpsertOutcome::Unchanged);
         }
@@ -451,7 +457,8 @@ pub async fn upsert_imported_settings(
                  stripe_connect_onboarded_at = $18,
                  online_payments_enabled = $19,
                  accepted_payment_methods = $20,
-                 updated_at = $21
+                 payvy_inbound_address = $21,
+                 updated_at = $22
              WHERE company_id = $1",
         )
         .bind(company_id)
@@ -474,6 +481,7 @@ pub async fn upsert_imported_settings(
         .bind(input.stripe_connect_onboarded_at)
         .bind(input.online_payments_enabled)
         .bind(&methods)
+        .bind(&input.payvy_inbound_address)
         .bind(input.updated_at)
         .execute(&mut **tx)
         .await?;
@@ -502,10 +510,11 @@ pub async fn upsert_imported_settings(
              stripe_connect_onboarded_at,
              online_payments_enabled,
              accepted_payment_methods,
+             payvy_inbound_address,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)",
     )
     .bind(company_id)
     .bind(input.default_basis.as_str())
@@ -527,6 +536,7 @@ pub async fn upsert_imported_settings(
     .bind(input.stripe_connect_onboarded_at)
     .bind(input.online_payments_enabled)
     .bind(&methods)
+    .bind(&input.payvy_inbound_address)
     .bind(input.created_at)
     .bind(input.updated_at)
     .execute(&mut **tx)
@@ -795,4 +805,52 @@ pub async fn company_for_inbox_token_hash(tx: &mut Tx, token_hash: &[u8]) -> any
     }
 
     Ok(found?)
+}
+
+/// Ensures a `company_settings` row exists for `company_id` and locks it
+/// `FOR UPDATE` inside `tx`. Used by `contact.set_ap_ownership` to serialize
+/// atomic AP ownership switches and inbound address updates.
+pub async fn lock_or_create_for_update(
+    tx: &mut Tx,
+    company_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<CompanySettings> {
+    sqlx::query(
+        "INSERT INTO company_settings (company_id, created_at, updated_at)
+         VALUES ($1, $2, $2)
+         ON CONFLICT (company_id) DO NOTHING",
+    )
+    .bind(company_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let sql = format!("{SELECT_SETTINGS_SQL} FOR UPDATE OF cs");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(company_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    row_to_settings(&row)
+}
+
+/// Updates `payvy_inbound_address` on an already-locked `company_settings` row.
+pub async fn set_payvy_inbound_address(
+    tx: &mut Tx,
+    company_id: Uuid,
+    payvy_inbound_address: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<CompanySettings> {
+    sqlx::query(
+        "UPDATE company_settings
+         SET payvy_inbound_address = $2,
+             updated_at = $3
+         WHERE company_id = $1",
+    )
+    .bind(company_id)
+    .bind(payvy_inbound_address)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    get_or_default(tx, company_id).await
 }

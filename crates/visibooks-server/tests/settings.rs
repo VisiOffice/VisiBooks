@@ -66,6 +66,7 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "stripe_connect_onboarded_at": null,
                 "online_payments_enabled": false,
                 "accepted_payment_methods": ["card"],
+                "payvy_inbound_address": null,
             })
         );
     }

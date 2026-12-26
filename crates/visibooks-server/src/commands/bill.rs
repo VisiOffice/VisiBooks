@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType};
+use visibooks_domain::ap_ownership::{GuardAction, RecordingContext};
 use visibooks_domain::bill::{
     self, BillCalculationError, BillLineCalcInput, BillPostingAccounts, BillPostingError, BillPostingInput,
     BillPostingLine, BillStatus, BillValidationError, ItemDisposition, MAX_DESCRIPTION_CHARS, MAX_EXTERNAL_CHARS,
@@ -25,6 +26,7 @@ use visibooks_store::bills::{
 use visibooks_store::inventory::{self, InventoryItem, NewInventoryMovement};
 use visibooks_store::{contacts, journal, periods, segments, settings, tax_rates, vendor_payments};
 
+use super::ap_ownership::{self, GuardTarget};
 use super::inventory_item as inventory_cmd;
 use super::journal as journal_cmd;
 use super::period as period_cmd;
@@ -702,6 +704,13 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     let metadata = validate_metadata(input.metadata)?;
 
     let contact_name = ensure_contact(cx, input.contact_id, false).await?;
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Contacts(&[input.contact_id]),
+        GuardAction::BillWrite,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
     let mut rate_cache = HashMap::new();
     let existing_refs = ExistingRefs::default();
 
@@ -865,6 +874,15 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
 
     let contact_id = input.contact_id.unwrap_or(before.contact_id);
     let contact_name = ensure_contact(cx, contact_id, contact_id == before.contact_id).await?;
+    if contact_id != before.contact_id {
+        ap_ownership::guard(
+            cx,
+            GuardTarget::Contacts(&[before.contact_id, contact_id]),
+            GuardAction::BillWrite,
+            RecordingContext::for_command(cx.spec.name),
+        )
+        .await?;
+    }
 
     let vendor_invoice_number = match input.vendor_invoice_number {
         Some(raw) => {
@@ -1143,6 +1161,14 @@ pub(crate) async fn post_bill_in_tx(cx: &mut Cx<'_>, bill_id: Uuid) -> Result<Po
             Map::new(),
         ));
     }
+
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Contacts(&[before.contact_id]),
+        GuardAction::BillWrite,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
 
     let existing_lines = bills::list_lines(&mut cx.tx, before.id).await?;
     if existing_lines.is_empty() {

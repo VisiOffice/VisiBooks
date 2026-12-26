@@ -2,10 +2,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::ap_ownership::{GuardAction, RecordingContext};
 use visibooks_domain::bill::BillStatus;
 use visibooks_domain::vendor_credit;
 use visibooks_store::{bills, vendor_credits};
 
+use super::ap_ownership::{self, GuardTarget};
 use super::{CommandError, Cx, parse};
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -77,7 +79,8 @@ async fn draw_down(cx: &mut Cx<'_>, input: DrawDownInput) -> Result<Value, Comma
     }
 
     // Canonical lock order: lock candidate vendor_payments in ascending ID
-    // order FIRST, before `vendor_payment.apply` locks the bill.
+    // order FIRST, before locking the bill via the shared AP ownership guard
+    // and `vendor_payment.apply`.
     let raw_credits = vendor_credits::lock_drawable_credits_for_bill(
         &mut cx.tx,
         bill.contact_id,
@@ -86,6 +89,17 @@ async fn draw_down(cx: &mut Cx<'_>, input: DrawDownInput) -> Result<Value, Comma
         &bill.currency,
     )
     .await?;
+
+    // Check Payvy-posted bill guard on the locked bill row even if no credit
+    // is available, so Payvy-posted bills always refuse clearly.
+    ap_ownership::guard(
+        cx,
+        GuardTarget::Bills(&[bill.id]),
+        GuardAction::BillSettle,
+        RecordingContext::for_command(cx.spec.name),
+    )
+    .await?;
+
     let available = vendor_credit::available_credits(&raw_credits);
     let plan = vendor_credit::plan_draw_down(bill.balance_due_cents, input.limit_cents, &available);
 

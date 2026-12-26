@@ -721,7 +721,6 @@ fn is_truthy_destroy(val: Option<&Value>) -> bool {
 // ── Wire serializers ──────────────────────────────────────────────────────────
 
 fn serialize_contact_v1(c: &Value) -> Value {
-    // SEAM(#97): Include `ap_owner` here once #97 adds AP ownership to contacts.
     json!({
         "id": c["id"],
         "external_id": c["external_id"],
@@ -731,6 +730,7 @@ fn serialize_contact_v1(c: &Value) -> Value {
         "email": c["email"],
         "phone": c["phone"],
         "contact_type": c["contact_type"],
+        "ap_owner": c["ap_owner"],
         "billing_address": c["billing_address"],
         "tax_id": c["tax_id"],
         "is_1099_eligible": c["is_1099_eligible"],

@@ -827,24 +827,55 @@ async fn void_guards_idempotency_replay_after_void_and_closed_period_void_revers
 
     let bill_id = fx.posted_bill("void-1", fx.bill_body()).await;
 
-    // Apply a vendor payment to the bill: Payvy void must refuse with 409 CONFLICT.
-    let vp = TestApp::ok(
+    // Configure a clearing account and apply a Payvy-recorded vendor payment to
+    // the bill (Payvy-posted bills can only be settled through the Payvy ledger
+    // API under #97): Payvy void must refuse with 409 CONFLICT while paid.
+    let clearing = TestApp::ok(
         fx.app
             .run(
                 &fx.owner,
                 fx.company,
-                "vendor_payment.apply",
+                "account.create",
                 json!({
-                    "contact_id": fx.vendor_id,
-                    "method": "ach",
-                    "paid_at": "2026-11-15",
-                    "amount_cents": 34500,
-                    "applications": [{ "bill_id": bill_id, "amount_cents": 34500 }]
+                    "number": "1090",
+                    "name": "Payment Clearing",
+                    "account_type": "asset",
+                    "sub_type": "clearing"
                 }),
             )
             .await,
     );
-    let vp_id = Uuid::parse_str(vp["vendor_payment"]["id"].as_str().unwrap()).unwrap();
+    let clearing_id = Uuid::parse_str(clearing["account"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        fx.app
+            .run(
+                &fx.owner,
+                fx.company,
+                "settings.update",
+                json!({ "payment_clearing_account_id": clearing_id }),
+            )
+            .await,
+    );
+
+    let (vp_status, vp_body) = fx
+        .http(
+            Method::PUT,
+            "/api/v1/books/vendor_payments/by_external/payvy/void-pay-1",
+            Some(json!({
+                "payment": {
+                    "contact_id": fx.vendor_id,
+                    "bank_account_id": fx.bank_id,
+                    "method": "ach",
+                    "paid_on": "2026-11-15",
+                    "amount_cents": 34500,
+                    "currency": "USD",
+                    "applications": [{ "bill_id": bill_id, "amount_cents": 34500 }]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(vp_status, StatusCode::CREATED, "{vp_body}");
+    let vp_id = Uuid::parse_str(vp_body["data"]["id"].as_str().unwrap()).unwrap();
 
     let (status, body) = fx
         .http(

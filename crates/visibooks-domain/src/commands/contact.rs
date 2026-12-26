@@ -90,4 +90,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["external_source","external_id"],"properties":{"external_source":{"type":"string","minLength":1,"maxLength":200},"external_id":{"type":"string","minLength":1,"maxLength":200},"name":{"type":"string","minLength":1,"maxLength":200},"contact_type":{"type":["string","null"],"enum":["customer","vendor","both",null]},"email":{"type":["string","null"],"maxLength":254},"email_recipients":{"type":"array","items":{"type":"string","maxLength":254}},"phone":{"type":["string","null"],"maxLength":64},"billing_address":{"type":["object","null"]},"tax_id":{"type":["string","null"],"maxLength":64},"is_1099_eligible":{"type":"boolean"},"default_expense_account_id":{"type":["string","null"],"format":"uuid"}}}"#,
     },
+    CommandSpec {
+        name: "contact.set_ap_ownership",
+        summary: "Switch a vendor contact's AP ownership between visibooks and payvy, optionally updating the company's Payvy inbound address atomically. Company owner or direct workspace admin with Books admin permission only; person sign-off and confirmation required.",
+        tier: RiskTier::Confirmed,
+        person_only: true,
+        permission: Permission::Admin,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","ap_owner"],"properties":{"id":{"type":"string","format":"uuid","description":"Vendor contact id."},"ap_owner":{"type":"string","enum":["visibooks","payvy"],"description":"Target AP owner for this vendor."},"payvy_inbound_address":{"type":["string","null"],"maxLength":254,"description":"Optional single email address on the server's configured Payvy inbound domain to store on company settings atomically with the switch."}}}"#,
+    },
 ];
