@@ -162,6 +162,21 @@ pub async fn map_event_to_webhook(tx: &mut Tx, event: &Event) -> anyhow::Result<
         "period.reopened" => Ok(map_period_event(event, "books.period.reopened", "reopened_by")),
         "reconciliation.completed" => Ok(map_reconciliation_completed(event)),
         "reconciliation.invalidated" => map_reconciliation_invalidated(tx, event).await,
+        // Explicitly ignored #82 / #84 events:
+        // - `scheduled_invoice_posted`: `billing_plan.post_due` already invokes
+        //   `invoice.create` and `post_invoice_in_tx` in the same savepoint,
+        //   emitting `invoice.created` -> `books.invoice.created` and
+        //   `invoice.posted` -> `books.invoice.posted`; mapping this row too
+        //   would duplicate `books.invoice.posted`.
+        // - `contact.upsert_unchanged`: idempotent no-op (new contacts created
+        //   via `contact.upsert_by_external` already emit `contact.created`).
+        // - `invoice.line_added|line_updated|line_deleted`: draft line edits
+        //   are not part of the fixed books outbound webhook catalogue.
+        "scheduled_invoice_posted"
+        | "contact.upsert_unchanged"
+        | "invoice.line_added"
+        | "invoice.line_updated"
+        | "invoice.line_deleted" => Ok(None),
         _ => Ok(None),
     }
 }
@@ -182,8 +197,14 @@ async fn map_contact_created(tx: &mut Tx, event: &Event) -> anyhow::Result<Optio
         (c.external_id, c.source)
     } else {
         (
-            event.payload["contact"]["external_id"].as_str().map(str::to_owned),
-            event.payload["contact"]["source"].as_str().map(str::to_owned),
+            event.payload["external_id"]
+                .as_str()
+                .or_else(|| event.payload["contact"]["external_id"].as_str())
+                .map(str::to_owned),
+            event.payload["external_source"]
+                .as_str()
+                .or_else(|| event.payload["contact"]["source"].as_str())
+                .map(str::to_owned),
         )
     };
     let data = build_contact_created_data(contact_id, external_id.as_deref(), source.as_deref());
@@ -206,7 +227,10 @@ async fn map_invoice_created(tx: &mut Tx, event: &Event) -> anyhow::Result<Optio
     let (external_id, source) = if let Some(inv) = invoices::get_by_id(tx, invoice_id).await?.map(|r| r.invoice) {
         (inv.external_id, inv.source)
     } else {
-        (event.payload["external_id"].as_str().map(str::to_owned), None)
+        (
+            event.payload["external_id"].as_str().map(str::to_owned),
+            event.payload["source"].as_str().map(str::to_owned),
+        )
     };
     Ok(Some(MappedWebhookEvent {
         event_type: "books.invoice.created",
@@ -235,7 +259,7 @@ async fn map_invoice_lifecycle(
             (
                 event.payload["external_id"].as_str().map(str::to_owned),
                 event.payload["invoice_number"].as_str().map(str::to_owned),
-                None,
+                event.payload["source"].as_str().map(str::to_owned),
             )
         };
     Ok(Some(MappedWebhookEvent {
@@ -274,7 +298,13 @@ async fn map_payment_created(tx: &mut Tx, event: &Event) -> anyhow::Result<Optio
     {
         (p.external_id, p.originated_from.or(p.external_source))
     } else {
-        (event.payload["external_id"].as_str().map(str::to_owned), None)
+        (
+            event.payload["external_id"].as_str().map(str::to_owned),
+            event.payload["originated_from"]
+                .as_str()
+                .or_else(|| event.payload["external_source"].as_str())
+                .map(str::to_owned),
+        )
     };
     Ok(Some(MappedWebhookEvent {
         event_type: "books.payment.created",
@@ -341,7 +371,13 @@ async fn map_payment_voided(tx: &mut Tx, event: &Event) -> anyhow::Result<Option
     {
         (p.external_id, p.originated_from.or(p.external_source))
     } else {
-        (event.payload["external_id"].as_str().map(str::to_owned), None)
+        (
+            event.payload["external_id"].as_str().map(str::to_owned),
+            event.payload["originated_from"]
+                .as_str()
+                .or_else(|| event.payload["external_source"].as_str())
+                .map(str::to_owned),
+        )
     };
     Ok(Some(MappedWebhookEvent {
         event_type: "books.payment.voided",
@@ -852,7 +888,9 @@ pub async fn deliver_one_webhook(
     };
 
     // SEAM(#97): Re-check AP ownership right before send so a vendor switched
-    // to Payvy between enqueue and retry is suppressed rather than sent.
+    // to Payvy between enqueue and retry is suppressed rather than sent
+    // (extract `contact_id` / `bill_id` from `claimed.delivery.request_body`
+    // JSON `"data"` when #97 wires `is_suppressed_by_ap_ownership`).
     let ap_suppressed = is_suppressed_by_ap_ownership(&mut claim_tx, &claimed.delivery.event_type, None, None).await?;
     if ap_suppressed {
         let reason = "AP ownership prevents delivery";

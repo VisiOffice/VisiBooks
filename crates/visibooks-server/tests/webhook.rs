@@ -1786,3 +1786,424 @@ async fn payables_periods_reconciliations_and_background_worker() {
     assert_eq!(dn_paid["paid_via"], "debit_note");
     assert_eq!(dn_paid["debit_note_id"], dn_id.to_string());
 }
+
+// ── 8. #82 (billing plans) & #84 (contact upsert, invoice lines, split pay) ─
+
+#[tokio::test]
+async fn billing_plan_and_v1_api_events_map_and_ignore_cleanly() {
+    let Some(mut app) = TestApp::new().await else {
+        return;
+    };
+    let http = attach_fake_http(&mut app);
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+    app.set_now(Utc.with_ymd_and_hms(2026, 2, 15, 12, 0, 0).unwrap());
+
+    let (_ar_id, rev_id, _cash_id) = setup_receivables_accounts(&app, &owner, c).await;
+    let (_ap_id, exp_id, _clearing_id) = setup_payables_accounts(&app, &owner, c).await;
+
+    let all_events: Vec<String> = SUPPORTED_WEBHOOK_EVENTS.iter().map(|s| (*s).to_owned()).collect();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "webhook_endpoint.create",
+            json!({ "url": "https://general-82-84.example.test/hook", "events": all_events }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "webhook_endpoint.create",
+            json!({
+                "url": "https://partner-84.example.test/hook",
+                "owner_source": "partner_sync",
+                "events": all_events,
+            }),
+        )
+        .await,
+    );
+
+    // 1. #84 contact.upsert_by_external: create emits `books.contact.created`
+    //    with echo guard; unchanged upsert and update emit zero webhooks.
+    let upserted = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.upsert_by_external",
+            json!({
+                "external_source": "partner_sync",
+                "external_id": "ps_cust_700",
+                "name": "Summit Hauling LLC",
+                "contact_type": "customer",
+                "email": "billing@summit-hauling.example.test",
+            }),
+        )
+        .await,
+    );
+    let contact_id = Uuid::parse_str(upserted["contact"]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(upserted["created"], true);
+
+    TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    let create_reqs = http.requests();
+    assert_eq!(create_reqs.len(), 1, "partner_sync endpoint must not receive echo");
+    assert_eq!(create_reqs[0].url, "https://general-82-84.example.test/hook");
+    assert_eq!(create_reqs[0].event_type, "books.contact.created");
+    let create_env: Value = serde_json::from_str(&create_reqs[0].body).unwrap();
+    assert_eq!(create_env["data"]["contact_id"], contact_id.to_string());
+    assert_eq!(create_env["data"]["external_id"], "ps_cust_700");
+    assert_eq!(create_env["data"]["external_source"], "partner_sync");
+
+    // Unchanged upsert (`contact.upsert_unchanged`) and update (`contact.updated`) -> zero webhooks.
+    http.clear_requests();
+    let unchanged = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.upsert_by_external",
+            json!({
+                "external_source": "partner_sync",
+                "external_id": "ps_cust_700",
+                "name": "Summit Hauling LLC",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(unchanged["created"], false);
+    let updated = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.upsert_by_external",
+            json!({
+                "external_source": "partner_sync",
+                "external_id": "ps_cust_700",
+                "phone": "555-0199",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated["created"], false);
+    let r_upsert = TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    assert_eq!(r_upsert["deliveries_enqueued"], 0);
+    assert!(http.requests().is_empty());
+
+    // 2. #84 invoice.add_line / update_line / delete_line -> zero extra webhooks.
+    let draft = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.create",
+            json!({
+                "contact_id": contact_id,
+                "issue_date": "2026-02-01",
+                "due_date": "2026-03-03",
+                "external_id": "ps_inv_801",
+                "lines": [{
+                    "description": "Initial bin service",
+                    "quantity": "1",
+                    "unit_price_cents": 10_000,
+                    "revenue_account_id": rev_id,
+                }],
+            }),
+        )
+        .await,
+    );
+    let inv_id = Uuid::parse_str(draft["invoice"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    http.clear_requests();
+
+    let added = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.add_line",
+            json!({
+                "invoice_id": inv_id,
+                "description": "Extra pickup",
+                "quantity": "1",
+                "unit_price_cents": 2_500,
+                "revenue_account_id": rev_id,
+            }),
+        )
+        .await,
+    );
+    let extra_line_id = Uuid::parse_str(added["line"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.update_line",
+            json!({
+                "invoice_id": inv_id,
+                "line_id": extra_line_id,
+                "unit_price_cents": 3_000,
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "invoice.delete_line",
+            json!({
+                "invoice_id": inv_id,
+                "line_id": extra_line_id,
+            }),
+        )
+        .await,
+    );
+    let r_lines = TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    assert_eq!(r_lines["deliveries_enqueued"], 0);
+    assert!(http.requests().is_empty());
+
+    // 3. #84 payment.record_with_split with applications -> emits `books.payment.created`,
+    //    `books.payment.applied` (with full active applications), and `books.invoice.paid`,
+    //    respecting echo guard on `external_source`.
+    let posted_inv = TestApp::ok(app.confirm(&owner, c, "invoice.post", json!({ "id": inv_id })).await);
+    let inv_number = posted_inv["invoice"]["invoice_number"].as_str().unwrap().to_owned();
+    TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    http.clear_requests();
+
+    let split_pay = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "payment.record_with_split",
+            json!({
+                "contact_id": contact_id,
+                "received_at": "2026-02-05",
+                "amount_cents": 9_700,
+                "gross_amount_cents": 10_000,
+                "fee_cents": 300,
+                "fee_account_id": exp_id,
+                "fee_description": "Card processing fee",
+                "method": "card",
+                "payment_reference": "CARD-4411",
+                "external_source": "partner_sync",
+                "external_id": "ps_pay_901",
+                "applications": [{ "invoice_id": inv_id, "amount_cents": 10_000 }],
+            }),
+        )
+        .await,
+    );
+    let split_pay_id = Uuid::parse_str(split_pay["payment"]["id"].as_str().unwrap()).unwrap();
+
+    TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    let partner_reqs: Vec<_> = http
+        .requests()
+        .into_iter()
+        .filter(|r| r.url.contains("partner-84.example.test"))
+        .collect();
+    assert!(
+        partner_reqs.is_empty(),
+        "partner_sync must not receive echoed split payment events: {:?}",
+        partner_reqs.iter().map(|r| &r.event_type).collect::<Vec<_>>()
+    );
+
+    let general_reqs: Vec<_> = http
+        .requests()
+        .into_iter()
+        .filter(|r| r.url.contains("general-82-84.example.test"))
+        .collect();
+    let general_types: Vec<&str> = general_reqs.iter().map(|r| r.event_type.as_str()).collect();
+    assert_eq!(
+        general_types,
+        vec!["books.payment.created", "books.payment.applied", "books.invoice.paid"]
+    );
+    let applied_env: Value = serde_json::from_str(&general_reqs[1].body).unwrap();
+    assert_eq!(applied_env["data"]["payment_id"], split_pay_id.to_string());
+    assert_eq!(applied_env["data"]["external_id"], "ps_pay_901");
+    assert_eq!(
+        applied_env["data"]["applications"],
+        json!([{
+            "invoice_id": inv_id,
+            "invoice_external_id": "ps_inv_801",
+            "invoice_number": inv_number,
+            "amount_cents": 10_000,
+        }])
+    );
+    let paid_env: Value = serde_json::from_str(&general_reqs[2].body).unwrap();
+    assert_eq!(paid_env["data"]["invoice_id"], inv_id.to_string());
+    assert_eq!(paid_env["data"]["invoice_number"], inv_number);
+
+    // 4. #82 billing_plan.post_due: posting one due scheduled invoice emits
+    //    EXACTLY one `books.invoice.created` and one `books.invoice.posted`
+    //    (never duplicated by `scheduled_invoice_posted`).
+    http.clear_requests();
+    let plan = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "billing_plan.create",
+            json!({
+                "contact_id": contact_id,
+                "name": "Monthly Container Service",
+                "effective_start": "2026-02-01",
+                "effective_end": "2026-02-28",
+                "revenue_account_id": rev_id,
+                "segments": [{
+                    "line_description": "Monthly hauling retainer",
+                    "amount_cents": 45_000,
+                    "frequency": "monthly",
+                    "start_date": "2026-02-01",
+                    "billing_day": 10,
+                }],
+            }),
+        )
+        .await,
+    );
+    let plan_id = Uuid::parse_str(plan["billing_plan"]["id"].as_str().unwrap()).unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "billing_plan.generate_schedule",
+            json!({ "id": plan_id, "as_of": "2026-02-15" }),
+        )
+        .await,
+    );
+    let post_due = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "billing_plan.post_due",
+            json!({ "billing_plan_id": plan_id, "as_of": "2026-02-15" }),
+        )
+        .await,
+    );
+    assert_eq!(post_due["posted_count"], 1);
+
+    TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    let bp_events: Vec<String> = http
+        .requests()
+        .into_iter()
+        .filter(|r| r.url.contains("general-82-84.example.test"))
+        .map(|r| r.event_type)
+        .collect();
+    assert_eq!(
+        bp_events,
+        vec!["books.invoice.created", "books.invoice.posted"],
+        "scheduled_invoice_posted must not emit a duplicate books.invoice.posted"
+    );
+}
+
+// ── 9. Cursor safety with dispatch limit & pause/resume watermark ───────────
+
+#[tokio::test]
+async fn dispatch_limit_does_not_skip_events_and_resume_does_not_replay_paused_events() {
+    let Some(mut app) = TestApp::new().await else {
+        return;
+    };
+    let http = attach_fake_http(&mut app);
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+
+    let ep = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "webhook_endpoint.create",
+            json!({
+                "url": "https://cursor-test.example.test/hook",
+                "events": ["books.contact.created"],
+            }),
+        )
+        .await,
+    );
+    let ep_id = Uuid::parse_str(ep["webhook_endpoint"]["id"].as_str().unwrap()).unwrap();
+
+    // Create 4 contacts and dispatch with `limit: 2`: the summary event emitted
+    // by `webhook_delivery.dispatch` must NOT jump the cursor past contacts 3 & 4.
+    let mut created_ids = Vec::new();
+    for i in 1..=4 {
+        let res = TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "contact.create",
+                json!({ "name": format!("Batch Contact {i}"), "contact_type": "customer" }),
+            )
+            .await,
+        );
+        created_ids.push(res["contact"]["id"].as_str().unwrap().to_owned());
+    }
+
+    // `webhook_endpoint.create` emitted `webhook_endpoint.created` after
+    // initializing the cursor, so the first pass with `limit: 2` scans
+    // `[webhook_endpoint.created, contact #1]` (1 delivery enqueued), and the
+    // second pass scans the remaining 3 contacts (plus the unmapped summary
+    // event) without skipping any contact.
+    let first_pass = TestApp::ok(
+        app.run(&owner, c, "webhook_delivery.dispatch", json!({ "limit": 2 }))
+            .await,
+    );
+    assert_eq!(first_pass["events_scanned"], 2);
+    assert_eq!(first_pass["deliveries_enqueued"], 1);
+    assert_eq!(first_pass["succeeded"], 1);
+
+    let second_pass = TestApp::ok(
+        app.run(&owner, c, "webhook_delivery.dispatch", json!({ "limit": 10 }))
+            .await,
+    );
+    assert_eq!(second_pass["deliveries_enqueued"], 3);
+    assert_eq!(second_pass["succeeded"], 3);
+
+    let delivered_ids: Vec<String> = http
+        .requests()
+        .into_iter()
+        .map(|r| {
+            serde_json::from_str::<Value>(&r.body).unwrap()["data"]["contact_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(delivered_ids, created_ids);
+
+    // Pause endpoint, create 2 contacts WITHOUT running dispatch, resume, then
+    // create 1 new contact -> ONLY the post-resume contact is delivered.
+    http.clear_requests();
+    TestApp::ok(
+        app.run(&owner, c, "webhook_endpoint.pause", json!({ "id": ep_id }))
+            .await,
+    );
+    for name in ["During Pause One", "During Pause Two"] {
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "contact.create",
+                json!({ "name": name, "contact_type": "customer" }),
+            )
+            .await,
+        );
+    }
+    TestApp::ok(
+        app.run(&owner, c, "webhook_endpoint.resume", json!({ "id": ep_id }))
+            .await,
+    );
+    let after_resume = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "After Resume Co", "contact_type": "customer" }),
+        )
+        .await,
+    );
+    let after_resume_id = after_resume["contact"]["id"].as_str().unwrap().to_owned();
+
+    let resumed_pass = TestApp::ok(app.run(&owner, c, "webhook_delivery.dispatch", empty()).await);
+    assert_eq!(resumed_pass["deliveries_enqueued"], 1);
+    assert_eq!(resumed_pass["succeeded"], 1);
+
+    let post_reqs = http.requests();
+    assert_eq!(post_reqs.len(), 1);
+    let post_env: Value = serde_json::from_str(&post_reqs[0].body).unwrap();
+    assert_eq!(post_env["data"]["contact_id"], after_resume_id);
+}

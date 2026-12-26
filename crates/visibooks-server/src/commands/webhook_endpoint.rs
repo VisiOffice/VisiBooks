@@ -273,9 +273,16 @@ async fn pause(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         WebhookEndpointStatus::Active => {}
     }
 
-    let updated = store_wh::set_endpoint_status(&mut cx.tx, before.id, WebhookEndpointStatus::Paused, false, cx.now)
-        .await?
-        .ok_or(CommandError::NotFound("webhook_endpoint"))?;
+    let updated = store_wh::set_endpoint_status(
+        &mut cx.tx,
+        before.id,
+        WebhookEndpointStatus::Paused,
+        false,
+        None,
+        cx.now,
+    )
+    .await?
+    .ok_or(CommandError::NotFound("webhook_endpoint"))?;
 
     cx.emit(
         "webhook_endpoint.paused",
@@ -296,9 +303,20 @@ async fn resume(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
         return Err(CommandError::NoChange("webhook_endpoint.resume"));
     }
 
-    let updated = store_wh::set_endpoint_status(&mut cx.tx, before.id, WebhookEndpointStatus::Active, true, cx.now)
-        .await?
-        .ok_or(CommandError::NotFound("webhook_endpoint"))?;
+    // Advance this endpoint's watermark to the current event-log head so
+    // events committed while it was paused or disabled are never replayed
+    // retroactively upon resume (without touching other endpoints' cursor).
+    let head_event_id = store_wh::max_event_id(&mut cx.tx).await?;
+    let updated = store_wh::set_endpoint_status(
+        &mut cx.tx,
+        before.id,
+        WebhookEndpointStatus::Active,
+        true,
+        Some(head_event_id),
+        cx.now,
+    )
+    .await?
+    .ok_or(CommandError::NotFound("webhook_endpoint"))?;
 
     cx.emit(
         "webhook_endpoint.resumed",

@@ -249,6 +249,7 @@ pub async fn set_endpoint_status(
     id: Uuid,
     status: WebhookEndpointStatus,
     reset_failures: bool,
+    min_created_after_event_id: Option<i64>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<WebhookEndpoint>> {
     let disabled_at = if status == WebhookEndpointStatus::Disabled {
@@ -261,7 +262,8 @@ pub async fn set_endpoint_status(
          SET status = $2, \
              consecutive_failures = CASE WHEN $3 THEN 0 ELSE consecutive_failures END, \
              disabled_at = CASE WHEN $2 = 'disabled' THEN COALESCE(disabled_at, $4) ELSE NULL END, \
-             updated_at = $5 \
+             created_after_event_id = CASE WHEN $5::bigint IS NOT NULL THEN GREATEST(created_after_event_id, $5) ELSE created_after_event_id END, \
+             updated_at = $6 \
          WHERE id = $1 \
          RETURNING {ENDPOINT_COLS}"
     );
@@ -270,6 +272,7 @@ pub async fn set_endpoint_status(
         .bind(status.as_str())
         .bind(reset_failures)
         .bind(disabled_at)
+        .bind(min_created_after_event_id)
         .bind(now)
         .fetch_optional(&mut **tx)
         .await?;

@@ -234,27 +234,28 @@ async fn dispatch(cx: &mut Cx<'_>, input: DispatchInput) -> Result<Value, Comman
     )
     .await?;
 
-    let summary_event_id = cx
-        .emit(
-            "webhook_delivery.dispatched",
-            None,
-            json!({
-                "events_scanned": report.events_scanned,
-                "deliveries_enqueued": report.deliveries_enqueued,
-                "deliveries_attempted": report.deliveries_attempted,
-                "succeeded": report.succeeded,
-                "deduplicated": report.deduplicated,
-                "retried": report.retried,
-                "failed": report.failed,
-                "suppressed": report.suppressed,
-                "skipped": report.skipped,
-            }),
-        )
-        .await?;
+    cx.emit(
+        "webhook_delivery.dispatched",
+        None,
+        json!({
+            "events_scanned": report.events_scanned,
+            "deliveries_enqueued": report.deliveries_enqueued,
+            "deliveries_attempted": report.deliveries_attempted,
+            "succeeded": report.succeeded,
+            "deduplicated": report.deduplicated,
+            "retried": report.retried,
+            "failed": report.failed,
+            "suppressed": report.suppressed,
+            "skipped": report.skipped,
+        }),
+    )
+    .await?;
 
-    // Advance the cursor past our own summary event so the next pass never
-    // re-scans it unnecessarily.
-    store_wh::advance_cursor(&mut cx.tx, cx.company_id, summary_event_id, cx.now).await?;
+    // Do NOT jump the cursor past `webhook_delivery.dispatched`: if `limit`
+    // capped the scan or another transaction committed an event during HTTP
+    // delivery, jumping the cursor to this summary event ID would skip those
+    // events permanently. Scanning this unmapped event on the next pass is a
+    // cheap no-op.
 
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
 }
