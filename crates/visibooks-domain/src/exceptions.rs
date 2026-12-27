@@ -677,18 +677,15 @@ pub fn validate_dismissal(
 
     let (resource_type, resource_id) = match (raw_resource_type, resource_id) {
         (Some(rt), Some(rid)) => {
-            let parsed = ExceptionResourceType::parse(rt)
-                .ok_or_else(|| DismissalError::UnknownResourceType(rt.to_owned()))?;
+            let parsed =
+                ExceptionResourceType::parse(rt).ok_or_else(|| DismissalError::UnknownResourceType(rt.to_owned()))?;
             (Some(parsed), Some(rid))
         }
         (None, None) => (None, None),
         _ => return Err(DismissalError::MismatchedResourcePair),
     };
 
-    let reason = raw_reason
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let reason = raw_reason.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     if let Some(ref r) = reason
         && r.chars().count() > MAX_REASON_CHARS
     {
@@ -925,12 +922,7 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
     let as_of = inputs.as_of;
 
     // 1. Overdue AR (grouped per customer across currencies)
-    append_overdue_ar_items(
-        &mut items,
-        inputs.ar_aging,
-        inputs.pending_stripe_contact_ids,
-        as_of,
-    );
+    append_overdue_ar_items(&mut items, inputs.ar_aging, inputs.pending_stripe_contact_ids, as_of);
 
     // 2. Bills due soon (as_of <= due_date <= as_of + 7 days) & 3. Overdue bills (due_date < as_of)
     let due_soon_end = as_of + Duration::days(BILLS_DUE_SOON_WINDOW_DAYS);
@@ -1152,7 +1144,11 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
         a.severity
             .rank()
             .cmp(&b.severity.rank())
-            .then_with(|| a.due_date.unwrap_or(sentinel_date).cmp(&b.due_date.unwrap_or(sentinel_date)))
+            .then_with(|| {
+                a.due_date
+                    .unwrap_or(sentinel_date)
+                    .cmp(&b.due_date.unwrap_or(sentinel_date))
+            })
             .then_with(|| Reverse(a.age_days.unwrap_or(0)).cmp(&Reverse(b.age_days.unwrap_or(0))))
             .then_with(|| a.category.cmp(&b.category))
             .then_with(|| a.resource_id.cmp(&b.resource_id))
@@ -1827,10 +1823,7 @@ pub fn compute_top_drivers(report: &ExceptionsReport, limit: usize) -> Vec<Healt
 }
 
 /// Pure builder for `report.health_digest` (no side effects).
-pub fn compute_health_digest(
-    exceptions: &ExceptionsReport,
-    trends: &ExceptionTrendsReport,
-) -> HealthDigestReport {
+pub fn compute_health_digest(exceptions: &ExceptionsReport, trends: &ExceptionTrendsReport) -> HealthDigestReport {
     let health_score = compute_health_score(
         exceptions.summary.critical_count,
         exceptions.summary.warning_count,
@@ -2287,14 +2280,12 @@ mod tests {
 
         // Reason required for invalidated_reconciliations and out_of_sync_assets when dismissed
         for cat in ["invalidated_reconciliations", "out_of_sync_assets"] {
-            let err = validate_dismissal(cat, None, None, DismissalAction::Dismissed, Some("   "), None, today)
-                .unwrap_err();
+            let err =
+                validate_dismissal(cat, None, None, DismissalAction::Dismissed, Some("   "), None, today).unwrap_err();
             assert_eq!(err.code(), "reason_required");
 
             // Snoozing them without a reason is allowed (matches Rails)
-            assert!(
-                validate_dismissal(cat, None, None, DismissalAction::Snoozed, None, None, today).is_ok()
-            );
+            assert!(validate_dismissal(cat, None, None, DismissalAction::Snoozed, None, None, today).is_ok());
 
             // Dismissing with a reason succeeds
             let ok = validate_dismissal(
@@ -2541,11 +2532,7 @@ mod tests {
         assert_eq!(report.summary.total_count, 7);
 
         // Sighting age attached
-        let bill_item = report
-            .items
-            .iter()
-            .find(|i| i.resource_id == bill_overdue)
-            .unwrap();
+        let bill_item = report.items.iter().find(|i| i.resource_id == bill_overdue).unwrap();
         assert_eq!(bill_item.exception_age_days, Some(4));
 
         // Dismissing hides matching item
@@ -2590,10 +2577,7 @@ mod tests {
                 warning_count: 2,
                 info_count: 0,
                 total_count: 2,
-                category_counts: BTreeMap::from([
-                    ("pending_bank_txn".into(), 1),
-                    ("overdue_ar".into(), 2),
-                ]),
+                category_counts: BTreeMap::from([("pending_bank_txn".into(), 1), ("overdue_ar".into(), 2)]),
                 overdue_ar_total_cents: Cents(10_000),
             },
             HealthSnapshotData {
@@ -2603,10 +2587,7 @@ mod tests {
                 warning_count: 3,
                 info_count: 0,
                 total_count: 3,
-                category_counts: BTreeMap::from([
-                    ("pending_bank_txn".into(), 2),
-                    ("overdue_ar".into(), 2),
-                ]),
+                category_counts: BTreeMap::from([("pending_bank_txn".into(), 2), ("overdue_ar".into(), 2)]),
                 overdue_ar_total_cents: Cents(10_000),
             },
             HealthSnapshotData {
@@ -2616,10 +2597,7 @@ mod tests {
                 warning_count: 4,
                 info_count: 0,
                 total_count: 4,
-                category_counts: BTreeMap::from([
-                    ("pending_bank_txn".into(), 4),
-                    ("overdue_ar".into(), 2),
-                ]),
+                category_counts: BTreeMap::from([("pending_bank_txn".into(), 4), ("overdue_ar".into(), 2)]),
                 overdue_ar_total_cents: Cents(10_000),
             },
         ];

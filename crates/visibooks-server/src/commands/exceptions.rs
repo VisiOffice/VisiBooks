@@ -23,11 +23,11 @@ use visibooks_domain::exceptions::{
     ExceptionsReport, HealthSnapshotData, WeeklyHealthDigestPayload,
 };
 use visibooks_domain::feed_health as domain_feed_health;
+use visibooks_store::Tx;
 use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
 use visibooks_store::events::ActorKind;
 use visibooks_store::exceptions as store_exc;
 use visibooks_store::feed_health as store_feed_health;
-use visibooks_store::Tx;
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -123,7 +123,10 @@ async fn load_trends_for_company(
 ) -> Result<ExceptionTrendsReport, CommandError> {
     let from_date = as_of - Duration::days(days);
     let snap_rows = store_exc::list_health_snapshots(tx, from_date, as_of).await?;
-    let snapshots: Vec<HealthSnapshotData> = snap_rows.iter().map(store_exc::HealthSnapshotRow::as_domain_data).collect();
+    let snapshots: Vec<HealthSnapshotData> = snap_rows
+        .iter()
+        .map(store_exc::HealthSnapshotRow::as_domain_data)
+        .collect();
 
     let eff_now = effective_now_for_as_of(as_of, now);
     let sightings = store_exc::list_sightings_last_seen_since(tx, eff_now - Duration::days(days)).await?;
@@ -202,7 +205,10 @@ pub(crate) async fn report_process_insights(cx: &mut Cx<'_>, input: Value) -> Re
 
     let from_date = as_of - Duration::days(days);
     let snap_rows = store_exc::list_health_snapshots(&mut cx.tx, from_date, as_of).await?;
-    let snapshots: Vec<HealthSnapshotData> = snap_rows.iter().map(store_exc::HealthSnapshotRow::as_domain_data).collect();
+    let snapshots: Vec<HealthSnapshotData> = snap_rows
+        .iter()
+        .map(store_exc::HealthSnapshotRow::as_domain_data)
+        .collect();
 
     let eff_now = effective_now_for_as_of(as_of, cx.now);
     let sightings = store_exc::list_sightings_first_seen_since(&mut cx.tx, eff_now - Duration::days(days)).await?;

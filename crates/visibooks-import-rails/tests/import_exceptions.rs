@@ -405,7 +405,10 @@ async fn imports_dismissals_sightings_and_health_snapshots_idempotently() {
     assert_eq!(snooze.resource_type.as_deref(), Some("contact"));
     assert_eq!(snooze.resource_id, Some(mapped_contact));
     assert_eq!(snooze.created_by_id, Some(mapped_user));
-    assert_eq!(snooze.snooze_until, Some(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap()));
+    assert_eq!(
+        snooze.snooze_until,
+        Some(NaiveDate::from_ymd_opt(2026, 11, 27).unwrap())
+    );
 
     let recon_dism = dismissals
         .iter()

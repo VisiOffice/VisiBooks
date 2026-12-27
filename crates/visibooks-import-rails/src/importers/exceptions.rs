@@ -24,9 +24,7 @@ use visibooks_domain::exceptions::{
     DEFAULT_SNOOZE_DAYS, DismissalAction, ExceptionCategory, ExceptionResourceType, MAX_REASON_CHARS,
 };
 use visibooks_store::events::ActorKind;
-use visibooks_store::exceptions::{
-    self as store_exc, ImportDismissal, ImportHealthSnapshot, ImportSighting,
-};
+use visibooks_store::exceptions::{self as store_exc, ImportDismissal, ImportHealthSnapshot, ImportSighting};
 use visibooks_store::new_id;
 
 use crate::ImportContext;
@@ -480,8 +478,7 @@ impl TableImporter for HealthSnapshotsImporter {
                 )
                 .await?;
 
-                cx.record_id(RAILS_TABLE_HEALTH_SNAPSHOTS, rails_id, saved_id)
-                    .await?;
+                cx.record_id(RAILS_TABLE_HEALTH_SNAPSHOTS, rails_id, saved_id).await?;
                 outcome.record_upsert(upsert);
             }
 

@@ -222,6 +222,7 @@ async fn post_invoice(
     id
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn post_bill(
     app: &TestApp,
     owner: &Actor,
@@ -322,6 +323,7 @@ async fn seed_connection(
     conn.id
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn seed_feed(
     app: &TestApp,
     company: Uuid,
@@ -441,11 +443,38 @@ async fn core_exception_categories_severities_grouping_and_sorting() {
     let vendor = create_contact(&app, &owner, fx.company, "Metro Dumpster", "vendor").await;
 
     // 1. Overdue AR > 30 days -> critical (45 days)
-    post_invoice(&app, &owner, fx.company, cust_critical, 50_000, "2026-05-01", "2026-05-31").await;
+    post_invoice(
+        &app,
+        &owner,
+        fx.company,
+        cust_critical,
+        50_000,
+        "2026-05-01",
+        "2026-05-31",
+    )
+    .await;
 
     // 2. Overdue AR <= 30 days -> warning, grouped per customer (2 invoices totaling $300)
-    post_invoice(&app, &owner, fx.company, cust_warning, 10_000, "2026-06-25", "2026-07-05").await;
-    post_invoice(&app, &owner, fx.company, cust_warning, 20_000, "2026-06-28", "2026-07-10").await;
+    post_invoice(
+        &app,
+        &owner,
+        fx.company,
+        cust_warning,
+        10_000,
+        "2026-06-25",
+        "2026-07-05",
+    )
+    .await;
+    post_invoice(
+        &app,
+        &owner,
+        fx.company,
+        cust_warning,
+        20_000,
+        "2026-06-28",
+        "2026-07-10",
+    )
+    .await;
 
     // 3. Overdue bill -> critical (5 days overdue)
     let overdue_bill_id = post_bill(
@@ -484,19 +513,27 @@ async fn core_exception_categories_severities_grouping_and_sorting() {
         None,
     )
     .await;
-    let feed = seed_feed(
+    let feed = seed_feed(&app, fx.company, conn, Some(fx.bank), "Checking 4242", None, None, None).await;
+    seed_pending_txn(
         &app,
         fx.company,
         conn,
-        Some(fx.bank),
-        "Checking 4242",
-        None,
-        None,
-        None,
+        feed,
+        d(2026, 7, 14),
+        Cents(-4_500),
+        "Summit Office Supply",
     )
     .await;
-    seed_pending_txn(&app, fx.company, conn, feed, d(2026, 7, 14), Cents(-4_500), "Office Depot").await;
-    seed_pending_txn(&app, fx.company, conn, feed, d(2026, 7, 15), Cents(-2_500), "Cloud Hosting").await;
+    seed_pending_txn(
+        &app,
+        fx.company,
+        conn,
+        feed,
+        d(2026, 7, 15),
+        Cents(-2_500),
+        "Cloud Hosting",
+    )
+    .await;
 
     // 6. Stale draft journal entry (> 3 days old) vs recent draft
     app.set_now(ts(2026, 7, 10, 12));
@@ -775,10 +812,7 @@ async fn core_exception_categories_severities_grouping_and_sorting() {
         "info" => 2,
         _ => 99,
     };
-    let ranks: Vec<i32> = items
-        .iter()
-        .map(|i| rank(i["severity"].as_str().unwrap()))
-        .collect();
+    let ranks: Vec<i32> = items.iter().map(|i| rank(i["severity"].as_str().unwrap())).collect();
     let mut sorted = ranks.clone();
     sorted.sort();
     assert_eq!(ranks, sorted);
@@ -1045,8 +1079,13 @@ async fn dismissals_snooze_reason_requirements_permissions_and_events() {
         );
         let del_id = id_of(&ok, "dismissal");
         TestApp::ok(
-            app.run(&owner, fx.company, "exception_dismissal.delete", json!({ "id": del_id }))
-                .await,
+            app.run(
+                &owner,
+                fx.company,
+                "exception_dismissal.delete",
+                json!({ "id": del_id }),
+            )
+            .await,
         );
     }
 

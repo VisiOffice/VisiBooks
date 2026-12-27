@@ -321,10 +321,7 @@ pub async fn list_sightings_last_seen_since(tx: &mut Tx, since: DateTime<Utc>) -
 }
 
 /// Lists sightings whose `first_seen_at >= since` (for `resolution_velocity`).
-pub async fn list_sightings_first_seen_since(
-    tx: &mut Tx,
-    since: DateTime<Utc>,
-) -> anyhow::Result<Vec<SightingRecord>> {
+pub async fn list_sightings_first_seen_since(tx: &mut Tx, since: DateTime<Utc>) -> anyhow::Result<Vec<SightingRecord>> {
     let rows = sqlx::query(
         "SELECT category, resource_type, resource_id, first_seen_at, last_seen_at
          FROM exception_sightings
