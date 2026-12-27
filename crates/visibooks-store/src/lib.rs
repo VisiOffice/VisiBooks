@@ -55,6 +55,7 @@ pub mod reports;
 pub mod rules;
 pub mod search;
 pub mod segments;
+pub mod sender_resolution;
 pub mod services;
 pub mod settings;
 pub mod statement_schedules;

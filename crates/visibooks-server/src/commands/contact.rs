@@ -12,11 +12,12 @@ use visibooks_domain::contact::{
     MAX_EXTERNAL_CHARS, MAX_PHONE_CHARS, MAX_TAX_ID_CHARS, MergeProfile,
 };
 use visibooks_domain::permissions::Role;
+use visibooks_domain::sender_resolution::{SenderResolution, normalize_sender_address};
 use visibooks_domain::vendor_credit;
 use visibooks_store::contacts::{
     self, Contact, ContactFilter, ContactMatch, DeleteError, NewContact, UpdateContact, WriteError,
 };
-use visibooks_store::{access, accounts, bills, settings, vendor_credits, vendor_payments};
+use visibooks_store::{access, accounts, bills, sender_resolution, settings, vendor_credits, vendor_payments};
 
 use super::ap_ownership::{self, GuardTarget};
 use super::{CommandError, Cx, parse};
@@ -38,6 +39,10 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "contact.get_by_external_id" => get_by_external_id(cx, parse(input)?).await,
         "contact.upsert_by_external" => upsert_by_external(cx, parse(input)?).await,
         "contact.set_ap_ownership" => set_ap_ownership(cx, parse(input)?).await,
+        "contact.learn_sender_address" => learn_sender_address(cx, parse(input)?).await,
+        "contact.list_sender_addresses" => list_sender_addresses(cx, parse(input)?).await,
+        "contact.remove_sender_address" => remove_sender_address(cx, parse(input)?).await,
+        "contact.resolve_sender" => resolve_sender(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1317,5 +1322,182 @@ async fn set_ap_ownership(cx: &mut Cx<'_>, input: SetApOwnershipInput) -> Result
     Ok(json!({
         "contact": view,
         "payvy_inbound_address": decision.effective_inbound_address,
+    }))
+}
+
+// ── Learned sender addresses & sender resolution (#101) ───────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LearnSenderAddressInput {
+    contact_id: Uuid,
+    address: String,
+}
+
+async fn learn_sender_address(cx: &mut Cx<'_>, input: LearnSenderAddressInput) -> Result<Value, CommandError> {
+    let address = normalize_sender_address(&input.address)
+        .ok_or_else(|| CommandError::Invalid("address must contain a valid email address".into()))?;
+
+    // Taken before any read so the forwarder check and the multi-vendor count
+    // below see every learner of this address that committed before us.
+    sender_resolution::lock_address_for_learning(&mut cx.tx, cx.company_id, &address).await?;
+
+    let contact = contacts::get_by_id(&mut cx.tx, input.contact_id)
+        .await?
+        .ok_or(CommandError::NotFound("contact"))?;
+
+    if !contact.contact_type.is_vendor() {
+        return Err(CommandError::refused(
+            "not_a_vendor",
+            "sender addresses can only be learned for vendor or dual-sided contacts",
+        ));
+    }
+
+    if contact.archived_at.is_some() {
+        return Err(CommandError::refused(
+            "contact_archived",
+            format!(
+                "contact '{}' is archived and cannot learn sender addresses",
+                contact.name
+            ),
+        ));
+    }
+
+    if sender_resolution::is_company_member_email(&mut cx.tx, cx.company_id, &address).await? {
+        return Err(CommandError::refused(
+            "own_user_address",
+            "cannot learn a company member's email address as a vendor sender",
+        ));
+    }
+
+    if sender_resolution::is_forwarder(&mut cx.tx, &address).await? {
+        return Err(CommandError::refused(
+            "sender_is_forwarder",
+            "this address is marked as a forwarder and cannot be learned for a single vendor",
+        ));
+    }
+
+    if contact.email.as_deref().and_then(normalize_sender_address).as_deref() == Some(address.as_str()) {
+        return Err(CommandError::NoChange("contact.learn_sender_address"));
+    }
+
+    let learned = sender_resolution::insert_learned_address(&mut cx.tx, cx.company_id, contact.id, &address, cx.now)
+        .await?
+        .ok_or(CommandError::NoChange("contact.learn_sender_address"))?;
+
+    let distinct_vendors =
+        sender_resolution::count_distinct_contacts_with_learned_address(&mut cx.tx, &address).await?;
+    let mut marked_as_forwarder = false;
+    if distinct_vendors >= 2 {
+        marked_as_forwarder = true;
+        if let Some(fwd) = sender_resolution::auto_mark_forwarder(&mut cx.tx, cx.company_id, &address, cx.now).await? {
+            cx.emit(
+                "sender_forwarder.auto_marked",
+                Some(fwd.id),
+                json!({
+                    "forwarder_id": fwd.id,
+                    "address": fwd.address,
+                    "source": fwd.source,
+                    "triggering_contact_id": contact.id,
+                }),
+            )
+            .await?;
+        }
+    }
+
+    cx.emit(
+        "contact.sender_address_learned",
+        Some(contact.id),
+        json!({
+            "sender_address_id": learned.id,
+            "contact_id": contact.id,
+            "contact_name": contact.name,
+            "address": learned.address,
+            "marked_as_forwarder": marked_as_forwarder,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "sender_address": learned,
+        "marked_as_forwarder": marked_as_forwarder,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListSenderAddressesInput {
+    contact_id: Option<Uuid>,
+}
+
+async fn list_sender_addresses(cx: &mut Cx<'_>, input: ListSenderAddressesInput) -> Result<Value, CommandError> {
+    if let Some(cid) = input.contact_id
+        && contacts::get_by_id(&mut cx.tx, cid).await?.is_none()
+    {
+        return Err(CommandError::NotFound("contact"));
+    }
+
+    let rows = sender_resolution::list_learned_addresses(&mut cx.tx, input.contact_id).await?;
+    Ok(json!({ "sender_addresses": rows }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveSenderAddressInput {
+    contact_id: Uuid,
+    address: String,
+}
+
+async fn remove_sender_address(cx: &mut Cx<'_>, input: RemoveSenderAddressInput) -> Result<Value, CommandError> {
+    let address = normalize_sender_address(&input.address)
+        .ok_or_else(|| CommandError::Invalid("address must contain a valid email address".into()))?;
+
+    if contacts::get_by_id(&mut cx.tx, input.contact_id).await?.is_none() {
+        return Err(CommandError::NotFound("contact"));
+    }
+
+    let removed = sender_resolution::remove_learned_address(&mut cx.tx, input.contact_id, &address).await?;
+    if !removed {
+        return Err(CommandError::NotFound("sender_address"));
+    }
+
+    cx.emit(
+        "contact.sender_address_removed",
+        Some(input.contact_id),
+        json!({
+            "contact_id": input.contact_id,
+            "address": address,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "removed": true,
+        "contact_id": input.contact_id,
+        "address": address,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveSenderInput {
+    from: String,
+}
+
+async fn resolve_sender(cx: &mut Cx<'_>, input: ResolveSenderInput) -> Result<Value, CommandError> {
+    let normalized_address = normalize_sender_address(&input.from);
+    let resolution = sender_resolution::resolve(&mut cx.tx, &input.from).await?;
+
+    let resolved_contact = match resolution {
+        SenderResolution::Resolved(cid) => contacts::get_by_id(&mut cx.tx, cid).await?,
+        SenderResolution::Shared | SenderResolution::Forwarder | SenderResolution::Unknown => None,
+    };
+
+    Ok(json!({
+        "normalized_address": normalized_address,
+        "outcome": resolution.outcome_str(),
+        "contact_id": resolution.contact_id(),
+        "contact_name": resolved_contact.as_ref().map(|c| c.name.as_str()),
+        "ap_owner": resolved_contact.as_ref().map(|c| c.ap_owner),
     }))
 }

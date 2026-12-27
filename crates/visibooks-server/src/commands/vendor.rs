@@ -16,6 +16,7 @@ use visibooks_store::accounts;
 use visibooks_store::bills::{self, Bill};
 use visibooks_store::contacts::{self, ContactFilter};
 use visibooks_store::merchant_mappings;
+use visibooks_store::sender_resolution;
 use visibooks_store::vendor_credits;
 use visibooks_store::vendor_payments::{self, BillApplicationWithBill, VendorPayment};
 
@@ -208,9 +209,11 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
             }
         }
 
-        // SEAM(#101): learned `vendor_settings.sender_addresses` and invoice-inbox
-        // forwarder detection belong to the Payvy / inbox boundary. Until those
-        // sources exist, sender matching resolves against `contacts.email`.
+        let resolved_sender_contact_id = match raw_email_from {
+            Some(from) => sender_resolution::resolve(&mut cx.tx, from).await?.contact_id(),
+            None => None,
+        };
+
         let candidates: Vec<VendorCandidate> = all_contacts
             .iter()
             .map(|c| VendorCandidate {
@@ -222,14 +225,12 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
                 archived: c.archived_at.is_some(),
             })
             .collect();
-        let forwarder_addresses: Vec<String> = Vec::new();
 
-        let Some(matched) = vendor_resolver::resolve_vendor(
+        let Some(matched) = vendor_resolver::resolve_vendor_with_resolved_sender(
             raw_name,
-            raw_email_from,
+            resolved_sender_contact_id,
             &explicit_mappings,
             &candidates,
-            &forwarder_addresses,
         ) else {
             let detail = if let Some(name) = raw_name {
                 let near = vendor_resolver::near_miss_candidates(name, &candidates, MAX_NEAR_MISS_CANDIDATES);

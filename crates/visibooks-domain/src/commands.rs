@@ -28,6 +28,7 @@ mod contact_statement;
 mod credit_note;
 mod csv_import;
 mod debit_note;
+mod document;
 mod escrow_change;
 mod exception_dismissal;
 mod existing_entry_match;
@@ -62,6 +63,7 @@ mod rule;
 mod scheduled_invoice;
 mod search;
 mod segment;
+mod sender_forwarder;
 mod service;
 mod settings;
 mod setup;
@@ -145,6 +147,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     credit_note::COMMANDS,
     csv_import::COMMANDS,
     debit_note::COMMANDS,
+    document::COMMANDS,
     escrow_change::COMMANDS,
     exception_dismissal::COMMANDS,
     existing_entry_match::COMMANDS,
@@ -179,6 +182,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     scheduled_invoice::COMMANDS,
     search::COMMANDS,
     segment::COMMANDS,
+    sender_forwarder::COMMANDS,
     service::COMMANDS,
     settings::COMMANDS,
     setup::COMMANDS,
