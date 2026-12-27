@@ -854,3 +854,23 @@ pub async fn set_payvy_inbound_address(
 
     get_or_default(tx, company_id).await
 }
+
+/// Revokes an active inbox token without creating a replacement.
+pub async fn revoke_inbox_token(
+    tx: &mut Tx,
+    company_id: Uuid,
+    token_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE inbox_tokens
+         SET revoked_at = $3
+         WHERE id = $1 AND company_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(token_id)
+    .bind(company_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}

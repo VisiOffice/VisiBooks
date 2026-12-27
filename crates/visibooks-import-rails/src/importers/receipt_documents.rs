@@ -441,6 +441,8 @@ impl TableImporter for ReceiptDocumentsImporter {
                         email_received_at,
                         generated_from: generated_from.as_deref(),
                         classification_signals: classification_signals.unwrap_or_else(|| json!({})),
+                        email_headers: json!({}),
+                        dropped_attachments: json!([]),
                         extracted_merchant_name: extracted_merchant_name.as_deref(),
                         extracted_transaction_date,
                         extracted_total_cents,

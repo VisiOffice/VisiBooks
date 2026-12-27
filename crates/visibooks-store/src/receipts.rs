@@ -7,6 +7,7 @@ use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::attachment::AllowedContentType;
+use visibooks_domain::document_classifier::DocumentType;
 use visibooks_domain::receipt::{HandoffDestination, HandoffStatus, ReceiptDocumentType, ReceiptSource, ReceiptStatus};
 
 use crate::Tx;
@@ -14,7 +15,8 @@ use crate::events::ActorKind;
 
 const RECEIPT_COLS: &str = "id, source_type, status, document_type, blob_key, sha256, \
      filename, content_type, file_size_bytes, email_from, email_subject, email_received_at, \
-     generated_from, classification_signals, extracted_merchant_name, extracted_transaction_date, \
+     generated_from, classification_signals, email_headers, dropped_attachments, \
+     extracted_merchant_name, extracted_transaction_date, \
      extracted_total_cents, extracted_tax_cents, extracted_currency, extracted_card_last4, \
      extraction_result, extraction_method, extraction_version, extraction_success, extraction_error, \
      extraction_duration_ms, page_count, missing_required_fields, contact_id, \
@@ -22,7 +24,8 @@ const RECEIPT_COLS: &str = "id, source_type, status, document_type, blob_key, sh
 
 const HANDOFF_COLS: &str = "id, receipt_document_id, destination, status, source_type, \
      document_type, blob_key, sha256, filename, content_type, file_size_bytes, \
-     email_from, email_subject, email_received_at, handed_off_by_kind, handed_off_by_id, \
+     email_from, email_subject, email_received_at, generated_from, email_headers, \
+     dropped_attachments, classification_signals, handed_off_by_kind, handed_off_by_id, \
      external_reference, handed_off_at, created_at, updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +44,8 @@ pub struct ReceiptDocumentRow {
     pub email_received_at: Option<DateTime<Utc>>,
     pub generated_from: Option<String>,
     pub classification_signals: Value,
+    pub email_headers: Value,
+    pub dropped_attachments: Value,
     pub extracted_merchant_name: Option<String>,
     pub extracted_transaction_date: Option<NaiveDate>,
     pub extracted_total_cents: Option<i64>,
@@ -67,11 +72,11 @@ pub struct ReceiptDocumentRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptBillReviewHandoffRow {
     pub id: Uuid,
-    pub receipt_document_id: Uuid,
+    pub receipt_document_id: Option<Uuid>,
     pub destination: HandoffDestination,
     pub status: HandoffStatus,
     pub source_type: ReceiptSource,
-    pub document_type: ReceiptDocumentType,
+    pub document_type: DocumentType,
     pub blob_key: String,
     pub sha256: String,
     pub filename: String,
@@ -80,6 +85,10 @@ pub struct ReceiptBillReviewHandoffRow {
     pub email_from: Option<String>,
     pub email_subject: Option<String>,
     pub email_received_at: Option<DateTime<Utc>>,
+    pub generated_from: Option<String>,
+    pub email_headers: Value,
+    pub dropped_attachments: Value,
+    pub classification_signals: Value,
     pub handed_off_by_kind: Option<ActorKind>,
     pub handed_off_by_id: Option<Uuid>,
     pub external_reference: Option<String>,
@@ -119,6 +128,8 @@ pub struct NewReceiptDocument<'a> {
     pub email_received_at: Option<DateTime<Utc>>,
     pub generated_from: Option<&'a str>,
     pub classification_signals: Value,
+    pub email_headers: Value,
+    pub dropped_attachments: Value,
     pub extracted_merchant_name: Option<&'a str>,
     pub extracted_transaction_date: Option<NaiveDate>,
     pub extracted_total_cents: Option<i64>,
@@ -154,11 +165,11 @@ pub struct UpdateReceiptDocument<'a> {
 
 pub struct NewBillReviewHandoff<'a> {
     pub id: Uuid,
-    pub receipt_document_id: Uuid,
+    pub receipt_document_id: Option<Uuid>,
     pub destination: HandoffDestination,
     pub status: HandoffStatus,
     pub source_type: ReceiptSource,
-    pub document_type: ReceiptDocumentType,
+    pub document_type: DocumentType,
     pub blob_key: &'a str,
     pub sha256: &'a str,
     pub filename: &'a str,
@@ -167,6 +178,10 @@ pub struct NewBillReviewHandoff<'a> {
     pub email_from: Option<&'a str>,
     pub email_subject: Option<&'a str>,
     pub email_received_at: Option<DateTime<Utc>>,
+    pub generated_from: Option<&'a str>,
+    pub email_headers: Value,
+    pub dropped_attachments: Value,
+    pub classification_signals: Value,
     pub handed_off_by_kind: Option<ActorKind>,
     pub handed_off_by_id: Option<Uuid>,
     pub external_reference: Option<&'a str>,
@@ -210,6 +225,8 @@ fn from_receipt_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ReceiptDocument
         email_received_at: r.get("email_received_at"),
         generated_from: r.get("generated_from"),
         classification_signals: r.get("classification_signals"),
+        email_headers: r.get("email_headers"),
+        dropped_attachments: r.get("dropped_attachments"),
         extracted_merchant_name: r.get("extracted_merchant_name"),
         extracted_transaction_date: r.get("extracted_transaction_date"),
         extracted_total_cents: r.get("extracted_total_cents"),
@@ -245,7 +262,7 @@ fn from_handoff_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ReceiptBillRevi
     let source_type = ReceiptSource::parse(raw_source)
         .ok_or_else(|| anyhow::anyhow!("invalid handoff source_type in db: {raw_source}"))?;
     let raw_doc_type: &str = r.get("document_type");
-    let document_type = ReceiptDocumentType::parse(raw_doc_type)
+    let document_type = DocumentType::parse(raw_doc_type)
         .ok_or_else(|| anyhow::anyhow!("invalid handoff document_type in db: {raw_doc_type}"))?;
     let raw_ct: &str = r.get("content_type");
     let content_type = AllowedContentType::parse(raw_ct)
@@ -268,6 +285,10 @@ fn from_handoff_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ReceiptBillRevi
         email_from: r.get("email_from"),
         email_subject: r.get("email_subject"),
         email_received_at: r.get("email_received_at"),
+        generated_from: r.get("generated_from"),
+        email_headers: r.get("email_headers"),
+        dropped_attachments: r.get("dropped_attachments"),
+        classification_signals: r.get("classification_signals"),
         handed_off_by_kind,
         handed_off_by_id: r.get("handed_off_by_id"),
         external_reference: r.get("external_reference"),
@@ -370,6 +391,7 @@ pub async fn create_with_timestamps(
              id, company_id, source_type, status, document_type, blob_key, sha256,
              filename, content_type, file_size_bytes, email_from, email_subject,
              email_received_at, generated_from, classification_signals,
+             email_headers, dropped_attachments,
              extracted_merchant_name, extracted_transaction_date, extracted_total_cents,
              extracted_tax_cents, extracted_currency, extracted_card_last4,
              extraction_result, extraction_method, extraction_version,
@@ -380,12 +402,13 @@ pub async fn create_with_timestamps(
              $1, $2, $3, $4, $5, $6, $7,
              $8, $9, $10, $11, $12,
              $13, $14, $15,
-             $16, $17, $18,
-             $19, $20, $21,
-             $22, $23, $24,
-             $25, $26, $27, $28,
-             $29, $30, $31, $32,
-             $33, $34, $35, $36
+             $16, $17,
+             $18, $19, $20,
+             $21, $22, $23,
+             $24, $25, $26,
+             $27, $28, $29, $30,
+             $31, $32, $33, $34,
+             $35, $36, $37, $38
          )
          RETURNING {RECEIPT_COLS}"
     );
@@ -405,6 +428,8 @@ pub async fn create_with_timestamps(
         .bind(new.email_received_at)
         .bind(new.generated_from)
         .bind(new.classification_signals)
+        .bind(new.email_headers)
+        .bind(new.dropped_attachments)
         .bind(new.extracted_merchant_name)
         .bind(new.extracted_transaction_date)
         .bind(new.extracted_total_cents)
@@ -523,13 +548,15 @@ pub async fn create_handoff(
         "INSERT INTO receipt_bill_review_handoffs (
              id, company_id, receipt_document_id, destination, status, source_type,
              document_type, blob_key, sha256, filename, content_type, file_size_bytes,
-             email_from, email_subject, email_received_at, handed_off_by_kind,
+             email_from, email_subject, email_received_at, generated_from, email_headers,
+             dropped_attachments, classification_signals, handed_off_by_kind,
              handed_off_by_id, external_reference, handed_off_at, created_at, updated_at
          ) VALUES (
              $1, $2, $3, $4, $5, $6,
              $7, $8, $9, $10, $11, $12,
-             $13, $14, $15, $16,
-             $17, $18, $19, $20, $21
+             $13, $14, $15, $16, $17,
+             $18, $19, $20,
+             $21, $22, $23, $24, $25
          )
          RETURNING {HANDOFF_COLS}"
     );
@@ -549,6 +576,10 @@ pub async fn create_handoff(
         .bind(new.email_from)
         .bind(new.email_subject)
         .bind(new.email_received_at)
+        .bind(new.generated_from)
+        .bind(new.email_headers)
+        .bind(new.dropped_attachments)
+        .bind(new.classification_signals)
         .bind(new.handed_off_by_kind.map(ActorKind::as_str))
         .bind(new.handed_off_by_id)
         .bind(new.external_reference)
