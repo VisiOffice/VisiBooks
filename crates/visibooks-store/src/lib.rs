@@ -24,6 +24,7 @@ pub mod credit_notes;
 pub mod csv_uploads;
 pub mod debit_notes;
 pub mod events;
+pub mod exceptions;
 pub mod existing_entry_match;
 pub mod feed_csv_uploads;
 pub mod feed_health;
