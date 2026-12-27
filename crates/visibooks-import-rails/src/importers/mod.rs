@@ -19,6 +19,7 @@ pub mod credit_notes;
 pub mod csv_uploads;
 pub mod debit_notes;
 pub mod events;
+pub mod exceptions;
 pub mod feed_csv_uploads;
 pub mod feed_overlap_decisions;
 pub mod fixed_assets;
@@ -188,5 +189,8 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(billing_plans::BillingPlansImporter),
         Box::new(billing_plans::BillingPlanSegmentsImporter),
         Box::new(billing_plans::ScheduledInvoicesImporter),
+        Box::new(exceptions::ExceptionDismissalsImporter),
+        Box::new(exceptions::ExceptionSightingsImporter),
+        Box::new(exceptions::HealthSnapshotsImporter),
     ]
 }

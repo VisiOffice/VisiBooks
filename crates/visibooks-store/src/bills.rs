@@ -1319,6 +1319,15 @@ pub struct OpenBillAsOfRow {
 /// strictly after `as_of` (preserving `b.balance_due_cents` verbatim for
 /// imported bills lacking application rows).
 pub async fn open_bills_as_of(tx: &mut Tx, as_of: NaiveDate, currency: &str) -> anyhow::Result<Vec<OpenBillAsOfRow>> {
+    open_bills_as_of_filtered(tx, as_of, Some(currency)).await
+}
+
+/// One query for open bills as of a date; `currency = None` means every currency.
+async fn open_bills_as_of_filtered(
+    tx: &mut Tx,
+    as_of: NaiveDate,
+    currency: Option<&str>,
+) -> anyhow::Result<Vec<OpenBillAsOfRow>> {
     let rows = sqlx::query(
         "WITH dated_bills AS (
              SELECT
@@ -1354,7 +1363,7 @@ pub async fn open_bills_as_of(tx: &mut Tx, as_of: NaiveDate, currency: &str) -> 
              JOIN contacts c ON c.id = b.contact_id
              LEFT JOIN journal_entries je ON je.id = b.journal_entry_id
              LEFT JOIN journal_entries rev ON rev.id = je.reversed_by_id
-             WHERE b.currency = $2
+             WHERE ($2::text IS NULL OR b.currency = $2)
                AND (
                    (b.status = 'posted' AND COALESCE(je.entry_date, b.issue_date) <= $1)
                    OR (
@@ -1528,4 +1537,11 @@ pub async fn has_open_payvy_bills_for_contact(tx: &mut Tx, contact_id: Uuid) -> 
     .fetch_one(&mut **tx)
     .await?;
     Ok(exists)
+}
+
+/// Loads payable bills open as of `as_of` (inclusive) across all currencies,
+/// using the same historical balance reconstruction as [`open_bills_as_of`]
+/// (issue #108 exceptions queue).
+pub async fn open_bills_as_of_all_currencies(tx: &mut Tx, as_of: NaiveDate) -> anyhow::Result<Vec<OpenBillAsOfRow>> {
+    open_bills_as_of_filtered(tx, as_of, None).await
 }

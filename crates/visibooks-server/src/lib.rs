@@ -8,6 +8,7 @@ pub mod commands;
 pub mod confirm;
 pub mod credentials;
 pub mod entitlement;
+pub mod health_snapshot_worker;
 pub mod invariants;
 pub mod mailer;
 pub mod mcp;

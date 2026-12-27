@@ -28,6 +28,7 @@ mod credit_note;
 mod csv_import;
 mod debit_note;
 mod escrow_change;
+pub mod exceptions;
 mod existing_entry_match;
 mod feed_csv_upload;
 pub(crate) mod feed_overlap;
@@ -831,7 +832,9 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "debit_note" => debit_note::run(cx, name, input).await,
         "invoice" => invoice::run(cx, name, input).await,
         "escrow_change" => escrow_change::run(cx, name, input).await,
+        "exception_dismissal" => exceptions::run_dismissal(cx, name, input).await,
         "fixed_asset" => fixed_asset::run(cx, name, input).await,
+        "health_snapshot" => exceptions::run_health_snapshot(cx, name, input).await,
         "insurance_policy" => insurance_policy::run(cx, name, input).await,
         "inventory_item" => inventory_item::run(cx, name, input).await,
         "feed_csv_upload" => feed_csv_upload::run(cx, name, input).await,

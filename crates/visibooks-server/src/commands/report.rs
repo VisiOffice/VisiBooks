@@ -50,6 +50,10 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.ap_aging" => ap_aging_command(cx, parse(input)?).await,
         "report.vendor_1099" => vendor_1099_command(cx, parse(input)?).await,
         "report.contact_statement" => contact_statement_report(cx, parse(input)?).await,
+        "report.exceptions" => super::exceptions::report_exceptions(cx, input).await,
+        "report.health_digest" => super::exceptions::report_health_digest(cx, input).await,
+        "report.exception_trends" => super::exceptions::report_exception_trends(cx, input).await,
+        "report.process_insights" => super::exceptions::report_process_insights(cx, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }

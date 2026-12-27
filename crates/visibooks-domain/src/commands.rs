@@ -29,10 +29,12 @@ mod credit_note;
 mod csv_import;
 mod debit_note;
 mod escrow_change;
+mod exception_dismissal;
 mod existing_entry_match;
 mod feed_csv_upload;
 mod feed_overlap;
 mod fixed_asset;
+mod health_snapshot;
 mod insurance_policy;
 mod inventory_item;
 mod invoice;
@@ -141,10 +143,12 @@ pub const AREAS: &[&[CommandSpec]] = &[
     csv_import::COMMANDS,
     debit_note::COMMANDS,
     escrow_change::COMMANDS,
+    exception_dismissal::COMMANDS,
     existing_entry_match::COMMANDS,
     feed_csv_upload::COMMANDS,
     feed_overlap::COMMANDS,
     fixed_asset::COMMANDS,
+    health_snapshot::COMMANDS,
     insurance_policy::COMMANDS,
     inventory_item::COMMANDS,
     invoice::COMMANDS,
