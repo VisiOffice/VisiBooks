@@ -18,7 +18,7 @@ use visibooks_store::periods::{self, Period, PeriodError};
 use visibooks_store::{access, bank_transactions, journal, reconciliations, recurring};
 
 use super::{CommandError, Cx, parse};
-use crate::invariants::RegisteredCheck;
+use crate::invariants::{CrossCompanyReader, RegisteredCheck};
 
 const EVIDENCE_SAMPLE_LIMIT: i64 = 5;
 
@@ -60,19 +60,31 @@ pub trait CloseCheck: Send + Sync {
 /// warnings while marking `books_ok = false` (blocking close).
 pub struct LedgerInvariantsCheck {
     checks: &'static [RegisteredCheck],
+    cross_company: Option<CrossCompanyReader>,
 }
 
 impl Default for LedgerInvariantsCheck {
     fn default() -> Self {
         Self {
             checks: crate::invariants::DEFAULT_CHECKS,
+            cross_company: None,
         }
     }
 }
 
 impl LedgerInvariantsCheck {
     pub const fn with_checks(checks: &'static [RegisteredCheck]) -> Self {
-        Self { checks }
+        Self {
+            checks,
+            cross_company: None,
+        }
+    }
+
+    pub fn with_reader(reader: CrossCompanyReader) -> Self {
+        Self {
+            checks: crate::invariants::DEFAULT_CHECKS,
+            cross_company: Some(reader),
+        }
     }
 }
 
@@ -93,12 +105,21 @@ impl CloseCheck for LedgerInvariantsCheck {
         now: DateTime<Utc>,
     ) -> Pin<Box<dyn Future<Output = Result<CloseCheckOutput, anyhow::Error>> + Send + 'a>> {
         let checks = self.checks;
+        let cross_company = self.cross_company.clone();
         Box::pin(async move {
             let entity_name = access::get_company(tx, company_id)
                 .await?
                 .map(|c| c.name)
                 .unwrap_or_default();
-            let report = crate::invariants::run_checks(tx, company_id, entity_name, now, checks).await?;
+            let report = crate::invariants::run_checks_with_reader(
+                tx,
+                company_id,
+                entity_name,
+                now,
+                checks,
+                cross_company.as_ref(),
+            )
+            .await?;
             let findings = close_readiness::findings_from_invariants(&report);
             Ok(CloseCheckOutput {
                 findings,
@@ -388,6 +409,20 @@ pub fn close_checks() -> Vec<Box<dyn CloseCheck>> {
     ]
 }
 
+/// Ordered list of close checks wired with a [`CrossCompanyReader`] so
+/// `intercompany_balances_agree` can verify readable counterparties inside
+/// their own RLS-scoped transactions.
+pub fn close_checks_with_reader(reader: CrossCompanyReader) -> Vec<Box<dyn CloseCheck>> {
+    vec![
+        Box::new(LedgerInvariantsCheck::with_reader(reader)),
+        Box::new(InvalidatedReconciliationsCheck),
+        Box::new(UnreconciledAccountsCheck),
+        Box::new(PendingTransactionsCheck),
+        Box::new(DraftEntriesCheck),
+        Box::new(OverdueScheduledEntriesCheck),
+    ]
+}
+
 /// Evaluates `checks` in order and produces the canonical [`CloseReadinessReport`].
 ///
 /// Both `report.close_readiness` and `period.close` call this function so they
@@ -645,7 +680,8 @@ async fn delete(cx: &mut Cx<'_>, input: ById) -> Result<Value, CommandError> {
 }
 
 async fn close(cx: &mut Cx<'_>, input: ById) -> Result<Value, CommandError> {
-    close_with_checks(cx, input.id, &close_checks()).await
+    let reader = CrossCompanyReader::from_cx(cx);
+    close_with_checks(cx, input.id, &close_checks_with_reader(reader)).await
 }
 
 async fn close_with_checks(cx: &mut Cx<'_>, id: Uuid, checks: &[Box<dyn CloseCheck>]) -> Result<Value, CommandError> {

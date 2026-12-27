@@ -637,8 +637,29 @@ pub(crate) async fn resolve_person_role_for_dispatch(
     person_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Option<Role>, CommandError> {
-    let hosted = state.is_hosted();
-    let mut tx = state.store.begin_unscoped().await?;
+    resolve_person_role_with_store(
+        &state.store,
+        state.organisations.as_ref(),
+        state.is_hosted(),
+        company_id,
+        person_id,
+        now,
+    )
+    .await
+}
+
+/// Resolves a person's effective role on `company_id` using an unscoped lookup
+/// transaction (closed before any suite HTTP call). Shared by dispatch,
+/// multi-company consolidation, and cross-company invariant checks.
+pub(crate) async fn resolve_person_role_with_store(
+    store: &visibooks_store::Store,
+    organisations: Option<&Arc<OrganisationsClient>>,
+    hosted: bool,
+    company_id: Uuid,
+    person_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<Option<Role>, CommandError> {
+    let mut tx = store.begin_unscoped().await?;
     if !hosted {
         let role = access::role_of(&mut tx, company_id, person_id).await?;
         tx.rollback().await.ok();
@@ -658,7 +679,7 @@ pub(crate) async fn resolve_person_role_for_dispatch(
     tx.rollback().await.ok();
 
     evaluate_person_role(
-        state.organisations.as_ref(),
+        organisations,
         hosted,
         company.organisation_id,
         person_subject.as_deref(),

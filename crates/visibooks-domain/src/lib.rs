@@ -21,6 +21,7 @@ pub mod close_readiness;
 pub mod closing_entry;
 pub mod commands;
 pub mod connection;
+pub mod consolidation;
 pub mod contact;
 pub mod contact_statement;
 pub mod contact_statement_pdf;
