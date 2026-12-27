@@ -37,8 +37,7 @@ pub struct VendorCandidate {
     pub name: String,
     pub contact_type: ContactType,
     pub email: Option<String>,
-    /// Learned inbound sender addresses (populated from inbox/Payvy metadata
-    /// when available; see `SEAM(#101)`).
+    /// Learned inbound sender addresses (from `contact_sender_addresses`).
     pub sender_addresses: Vec<String>,
     pub archived: bool,
 }
@@ -67,76 +66,9 @@ pub struct ResolvedVendor {
 }
 
 /// Normalizes an email `From` header or bare email address to a lowercased
-/// `local@domain` address, matching Rails `Books::SenderContactResolver.normalize`.
-///
-/// Extracts the first email address from RFC-style headers such as
-/// `"Sam Rivera <Billing@SmallBins.example>"` or bare addresses like
-/// `"orders@vendor.example"`. Returns `None` when blank or when no valid email
-/// address is present.
+/// `local@domain` address. Delegates to [`crate::sender_resolution::normalize_sender_address`].
 pub fn normalize_sender_address(raw: &str) -> Option<String> {
-    if raw.chars().all(char::is_whitespace) {
-        return None;
-    }
-
-    // Prefer an explicit angle-bracketed address when present, matching
-    // `Mail::AddressList.new(value).addresses.first`.
-    let mut rest = raw;
-    while let Some(open) = rest.find('<') {
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('>') else {
-            break;
-        };
-        let inside = after_open[..close].trim();
-        if let Some(addr) = extract_first_email(inside) {
-            return Some(addr);
-        }
-        rest = &after_open[close + 1..];
-    }
-
-    extract_first_email(raw)
-}
-
-fn is_local_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
-}
-
-fn is_domain_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
-}
-
-/// Extracts the first substring matching `/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i`
-/// and lowercases it.
-fn extract_first_email(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let mut left = i;
-            while left > 0 && is_local_char(bytes[left - 1]) {
-                left -= 1;
-            }
-            let mut right = i + 1;
-            while right < bytes.len() && is_domain_char(bytes[right]) {
-                right += 1;
-            }
-            // Strip any trailing dots (e.g. sentence punctuation after an email).
-            while right > i + 1 && bytes[right - 1] == b'.' {
-                right -= 1;
-            }
-            let local = &s[left..i];
-            let domain = &s[i + 1..right];
-            if !local.is_empty()
-                && let Some((domain_body, tld)) = domain.rsplit_once('.')
-                && !domain_body.is_empty()
-                && tld.len() >= 2
-                && tld.bytes().all(|b| b.is_ascii_alphabetic())
-            {
-                return Some(s[left..right].to_ascii_lowercase());
-            }
-        }
-        i += 1;
-    }
-    None
+    crate::sender_resolution::normalize_sender_address(raw)
 }
 
 /// Squashes a normalized name to uppercase alphanumeric characters only,
@@ -148,46 +80,13 @@ pub fn squash(s: &str) -> String {
 /// Resolves a sending address to a single active vendor (`vendor` or `both`)
 /// contact, matching Rails `Books::SenderContactResolver`.
 ///
-/// Returns `None` when:
-/// - `email_from` has no valid email address,
-/// - the address appears in `forwarder_addresses` (delivered bills for 2+ vendors),
-/// - no active vendor contact carries that address on `email` or `sender_addresses`, or
-/// - two or more active vendor contacts share the address (shared mailbox).
+/// Delegates to [`crate::sender_resolution::resolve_from_candidates`].
 pub fn resolve_by_sender(
     email_from: &str,
     candidates: &[VendorCandidate],
     forwarder_addresses: &[String],
 ) -> Option<Uuid> {
-    let addr = normalize_sender_address(email_from)?;
-
-    let is_forwarder = forwarder_addresses
-        .iter()
-        .any(|f| normalize_sender_address(f).as_deref() == Some(addr.as_str()));
-    if is_forwarder {
-        return None;
-    }
-
-    let mut matched_id: Option<Uuid> = None;
-    for c in candidates {
-        if !c.contact_type.is_vendor() || c.archived {
-            continue;
-        }
-        let matches_email = c.email.as_deref().and_then(normalize_sender_address).as_deref() == Some(addr.as_str());
-        let matches_learned = c
-            .sender_addresses
-            .iter()
-            .any(|s| normalize_sender_address(s).as_deref() == Some(addr.as_str()));
-        if matches_email || matches_learned {
-            match matched_id {
-                None => matched_id = Some(c.id),
-                Some(prev) if prev == c.id => {}
-                // Shared across multiple vendors: refuse to guess.
-                Some(_) => return None,
-            }
-        }
-    }
-
-    matched_id
+    crate::sender_resolution::resolve_from_candidates(email_from, candidates, forwarder_addresses).contact_id()
 }
 
 /// Resolves a vendor name and/or sending address to a single contact using the
@@ -205,11 +104,23 @@ pub fn resolve_vendor(
     candidates: &[VendorCandidate],
     forwarder_addresses: &[String],
 ) -> Option<ResolvedVendor> {
+    let resolved_sender = email_from.and_then(|from| resolve_by_sender(from, candidates, forwarder_addresses));
+    resolve_vendor_with_resolved_sender(vendor_name, resolved_sender, explicit_mappings, candidates)
+}
+
+/// Resolves a vendor using an already-computed sender resolution result (for
+/// example from the store-backed `sender_resolution::resolve` helper), keeping
+/// the exact 4-tier Rails precedence while sharing ONE sender resolver.
+pub fn resolve_vendor_with_resolved_sender(
+    vendor_name: Option<&str>,
+    resolved_sender_contact_id: Option<Uuid>,
+    explicit_mappings: &[ExplicitVendorMapping],
+    candidates: &[VendorCandidate],
+) -> Option<ResolvedVendor> {
     let trimmed_name = vendor_name.map(str::trim).filter(|s| !s.is_empty());
 
     let Some(raw_name) = trimmed_name else {
-        let from = email_from?;
-        let cid = resolve_by_sender(from, candidates, forwarder_addresses)?;
+        let cid = resolved_sender_contact_id?;
         return Some(ResolvedVendor {
             contact_id: cid,
             match_kind: VendorMatchKind::SenderAddress,
@@ -250,9 +161,7 @@ pub fn resolve_vendor(
     }
 
     // 3. The envelope (sender address) outranks the containment guess below.
-    if let Some(from) = email_from
-        && let Some(cid) = resolve_by_sender(from, candidates, forwarder_addresses)
-    {
+    if let Some(cid) = resolved_sender_contact_id {
         return Some(ResolvedVendor {
             contact_id: cid,
             match_kind: VendorMatchKind::SenderAddress,

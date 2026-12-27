@@ -325,6 +325,12 @@ pub const CONTACT_REFERENCES: &[ContactReference] = &[
         has_updated_at: true,
         collision: MergeCollisionStrategy::ReassignAll,
     },
+    ContactReference {
+        table: "contact_sender_addresses",
+        column: "contact_id",
+        has_updated_at: true,
+        collision: MergeCollisionStrategy::DropOnUniqueColumns(&["address"]),
+    },
 ];
 
 /// How a search query matched a contact.

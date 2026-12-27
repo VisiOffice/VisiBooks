@@ -27,6 +27,7 @@ pub(crate) mod contact_statement;
 mod credit_note;
 mod csv_import;
 mod debit_note;
+mod document;
 mod escrow_change;
 pub mod exceptions;
 mod existing_entry_match;
@@ -58,6 +59,7 @@ mod reminder_policy;
 mod report;
 pub mod rule;
 mod search;
+mod sender_forwarder;
 mod service;
 mod settings;
 
@@ -857,6 +859,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
         "debit_note" => debit_note::run(cx, name, input).await,
+        "document" => document::run(cx, name, input).await,
         "invoice" => invoice::run(cx, name, input).await,
         "escrow_change" => escrow_change::run(cx, name, input).await,
         "exception_dismissal" => exceptions::run_dismissal(cx, name, input).await,
@@ -892,6 +895,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "report" => report::run(cx, name, input).await,
         "rule" => rule::run(cx, name, input).await,
         "search" => search::run(cx, name, input).await,
+        "sender_forwarder" => sender_forwarder::run(cx, name, input).await,
         "service" => service::run(cx, name, input).await,
         "grant" | "agent_key" => access_control::run(cx, name, input).await,
         "settings" | "agents" | "capabilities" | "inbox_address" => settings::run(cx, name, input).await,

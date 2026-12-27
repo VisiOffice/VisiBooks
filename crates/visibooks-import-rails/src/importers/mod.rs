@@ -43,6 +43,7 @@ pub mod recurring;
 pub mod reminders;
 pub mod rules;
 pub mod segments;
+pub mod sender_addresses;
 pub mod services;
 pub mod settings;
 pub mod statement_schedules;
@@ -192,5 +193,6 @@ pub fn default_importers_with_copier(copier: Option<Arc<dyn BlobCopier>>) -> Vec
         Box::new(exceptions::ExceptionDismissalsImporter),
         Box::new(exceptions::ExceptionSightingsImporter),
         Box::new(exceptions::HealthSnapshotsImporter),
+        Box::new(sender_addresses::ContactSenderAddressesImporter),
     ]
 }
