@@ -91,6 +91,12 @@ pub async fn evaluate_exceptions_for_company(
     let invalidated_reconciliations = store_exc::load_invalidated_reconciliations(tx).await?;
     let out_of_sync_assets = store_exc::load_out_of_sync_assets(tx, as_of).await?;
 
+    // Totals only ever add amounts in the company's functional currency.
+    let functional_currency = visibooks_store::access::get_company(tx, company_id)
+        .await?
+        .map(|c| c.base_currency)
+        .ok_or(CommandError::NotFound("company"))?;
+
     // 5. Active dismissals & existing sightings (read-only)
     let active_dismissals = store_exc::list_active_dismissal_keys(tx, as_of).await?;
     let sightings = store_exc::list_sightings_map(tx).await?;
@@ -98,6 +104,7 @@ pub async fn evaluate_exceptions_for_company(
     Ok(domain_exc::build_exceptions_report(&ExceptionsInputs {
         as_of,
         now,
+        functional_currency: &functional_currency,
         ar_aging: &ar_report,
         pending_stripe_contact_ids: &pending_stripe_contacts,
         open_bills: &open_bills,

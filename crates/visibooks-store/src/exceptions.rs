@@ -516,6 +516,7 @@ pub async fn load_open_bills_for_exceptions(tx: &mut Tx, as_of: NaiveDate) -> an
             bill_number: b.bill_number,
             due_date: b.due_date,
             balance_due_cents: b.balance_due_cents,
+            currency: b.currency,
         })
         .collect())
 }
@@ -584,7 +585,7 @@ pub async fn load_overdue_scheduled_invoices(
     as_of: NaiveDate,
 ) -> anyhow::Result<Vec<OverdueScheduledInvoiceInput>> {
     let rows = sqlx::query(
-        "SELECT si.id, si.billing_plan_id, si.scheduled_date, si.amount_cents
+        "SELECT si.id, si.billing_plan_id, si.scheduled_date, si.amount_cents, bp.currency
          FROM scheduled_invoices si
          JOIN billing_plans bp ON bp.company_id = si.company_id AND bp.id = si.billing_plan_id
          WHERE bp.status = 'active'
@@ -603,6 +604,7 @@ pub async fn load_overdue_scheduled_invoices(
             billing_plan_id: r.get("billing_plan_id"),
             scheduled_date: r.get("scheduled_date"),
             amount_cents: Cents(r.get("amount_cents")),
+            currency: r.get("currency"),
         })
         .collect())
 }

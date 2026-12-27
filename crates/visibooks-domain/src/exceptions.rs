@@ -768,6 +768,8 @@ pub struct BillExceptionInput {
     pub bill_number: Option<String>,
     pub due_date: NaiveDate,
     pub balance_due_cents: Cents,
+    /// ISO currency of `balance_due_cents`.
+    pub currency: String,
 }
 
 /// Pending bank transaction count grouped by feed account.
@@ -794,6 +796,8 @@ pub struct OverdueScheduledInvoiceInput {
     pub billing_plan_id: Uuid,
     pub scheduled_date: NaiveDate,
     pub amount_cents: Cents,
+    /// ISO currency of `amount_cents` (the billing plan's currency).
+    pub currency: String,
 }
 
 /// Overdue pending scheduled recurring journal entry (`scheduled_date <= as_of`).
@@ -831,6 +835,8 @@ pub struct SightingTimestamps {
 pub struct ExceptionsInputs<'a> {
     pub as_of: NaiveDate,
     pub now: DateTime<Utc>,
+    /// The company's functional (base) currency.
+    pub functional_currency: &'a str,
     /// Computed AR aging report as of `as_of` (reused from `domain::ar_aging`).
     pub ar_aging: &'a ArAgingReport,
     /// Contacts with a pending `stripe_connect` customer payment (excluded from `overdue_ar`).
@@ -870,6 +876,10 @@ pub struct ExceptionItem {
     pub severity: ExceptionSeverity,
     pub title: String,
     pub amount_cents: Option<Cents>,
+    /// ISO currency of `amount_cents` when it is not the company's functional
+    /// currency by construction (AR, bills, scheduled invoices). `None` means
+    /// the amount is in the functional (ledger) currency.
+    pub currency: Option<String>,
     pub due_date: Option<NaiveDate>,
     pub age_days: Option<i64>,
     pub count: Option<i64>,
@@ -887,6 +897,16 @@ impl ExceptionItem {
     pub fn key(&self) -> ExceptionKey {
         ExceptionKey::for_resource(self.category, self.resource_type, self.resource_id)
     }
+
+    /// The item's amount when it may be summed with other functional-currency
+    /// amounts; `None` for items without an amount or in a foreign currency.
+    /// Totals never add cents of different currencies together.
+    pub fn functional_amount(&self, functional_currency: &str) -> Option<Cents> {
+        match &self.currency {
+            Some(c) if !c.eq_ignore_ascii_case(functional_currency) => None,
+            _ => self.amount_cents,
+        }
+    }
 }
 
 /// Counts of active exceptions by severity.
@@ -903,6 +923,8 @@ pub struct ExceptionsMeta {
     pub as_of: NaiveDate,
     pub generated_at: DateTime<Utc>,
     pub schema_version: u32,
+    /// The company's functional (base) currency; totals only sum amounts in it.
+    pub functional_currency: String,
 }
 
 /// Complete output of `report.exceptions`.
@@ -921,7 +943,7 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
     let mut items = Vec::new();
     let as_of = inputs.as_of;
 
-    // 1. Overdue AR (grouped per customer across currencies)
+    // 1. Overdue AR (one item per customer and currency)
     append_overdue_ar_items(&mut items, inputs.ar_aging, inputs.pending_stripe_contact_ids, as_of);
 
     // 2. Bills due soon (as_of <= due_date <= as_of + 7 days) & 3. Overdue bills (due_date < as_of)
@@ -937,30 +959,37 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
             .map(str::to_owned)
             .unwrap_or_else(|| bill.id.to_string());
 
+        let bill_currency = Some(bill.currency.to_ascii_uppercase());
         if bill.due_date < as_of {
             let age = (as_of - bill.due_date).num_days();
-            items.push(make_item(
-                ExceptionCategory::OverdueBills,
-                ExceptionSeverity::Critical,
-                format!("Bill {label} overdue by {age} days"),
-                Some(bill.balance_due_cents),
-                Some(bill.due_date),
-                Some(age),
-                None,
-                ExceptionResourceType::Bill,
-                bill.id,
+            items.push(with_currency(
+                bill_currency,
+                make_item(
+                    ExceptionCategory::OverdueBills,
+                    ExceptionSeverity::Critical,
+                    format!("Bill {label} overdue by {age} days"),
+                    Some(bill.balance_due_cents),
+                    Some(bill.due_date),
+                    Some(age),
+                    None,
+                    ExceptionResourceType::Bill,
+                    bill.id,
+                ),
             ));
         } else if bill.due_date <= due_soon_end {
-            items.push(make_item(
-                ExceptionCategory::BillsDueSoon,
-                ExceptionSeverity::Warning,
-                format!("Bill {label} due {}", bill.due_date),
-                Some(bill.balance_due_cents),
-                Some(bill.due_date),
-                None,
-                None,
-                ExceptionResourceType::Bill,
-                bill.id,
+            items.push(with_currency(
+                bill_currency,
+                make_item(
+                    ExceptionCategory::BillsDueSoon,
+                    ExceptionSeverity::Warning,
+                    format!("Bill {label} due {}", bill.due_date),
+                    Some(bill.balance_due_cents),
+                    Some(bill.due_date),
+                    None,
+                    None,
+                    ExceptionResourceType::Bill,
+                    bill.id,
+                ),
             ));
         }
     }
@@ -1055,16 +1084,19 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
     // 9. Overdue scheduled invoices
     for si in inputs.overdue_scheduled_invoices {
         let age = (as_of - si.scheduled_date).num_days().max(0);
-        items.push(make_item(
-            ExceptionCategory::OverdueScheduledInvoices,
-            ExceptionSeverity::Warning,
-            format!("Scheduled invoice overdue since {}", si.scheduled_date),
-            Some(si.amount_cents),
-            Some(si.scheduled_date),
-            Some(age),
-            None,
-            ExceptionResourceType::ScheduledInvoice,
-            si.id,
+        items.push(with_currency(
+            Some(si.currency.to_ascii_uppercase()),
+            make_item(
+                ExceptionCategory::OverdueScheduledInvoices,
+                ExceptionSeverity::Warning,
+                format!("Scheduled invoice overdue since {}", si.scheduled_date),
+                Some(si.amount_cents),
+                Some(si.scheduled_date),
+                Some(age),
+                None,
+                ExceptionResourceType::ScheduledInvoice,
+                si.id,
+            ),
         ));
     }
 
@@ -1171,8 +1203,14 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
             as_of,
             generated_at: inputs.now,
             schema_version: EXCEPTIONS_SCHEMA_VERSION,
+            functional_currency: inputs.functional_currency.to_ascii_uppercase(),
         },
     }
+}
+
+fn with_currency(currency: Option<String>, mut item: ExceptionItem) -> ExceptionItem {
+    item.currency = currency;
+    item
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1193,6 +1231,7 @@ fn make_item(
         severity,
         title,
         amount_cents,
+        currency: None,
         due_date,
         age_days,
         count,
@@ -1220,7 +1259,9 @@ fn append_overdue_ar_items(
         count: i64,
     }
 
-    let mut by_contact: BTreeMap<Uuid, ContactGroup> = BTreeMap::new();
+    // One item per (customer, currency): cents of different currencies are
+    // never added together.
+    let mut by_contact: BTreeMap<(Uuid, String), ContactGroup> = BTreeMap::new();
     for group in &ar_aging.currencies {
         for inv in &group.invoices {
             if inv.balance_due_cents <= Cents::ZERO || inv.due_date >= as_of {
@@ -1230,7 +1271,7 @@ fn append_overdue_ar_items(
                 continue;
             }
             by_contact
-                .entry(inv.contact_id)
+                .entry((inv.contact_id, group.currency.to_ascii_uppercase()))
                 .and_modify(|acc| {
                     acc.total_due = Cents(acc.total_due.0.saturating_add(inv.balance_due_cents.0));
                     if inv.due_date < acc.oldest_due {
@@ -1247,7 +1288,7 @@ fn append_overdue_ar_items(
         }
     }
 
-    for (contact_id, grp) in by_contact {
+    for ((contact_id, currency), grp) in by_contact {
         let max_age = (as_of - grp.oldest_due).num_days();
         let severity = if max_age > OVERDUE_AR_CRITICAL_AFTER_DAYS {
             ExceptionSeverity::Critical
@@ -1255,16 +1296,19 @@ fn append_overdue_ar_items(
             ExceptionSeverity::Warning
         };
         let plural = if grp.count == 1 { "" } else { "s" };
-        items.push(make_item(
-            ExceptionCategory::OverdueAr,
-            severity,
-            format!("{} has {} overdue invoice{plural}", grp.name, grp.count),
-            Some(grp.total_due),
-            Some(grp.oldest_due),
-            Some(max_age),
-            Some(grp.count),
-            ExceptionResourceType::Contact,
-            contact_id,
+        items.push(with_currency(
+            Some(currency),
+            make_item(
+                ExceptionCategory::OverdueAr,
+                severity,
+                format!("{} has {} overdue invoice{plural}", grp.name, grp.count),
+                Some(grp.total_due),
+                Some(grp.oldest_due),
+                Some(max_age),
+                Some(grp.count),
+                ExceptionResourceType::Contact,
+                contact_id,
+            ),
         ));
     }
 }
@@ -1305,7 +1349,7 @@ pub fn build_snapshot_data(report: &ExceptionsReport, snapshot_date: NaiveDate) 
     for item in &report.items {
         *category_counts.entry(item.category.as_str().to_owned()).or_insert(0) += 1;
         if item.category == ExceptionCategory::OverdueAr
-            && let Some(amt) = item.amount_cents
+            && let Some(amt) = item.functional_amount(&report.meta.functional_currency)
         {
             overdue_ar_total = overdue_ar_total.saturating_add(amt.0);
         }
@@ -1787,7 +1831,9 @@ pub struct HealthDigestReport {
 pub fn compute_top_drivers(report: &ExceptionsReport, limit: usize) -> Vec<HealthDriver> {
     let mut grouped: BTreeMap<ExceptionCategory, (i32, ExceptionSeverity, i64)> = BTreeMap::new();
     for item in &report.items {
-        let amt = item.amount_cents.map_or(0, |c| c.0);
+        let amt = item
+            .functional_amount(&report.meta.functional_currency)
+            .map_or(0, |c| c.0);
         grouped
             .entry(item.category)
             .and_modify(|(count, worst_sev, total)| {
@@ -2009,7 +2055,7 @@ pub fn compute_process_insights(
     // 4. Unresolved dollar drivers (current exceptions with positive amount_cents).
     let mut dollar_by_cat: BTreeMap<ExceptionCategory, (i64, i32, ExceptionSeverity)> = BTreeMap::new();
     for item in &exceptions.items {
-        let Some(amt) = item.amount_cents else {
+        let Some(amt) = item.functional_amount(&exceptions.meta.functional_currency) else {
             continue;
         };
         if amt <= Cents::ZERO {
@@ -2171,6 +2217,48 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn foreign_currency_amounts_never_enter_functional_totals() {
+        let item = |currency: &str, cents: i64| {
+            with_currency(
+                Some(currency.to_owned()),
+                make_item(
+                    ExceptionCategory::OverdueAr,
+                    ExceptionSeverity::Warning,
+                    "Northwind LLC has 1 overdue invoice".into(),
+                    Some(Cents(cents)),
+                    Some(d(2026, 6, 1)),
+                    Some(14),
+                    Some(1),
+                    ExceptionResourceType::Contact,
+                    Uuid::from_u128(7),
+                ),
+            )
+        };
+        let report = ExceptionsReport {
+            items: vec![item("USD", 10_000), item("EUR", 5_000)],
+            summary: ExceptionsSummary {
+                critical_count: 0,
+                warning_count: 2,
+                info_count: 0,
+                total_count: 2,
+            },
+            meta: ExceptionsMeta {
+                as_of: d(2026, 6, 15),
+                generated_at: Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap(),
+                schema_version: EXCEPTIONS_SCHEMA_VERSION,
+                functional_currency: "USD".into(),
+            },
+        };
+        assert_eq!(
+            build_snapshot_data(&report, d(2026, 6, 15)).overdue_ar_total_cents,
+            Cents(10_000)
+        );
+        let drivers = compute_top_drivers(&report, 5);
+        assert_eq!(drivers.len(), 1);
+        assert_eq!(drivers[0].total_cents, Cents(10_000));
     }
 
     fn ts(y: i32, m: u32, day: u32) -> DateTime<Utc> {
@@ -2431,12 +2519,14 @@ mod tests {
                 bill_number: Some("BILL-10".into()),
                 due_date: d(2026, 6, 10),
                 balance_due_cents: Cents(30_000),
+                currency: "USD".into(),
             },
             BillExceptionInput {
                 id: bill_soon,
                 bill_number: Some("BILL-11".into()),
                 due_date: d(2026, 6, 18),
                 balance_due_cents: Cents(15_000),
+                currency: "USD".into(),
             },
         ];
         let disconnected = vec![
@@ -2491,6 +2581,7 @@ mod tests {
         let report = build_exceptions_report(&ExceptionsInputs {
             as_of: today,
             now,
+            functional_currency: "USD",
             ar_aging: &ar_report,
             pending_stripe_contact_ids: &pending_stripe,
             open_bills: &open_bills,
@@ -2546,6 +2637,7 @@ mod tests {
         let filtered = build_exceptions_report(&ExceptionsInputs {
             as_of: today,
             now,
+            functional_currency: "USD",
             ar_aging: &ar_report,
             pending_stripe_contact_ids: &pending_stripe,
             open_bills: &open_bills,
@@ -2620,6 +2712,7 @@ mod tests {
         let empty_exceptions = build_exceptions_report(&ExceptionsInputs {
             as_of: today,
             now,
+            functional_currency: "USD",
             ar_aging: &ar,
             pending_stripe_contact_ids: &empty_uuids,
             open_bills: &[],
