@@ -8,15 +8,18 @@ pub mod commands;
 pub mod confirm;
 pub mod credentials;
 pub mod entitlement;
+pub mod expo_push;
 pub mod health_snapshot_worker;
 pub mod invariants;
 pub mod mailer;
 pub mod mcp;
+pub mod notifications;
 pub mod organisations;
 pub mod outbox;
 pub mod payvy_api;
 pub mod provider;
 pub mod public_invoice;
+pub mod push_outbox;
 pub mod reminder_worker;
 pub mod ses_webhook;
 pub mod statement_scheduler;
@@ -101,6 +104,8 @@ pub struct AppState {
     /// Configured Payvy inbound email domain (e.g. `in.payvy.example`). `None`
     /// until explicitly configured; never hard-coded (#97).
     pub payvy_inbound_domain: Option<String>,
+    /// Outbound Expo mobile push transport (defaults to [`expo_push::DisabledExpoPush`]).
+    pub expo_push: Arc<dyn expo_push::ExpoPush>,
 }
 
 impl AppState {
@@ -135,6 +140,7 @@ impl AppState {
             pause_reminders_key,
             webhook_http: Arc::new(webhook_client::RecordingWebhookHttpClient::new()),
             payvy_inbound_domain: None,
+            expo_push: Arc::new(expo_push::DisabledExpoPush),
         }
     }
 

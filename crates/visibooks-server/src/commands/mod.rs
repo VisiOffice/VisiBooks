@@ -42,11 +42,14 @@ mod ledger;
 mod ledger_export;
 mod loan;
 mod merchant_mapping;
+mod notification_delivery;
+mod notification_preference;
 mod opening_balance;
 pub(crate) mod payment;
 mod payvy;
 pub mod period;
 mod proposal;
+mod push_token;
 mod receipt;
 mod reconciliation;
 mod recurring;
@@ -90,6 +93,7 @@ use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::{Store, Tx};
 
 use crate::credentials::CredentialCipher;
+use crate::expo_push::ExpoPush;
 use crate::mailer::Mailer;
 use crate::organisations::OrganisationsClient;
 use crate::provider::ProviderRegistry;
@@ -284,10 +288,12 @@ pub struct Cx<'a> {
     pub pause_reminders_key: &'a crate::public_invoice::PauseRemindersKey,
     pub webhook_http: &'a Arc<dyn WebhookHttpClient>,
     pub payvy_inbound_domain: Option<&'a str>,
+    pub expo_push: &'a Arc<dyn ExpoPush>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
     post_commit_outbox: Vec<crate::outbox::PendingOutboxDispatch>,
+    post_commit_push: Vec<Uuid>,
 }
 
 impl<'a> Cx<'a> {
@@ -297,6 +303,15 @@ impl<'a> Cx<'a> {
     pub fn defer_outbox_delivery_after_commit(&mut self, dispatch: crate::outbox::PendingOutboxDispatch) {
         if !self.preview {
             self.post_commit_outbox.push(dispatch);
+        }
+    }
+
+    /// Schedules a `push_outbox` row for delivery ONLY after this command's
+    /// database transaction commits. Ignored in preview mode or on rollback so
+    /// a rolled-back transaction can never dispatch an external mobile push.
+    pub fn defer_push_delivery_after_commit(&mut self, push_id: Uuid) {
+        if !self.preview {
+            self.post_commit_push.push(push_id);
         }
     }
 
@@ -392,6 +407,8 @@ impl<'a> Cx<'a> {
         let events_len = self.events.len();
         let commit_blobs_len = self.commit_blob_deletes.len();
         let rollback_blobs_len = self.rollback_blob_deletes.len();
+        let post_commit_outbox_len = self.post_commit_outbox.len();
+        let post_commit_push_len = self.post_commit_push.len();
 
         sqlx::query(sqlx::AssertSqlSafe(format!("SAVEPOINT {name}")))
             .execute(&mut *self.tx)
@@ -414,6 +431,8 @@ impl<'a> Cx<'a> {
                 self.events.truncate(events_len);
                 self.commit_blob_deletes.truncate(commit_blobs_len);
                 self.rollback_blob_deletes.truncate(rollback_blobs_len);
+                self.post_commit_outbox.truncate(post_commit_outbox_len);
+                self.post_commit_push.truncate(post_commit_push_len);
                 Err(CommandError::Internal(err))
             }
             Err(err) => {
@@ -426,6 +445,8 @@ impl<'a> Cx<'a> {
                 self.events.truncate(events_len);
                 self.commit_blob_deletes.truncate(commit_blobs_len);
                 self.rollback_blob_deletes.truncate(rollback_blobs_len);
+                self.post_commit_outbox.truncate(post_commit_outbox_len);
+                self.post_commit_push.truncate(post_commit_push_len);
                 Err(err)
             }
         }
@@ -708,10 +729,12 @@ where
         pause_reminders_key: &state.pause_reminders_key,
         webhook_http: &state.webhook_http,
         payvy_inbound_domain: state.payvy_inbound_domain.as_deref(),
+        expo_push: &state.expo_push,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
         post_commit_outbox: Vec::new(),
+        post_commit_push: Vec::new(),
     };
     let result = handler(&mut cx, input).await;
     let Cx {
@@ -720,6 +743,7 @@ where
         commit_blob_deletes,
         rollback_blob_deletes,
         post_commit_outbox,
+        post_commit_push,
         ..
     } = cx;
     let mut value = match result {
@@ -764,6 +788,9 @@ where
                 &mut events,
             )
             .await?;
+        }
+        if !post_commit_push.is_empty() {
+            crate::push_outbox::dispatch_post_commit_push(state, company_id, post_commit_push, now).await;
         }
     }
     if let Value::Object(map) = &mut value {
@@ -845,10 +872,13 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "ledger_export" => ledger_export::run(cx, name, input).await,
         "loan" => loan::run(cx, name, input).await,
         "merchant_mapping" => merchant_mapping::run(cx, name, input).await,
+        "notification_delivery" => notification_delivery::run(cx, name, input).await,
+        "notification_preference" => notification_preference::run(cx, name, input).await,
         "payment" => payment::run(cx, name, input).await,
         "payvy" => payvy::run(cx, name, input).await,
         "period" => period::run(cx, name, input).await,
         "proposal" => proposal::run(cx, name, input).await,
+        "push_token" => push_token::run(cx, name, input).await,
         "receipt" => receipt::run(cx, name, input).await,
         "reconciliation" => reconciliation::run(cx, name, input).await,
         "recurring" => recurring::run(cx, name, input).await,

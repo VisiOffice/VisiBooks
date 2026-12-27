@@ -5,9 +5,13 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::entitlement::SuiteEntitlement;
+use visibooks_server::expo_push::{
+    DEFAULT_EXPO_PUSH_ENDPOINT, DisabledExpoPush, ExpoPush, ExpoPushConfig, HttpExpoPush,
+};
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::outbox::OutboxRetryWorker;
+use visibooks_server::push_outbox::PushOutboxWorker;
 use visibooks_server::statement_scheduler::StatementScheduleWorker;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::stripe_connect::{
@@ -225,6 +229,17 @@ struct Args {
     /// vendors to Payvy AP ownership; never hard-coded.
     #[arg(long, env = "VISIBOOKS_PAYVY_INBOUND_DOMAIN")]
     payvy_inbound_domain: Option<String>,
+    /// Enable live Expo mobile push delivery (disabled by default).
+    #[arg(long, env = "VISIBOOKS_EXPO_PUSH_ENABLED", default_value_t = false)]
+    expo_push_enabled: bool,
+    /// Optional custom Expo Push API endpoint URL (defaults to
+    /// `https://exp.host/--/api/v2/push/send` when enabled).
+    #[arg(long, env = "VISIBOOKS_EXPO_PUSH_ENDPOINT")]
+    expo_push_endpoint: Option<String>,
+    /// Optional name of the env var holding an Expo Push access token
+    /// (`Authorization: Bearer <token>`). Never logged.
+    #[arg(long, env = "VISIBOOKS_EXPO_PUSH_ACCESS_TOKEN_ENV")]
+    expo_push_access_token_env: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -496,9 +511,11 @@ async fn main() -> anyhow::Result<()> {
     let stripe_connect_return_url = parse_stripe_connect_return_url(&args)?;
     let stripe_connect_webhook = parse_stripe_connect_webhook(&args, |name| std::env::var(name))?;
     let payvy_inbound_domain = parse_payvy_inbound_domain(&args)?;
+    let (expo_push, expo_push_summary) = parse_expo_push(&args, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
+    state.expo_push = expo_push;
     state.stripe_payouts = stripe_payouts;
     state.stripe_connect = stripe_connect;
     state.stripe_connect_return_url = stripe_connect_return_url;
@@ -508,6 +525,7 @@ async fn main() -> anyhow::Result<()> {
     state.payvy_inbound_domain = payvy_inbound_domain;
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
+    tracing::info!(expo_push = %expo_push_summary, "mobile push configured");
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
     tracing::info!(
         stripe_connect = %stripe_connect_summary,
@@ -558,6 +576,7 @@ async fn main() -> anyhow::Result<()> {
         .is_some()
         .then(|| MembershipReconciler::start(state.clone()));
     let outbox_worker = OutboxRetryWorker::start(state.clone());
+    let push_outbox_worker = PushOutboxWorker::start(state.clone());
     let statement_schedule_worker = StatementScheduleWorker::start(state.clone());
     let reminder_worker = visibooks_server::reminder_worker::ReminderWorker::start(state.clone());
     let billing_plan_worker = visibooks_server::billing_plan_worker::BillingPlanWorker::start(state.clone());
@@ -575,6 +594,7 @@ async fn main() -> anyhow::Result<()> {
     statement_schedule_worker.close().await;
     reminder_worker.close().await;
     billing_plan_worker.close().await;
+    push_outbox_worker.close().await;
     outbox_worker.close().await;
     if let Some(rec) = reconciler {
         rec.close().await;
@@ -811,6 +831,35 @@ fn parse_payvy_inbound_domain(args: &Args) -> anyhow::Result<Option<String>> {
     Ok(Some(domain))
 }
 
+fn parse_expo_push(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn ExpoPush>, String)> {
+    let endpoint_override = non_empty(args.expo_push_endpoint.as_deref());
+    let token_env = non_empty(args.expo_push_access_token_env.as_deref());
+
+    if !args.expo_push_enabled && endpoint_override.is_none() && token_env.is_none() {
+        return Ok((Arc::new(DisabledExpoPush), "disabled".to_owned()));
+    }
+
+    let access_token = match token_env {
+        Some(env_name) => {
+            let val = read_env(&env_name)
+                .with_context(|| format!("Expo push access token env var {env_name:?} is not set"))?;
+            if val.trim().is_empty() {
+                bail!("Expo push access token env var {env_name:?} must not be empty");
+            }
+            Some(val)
+        }
+        None => None,
+    };
+
+    let endpoint = endpoint_override.unwrap_or_else(|| DEFAULT_EXPO_PUSH_ENDPOINT.to_owned());
+    let client = HttpExpoPush::new(ExpoPushConfig { endpoint, access_token })?;
+    let summary = format!("http (endpoint={})", client.endpoint());
+    Ok((Arc::new(client), summary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +915,9 @@ mod tests {
             ses_session_token_file: None,
             ses_sns_topic_arn: None,
             payvy_inbound_domain: None,
+            expo_push_enabled: false,
+            expo_push_endpoint: None,
+            expo_push_access_token_env: None,
         }
     }
 
@@ -882,6 +934,31 @@ mod tests {
 
         args.payvy_inbound_domain = Some("not a domain".into());
         assert!(parse_payvy_inbound_domain(&args).is_err());
+    }
+
+    #[test]
+    fn expo_push_is_disabled_by_default_and_configurable_when_enabled() {
+        let (_client, summary) = parse_expo_push(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(summary, "disabled");
+
+        let mut args = base_args();
+        args.expo_push_enabled = true;
+        let (_client, summary) = parse_expo_push(&args, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert!(summary.contains("https://exp.host/--/api/v2/push/send"));
+
+        args.expo_push_endpoint = Some("http://127.0.0.1:9999/push".into());
+        args.expo_push_access_token_env = Some("TEST_EXPO_TOKEN".into());
+        let (_client, summary) = parse_expo_push(&args, |name| match name {
+            "TEST_EXPO_TOKEN" => Ok("expo-test-secret".into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert!(summary.contains("http://127.0.0.1:9999/push"));
+        assert!(!summary.contains("expo-test-secret"));
+
+        // Bad endpoint is rejected at startup.
+        args.expo_push_endpoint = Some("ftp://bad.example".into());
+        assert!(parse_expo_push(&args, |_| Ok("expo-test-secret".into())).is_err());
     }
 
     #[test]

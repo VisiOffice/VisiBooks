@@ -41,6 +41,7 @@ pub mod loans;
 pub mod mail;
 pub mod merchant_mappings;
 pub mod mutation_decisions;
+pub mod notifications;
 pub mod opening_balances;
 pub mod payments;
 pub mod payvy;

@@ -1485,13 +1485,14 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
                 updated_inv.id,
                 updated_inv.external_id.clone(),
                 updated_inv.invoice_number.clone(),
+                updated_inv.total_cents,
+                updated_inv.currency.clone(),
             ));
         }
 
-        // SEAM(mobile_push): When `balance_after == Cents::ZERO`,
-        // enqueue mobile push "Invoice paid" (skipped when `cx.preview`).
-        // Outbound `books.invoice.paid` webhooks are dispatched post-commit
-        // from the `invoice.paid` event-log row emitted below.
+        // Mobile push ("invoice_paid") is enqueued below for each invoice whose
+        // balance just reached zero; outbound `books.invoice.paid` webhooks are
+        // dispatched post-commit from the `invoice.paid` event-log row.
 
         let warning = if !gl_recorded {
             Some("applying closes it but the control account will not move")
@@ -1563,7 +1564,14 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
     )
     .await?;
 
-    for (inv_id, inv_ext_id, inv_number) in paid_invoices {
+    // GL posting is strictly a property of the payment (`receipt_mode`),
+    // never of which caller invoked apply.
+    let contact_name = contacts::get_by_id(&mut cx.tx, payment_row.contact_id)
+        .await?
+        .map(|c| c.name)
+        .unwrap_or_default();
+
+    for (inv_id, inv_ext_id, inv_number, inv_total_cents, inv_currency) in paid_invoices {
         cx.emit(
             "invoice.paid",
             Some(inv_id),
@@ -1576,14 +1584,17 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
             }),
         )
         .await?;
+
+        crate::notifications::enqueue_invoice_paid_push_in_tx(
+            cx,
+            inv_id,
+            Some(contact_name.as_str()),
+            inv_total_cents,
+            &inv_currency,
+        )
+        .await?;
     }
 
-    // GL posting is strictly a property of the payment (`receipt_mode`),
-    // never of which caller invoked apply.
-    let contact_name = contacts::get_by_id(&mut cx.tx, payment_row.contact_id)
-        .await?
-        .map(|c| c.name)
-        .unwrap_or_default();
     let total_active_applied = already_applied
         .checked_add(batch_applied)
         .ok_or_else(|| app_err(ApplicationError::Overflow))?;
@@ -3091,6 +3102,8 @@ async fn record_with_split(cx: &mut Cx<'_>, input: RecordWithSplitInput) -> Resu
                     updated_inv.id,
                     updated_inv.external_id.clone(),
                     updated_inv.invoice_number.clone(),
+                    updated_inv.total_cents,
+                    updated_inv.currency.clone(),
                 ));
             }
             event_apps.push(json!({
@@ -3119,7 +3132,14 @@ async fn record_with_split(cx: &mut Cx<'_>, input: RecordWithSplitInput) -> Resu
         )
         .await?;
 
-        for (inv_id, inv_ext_id, inv_number) in paid_invoices {
+        let paid_contact_name = if paid_invoices.is_empty() {
+            None
+        } else {
+            contacts::get_by_id(&mut cx.tx, created.contact_id)
+                .await?
+                .map(|c| c.name)
+        };
+        for (inv_id, inv_ext_id, inv_number, inv_total_cents, inv_currency) in paid_invoices {
             cx.emit(
                 "invoice.paid",
                 Some(inv_id),
@@ -3130,6 +3150,15 @@ async fn record_with_split(cx: &mut Cx<'_>, input: RecordWithSplitInput) -> Resu
                     "payment_id": created.id,
                     "originated_from": created.originated_from.as_deref().or(created.external_source.as_deref()),
                 }),
+            )
+            .await?;
+
+            crate::notifications::enqueue_invoice_paid_push_in_tx(
+                cx,
+                inv_id,
+                paid_contact_name.as_deref(),
+                inv_total_cents,
+                &inv_currency,
             )
             .await?;
         }

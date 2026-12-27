@@ -672,6 +672,9 @@ async fn close_with_checks(cx: &mut Cx<'_>, id: Uuid, checks: &[Box<dyn CloseChe
     )
     .await?;
 
+    crate::notifications::enqueue_period_closed_in_tx(cx, closed.id, &closed.name, closed.start_date, closed.end_date)
+        .await?;
+
     Ok(json!({ "period": closed }))
 }
 
@@ -717,6 +720,15 @@ async fn reopen(cx: &mut Cx<'_>, input: ById) -> Result<Value, CommandError> {
             "invalidated_reconciliation_count": invalidated_reconciliation_count,
             "downstream_closed_period_count": downstream_periods.len(),
         }),
+    )
+    .await?;
+
+    crate::notifications::enqueue_period_reopened_in_tx(
+        cx,
+        reopened.id,
+        &reopened.name,
+        reopened.start_date,
+        reopened.end_date,
     )
     .await?;
 

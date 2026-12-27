@@ -51,6 +51,7 @@ pub mod merchant_mapping;
 pub mod mime;
 pub mod money;
 pub mod mutation_policy;
+pub mod notification;
 pub mod opening_balance;
 pub mod organisation;
 pub mod payment;

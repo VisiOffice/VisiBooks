@@ -353,6 +353,8 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
                 updated_inv.id,
                 updated_inv.external_id.clone(),
                 updated_inv.invoice_number.clone(),
+                updated_inv.total_cents,
+                updated_inv.currency.clone(),
             ));
         }
         application_ids.push(created_app.id);
@@ -498,7 +500,14 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
     )
     .await?;
 
-    for (inv_id, inv_ext_id, inv_number) in paid_invoices {
+    let paid_contact_name = if paid_invoices.is_empty() {
+        None
+    } else {
+        contacts::get_by_id(&mut cx.tx, created_payment.contact_id)
+            .await?
+            .map(|c| c.name)
+    };
+    for (inv_id, inv_ext_id, inv_number, inv_total_cents, inv_currency) in paid_invoices {
         cx.emit(
             "invoice.paid",
             Some(inv_id),
@@ -509,6 +518,15 @@ async fn apply_invoice_payment(cx: &mut Cx<'_>, input: ApplyInvoicePaymentInput)
                 "payment_id": created_payment.id,
                 "originated_from": created_payment.originated_from.as_deref().or(created_payment.external_source.as_deref()),
             }),
+        )
+        .await?;
+
+        crate::notifications::enqueue_invoice_paid_push_in_tx(
+            cx,
+            inv_id,
+            paid_contact_name.as_deref(),
+            inv_total_cents,
+            &inv_currency,
         )
         .await?;
     }

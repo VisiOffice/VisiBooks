@@ -56,6 +56,9 @@ pub enum EmailKind {
     PaymentInitiated,
     PaymentFailed,
     OwnerPaymentNotification,
+    PeriodClosed,
+    PeriodReopened,
+    ReconciliationInvalidated,
 }
 
 impl EmailKind {
@@ -69,6 +72,9 @@ impl EmailKind {
             EmailKind::PaymentInitiated => "payment_initiated",
             EmailKind::PaymentFailed => "payment_failed",
             EmailKind::OwnerPaymentNotification => "owner_payment_notification",
+            EmailKind::PeriodClosed => "period_closed",
+            EmailKind::PeriodReopened => "period_reopened",
+            EmailKind::ReconciliationInvalidated => "reconciliation_invalidated",
         }
     }
 
@@ -82,6 +88,9 @@ impl EmailKind {
             "payment_initiated" => EmailKind::PaymentInitiated,
             "payment_failed" => EmailKind::PaymentFailed,
             "owner_payment_notification" => EmailKind::OwnerPaymentNotification,
+            "period_closed" => EmailKind::PeriodClosed,
+            "period_reopened" => EmailKind::PeriodReopened,
+            "reconciliation_invalidated" => EmailKind::ReconciliationInvalidated,
             _ => return None,
         })
     }

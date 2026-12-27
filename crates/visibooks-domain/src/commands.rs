@@ -44,11 +44,14 @@ mod ledger;
 mod ledger_export;
 mod loan;
 mod merchant_mapping;
+mod notification_delivery;
+mod notification_preference;
 mod opening_balance;
 mod payment;
 mod payvy;
 mod period;
 mod proposal;
+mod push_token;
 mod receipt;
 mod reconciliation;
 mod recurring;
@@ -158,11 +161,14 @@ pub const AREAS: &[&[CommandSpec]] = &[
     ledger_export::COMMANDS,
     loan::COMMANDS,
     merchant_mapping::COMMANDS,
+    notification_delivery::COMMANDS,
+    notification_preference::COMMANDS,
     opening_balance::COMMANDS,
     payment::COMMANDS,
     payvy::COMMANDS,
     period::COMMANDS,
     proposal::COMMANDS,
+    push_token::COMMANDS,
     receipt::COMMANDS,
     reconciliation::COMMANDS,
     recurring::COMMANDS,
