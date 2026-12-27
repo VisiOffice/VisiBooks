@@ -53,7 +53,10 @@ async fn check_invariants(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
     let company = access::get_company(&mut cx.tx, cx.company_id)
         .await?
         .ok_or(CommandError::NotFound("company"))?;
-    let report = crate::invariants::run_default_checks(&mut cx.tx, cx.company_id, company.name, cx.now).await?;
+    let reader = crate::invariants::CrossCompanyReader::from_cx(cx);
+    let report =
+        crate::invariants::run_default_checks_with_reader(&mut cx.tx, cx.company_id, company.name, cx.now, &reader)
+            .await?;
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
 }
 

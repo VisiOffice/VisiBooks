@@ -146,4 +146,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"days":{"type":"integer","minimum":7,"maximum":90,"description":"Lookback window in days (7-90, default 30)."},"as_of":{"type":"string","format":"date","description":"Inclusive end date (YYYY-MM-DD). Defaults to today; refuses future dates."}}}"#,
     },
+    CommandSpec {
+        name: "report.consolidation",
+        summary: "Compute read-only consolidated (or combined) balance sheet and income statement across two or more companies sharing one currency, eliminating tied intercompany pairs and summing owner-facing balances into one liability row.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["company_ids"],"properties":{"company_ids":{"type":"array","minItems":2,"maxItems":100,"items":{"type":"string","format":"uuid"},"description":"Explicit list of two or more distinct company UUIDs to consolidate. The caller must have read access to every company listed."},"from":{"type":"string","format":"date","description":"Inclusive income statement start date (YYYY-MM-DD). Defaults to January 1 of `to`'s year."},"to":{"type":"string","format":"date","description":"Inclusive balance sheet cutoff and income statement end date (YYYY-MM-DD). Defaults to today."},"basis":{"type":"string","enum":["accrual","cash"],"description":"Accounting basis applied across all companies. Defaults to accrual."}}}"#,
+    },
 ];

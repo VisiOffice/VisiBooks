@@ -54,6 +54,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.health_digest" => super::exceptions::report_health_digest(cx, input).await,
         "report.exception_trends" => super::exceptions::report_exception_trends(cx, input).await,
         "report.process_insights" => super::exceptions::report_process_insights(cx, input).await,
+        "report.consolidation" => consolidation_report(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -1348,9 +1349,15 @@ async fn close_readiness(cx: &mut Cx<'_>, input: CloseReadinessInput) -> Result<
         .await?
         .ok_or(CommandError::NotFound("period"))?;
 
-    let report =
-        period_cmd::evaluate_close_readiness(&period_cmd::close_checks(), &mut cx.tx, cx.company_id, &period, cx.now)
-            .await?;
+    let reader = crate::invariants::CrossCompanyReader::from_cx(cx);
+    let report = period_cmd::evaluate_close_readiness(
+        &period_cmd::close_checks_with_reader(reader),
+        &mut cx.tx,
+        cx.company_id,
+        &period,
+        cx.now,
+    )
+    .await?;
 
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
 }
@@ -1841,4 +1848,242 @@ async fn contact_statement_report(cx: &mut Cx<'_>, input: ContactStatementReport
     );
 
     Ok(Value::Object(resp))
+}
+
+// ── Consolidated statements (issue #109) ──────────────────────────────────────
+
+const CONSOLIDATION_MAX_COMPANIES: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsolidationInput {
+    company_ids: Vec<Uuid>,
+    from: Option<NaiveDate>,
+    to: Option<NaiveDate>,
+    basis: Option<AccountingBasis>,
+}
+
+/// Loads one company's accounts and report lines inside its own RLS-scoped
+/// transaction (never bypassing RLS).
+async fn load_consolidation_entity_in_tx(
+    tx: &mut visibooks_store::Tx,
+    company: &visibooks_store::access::Company,
+    to: NaiveDate,
+    basis: AccountingBasis,
+) -> Result<visibooks_domain::consolidation::ConsolidationEntityInput, CommandError> {
+    use visibooks_domain::consolidation::{ConsolidationAccount, ConsolidationEntityInput};
+
+    let raw_accounts = accounts::list(tx, None, None).await?;
+    let mut consolidation_accounts: Vec<ConsolidationAccount> = raw_accounts
+        .iter()
+        .map(|a| ConsolidationAccount {
+            id: a.id,
+            number: a.number.clone(),
+            name: a.name.clone(),
+            account_type: a.account_type,
+            normal_balance: a.normal_balance,
+            active: a.active,
+            counterparty_company_id: a.counterparty_company_id,
+            faces_owner: a.faces_owner,
+        })
+        .collect();
+
+    let (balance_sheet_lines, income_lines) = match basis {
+        AccountingBasis::Accrual => {
+            let lines = reports::posted_lines_as_of(tx, to, None).await?;
+            (lines.clone(), lines)
+        }
+        AccountingBasis::Cash => {
+            let metas: Vec<CashBasisAccountMeta> = raw_accounts
+                .iter()
+                .map(|a| CashBasisAccountMeta {
+                    id: a.id,
+                    sub_type: a.sub_type,
+                })
+                .collect();
+            let cb_input = reports::load_cash_basis_inputs(tx, metas, to, ReportLineFilter::default(), None).await?;
+            let cb_ledger = cash_basis::transform_to_cash_basis(&cb_input)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis transformation failed: {e}")))?;
+
+            // Include synthetic unapplied accounts so cash-basis balance sheets tie.
+            for synth in [
+                cash_basis::unapplied_customer_payments_account(),
+                cash_basis::unapplied_vendor_prepayments_account(),
+            ] {
+                if !consolidation_accounts.iter().any(|a| a.id == synth.id) {
+                    consolidation_accounts.push(ConsolidationAccount {
+                        id: synth.id,
+                        number: synth.number,
+                        name: synth.name,
+                        account_type: synth.account_type,
+                        normal_balance: synth.normal_balance,
+                        active: synth.active,
+                        counterparty_company_id: None,
+                        faces_owner: false,
+                    });
+                }
+            }
+
+            let bs_lines = cb_ledger
+                .to_as_of_posted_lines(to)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis balance sheet lines failed: {e}")))?;
+            let is_lines = cb_ledger.to_posted_lines();
+            (bs_lines, is_lines)
+        }
+    };
+
+    Ok(ConsolidationEntityInput {
+        id: company.id,
+        name: company.name.clone(),
+        base_currency: company.base_currency.clone(),
+        accounts: consolidation_accounts,
+        balance_sheet_lines,
+        income_lines,
+    })
+}
+
+/// Computes read-only consolidated (or combined) financial statements across
+/// an explicit list of companies the caller has `Permission::Read` on.
+///
+/// Scoping: explicit `company_ids` list (works identically on self-hosted and
+/// hosted suite installs). Every listed company is checked for caller read
+/// access before reading any ledger data; if any company is missing or
+/// unreadable, the whole request is refused (never silently dropped). Each
+/// company's ledger is read inside its own `Store::begin(company_id)` RLS
+/// transaction.
+async fn consolidation_report(cx: &mut Cx<'_>, input: ConsolidationInput) -> Result<Value, CommandError> {
+    use visibooks_domain::consolidation::{self, CONSOLIDATION_SCHEMA_VERSION, ConsolidationError};
+    use visibooks_domain::permissions::{self, Permission};
+    use visibooks_store::access;
+
+    if input.company_ids.len() < 2 {
+        return Err(CommandError::Invalid(
+            "at least two companies are required to consolidate".into(),
+        ));
+    }
+    if input.company_ids.len() > CONSOLIDATION_MAX_COMPANIES {
+        return Err(CommandError::Invalid(format!(
+            "at most {CONSOLIDATION_MAX_COMPANIES} companies may be consolidated at once"
+        )));
+    }
+
+    let mut seen = HashSet::with_capacity(input.company_ids.len());
+    for &cid in &input.company_ids {
+        if !seen.insert(cid) {
+            return Err(CommandError::Invalid(format!(
+                "company_ids contains duplicate company {cid}"
+            )));
+        }
+    }
+
+    let to = input.to.unwrap_or_else(|| cx.now.date_naive());
+    let from = input.from.unwrap_or_else(|| consolidation::default_from_for_to(to));
+    if from > to {
+        return Err(CommandError::Invalid(format!(
+            "from date ({from}) must be on or before to date ({to})"
+        )));
+    }
+    let basis = input.basis.unwrap_or(AccountingBasis::Accrual);
+
+    // Check caller read access on EVERY company listed; refuse the whole request
+    // if any company cannot be read (never silently drop a company).
+    for &cid in &input.company_ids {
+        match cx.actor {
+            crate::Actor::Person { person_id } => {
+                let role = super::access_control::resolve_person_role_with_store(
+                    cx.store,
+                    cx.organisations.as_ref(),
+                    cx.hosted,
+                    cid,
+                    *person_id,
+                    cx.now,
+                )
+                .await?;
+                if !role.is_some_and(|r| permissions::role_allows(r, Permission::Read)) {
+                    return Err(CommandError::Forbidden(
+                        "caller does not have read access to every requested company".into(),
+                    ));
+                }
+            }
+            crate::Actor::Agent {
+                company_id: key_company,
+                scopes,
+                ..
+            } => {
+                if *key_company != cid || !permissions::scopes_allow(scopes, Permission::Read) {
+                    return Err(CommandError::Forbidden(
+                        "agent keys are scoped to a single company and cannot read other companies".into(),
+                    ));
+                }
+            }
+            crate::Actor::System => {}
+        }
+    }
+
+    // Load company metadata and enforce single currency before scanning ledgers.
+    let mut companies = Vec::with_capacity(input.company_ids.len());
+    let mut currencies = std::collections::BTreeSet::new();
+    for &cid in &input.company_ids {
+        let Some(company) = access::get_company(&mut cx.tx, cid).await? else {
+            return match cx.actor {
+                crate::Actor::System => Err(CommandError::NotFound("company")),
+                _ => Err(CommandError::Forbidden(
+                    "caller does not have read access to every requested company".into(),
+                )),
+            };
+        };
+        currencies.insert(company.base_currency.trim().to_ascii_uppercase());
+        companies.push(company);
+    }
+    if currencies.len() > 1 {
+        let list: Vec<String> = currencies.into_iter().collect();
+        return Err(CommandError::refused(
+            "mixed_currencies",
+            format!(
+                "all consolidated companies must share one currency; found {}",
+                list.join(", ")
+            ),
+        ));
+    }
+
+    // Read each company inside its own RLS-scoped transaction, never bypassing RLS.
+    let mut entity_inputs = Vec::with_capacity(companies.len());
+    for company in &companies {
+        if company.id == cx.company_id {
+            entity_inputs.push(load_consolidation_entity_in_tx(&mut cx.tx, company, to, basis).await?);
+        } else {
+            let mut co_tx = cx.store.begin_repeatable_read_only(company.id).await?;
+            let loaded = load_consolidation_entity_in_tx(&mut co_tx, company, to, basis).await;
+            co_tx.rollback().await.ok();
+            entity_inputs.push(loaded?);
+        }
+    }
+
+    let report = consolidation::consolidate(&entity_inputs, from, to, basis).map_err(|err| match err {
+        ConsolidationError::MixedCurrencies(_) => CommandError::refused("mixed_currencies", err.to_string()),
+        ConsolidationError::TooFewCompanies { .. }
+        | ConsolidationError::DuplicateCompany(_)
+        | ConsolidationError::InvalidDateRange { .. } => CommandError::Invalid(err.to_string()),
+        ConsolidationError::Ledger(e) => {
+            CommandError::Internal(anyhow::anyhow!("consolidation calculation failed: {e}"))
+        }
+    })?;
+
+    let mut out = serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))?;
+    if let Value::Object(map) = &mut out {
+        map.insert(
+            "meta".into(),
+            json!({
+                "generated_at": cx.now,
+                "schema_version": CONSOLIDATION_SCHEMA_VERSION,
+                "params": {
+                    "company_ids": input.company_ids,
+                    "from": from,
+                    "to": to,
+                    "basis": basis,
+                },
+            }),
+        );
+    }
+    Ok(out)
 }

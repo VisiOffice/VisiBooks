@@ -8,14 +8,19 @@
 //! models land, replacing the corresponding [`RegisteredCheck::NotYetAvailable`]
 //! placeholder.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType};
 use visibooks_domain::cash_basis::{self, CashBasisAccountMeta};
+use visibooks_domain::consolidation::{
+    self as domain_consolidation, IntercompanyCounterpartyInput, TaggedAccountBalance,
+};
 use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::invariants::{
     self as domain, AccountBalanceSnapshot, CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER, CHECK_BALANCE_CHECK_UNAVAILABLE,
@@ -27,18 +32,45 @@ use visibooks_domain::invariants::{
     CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES, CHECK_VENDORS_HOLD_CREDIT, CheckOutcome,
     InvariantReport, ReportEntity,
 };
-use visibooks_domain::ledger::AccountTotals;
+use visibooks_domain::ledger::{AccountTotals, EntryType, PostedLine, Side};
+use visibooks_domain::permissions::{self, Permission};
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::{
-    Tx, accounts, bills, clearing, feed_health, inventory, journal, payments, reports, settings, vendor_credits,
-    vendor_payments,
+    Store, Tx, access, accounts, bills, clearing, feed_health, inventory, journal, payments, reports, settings,
+    vendor_credits, vendor_payments,
 };
+
+use crate::Actor;
+use crate::organisations::OrganisationsClient;
+
+/// Optional cross-company access handle enabling `intercompany_balances_agree`
+/// to check caller read access and read counterparty companies inside their
+/// own RLS-scoped transactions (never bypassing RLS).
+#[derive(Clone)]
+pub struct CrossCompanyReader {
+    pub store: Store,
+    pub actor: Actor,
+    pub organisations: Option<Arc<OrganisationsClient>>,
+    pub hosted: bool,
+}
+
+impl CrossCompanyReader {
+    pub fn from_cx(cx: &crate::commands::Cx<'_>) -> Self {
+        Self {
+            store: cx.store.clone(),
+            actor: cx.actor.clone(),
+            organisations: cx.organisations.clone(),
+            hosted: cx.hosted,
+        }
+    }
+}
 
 /// Read-only context supplied to each invariant check inside its savepoint.
 pub struct CheckContext<'a> {
     pub tx: &'a mut Tx,
     pub company_id: Uuid,
     pub now: DateTime<Utc>,
+    pub cross_company: Option<&'a CrossCompanyReader>,
 }
 
 pub type CheckFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<CheckOutcome>> + Send + 'a>>;
@@ -138,10 +170,9 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         issue: 67,
         reason: "contacts and duplicate detection are not yet available",
     },
-    RegisteredCheck::NotYetAvailable {
+    RegisteredCheck::Active {
         name: CHECK_INTERCOMPANY_BALANCES_AGREE,
-        issue: 109,
-        reason: "intercompany balance comparison and consolidation are not yet available",
+        run: intercompany_balances_agree,
     },
     RegisteredCheck::Active {
         name: CHECK_BANK_BALANCE_DRIFT,
@@ -164,7 +195,20 @@ pub async fn run_default_checks(
     entity_name: String,
     now: DateTime<Utc>,
 ) -> Result<InvariantReport, sqlx::Error> {
-    run_checks(tx, company_id, entity_name, now, DEFAULT_CHECKS).await
+    run_checks_with_reader(tx, company_id, entity_name, now, DEFAULT_CHECKS, None).await
+}
+
+/// Runs [`DEFAULT_CHECKS`] against one company with a [`CrossCompanyReader`] so
+/// `intercompany_balances_agree` can verify readable counterparties inside
+/// their own RLS-scoped transactions.
+pub async fn run_default_checks_with_reader(
+    tx: &mut Tx,
+    company_id: Uuid,
+    entity_name: String,
+    now: DateTime<Utc>,
+    reader: &CrossCompanyReader,
+) -> Result<InvariantReport, sqlx::Error> {
+    run_checks_with_reader(tx, company_id, entity_name, now, DEFAULT_CHECKS, Some(reader)).await
 }
 
 /// Runs `checks` in order, isolating every active check in its own Postgres
@@ -175,6 +219,18 @@ pub async fn run_checks(
     entity_name: String,
     now: DateTime<Utc>,
     checks: &[RegisteredCheck],
+) -> Result<InvariantReport, sqlx::Error> {
+    run_checks_with_reader(tx, company_id, entity_name, now, checks, None).await
+}
+
+/// Runs `checks` in order with an optional [`CrossCompanyReader`].
+pub async fn run_checks_with_reader(
+    tx: &mut Tx,
+    company_id: Uuid,
+    entity_name: String,
+    now: DateTime<Utc>,
+    checks: &[RegisteredCheck],
+    cross_company: Option<&CrossCompanyReader>,
 ) -> Result<InvariantReport, sqlx::Error> {
     let mut outcomes = Vec::with_capacity(checks.len());
 
@@ -190,7 +246,7 @@ pub async fn run_checks(
                 ));
             }
             RegisteredCheck::Active { name, run } => {
-                let outcome = run_isolated(tx, company_id, now, run).await?;
+                let outcome = run_isolated(tx, company_id, now, cross_company, run).await?;
                 outcomes.push((name.to_owned(), outcome));
             }
         }
@@ -210,10 +266,16 @@ async fn run_isolated(
     tx: &mut Tx,
     company_id: Uuid,
     now: DateTime<Utc>,
+    cross_company: Option<&CrossCompanyReader>,
     run: CheckFn,
 ) -> Result<CheckOutcome, sqlx::Error> {
     sqlx::query("SAVEPOINT inv_check").execute(&mut **tx).await?;
-    let mut check_cx = CheckContext { tx, company_id, now };
+    let mut check_cx = CheckContext {
+        tx,
+        company_id,
+        now,
+        cross_company,
+    };
     let result = run(&mut check_cx).await;
     match result {
         Ok(outcome) => {
@@ -625,11 +687,215 @@ pub fn vendors_hold_credit<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> 
     })
 }
 
+/// Raw `debit - credit` per account across all posted lines, except that
+/// closing entries are left out for `income_account_ids` (revenue/expense).
+/// Year-end closing zeroes P&L accounts on each company's own schedule, so an
+/// all-time comparison that included closing lines would report a false
+/// mismatch whenever one side has closed a year and the other has not. This is
+/// the same P&L inclusion rule `report.consolidation` uses for income rows.
+fn net_debits_by_account(
+    lines: &[PostedLine],
+    income_account_ids: &std::collections::HashSet<Uuid>,
+) -> anyhow::Result<BTreeMap<Uuid, Cents>> {
+    let mut out: BTreeMap<Uuid, Cents> = BTreeMap::new();
+    for line in lines {
+        if line.entry_type == EntryType::Closing && income_account_ids.contains(&line.account_id) {
+            continue;
+        }
+        let slot = out.entry(line.account_id).or_insert(Cents::ZERO);
+        *slot = match line.side {
+            Side::Debit => slot
+                .checked_add(line.amount)
+                .ok_or_else(|| anyhow::anyhow!("intercompany balance overflow"))?,
+            Side::Credit => slot
+                .checked_sub(line.amount)
+                .ok_or_else(|| anyhow::anyhow!("intercompany balance overflow"))?,
+        };
+    }
+    Ok(out)
+}
+
+/// `intercompany_balances_agree` (issue #109): compares this company's accounts
+/// tagged `counterparty_company_id` against each counterparty's facing accounts
+/// using the exact same pairing rule as `report.consolidation`.
+///
+/// Each counterparty company is read inside its own RLS-scoped transaction only
+/// when the caller holds `Permission::Read` on that counterparty. When the
+/// caller cannot read a counterparty and no readable counterparty failed, the
+/// check reports `Skipped` with a reason rather than falsely passing or leaking
+/// the counterparty's name.
+pub fn intercompany_balances_agree<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let our_accounts = accounts::list(cx.tx, None, None).await?;
+        let mut by_counterparty: BTreeMap<Uuid, Vec<accounts::Account>> = BTreeMap::new();
+        for acct in our_accounts {
+            if let Some(other_id) = acct.counterparty_company_id {
+                by_counterparty.entry(other_id).or_default().push(acct);
+            }
+        }
+        if by_counterparty.is_empty() {
+            return Ok(CheckOutcome::Passed);
+        }
+
+        let Some(reader) = cx.cross_company else {
+            return Ok(CheckOutcome::Skipped {
+                reason: "cross-company reader is unavailable to compare intercompany balances".to_owned(),
+                issue: 109,
+            });
+        };
+
+        let our_name = access::get_company(cx.tx, cx.company_id)
+            .await?
+            .map(|c| c.name)
+            .unwrap_or_default();
+
+        let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
+        let our_lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let our_income_ids: std::collections::HashSet<Uuid> = by_counterparty
+            .values()
+            .flatten()
+            .filter(|a| matches!(a.account_type, AccountType::Revenue | AccountType::Expense))
+            .map(|a| a.id)
+            .collect();
+        let our_nets = net_debits_by_account(&our_lines, &our_income_ids)?;
+
+        let mut readable_inputs = Vec::new();
+        let mut unreadable_count: usize = 0;
+
+        for (other_id, ours) in by_counterparty {
+            let can_read = match &reader.actor {
+                Actor::Person { person_id } => {
+                    let role = crate::commands::access_control::resolve_person_role_with_store(
+                        &reader.store,
+                        reader.organisations.as_ref(),
+                        reader.hosted,
+                        other_id,
+                        *person_id,
+                        cx.now,
+                    )
+                    .await?;
+                    role.is_some_and(|r| permissions::role_allows(r, Permission::Read))
+                }
+                Actor::Agent {
+                    company_id: key_company,
+                    scopes,
+                    ..
+                } => *key_company == other_id && permissions::scopes_allow(scopes, Permission::Read),
+                Actor::System => true,
+            };
+
+            if !can_read {
+                unreadable_count += 1;
+                continue;
+            }
+
+            let mut other_tx = reader.store.begin_repeatable_read_only(other_id).await?;
+            let other_company = access::get_company(&mut other_tx, other_id).await?;
+            let Some(other_company) = other_company else {
+                other_tx.rollback().await.ok();
+                unreadable_count += 1;
+                continue;
+            };
+
+            let their_accts: Vec<accounts::Account> = accounts::list(&mut other_tx, None, None)
+                .await?
+                .into_iter()
+                .filter(|a| a.counterparty_company_id == Some(cx.company_id))
+                .collect();
+            let their_nets = if their_accts.is_empty() {
+                BTreeMap::new()
+            } else {
+                let their_lines = reports::posted_lines_as_of(&mut other_tx, all_time, None).await?;
+                let their_income_ids: std::collections::HashSet<Uuid> = their_accts
+                    .iter()
+                    .filter(|a| matches!(a.account_type, AccountType::Revenue | AccountType::Expense))
+                    .map(|a| a.id)
+                    .collect();
+                net_debits_by_account(&their_lines, &their_income_ids)?
+            };
+            other_tx.rollback().await.ok();
+
+            let our_tagged: Vec<TaggedAccountBalance> = ours
+                .into_iter()
+                .map(|a| TaggedAccountBalance {
+                    entity_id: cx.company_id,
+                    account_id: a.id,
+                    account_number: a.number,
+                    account_name: a.name,
+                    account_type: a.account_type,
+                    net_debit: our_nets.get(&a.id).copied().unwrap_or(Cents::ZERO),
+                })
+                .collect();
+            let their_tagged: Vec<TaggedAccountBalance> = their_accts
+                .into_iter()
+                .map(|a| TaggedAccountBalance {
+                    entity_id: other_id,
+                    account_id: a.id,
+                    account_number: a.number,
+                    account_name: a.name,
+                    account_type: a.account_type,
+                    net_debit: their_nets.get(&a.id).copied().unwrap_or(Cents::ZERO),
+                })
+                .collect();
+
+            readable_inputs.push(IntercompanyCounterpartyInput {
+                counterparty_id: other_id,
+                counterparty_name: other_company.name,
+                our_accounts: our_tagged,
+                their_accounts: their_tagged,
+            });
+        }
+
+        let outcome = domain_consolidation::check_intercompany_balances_agree(&our_name, &readable_inputs)?;
+        match outcome {
+            CheckOutcome::Failed(failures) => Ok(CheckOutcome::Failed(failures)),
+            _ if unreadable_count > 0 => {
+                let noun = if unreadable_count == 1 { "company" } else { "companies" };
+                Ok(CheckOutcome::Skipped {
+                    reason: format!(
+                        "cannot verify intercompany balances against {unreadable_count} counterparty {noun} without read access"
+                    ),
+                    issue: 109,
+                })
+            }
+            other => Ok(other),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn intercompany_income_nets_ignore_closing_entries() {
+        use visibooks_domain::ledger::EntryStatus;
+        let revenue = Uuid::from_u128(1);
+        let receivable = Uuid::from_u128(2);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).expect("date");
+        let line = |account_id, side, amount, entry_type| PostedLine {
+            account_id,
+            side,
+            amount: Cents(amount),
+            date,
+            status: EntryStatus::Posted,
+            entry_type,
+        };
+        let lines = vec![
+            line(receivable, Side::Debit, 10_000, EntryType::Standard),
+            line(revenue, Side::Credit, 10_000, EntryType::Standard),
+            // Year-end close zeroes the revenue account on this company only.
+            line(revenue, Side::Debit, 10_000, EntryType::Closing),
+            line(receivable, Side::Debit, 500, EntryType::Closing),
+        ];
+        let income: HashSet<Uuid> = [revenue].into_iter().collect();
+        let nets = net_debits_by_account(&lines, &income).expect("nets");
+        assert_eq!(nets.get(&revenue).copied(), Some(Cents(-10_000)));
+        // Closing lines on non-income accounts still count.
+        assert_eq!(nets.get(&receivable).copied(), Some(Cents(10_500)));
+    }
 
     #[test]
     fn default_checks_have_unique_names_and_valid_issues() {
