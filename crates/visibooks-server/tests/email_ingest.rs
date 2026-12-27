@@ -245,7 +245,12 @@ async fn inbox_token_get_rotate_delete_permissions_audit_and_revocation() {
     );
 
     // None of inbox_token.* or inbox.ingest appear in MCP tools/list.
-    let list = mcp(&app, &agent_key, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+    let list = mcp(
+        &app,
+        &agent_key,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
         .unwrap()
@@ -909,7 +914,10 @@ async fn own_sending_domain_ignored_file_validation_and_seam_103_stubs() {
         &[
             ("email_from", "receipts@hardware.example"),
             ("email_subject", "Your Hardware Supply receipt"),
-            ("html_body", "<html><body><h1>Receipt</h1><p>Total $42.50</p></body></html>"),
+            (
+                "html_body",
+                "<html><body><h1>Receipt</h1><p>Total $42.50</p></body></html>",
+            ),
         ],
     )
     .await;
@@ -984,10 +992,7 @@ async fn classification_receipts_bill_handoffs_duplicates_headers_and_misrouted_
     assert_eq!(h_arr[0]["email_from"], "vendor@northwind.example");
     assert_eq!(h_arr[0]["email_subject"], "Invoice #4821");
     assert!(h_arr[0]["email_headers"].get("secret_header").is_none());
-    assert_eq!(
-        h_arr[0]["email_headers"]["references"].as_str().unwrap().len(),
-        1000
-    );
+    assert_eq!(h_arr[0]["email_headers"]["references"].as_str().unwrap().len(), 1000);
     assert_eq!(
         h_arr[0]["email_headers"]["forwarded_for"],
         json!(["ap@northwind.example", "ops@cedar.example"])
@@ -1026,7 +1031,11 @@ async fn classification_receipts_bill_handoffs_duplicates_headers_and_misrouted_
             .field("filename", "Inv_260301_from_Metro_Containers.pdf")
             .field("email_from", "billing@metrocontainers.example")
             .field("email_subject", "Document attached")
-            .file("Inv_260301_from_Metro_Containers.pdf", "application/pdf", &inv_abbrev_pdf),
+            .file(
+                "Inv_260301_from_Metro_Containers.pdf",
+                "application/pdf",
+                &inv_abbrev_pdf,
+            ),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -1193,4 +1202,113 @@ async fn classification_receipts_bill_handoffs_duplicates_headers_and_misrouted_
     assert_eq!(final_handoffs["handoffs"].as_array().unwrap().len(), 4);
     let final_receipts = TestApp::ok(app.run(&owner, company, "receipt.list", empty()).await);
     assert_eq!(final_receipts["receipt_documents"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn json_payload_seam_stubs_and_contact_merge_route_reassignment() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    let Some(mut app) = TestApp::new().await else { return };
+    configure_ingest(&mut app);
+
+    // Direct SEAM(#103) and SEAM(#126) stub checks.
+    assert!(visibooks_server::inbox_render::docx_document(&docx_bytes(b"x"), None, None, None).is_none());
+    assert!(
+        visibooks_server::inbox_render::email_body_document(Some("<p>Receipt</p>"), Some("Receipt"), None, None, None)
+            .is_none()
+    );
+    {
+        let mut tx = app.store.begin_unscoped().await.unwrap();
+        assert_eq!(
+            visibooks_server::digest_reply::lookup_company(&mut tx, "dr_abc123456789")
+                .await
+                .unwrap(),
+            None
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    let owner = app.person("Pat Owner").await;
+    let company = app.company(&owner).await;
+    let token = create_token(&app, &owner, company).await;
+
+    let vendor_a = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "contact.create",
+            json!({
+                "name": "Pine Creek Supply LLC",
+                "contact_type": "vendor",
+                "email": "ap@pinecreek.example"
+            }),
+        )
+        .await,
+    );
+    let vendor_a_id = Uuid::parse_str(vendor_a["contact"]["id"].as_str().unwrap()).unwrap();
+
+    let vendor_b = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "contact.create",
+            json!({
+                "name": "Pine Creek Supply (Dup)",
+                "contact_type": "vendor",
+                "email": "billing@pinecreek.example"
+            }),
+        )
+        .await,
+    );
+    let vendor_b_id = Uuid::parse_str(vendor_b["contact"]["id"].as_str().unwrap()).unwrap();
+
+    // JSON webhook request with base64 attachment creates a route row referencing vendor_b_id
+    // and ingests the receipt.
+    let img = png_bytes(b"json-receipt-payload");
+    let req = Request::post(format!("/webhooks/books/email_ingest/{token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(EMAIL_INGEST_SECRET_HEADER, TEST_SECRET)
+        .body(Body::from(
+            json!({
+                "email_from": "billing@pinecreek.example",
+                "email_subject": "Receipt #301",
+                "email_headers": { "message_id": "<json-msg-1@pinecreek.example>" },
+                "file": {
+                    "filename": "receipt.png",
+                    "content_type": "image/png",
+                    "content_base64": BASE64_STANDARD.encode(&img)
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = visibooks_server::router(app.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["kind"], "receipt");
+
+    // Merging vendor_b into vendor_a reassigns `email_ingest_routes.contact_id` cleanly.
+    TestApp::ok(
+        app.confirm(
+            &owner,
+            company,
+            "contact.merge",
+            json!({
+                "survivor_contact_id": vendor_a_id,
+                "merged_contact_id": vendor_b_id
+            }),
+        )
+        .await,
+    );
+
+    let mut tx = app.store.begin(company).await.unwrap();
+    let routed_contact: Option<Uuid> =
+        sqlx::query_scalar("SELECT contact_id FROM email_ingest_routes WHERE message_id = $1")
+            .bind("<json-msg-1@pinecreek.example>")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(routed_contact, Some(vendor_a_id));
+    tx.rollback().await.unwrap();
 }

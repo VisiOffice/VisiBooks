@@ -10,7 +10,7 @@
 //!    when resolved (answers `404` for unknown tokens until `#126` lands).
 //! 3. Company inbox token lookup via `settings::company_for_inbox_token`
 //!    (`404` if unknown/revoked).
-//! 4–9. Delegates to the system-actor command `inbox.ingest` inside a
+//! 4. Steps 4–9: delegates to the system-actor command `inbox.ingest` inside a
 //!    company-scoped RLS transaction.
 
 use std::collections::HashMap;
@@ -132,9 +132,7 @@ pub async fn handle_webhook(
     };
 
     // ── Step 1: Constant-time shared-secret authentication ───────────────────
-    let provided_secret = headers
-        .get(EMAIL_INGEST_SECRET_HEADER)
-        .and_then(|v| v.to_str().ok());
+    let provided_secret = headers.get(EMAIL_INGEST_SECRET_HEADER).and_then(|v| v.to_str().ok());
     if !cfg.verify_secret(provided_secret) {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response();
     }
@@ -355,12 +353,7 @@ async fn handle_digest_reply(
 }
 
 fn parse_webhook_payload(content_type: &str, body: &[u8]) -> Result<ParsedWebhookRequest, String> {
-    let media_type = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let media_type = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
 
     if media_type == "multipart/form-data" {
         let mp = parse_multipart_form_data(content_type, body).map_err(|e| e.to_string())?;
@@ -384,7 +377,9 @@ fn parse_webhook_payload(content_type: &str, body: &[u8]) -> Result<ParsedWebhoo
 
     if media_type == "application/json" {
         let val: Value = serde_json::from_slice(body).map_err(|e| format!("invalid JSON body: {e}"))?;
-        let obj = val.as_object().ok_or_else(|| "JSON body must be an object".to_owned())?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "JSON body must be an object".to_owned())?;
         let route_only = match obj.get("route_only") {
             Some(Value::Bool(b)) => *b,
             Some(Value::String(s)) => parse_bool_field(Some(s)),
@@ -484,7 +479,11 @@ fn parse_timestamp_field(raw: Option<&str>) -> Option<DateTime<Utc>> {
 }
 
 fn internal_error() -> Response {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "Internal error" }))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "Internal error" })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

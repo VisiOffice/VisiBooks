@@ -69,16 +69,10 @@ async fn rotate(cx: &mut Cx<'_>) -> Result<Value, CommandError> {
 
     let record = match existing {
         Some(prev) => {
-            let created = settings::rotate_inbox_token(
-                &mut cx.tx,
-                cx.company_id,
-                prev.id,
-                &raw_token,
-                Some(person_id),
-                cx.now,
-            )
-            .await
-            .map_err(map_inbox_token_error)?;
+            let created =
+                settings::rotate_inbox_token(&mut cx.tx, cx.company_id, prev.id, &raw_token, Some(person_id), cx.now)
+                    .await
+                    .map_err(map_inbox_token_error)?;
             // Never write the raw token, full address or hash to the event log.
             cx.emit(
                 "inbox_token.rotated",

@@ -215,8 +215,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             email_ingest::EMAIL_INGEST_WEBHOOK_PATH,
-            post(email_ingest::handle_webhook)
-                .layer(DefaultBodyLimit::max(email_ingest::MAX_EMAIL_INGEST_BODY_BYTES)),
+            post(email_ingest::handle_webhook).layer(DefaultBodyLimit::max(email_ingest::MAX_EMAIL_INGEST_BODY_BYTES)),
         )
         .merge(payvy_api::routes())
         .merge(books_v1_api::routes());

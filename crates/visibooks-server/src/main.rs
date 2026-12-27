@@ -885,8 +885,8 @@ fn parse_email_ingest(
     let explicit_env = non_empty(args.email_ingest_secret_env.as_deref());
     let secret = match explicit_env {
         Some(env_name) => {
-            let val = read_env(&env_name)
-                .with_context(|| format!("email ingest secret env var {env_name:?} is not set"))?;
+            let val =
+                read_env(&env_name).with_context(|| format!("email ingest secret env var {env_name:?} is not set"))?;
             if val.is_empty() {
                 bail!("email ingest secret env var {env_name:?} must not be empty");
             }

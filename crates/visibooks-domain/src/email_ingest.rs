@@ -20,8 +20,7 @@ use crate::sender_resolution::normalize_sender_address;
 pub const EMAIL_INGEST_SECRET_HEADER: &str = "x-visibooks-email-secret";
 
 /// Word `.docx` MIME type accepted at email ingest (handed to `#103` renderer).
-pub const DOCX_CONTENT_TYPE: &str =
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+pub const DOCX_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 /// Maximum permitted uploaded attachment size at email ingest (20 MiB).
 pub const MAX_EMAIL_INGEST_FILE_BYTES: usize = MAX_ATTACHMENT_BYTES;
@@ -48,11 +47,7 @@ pub const MAX_DIGEST_SUBJECT_CHARS: usize = 300;
 
 /// Default VisiBooks sending domains ignored by step 5 when no explicit
 /// `--email-ingest-own-domains` override is configured.
-pub const DEFAULT_OWN_SENDING_DOMAINS: &[&str] = &[
-    "visibooks.app",
-    "e.visibooks.app",
-    "inbox.visibooks.app",
-];
+pub const DEFAULT_OWN_SENDING_DOMAINS: &[&str] = &["visibooks.app", "e.visibooks.app", "inbox.visibooks.app"];
 
 /// Whitelisted envelope header keys persisted on ingested documents.
 pub const ALLOWED_HEADER_KEYS: &[&str] = &[
@@ -146,10 +141,7 @@ pub struct StoredRouteDecision {
 pub enum RouteResolution {
     /// Persist a new decision (when `message_id` is present) and return
     /// `{ route: "payvy", forward_to }` (HTTP 200 if `route_only`, HTTP 409 otherwise).
-    DecidedPayvy {
-        forward_to: String,
-        newly_decided: bool,
-    },
+    DecidedPayvy { forward_to: String, newly_decided: bool },
     /// Persist a new decision (when `message_id` is present) and either return
     /// HTTP 200 `{ route: "visibooks" }` (if `route_only`) or proceed with local intake.
     DecidedVisibooks { newly_decided: bool },
@@ -200,10 +192,7 @@ pub fn evaluate_route_decision(
     }
 
     match live_route {
-        IngestRoute::Payvy => match company_payvy_inbound_address
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        IngestRoute::Payvy => match company_payvy_inbound_address.map(str::trim).filter(|s| !s.is_empty()) {
             Some(addr) => RouteResolution::DecidedPayvy {
                 forward_to: addr.to_owned(),
                 newly_decided: true,
@@ -260,7 +249,10 @@ pub fn sanitize_email_headers(raw: &Value) -> Value {
                 );
             }
         } else if let Some(s) = value_as_non_blank_string(val) {
-            out.insert(key.to_owned(), Value::String(truncate_chars(&s, MAX_HEADER_VALUE_CHARS)));
+            out.insert(
+                key.to_owned(),
+                Value::String(truncate_chars(&s, MAX_HEADER_VALUE_CHARS)),
+            );
         }
     }
     Value::Object(out)
@@ -553,10 +545,7 @@ pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
         };
         if k.trim().eq_ignore_ascii_case("boundary") {
             let raw = v.trim();
-            let unquoted = raw
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(raw);
+            let unquoted = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw);
             if !unquoted.is_empty() && unquoted.len() <= 200 {
                 return Some(unquoted.to_owned());
             }
@@ -616,18 +605,18 @@ pub fn parse_multipart_form_data(content_type: &str, body: &[u8]) -> Result<Pars
         };
 
         let part_bytes = &body[body_start..part_end];
-        let (name, filename, part_ct) = parse_part_headers(header_str)?;
+        let part_headers = parse_part_headers(header_str)?;
 
-        if let Some(field_name) = name {
+        if let Some(field_name) = part_headers.name {
             if field_name == "file" {
                 parsed.file = Some(MultipartFile {
-                    filename,
-                    content_type: part_ct,
+                    filename: part_headers.filename,
+                    content_type: part_headers.content_type,
                     bytes: part_bytes.to_vec(),
                 });
             } else {
-                let text = std::str::from_utf8(part_bytes)
-                    .map_err(|_| MultipartError::NonUtf8Field(field_name.clone()))?;
+                let text =
+                    std::str::from_utf8(part_bytes).map_err(|_| MultipartError::NonUtf8Field(field_name.clone()))?;
                 parsed.fields.push((field_name, text.to_owned()));
             }
         }
@@ -645,7 +634,13 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_part_headers(headers: &str) -> Result<(Option<String>, Option<String>, Option<String>), MultipartError> {
+struct PartHeaders {
+    name: Option<String>,
+    filename: Option<String>,
+    content_type: Option<String>,
+}
+
+fn parse_part_headers(headers: &str) -> Result<PartHeaders, MultipartError> {
     let mut name = None;
     let mut filename = None;
     let mut content_type = None;
@@ -675,7 +670,11 @@ fn parse_part_headers(headers: &str) -> Result<(Option<String>, Option<String>, 
         }
     }
 
-    Ok((name, filename, content_type))
+    Ok(PartHeaders {
+        name,
+        filename,
+        content_type,
+    })
 }
 
 fn unquote_header_param(raw: &str) -> String {
@@ -787,11 +786,7 @@ mod tests {
             forward_to: Some("northwind@in.payvy.example".into()),
         };
         assert_eq!(
-            evaluate_route_decision(
-                Some(&stored_payvy),
-                Some(ApOwner::Payvy),
-                Some("new@in.payvy.example")
-            ),
+            evaluate_route_decision(Some(&stored_payvy), Some(ApOwner::Payvy), Some("new@in.payvy.example")),
             RouteResolution::DecidedPayvy {
                 forward_to: "northwind@in.payvy.example".into(),
                 newly_decided: false,
@@ -931,7 +926,9 @@ mod tests {
     #[test]
     fn parses_multipart_form_data_preserving_binary_bytes() {
         let boundary = "----VisiTestBoundary123";
-        let binary_pdf: Vec<u8> = vec![b'%', b'P', b'D', b'F', b'-', b'1', b'.', b'4', b'\n', 0x00, 0xFF, 0xFE, b'\r', b'\n', 0x80];
+        let binary_pdf: Vec<u8> = vec![
+            b'%', b'P', b'D', b'F', b'-', b'1', b'.', b'4', b'\n', 0x00, 0xFF, 0xFE, b'\r', b'\n', 0x80,
+        ];
         let mut body = Vec::new();
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         body.extend_from_slice(b"Content-Disposition: form-data; name=\"email_from\"\r\n\r\n");
