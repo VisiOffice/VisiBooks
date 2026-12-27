@@ -372,8 +372,15 @@ async fn process_due_as_system(
         .await?;
 
         if step.offset_days > 0 {
-            // SEAM(push): Mobile push notification ("mobile_invoice_overdue")
-            // for overdue reminder steps is out of scope for #79.
+            crate::notifications::enqueue_invoice_overdue_push_in_tx(
+                cx,
+                inv.id,
+                Some(contact.name.as_str()),
+                inv.balance_due_cents,
+                &inv.currency,
+                Some(step.severity.as_str()),
+            )
+            .await?;
         }
 
         if !cx.preview {

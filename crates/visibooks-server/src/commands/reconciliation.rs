@@ -1227,6 +1227,14 @@ async fn void_reconciliation(cx: &mut Cx<'_>, input: ById) -> Result<Value, Comm
             }),
         )
         .await?;
+        crate::notifications::enqueue_period_reopened_in_tx(
+            cx,
+            period_after.id,
+            &period_after.name,
+            period_after.start_date,
+            period_after.end_date,
+        )
+        .await?;
     }
 
     let account = accounts::get_by_id(&mut cx.tx, voided.account_id)
@@ -1410,6 +1418,25 @@ pub(crate) async fn invalidate_on_journal_reversal(
                 }),
             )
             .await?;
+
+            let account_name = accounts::get_by_id(&mut cx.tx, recon.account_id)
+                .await?
+                .map(|a| a.name)
+                .unwrap_or_else(|| "Account".to_owned());
+            let period_name = periods::get(&mut cx.tx, recon.period_id)
+                .await?
+                .map(|p| p.name)
+                .unwrap_or_else(|| "Period".to_owned());
+            crate::notifications::enqueue_recon_invalidated_in_tx(
+                cx,
+                recon.id,
+                recon.account_id,
+                &account_name,
+                recon.period_id,
+                &period_name,
+                primary.as_str(),
+            )
+            .await?;
         }
     }
 
@@ -1479,6 +1506,17 @@ pub(crate) async fn invalidate_on_period_reopen(
                 "reopened_period_id": period.id,
                 "stale_reason": primary,
             }),
+        )
+        .await?;
+
+        crate::notifications::enqueue_recon_invalidated_in_tx(
+            cx,
+            summary.id,
+            summary.account_id,
+            &summary.account_name,
+            summary.period_id,
+            &period.name,
+            primary.as_str(),
         )
         .await?;
 

@@ -190,6 +190,11 @@ pub enum OutboxDispatchKind {
         contact_id: Uuid,
         contact_name: String,
     },
+    /// Transactional notification email (period closed/reopened, recon
+    /// invalidated, owner/customer online payment notice). Non-fatal: delivery
+    /// errors are persisted in `email_outbox` and `notification_deliveries` and
+    /// never fail the already-committed command.
+    NotificationEmail,
 }
 
 /// Summary of one [`process_due_outbox`] pass.
@@ -227,6 +232,7 @@ pub async fn deliver_outbox_row(
             &claimed,
             "missing serialized email payload on outbox row",
             false,
+            &[],
             now,
             actor,
         )
@@ -241,6 +247,7 @@ pub async fn deliver_outbox_row(
                 &claimed,
                 &format!("corrupt serialized email payload: {err}"),
                 false,
+                &[],
                 now,
                 actor,
             )
@@ -250,11 +257,13 @@ pub async fn deliver_outbox_row(
 
     // Step 2b: Re-check installation-wide suppressions right before sending
     // (protects retries if a bounce/complaint arrived during backoff).
+    let mut suppressed_on_send = Vec::new();
     {
         let mut check_tx = state.store.begin_unscoped().await?;
         let filtered = filter_suppressed_recipients(&mut check_tx, &outbound.to, &outbound.cc, &outbound.bcc).await?;
         check_tx.rollback().await.ok();
         if !filtered.suppressed.is_empty() {
+            suppressed_on_send = filtered.suppressed.clone();
             outbound.to = filtered.to;
             outbound.cc = filtered.cc;
             outbound.bcc = filtered.bcc;
@@ -263,7 +272,17 @@ pub async fn deliver_outbox_row(
                     "recipient_suppressed: all recipients are suppressed ({})",
                     filtered.suppressed.join(", ")
                 );
-                return finalize_permanent_failure(state, company_id, &claimed, &err_msg, true, now, actor).await;
+                return finalize_permanent_failure(
+                    state,
+                    company_id,
+                    &claimed,
+                    &err_msg,
+                    true,
+                    &suppressed_on_send,
+                    now,
+                    actor,
+                )
+                .await;
             }
         }
     }
@@ -273,6 +292,20 @@ pub async fn deliver_outbox_row(
         Ok(receipt) => {
             let mut tx = state.store.begin(company_id).await?;
             mail_store::mark_outbox_sent(&mut tx, outbox_id, &receipt.message_id, now).await?;
+            if let Some(ref notif_ctx) = claimed.notification_context {
+                crate::notifications::record_email_outbox_delivery_outcomes(
+                    &mut tx,
+                    company_id,
+                    outbox_id,
+                    notif_ctx,
+                    visibooks_domain::notification::NotificationDeliveryOutcome::Sent,
+                    None,
+                    &suppressed_on_send,
+                    Some(&receipt.message_id),
+                    now,
+                )
+                .await?;
+            }
             let mut emitted_event_id = None;
             if claimed.related_record_type.as_deref() == Some("invoice")
                 && let Some(inv_id) = claimed.related_record_id
@@ -327,17 +360,29 @@ pub async fn deliver_outbox_row(
         }
         Err(err) => {
             let err_msg = err.to_string();
-            finalize_permanent_failure(state, company_id, &claimed, &err_msg, false, now, actor).await
+            finalize_permanent_failure(
+                state,
+                company_id,
+                &claimed,
+                &err_msg,
+                false,
+                &suppressed_on_send,
+                now,
+                actor,
+            )
+            .await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_permanent_failure(
     state: &AppState,
     company_id: Uuid,
     claimed: &mail_store::EmailOutboxRow,
     err_msg: &str,
     suppressed: bool,
+    suppressed_emails: &[String],
     now: DateTime<Utc>,
     actor: &DeliveryActor,
 ) -> anyhow::Result<OutboxDeliveryOutcome> {
@@ -345,6 +390,26 @@ async fn finalize_permanent_failure(
     mail_store::mark_outbox_failed(&mut tx, claimed.id, err_msg, now).await?;
     if let Some(sent_date) = claimed.sent_date {
         mail_store::refund_daily_cap(&mut tx, company_id, sent_date, now).await?;
+    }
+    if let Some(ref notif_ctx) = claimed.notification_context {
+        let outcome = if suppressed {
+            visibooks_domain::notification::NotificationDeliveryOutcome::Skipped
+        } else {
+            visibooks_domain::notification::NotificationDeliveryOutcome::Failed
+        };
+        let reason = if suppressed { "recipient_suppressed" } else { err_msg };
+        crate::notifications::record_email_outbox_delivery_outcomes(
+            &mut tx,
+            company_id,
+            claimed.id,
+            notif_ctx,
+            outcome,
+            Some(reason),
+            suppressed_emails,
+            None,
+            now,
+        )
+        .await?;
     }
     let mut emitted_event_id = None;
     if claimed.related_record_type.as_deref() == Some("invoice")
@@ -866,6 +931,19 @@ pub(crate) async fn dispatch_post_commit_outbox(
                     OutboxDeliveryOutcome::AlreadyHandled => {}
                 }
             }
+            OutboxDispatchKind::NotificationEmail => match outcome {
+                OutboxDeliveryOutcome::Sent { .. }
+                | OutboxDeliveryOutcome::QueuedRetry { .. }
+                | OutboxDeliveryOutcome::AlreadyHandled => {}
+                OutboxDeliveryOutcome::Failed { error, .. } => {
+                    tracing::warn!(
+                        company_id = %company_id,
+                        outbox_id = %dispatch.outbox_id,
+                        error = %error,
+                        "notification email delivery failed"
+                    );
+                }
+            },
         }
     }
 

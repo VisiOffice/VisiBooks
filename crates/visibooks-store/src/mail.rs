@@ -46,6 +46,7 @@ pub struct EmailOutboxRow {
     pub complained_at: Option<DateTime<Utc>>,
     pub last_event_type: Option<String>,
     pub last_event_at: Option<DateTime<Utc>>,
+    pub notification_context: Option<Value>,
 }
 
 /// Input payload for inserting a row into `email_outbox`.
@@ -101,7 +102,7 @@ pub struct EmailSuppression {
 const OUTBOX_COLS: &str = "id, company_id, kind, recipients, from_address, subject, related_record_type, \
     related_record_id, status, error, provider_message_id, sent_at, created_at, updated_at, \
     attempts, max_attempts, last_attempt_at, next_attempt_at, payload, sent_date, auto_send, attach_pdf, \
-    delivery_status, delivered_at, bounced_at, complained_at, last_event_type, last_event_at";
+    delivery_status, delivered_at, bounced_at, complained_at, last_event_type, last_event_at, notification_context";
 
 fn outbox_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<EmailOutboxRow> {
     let raw_kind: &str = r.get("kind");
@@ -146,6 +147,7 @@ fn outbox_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<EmailOutboxRow> 
         complained_at: r.get("complained_at"),
         last_event_type: r.get("last_event_type"),
         last_event_at: r.get("last_event_at"),
+        notification_context: r.get("notification_context"),
     })
 }
 
@@ -225,6 +227,52 @@ pub async fn enqueue_outbox(
         .bind(entry.sent_date)
         .bind(entry.auto_send)
         .bind(entry.attach_pdf)
+        .fetch_one(&mut **tx)
+        .await?;
+    outbox_from_row(&row)
+}
+
+/// Enqueues a `pending` notification email in `email_outbox` with structured
+/// `notification_context` so post-commit and retry delivery writes final
+/// `notification_deliveries` rows.
+pub async fn enqueue_notification_outbox(
+    tx: &mut Tx,
+    company_id: Uuid,
+    entry: QueuedOutboxEntry<'_>,
+    notification_context: &Value,
+    now: DateTime<Utc>,
+) -> anyhow::Result<EmailOutboxRow> {
+    let id = new_id();
+    let max_attempts = entry.max_attempts.unwrap_or(DEFAULT_MAX_OUTBOX_ATTEMPTS).max(1);
+    let sql = format!(
+        "INSERT INTO email_outbox ( \
+             id, company_id, kind, recipients, from_address, subject, \
+             related_record_type, related_record_id, status, \
+             attempts, max_attempts, next_attempt_at, payload, sent_date, \
+             auto_send, attach_pdf, notification_context, created_at, updated_at \
+         ) VALUES ( \
+             $1, $2, $3, $4, $5, $6, \
+             $7, $8, 'pending', \
+             0, $9, $10, $11, $12, \
+             $13, $14, $15, $10, $10 \
+         ) RETURNING {OUTBOX_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(entry.kind.as_str())
+        .bind(entry.recipients)
+        .bind(entry.from_address)
+        .bind(entry.subject)
+        .bind(entry.related_record_type)
+        .bind(entry.related_record_id)
+        .bind(max_attempts)
+        .bind(now)
+        .bind(entry.payload)
+        .bind(entry.sent_date)
+        .bind(entry.auto_send)
+        .bind(entry.attach_pdf)
+        .bind(notification_context)
         .fetch_one(&mut **tx)
         .await?;
     outbox_from_row(&row)

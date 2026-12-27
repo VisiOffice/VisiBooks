@@ -23,7 +23,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::account::{self as domain_account, AccountSubType, AccountType, NormalBalance};
 use visibooks_domain::commands::{CommandSpec, RiskTier};
 use visibooks_domain::invoice::InvoiceStatus;
-use visibooks_domain::mail::{self, OutboxStatus, format_money};
+use visibooks_domain::mail::{self, format_money};
+use visibooks_domain::notification::NotificationType;
 use visibooks_domain::payment::{PaymentMethod, PaymentStatus};
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_domain::public_invoice::{
@@ -37,7 +38,6 @@ use visibooks_domain::stripe_connect::{
     stripe_fee_description,
 };
 use visibooks_store::accounts::{self, NewAccount};
-use visibooks_store::mail::{self as mail_store, CapAttempt, NewOutboxEntry};
 use visibooks_store::stripe_connect as store_connect;
 use visibooks_store::{access, contacts, invoices, payments, settings};
 
@@ -53,11 +53,6 @@ static STRIPE_CHECKOUT_WEBHOOK_SPEC: CommandSpec = CommandSpec {
     permission: Permission::Post,
     input_schema: "{}",
 };
-
-struct QueuedEmail {
-    payment_id: Uuid,
-    email: OutboundEmail,
-}
 
 struct PrefetchedStripeInfo {
     method: PaymentMethod,
@@ -147,9 +142,9 @@ pub async fn handle_checkout_event(state: &AppState, event: &StripeWebhookEvent,
     };
 
     // 3. Apply event dedupe + payment mutations atomically through the existing
-    //    payment command handlers under Actor::System.
-    let queued_emails = std::sync::Arc::new(std::sync::Mutex::new(Vec::<QueuedEmail>::new()));
-    let queued_ref = queued_emails.clone();
+    //    payment command handlers under Actor::System. Notification emails and
+    //    mobile pushes are enqueued inside the transaction and delivered after
+    //    commit by `commands::run_spec`.
     let event_clone = event.clone();
     let session_clone = session.clone();
 
@@ -177,7 +172,7 @@ pub async fn handle_checkout_event(state: &AppState, event: &StripeWebhookEvent,
                     ));
                 }
 
-                let (outcome, emails) = match event_clone.event_type.as_str() {
+                let outcome = match event_clone.event_type.as_str() {
                     "checkout.session.completed" => {
                         apply_checkout_completed(cx, &event_clone, &session_clone, prefetched).await?
                     }
@@ -187,10 +182,9 @@ pub async fn handle_checkout_event(state: &AppState, event: &StripeWebhookEvent,
                     "checkout.session.async_payment_failed" => {
                         apply_async_payment_failed(cx, &event_clone, &session_clone).await?
                     }
-                    _ => (json!({ "ignored": "unsupported_event" }), Vec::new()),
+                    _ => json!({ "ignored": "unsupported_event" }),
                 };
 
-                *queued_ref.lock().unwrap_or_else(|e| e.into_inner()) = emails;
                 Ok(outcome)
             })
         },
@@ -211,13 +205,6 @@ pub async fn handle_checkout_event(state: &AppState, event: &StripeWebhookEvent,
             return internal_error();
         }
     };
-
-    // 4. Dispatch queued notification emails after the payment transaction has
-    //    committed so mail transport errors never roll back a customer payment.
-    let emails = std::mem::take(&mut *queued_emails.lock().unwrap_or_else(|e| e.into_inner()));
-    if !emails.is_empty() {
-        dispatch_webhook_emails(state, company_id, emails, now).await;
-    }
 
     let payment_id = outcome
         .get("payment_id")
@@ -390,7 +377,7 @@ async fn apply_checkout_completed(
     event: &StripeWebhookEvent,
     session: &StripeCheckoutSessionEvent,
     prefetched: PrefetchedStripeInfo,
-) -> Result<(Value, Vec<QueuedEmail>), CommandError> {
+) -> Result<Value, CommandError> {
     let Some(invoice_id) = session.invoice_id else {
         return emit_ignored(cx, event, session, "missing_invoice_id", None).await;
     };
@@ -472,11 +459,11 @@ async fn apply_checkout_completed(
     let from_email = cx.mailer.config().from_email.clone();
     let customer_recipients = contact_recipients(contact.as_ref());
     let contact_name = contact.as_ref().map(|c| c.name.as_str()).unwrap_or("Customer");
-    let mut queued = Vec::new();
 
     if async_payment {
         // ACH: stays pending until `checkout.session.async_payment_succeeded` or
-        // `checkout.session.async_payment_failed`. Notify customer + owners/admins.
+        // `checkout.session.async_payment_failed`. Notify customer + owners/admins
+        // (honoring preferences and suppression list via `notifications::recipients`).
         if !customer_recipients.is_empty() {
             let rendered = build_payment_initiated_email(
                 &PaymentStatusEmailInput {
@@ -489,41 +476,29 @@ async fn apply_checkout_completed(
                 },
                 customer_recipients,
             );
-            queued.push(QueuedEmail {
-                payment_id,
-                email: into_outbound(rendered),
-            });
+            crate::notifications::enqueue_customer_payment_email_in_tx(cx, payment_id, into_outbound(rendered)).await?;
         }
-        let owner_recipients = owner_and_admin_recipients(cx).await?;
-        if !owner_recipients.is_empty() {
-            let rendered = build_owner_payment_notification_email(
-                &OwnerPaymentNotificationInput {
-                    from_email: &from_email,
-                    invoice_number: &inv_number,
-                    contact_name,
-                    amount_cents: gross,
-                    overpayment_cents: Cents::ZERO,
-                    currency: &inv.currency,
-                    method,
-                    status: OwnerPaymentNoticeStatus::Initiated,
-                },
-                owner_recipients,
-            );
-            queued.push(QueuedEmail {
-                payment_id,
-                email: into_outbound(rendered),
-            });
-        }
+        crate::notifications::enqueue_owner_payment_notification_in_tx(
+            cx,
+            NotificationType::PaymentInitiated,
+            payment_id,
+            Some(inv.id),
+            &inv_number,
+            contact_name,
+            gross,
+            Cents::ZERO,
+            &inv.currency,
+            method,
+            OwnerPaymentNoticeStatus::Initiated,
+        )
+        .await?;
 
-        return Ok((
-            json!({
-                "payment_id": payment_id,
-                "status": "pending",
-                "applied_cents": 0,
-                "overpayment_cents": 0,
-            }),
-            queued,
-        ));
+        return Ok(json!({
+            "payment_id": payment_id,
+            "status": "pending",
+            "applied_cents": 0,
+            "overpayment_cents": 0,
+        }));
     }
 
     // Card (or immediately paid): apply min(gross, current_balance) via
@@ -582,19 +557,15 @@ async fn apply_checkout_completed(
         split.excess_cents,
         method,
         Some(&payment_reference),
-        &mut queued,
     )
     .await?;
 
-    Ok((
-        json!({
-            "payment_id": payment_id,
-            "status": "confirmed",
-            "applied_cents": split.apply_cents,
-            "overpayment_cents": split.excess_cents,
-        }),
-        queued,
-    ))
+    Ok(json!({
+        "payment_id": payment_id,
+        "status": "confirmed",
+        "applied_cents": split.apply_cents,
+        "overpayment_cents": split.excess_cents,
+    }))
 }
 
 async fn apply_async_payment_succeeded(
@@ -602,7 +573,7 @@ async fn apply_async_payment_succeeded(
     event: &StripeWebhookEvent,
     session: &StripeCheckoutSessionEvent,
     prefetched: PrefetchedStripeInfo,
-) -> Result<(Value, Vec<QueuedEmail>), CommandError> {
+) -> Result<Value, CommandError> {
     let Some(payment_row) =
         payments::find_by_processor_id(&mut cx.tx, STRIPE_CONNECT_PROCESSOR_NAME, &session.id).await?
     else {
@@ -715,7 +686,6 @@ async fn apply_async_payment_succeeded(
     let from_email = cx.mailer.config().from_email.clone();
     let customer_recipients = contact_recipients(contact.as_ref());
     let contact_name = contact.as_ref().map(|c| c.name.as_str()).unwrap_or("Customer");
-    let mut queued = Vec::new();
 
     queue_receipt_and_overpayment_emails(
         cx,
@@ -731,26 +701,22 @@ async fn apply_async_payment_succeeded(
         split.excess_cents,
         payment_row.method,
         payment_row.payment_reference.as_deref(),
-        &mut queued,
     )
     .await?;
 
-    Ok((
-        json!({
-            "payment_id": payment_row.id,
-            "status": "confirmed",
-            "applied_cents": split.apply_cents,
-            "overpayment_cents": split.excess_cents,
-        }),
-        queued,
-    ))
+    Ok(json!({
+        "payment_id": payment_row.id,
+        "status": "confirmed",
+        "applied_cents": split.apply_cents,
+        "overpayment_cents": split.excess_cents,
+    }))
 }
 
 async fn apply_async_payment_failed(
     cx: &mut Cx<'_>,
     event: &StripeWebhookEvent,
     session: &StripeCheckoutSessionEvent,
-) -> Result<(Value, Vec<QueuedEmail>), CommandError> {
+) -> Result<Value, CommandError> {
     let Some(payment_row) =
         payments::find_by_processor_id(&mut cx.tx, STRIPE_CONNECT_PROCESSOR_NAME, &session.id).await?
     else {
@@ -815,7 +781,6 @@ async fn apply_async_payment_failed(
     )
     .await?;
 
-    let mut queued = Vec::new();
     if let Some(ref inv_num) = inv_number {
         let company_name = load_company_name(cx).await?;
         let from_email = cx.mailer.config().from_email.clone();
@@ -832,40 +797,29 @@ async fn apply_async_payment_failed(
                 },
                 customer_recipients,
             );
-            queued.push(QueuedEmail {
-                payment_id: payment_row.id,
-                email: into_outbound(rendered),
-            });
+            crate::notifications::enqueue_customer_payment_email_in_tx(cx, payment_row.id, into_outbound(rendered))
+                .await?;
         }
-        let owner_recipients = owner_and_admin_recipients(cx).await?;
-        if !owner_recipients.is_empty() {
-            let rendered = build_owner_payment_notification_email(
-                &OwnerPaymentNotificationInput {
-                    from_email: &from_email,
-                    invoice_number: inv_num,
-                    contact_name,
-                    amount_cents: payment_row.amount_cents,
-                    overpayment_cents: Cents::ZERO,
-                    currency: &payment_row.currency,
-                    method: payment_row.method,
-                    status: OwnerPaymentNoticeStatus::Failed,
-                },
-                owner_recipients,
-            );
-            queued.push(QueuedEmail {
-                payment_id: payment_row.id,
-                email: into_outbound(rendered),
-            });
-        }
+        crate::notifications::enqueue_owner_payment_notification_in_tx(
+            cx,
+            NotificationType::PaymentFailed,
+            payment_row.id,
+            inv.as_ref().map(|i| i.id),
+            inv_num,
+            contact_name,
+            payment_row.amount_cents,
+            Cents::ZERO,
+            &payment_row.currency,
+            payment_row.method,
+            OwnerPaymentNoticeStatus::Failed,
+        )
+        .await?;
     }
 
-    Ok((
-        json!({
-            "payment_id": payment_row.id,
-            "status": "void",
-        }),
-        queued,
-    ))
+    Ok(json!({
+        "payment_id": payment_row.id,
+        "status": "void",
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -883,7 +837,6 @@ async fn queue_receipt_and_overpayment_emails(
     excess_cents: Cents,
     method: PaymentMethod,
     payment_reference: Option<&str>,
-    queued: &mut Vec<QueuedEmail>,
 ) -> Result<(), CommandError> {
     if !customer_recipients.is_empty() {
         let applied_slice = if apply_cents.is_positive() {
@@ -909,10 +862,7 @@ async fn queue_receipt_and_overpayment_emails(
             },
             customer_recipients,
         );
-        queued.push(QueuedEmail {
-            payment_id,
-            email: into_outbound(rendered),
-        });
+        crate::notifications::enqueue_customer_payment_email_in_tx(cx, payment_id, into_outbound(rendered)).await?;
     }
 
     if excess_cents.is_positive() {
@@ -931,10 +881,7 @@ async fn queue_receipt_and_overpayment_emails(
                 },
                 owner_recipients,
             );
-            queued.push(QueuedEmail {
-                payment_id,
-                email: into_outbound(rendered),
-            });
+            crate::notifications::enqueue_customer_payment_email_in_tx(cx, payment_id, into_outbound(rendered)).await?;
         }
     }
 
@@ -1003,7 +950,7 @@ async fn emit_ignored(
     session: &StripeCheckoutSessionEvent,
     reason: &'static str,
     payment_id: Option<Uuid>,
-) -> Result<(Value, Vec<QueuedEmail>), CommandError> {
+) -> Result<Value, CommandError> {
     cx.emit(
         "stripe_connect.webhook_ignored",
         payment_id.or(session.invoice_id),
@@ -1016,7 +963,7 @@ async fn emit_ignored(
         }),
     )
     .await?;
-    Ok((json!({ "ignored": reason, "payment_id": payment_id }), Vec::new()))
+    Ok(json!({ "ignored": reason, "payment_id": payment_id }))
 }
 
 async fn load_company_name(cx: &mut Cx<'_>) -> Result<String, CommandError> {
@@ -1066,104 +1013,6 @@ fn extract_payment_id(value: &Value) -> Result<Uuid, CommandError> {
         .and_then(Value::as_str)
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| CommandError::Internal(anyhow::anyhow!("payment.record did not return payment.id")))
-}
-
-async fn dispatch_webhook_emails(state: &AppState, company_id: Uuid, emails: Vec<QueuedEmail>, now: DateTime<Utc>) {
-    let cap = mail::daily_email_cap_for_plan(None);
-    let sent_date = now.date_naive();
-
-    for item in emails {
-        let Ok(mut tx) = state.store.begin(company_id).await else {
-            tracing::warn!(company_id = %company_id, payment_id = %item.payment_id, "failed to open tx for payment email");
-            continue;
-        };
-
-        let cap_attempt = match mail_store::try_consume_daily_cap(&mut tx, company_id, sent_date, cap, now).await {
-            Ok(a) => a,
-            Err(err) => {
-                tx.rollback().await.ok();
-                tracing::warn!(error = ?err, company_id = %company_id, "failed checking daily email cap");
-                continue;
-            }
-        };
-
-        if matches!(cap_attempt, CapAttempt::Exceeded { .. }) {
-            let _ = mail_store::record_outbox(
-                &mut tx,
-                company_id,
-                NewOutboxEntry {
-                    kind: item.email.kind,
-                    recipients: &item.email.to,
-                    from_address: &item.email.from,
-                    subject: &item.email.subject,
-                    related_record_type: Some("payment"),
-                    related_record_id: Some(item.payment_id),
-                    status: OutboxStatus::SkippedDailyCap,
-                    error: Some("daily email limit reached"),
-                    provider_message_id: None,
-                    sent_at: None,
-                },
-                now,
-            )
-            .await;
-            let _ = tx.commit().await;
-            continue;
-        }
-
-        match state.mailer.send(&item.email).await {
-            Ok(receipt) => {
-                let _ = mail_store::record_outbox(
-                    &mut tx,
-                    company_id,
-                    NewOutboxEntry {
-                        kind: item.email.kind,
-                        recipients: &item.email.to,
-                        from_address: &item.email.from,
-                        subject: &item.email.subject,
-                        related_record_type: Some("payment"),
-                        related_record_id: Some(item.payment_id),
-                        status: OutboxStatus::Sent,
-                        error: None,
-                        provider_message_id: Some(&receipt.message_id),
-                        sent_at: Some(now),
-                    },
-                    now,
-                )
-                .await;
-                let _ = tx.commit().await;
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                let _ = mail_store::refund_daily_cap(&mut tx, company_id, sent_date, now).await;
-                let _ = mail_store::record_outbox(
-                    &mut tx,
-                    company_id,
-                    NewOutboxEntry {
-                        kind: item.email.kind,
-                        recipients: &item.email.to,
-                        from_address: &item.email.from,
-                        subject: &item.email.subject,
-                        related_record_type: Some("payment"),
-                        related_record_id: Some(item.payment_id),
-                        status: OutboxStatus::Failed,
-                        error: Some(&err_msg),
-                        provider_message_id: None,
-                        sent_at: None,
-                    },
-                    now,
-                )
-                .await;
-                let _ = tx.commit().await;
-                tracing::warn!(
-                    company_id = %company_id,
-                    payment_id = %item.payment_id,
-                    kind = %item.email.kind,
-                    error = %err_msg,
-                    "failed to send Stripe Connect payment notification email"
-                );
-            }
-        }
-    }
 }
 
 fn duplicate_ok(event: &StripeWebhookEvent) -> Response {

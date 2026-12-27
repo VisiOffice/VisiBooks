@@ -694,12 +694,6 @@ pub fn build_owner_payment_notification_email(
     let from = mail::format_books_from("", input.from_email);
 
     let safe_number = sanitize_header_display_name(number);
-    let subject = match input.status {
-        OwnerPaymentNoticeStatus::Initiated => format!("Payment initiated: Invoice {safe_number} — {amount}"),
-        OwnerPaymentNoticeStatus::Received => format!("Payment received: Invoice {safe_number} — {amount}"),
-        OwnerPaymentNoticeStatus::Failed => format!("Payment failed: Invoice {safe_number} — {amount}"),
-    };
-
     let lead = match input.status {
         OwnerPaymentNoticeStatus::Initiated => format!("An ACH payment has been initiated for Invoice {number}."),
         OwnerPaymentNoticeStatus::Received => {
@@ -707,41 +701,70 @@ pub fn build_owner_payment_notification_email(
         }
         OwnerPaymentNoticeStatus::Failed => format!("A payment has failed for Invoice {number}."),
     };
+    let subject_tpl = match input.status {
+        OwnerPaymentNoticeStatus::Initiated => "Payment initiated: Invoice {{ invoice_number }} — {{ amount }}",
+        OwnerPaymentNoticeStatus::Received => "Payment received: Invoice {{ invoice_number }} — {{ amount }}",
+        OwnerPaymentNoticeStatus::Failed => "Payment failed: Invoice {{ invoice_number }} — {{ amount }}",
+    };
 
-    let mut text_body = format!(
-        "Payment {}\n\n{lead}\n\n  Amount:   {amount}\n  Invoice:  {number}\n  Customer: {contact}\n  Method:   {method}\n  Status:   {}\n",
-        input.status.title(),
-        input.status.title()
+    let mut text_vals = std::collections::HashMap::new();
+    text_vals.insert("status_title", input.status.title().to_owned());
+    text_vals.insert("lead", lead.clone());
+    text_vals.insert("amount", amount.clone());
+    text_vals.insert("invoice_number", number.to_owned());
+    text_vals.insert("safe_invoice_number", safe_number);
+    text_vals.insert("contact_name", contact.to_owned());
+    text_vals.insert("method", method.to_owned());
+
+    let mut subject_vals = std::collections::HashMap::new();
+    subject_vals.insert("invoice_number", text_vals["safe_invoice_number"].clone());
+    subject_vals.insert("amount", amount.clone());
+    let subject = mail::render_merge_template(subject_tpl, &subject_vals);
+
+    let mut text_body = mail::render_merge_template(
+        "Payment {{ status_title }}\n\n{{ lead }}\n\n  Amount:   {{ amount }}\n  Invoice:  {{ invoice_number }}\n  Customer: {{ contact_name }}\n  Method:   {{ method }}\n  Status:   {{ status_title }}\n",
+        &text_vals,
     );
     if input.overpayment_cents.is_positive() {
-        let excess = format_money(input.overpayment_cents, input.currency);
-        text_body.push_str(&format!(
-            "\nNote: Overpayment of {excess} recorded as unapplied credit.\n"
+        let mut over_vals = std::collections::HashMap::new();
+        over_vals.insert("excess", format_money(input.overpayment_cents, input.currency));
+        text_body.push_str(&mail::render_merge_template(
+            "\nNote: Overpayment of {{ excess }} recorded as unapplied credit.\n",
+            &over_vals,
         ));
     }
     text_body.push_str("\n--\nVisiBooks payment notification.\n");
 
-    let esc_lead = escape_html(&lead);
-    let esc_number = escape_html(number);
-    let esc_contact = escape_html(contact);
-    let esc_amount = escape_html(&amount);
     let overpayment_html = if input.overpayment_cents.is_positive() {
-        format!(
-            "<p><strong>Note:</strong> Overpayment of {} recorded as unapplied credit.</p>",
-            escape_html(&format_money(input.overpayment_cents, input.currency))
+        let mut over_vals = std::collections::HashMap::new();
+        over_vals.insert(
+            "excess",
+            escape_html(&format_money(input.overpayment_cents, input.currency)),
+        );
+        mail::render_merge_template(
+            "<p><strong>Note:</strong> Overpayment of {{ excess }} recorded as unapplied credit.</p>",
+            &over_vals,
         )
     } else {
         String::new()
     };
 
-    let html_body = format!(
-        "<h1>Payment {}</h1>\
-         <p>{esc_lead}</p>\
-         <p>Amount: {esc_amount}<br>Invoice: {esc_number}<br>Customer: {esc_contact}<br>Method: {method}<br>Status: {}</p>\
-         {overpayment_html}\
+    let mut html_vals = std::collections::HashMap::new();
+    html_vals.insert("status_title", escape_html(input.status.title()));
+    html_vals.insert("lead", escape_html(&lead));
+    html_vals.insert("amount", escape_html(&amount));
+    html_vals.insert("invoice_number", escape_html(number));
+    html_vals.insert("contact_name", escape_html(contact));
+    html_vals.insert("method", escape_html(method));
+    html_vals.insert("overpayment_html", overpayment_html);
+
+    let html_body = mail::render_merge_template(
+        "<h1>Payment {{ status_title }}</h1>\
+         <p>{{ lead }}</p>\
+         <p>Amount: {{ amount }}<br>Invoice: {{ invoice_number }}<br>Customer: {{ contact_name }}<br>Method: {{ method }}<br>Status: {{ status_title }}</p>\
+         {{ overpayment_html }}\
          <p>VisiBooks payment notification.</p>",
-        input.status.title(),
-        input.status.title()
+        &html_vals,
     );
 
     RenderedPaymentEmail {
