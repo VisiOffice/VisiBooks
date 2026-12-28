@@ -34,6 +34,8 @@ mod existing_entry_match;
 mod feed_csv_upload;
 pub(crate) mod feed_overlap;
 mod fixed_asset;
+pub(crate) mod inbox;
+mod inbox_token;
 mod insurance_policy;
 mod inventory_item;
 pub(crate) mod invoice;
@@ -291,6 +293,7 @@ pub struct Cx<'a> {
     pub webhook_http: &'a Arc<dyn WebhookHttpClient>,
     pub payvy_inbound_domain: Option<&'a str>,
     pub expo_push: &'a Arc<dyn ExpoPush>,
+    pub email_ingest_own_domains: &'a [String],
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -732,6 +735,11 @@ where
         webhook_http: &state.webhook_http,
         payvy_inbound_domain: state.payvy_inbound_domain.as_deref(),
         expo_push: &state.expo_push,
+        email_ingest_own_domains: state
+            .email_ingest
+            .as_deref()
+            .map(|c| c.own_sending_domains.as_slice())
+            .unwrap_or(&[]),
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
@@ -865,6 +873,8 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "exception_dismissal" => exceptions::run_dismissal(cx, name, input).await,
         "fixed_asset" => fixed_asset::run(cx, name, input).await,
         "health_snapshot" => exceptions::run_health_snapshot(cx, name, input).await,
+        "inbox" => inbox::run(cx, name, input).await,
+        "inbox_token" => inbox_token::run(cx, name, input).await,
         "insurance_policy" => insurance_policy::run(cx, name, input).await,
         "inventory_item" => inventory_item::run(cx, name, input).await,
         "feed_csv_upload" => feed_csv_upload::run(cx, name, input).await,

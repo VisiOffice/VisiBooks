@@ -7,9 +7,12 @@ pub mod books_v1_api;
 pub mod commands;
 pub mod confirm;
 pub mod credentials;
+pub mod digest_reply;
+pub mod email_ingest;
 pub mod entitlement;
 pub mod expo_push;
 pub mod health_snapshot_worker;
+pub mod inbox_render;
 pub mod invariants;
 pub mod mailer;
 pub mod mcp;
@@ -106,6 +109,9 @@ pub struct AppState {
     pub payvy_inbound_domain: Option<String>,
     /// Outbound Expo mobile push transport (defaults to [`expo_push::DisabledExpoPush`]).
     pub expo_push: Arc<dyn expo_push::ExpoPush>,
+    /// Inbound email ingest webhook configuration (shared secret + own sending
+    /// domains). `None` disables `POST /webhooks/books/email_ingest/{token}` (#100).
+    pub email_ingest: Option<Arc<email_ingest::EmailIngestConfig>>,
 }
 
 impl AppState {
@@ -141,6 +147,7 @@ impl AppState {
             webhook_http: Arc::new(webhook_client::RecordingWebhookHttpClient::new()),
             payvy_inbound_domain: None,
             expo_push: Arc::new(expo_push::DisabledExpoPush),
+            email_ingest: None,
         }
     }
 
@@ -205,6 +212,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             ses_webhook::SES_WEBHOOK_PATH,
             post(ses_webhook::handle_webhook).layer(DefaultBodyLimit::max(ses_webhook::MAX_SES_WEBHOOK_BODY_BYTES)),
+        )
+        .route(
+            email_ingest::EMAIL_INGEST_WEBHOOK_PATH,
+            post(email_ingest::handle_webhook).layer(DefaultBodyLimit::max(email_ingest::MAX_EMAIL_INGEST_BODY_BYTES)),
         )
         .merge(payvy_api::routes())
         .merge(books_v1_api::routes());

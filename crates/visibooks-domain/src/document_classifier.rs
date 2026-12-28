@@ -36,6 +36,15 @@ impl DocumentType {
             DocumentType::Unknown => "unknown",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "bill" => Some(DocumentType::Bill),
+            "receipt" => Some(DocumentType::Receipt),
+            "unknown" => Some(DocumentType::Unknown),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for DocumentType {

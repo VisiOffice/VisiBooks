@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::attachment::{self, AllowedContentType, RecordType};
+use visibooks_domain::document_classifier::DocumentType;
 use visibooks_domain::receipt::{
     self, DOWNLOAD_URL_TTL_SECS, HandoffDestination, HandoffStatus, MAX_RECEIPT_BASE64_LEN, ReceiptDocumentType,
     ReceiptError, ReceiptSource, ReceiptStatus, STATS_WINDOW_DAYS, StatusInput,
@@ -114,17 +115,19 @@ struct SerializedReceiptDetail {
     email_received_at: Option<DateTime<Utc>>,
     generated_from: Option<String>,
     classification_signals: Value,
+    email_headers: Value,
+    dropped_attachments: Value,
     archived_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
 struct SerializedHandoff {
     id: Uuid,
-    receipt_document_id: Uuid,
+    receipt_document_id: Option<Uuid>,
     destination: HandoffDestination,
     status: HandoffStatus,
     source_type: ReceiptSource,
-    document_type: ReceiptDocumentType,
+    document_type: DocumentType,
     sha256: String,
     filename: String,
     content_type: AllowedContentType,
@@ -132,6 +135,10 @@ struct SerializedHandoff {
     email_from: Option<String>,
     email_subject: Option<String>,
     email_received_at: Option<DateTime<Utc>>,
+    generated_from: Option<String>,
+    email_headers: Value,
+    dropped_attachments: Value,
+    classification_signals: Value,
     handed_off_by_kind: Option<ActorKind>,
     handed_off_by_id: Option<Uuid>,
     external_reference: Option<String>,
@@ -185,6 +192,8 @@ fn serialize_document_detail(row: ReceiptDocumentRow) -> SerializedReceiptDetail
         email_received_at: row.email_received_at,
         generated_from: row.generated_from,
         classification_signals: row.classification_signals,
+        email_headers: row.email_headers,
+        dropped_attachments: row.dropped_attachments,
         archived_at: row.archived_at,
     }
 }
@@ -204,6 +213,10 @@ fn serialize_handoff(row: ReceiptBillReviewHandoffRow) -> SerializedHandoff {
         email_from: row.email_from,
         email_subject: row.email_subject,
         email_received_at: row.email_received_at,
+        generated_from: row.generated_from,
+        email_headers: row.email_headers,
+        dropped_attachments: row.dropped_attachments,
+        classification_signals: row.classification_signals,
         handed_off_by_kind: row.handed_off_by_kind,
         handed_off_by_id: row.handed_off_by_id,
         external_reference: row.external_reference,
@@ -358,6 +371,8 @@ async fn upload(cx: &mut Cx<'_>, input: UploadInput) -> Result<Value, CommandErr
                 "method": "manual_upload",
                 "signals": ["manual_receipt_upload"],
             }),
+            email_headers: json!({}),
+            dropped_attachments: json!([]),
             extracted_merchant_name: None,
             extracted_transaction_date: None,
             extracted_total_cents: None,
@@ -707,11 +722,14 @@ async fn route_to_bill_review(cx: &mut Cx<'_>, input: RouteToBillReviewInput) ->
                 cx.company_id,
                 NewBillReviewHandoff {
                     id: new_id(),
-                    receipt_document_id: doc.id,
+                    receipt_document_id: Some(doc.id),
                     destination: HandoffDestination::Payvy,
                     status: HandoffStatus::Pending,
                     source_type: doc.source_type,
-                    document_type: doc.document_type,
+                    document_type: match doc.document_type {
+                        ReceiptDocumentType::Receipt => DocumentType::Receipt,
+                        ReceiptDocumentType::Unknown => DocumentType::Unknown,
+                    },
                     blob_key: &doc.blob_key,
                     sha256: &doc.sha256,
                     filename: &doc.filename,
@@ -720,6 +738,10 @@ async fn route_to_bill_review(cx: &mut Cx<'_>, input: RouteToBillReviewInput) ->
                     email_from: doc.email_from.as_deref(),
                     email_subject: doc.email_subject.as_deref(),
                     email_received_at: doc.email_received_at,
+                    generated_from: doc.generated_from.as_deref(),
+                    email_headers: doc.email_headers.clone(),
+                    dropped_attachments: doc.dropped_attachments.clone(),
+                    classification_signals: doc.classification_signals.clone(),
                     handed_off_by_kind: actor_kind,
                     handed_off_by_id: actor_id,
                     external_reference: None,

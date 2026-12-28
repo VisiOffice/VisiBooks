@@ -4,6 +4,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
+use visibooks_server::email_ingest::EmailIngestConfig;
 use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::expo_push::{
     DEFAULT_EXPO_PUSH_ENDPOINT, DisabledExpoPush, ExpoPush, ExpoPushConfig, HttpExpoPush,
@@ -31,6 +32,7 @@ const DEFAULT_SES_SECRET_ENV: &str = "VISIBOOKS_SES_SECRET_ACCESS_KEY";
 const DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET";
 const DEFAULT_STRIPE_SECRET_KEY_ENV: &str = "VISIBOOKS_STRIPE_SECRET_KEY";
 const DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET";
+const DEFAULT_EMAIL_INGEST_SECRET_ENV: &str = "VISIBOOKS_EMAIL_INGEST_SECRET";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -240,6 +242,16 @@ struct Args {
     /// (`Authorization: Bearer <token>`). Never logged.
     #[arg(long, env = "VISIBOOKS_EXPO_PUSH_ACCESS_TOKEN_ENV")]
     expo_push_access_token_env: Option<String>,
+    /// Optional name of the env var holding the shared secret for
+    /// `POST /webhooks/books/email_ingest/{token}` (`X-VisiBooks-Email-Secret`).
+    /// Defaults to `VISIBOOKS_EMAIL_INGEST_SECRET` when set; endpoint is
+    /// disabled when unset. Never logged.
+    #[arg(long, env = "VISIBOOKS_EMAIL_INGEST_SECRET_ENV")]
+    email_ingest_secret_env: Option<String>,
+    /// Optional comma-separated list of VisiBooks' own sending domains ignored
+    /// by the email ingest webhook. Defaults to `visibooks.app,e.visibooks.app,inbox.visibooks.app`.
+    #[arg(long, env = "VISIBOOKS_EMAIL_INGEST_OWN_DOMAINS")]
+    email_ingest_own_domains: Option<String>,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -512,10 +524,12 @@ async fn main() -> anyhow::Result<()> {
     let stripe_connect_webhook = parse_stripe_connect_webhook(&args, |name| std::env::var(name))?;
     let payvy_inbound_domain = parse_payvy_inbound_domain(&args)?;
     let (expo_push, expo_push_summary) = parse_expo_push(&args, |name| std::env::var(name))?;
+    let email_ingest = parse_email_ingest(&args, |name| std::env::var(name))?;
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
     state.expo_push = expo_push;
+    state.email_ingest = email_ingest.map(Arc::new);
     state.stripe_payouts = stripe_payouts;
     state.stripe_connect = stripe_connect;
     state.stripe_connect_return_url = stripe_connect_return_url;
@@ -526,6 +540,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
     tracing::info!(expo_push = %expo_push_summary, "mobile push configured");
+    tracing::info!(
+        email_ingest_configured = state.email_ingest.is_some(),
+        "email ingest webhook configured"
+    );
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
     tracing::info!(
         stripe_connect = %stripe_connect_summary,
@@ -860,6 +878,59 @@ fn parse_expo_push(
     Ok((Arc::new(client), summary))
 }
 
+fn parse_email_ingest(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<EmailIngestConfig>> {
+    let explicit_env = non_empty(args.email_ingest_secret_env.as_deref());
+    let secret = match explicit_env {
+        Some(env_name) => {
+            let val =
+                read_env(&env_name).with_context(|| format!("email ingest secret env var {env_name:?} is not set"))?;
+            if val.is_empty() {
+                bail!("email ingest secret env var {env_name:?} must not be empty");
+            }
+            Some(val)
+        }
+        None => match read_env(DEFAULT_EMAIL_INGEST_SECRET_ENV) {
+            Ok(val) if !val.is_empty() => Some(val),
+            Ok(_) => bail!("email ingest secret env var {DEFAULT_EMAIL_INGEST_SECRET_ENV:?} must not be empty"),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to read email ingest secret env var {DEFAULT_EMAIL_INGEST_SECRET_ENV:?}")
+                });
+            }
+        },
+    };
+
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+
+    let own_domains: Vec<String> = match non_empty(args.email_ingest_own_domains.as_deref()) {
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect(),
+        None => {
+            let mut defaults: Vec<String> = visibooks_domain::email_ingest::DEFAULT_OWN_SENDING_DOMAINS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let inbox = args.inbox_domain.trim().to_ascii_lowercase();
+            if !inbox.is_empty() && !defaults.iter().any(|d| d == &inbox) {
+                defaults.push(inbox);
+            }
+            defaults
+        }
+    };
+
+    Ok(Some(EmailIngestConfig::new(secret.as_bytes(), own_domains)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +989,8 @@ mod tests {
             expo_push_enabled: false,
             expo_push_endpoint: None,
             expo_push_access_token_env: None,
+            email_ingest_secret_env: None,
+            email_ingest_own_domains: None,
         }
     }
 
@@ -1334,5 +1407,38 @@ mod tests {
         assert!(!wh_dbg.contains(wh_prev));
         assert!(wh_dbg.contains("[REDACTED]"));
         assert_eq!(wh.secret_slices().len(), 2);
+    }
+
+    #[test]
+    fn email_ingest_config_disabled_when_unset_and_redacts_secret() {
+        assert!(
+            parse_email_ingest(&base_args(), |_| Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut args = base_args();
+        args.email_ingest_secret_env = Some("TEST_INGEST_SECRET".into());
+        args.email_ingest_own_domains = Some("visibooks.example, E.VISIBOOKS.EXAMPLE".into());
+
+        assert!(parse_email_ingest(&args, |_| Err(std::env::VarError::NotPresent)).is_err());
+
+        let secret = "super-secret-ingest-key-value";
+        let cfg = parse_email_ingest(&args, |name| match name {
+            "TEST_INGEST_SECRET" => Ok(secret.into()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap()
+        .expect("configured");
+
+        assert!(cfg.verify_secret(Some(secret)));
+        assert!(!cfg.verify_secret(Some("wrong")));
+        assert_eq!(
+            cfg.own_sending_domains,
+            vec!["visibooks.example", "e.visibooks.example"]
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

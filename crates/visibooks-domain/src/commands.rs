@@ -36,6 +36,8 @@ mod feed_csv_upload;
 mod feed_overlap;
 mod fixed_asset;
 mod health_snapshot;
+mod inbox;
+mod inbox_token;
 mod insurance_policy;
 mod inventory_item;
 mod invoice;
@@ -155,6 +157,8 @@ pub const AREAS: &[&[CommandSpec]] = &[
     feed_overlap::COMMANDS,
     fixed_asset::COMMANDS,
     health_snapshot::COMMANDS,
+    inbox::COMMANDS,
+    inbox_token::COMMANDS,
     insurance_policy::COMMANDS,
     inventory_item::COMMANDS,
     invoice::COMMANDS,
