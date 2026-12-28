@@ -18,6 +18,9 @@ thiserror.workspace = true
 url.workspace = true
 uuid.workspace = true
 pdf-writer.workspace = true
+zip.workspace = true
+html-escape.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

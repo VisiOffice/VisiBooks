@@ -332,9 +332,15 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
 
         match file_type {
             IngestFileType::Docx => {
-                // SEAM(#103): render Word `.docx` attachment to PDF.
+                // Render the Word `.docx` attachment to PDF (#103).
+                let docx_filename = input
+                    .filename
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(file.filename.as_deref());
                 let Some(rendered) = inbox_render::docx_document(
                     &bytes,
+                    docx_filename,
                     meta.email_subject.as_deref(),
                     meta.email_from.as_deref(),
                     meta.email_received_at,
@@ -370,8 +376,29 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
                 });
 
                 if classification.document_type == DocumentType::Bill {
-                    // SEAM(#103): if `content_type` is an image classified as a bill,
-                    // convert it to PDF via `#103` once image-to-PDF rendering lands.
+                    // An image classified as a bill is handed to Payvy as a one-page
+                    // PDF (#103); if it cannot be converted the original is kept.
+                    if content_type != AllowedContentType::Pdf
+                        && let Some(pdf) = inbox_render::image_pdf(&bytes, content_type.as_str())
+                    {
+                        let pdf_sha256 = hex::encode(Sha256::digest(&pdf));
+                        let pdf_filename = match filename.rsplit_once('.') {
+                            Some((stem, _)) if !stem.is_empty() => format!("{stem}.pdf"),
+                            _ => format!("{filename}.pdf"),
+                        };
+                        return ingest_bill_handoff(
+                            cx,
+                            &pdf,
+                            &pdf_sha256,
+                            &pdf_filename,
+                            AllowedContentType::Pdf,
+                            &classification,
+                            &meta,
+                            "attachment",
+                            false,
+                        )
+                        .await;
+                    }
                     return ingest_bill_handoff(
                         cx,
                         &bytes,
@@ -402,7 +429,7 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
         }
     }
 
-    // ── Step 9: No file — render email body to PDF (SEAM(#103)) ──────────────
+    // ── Step 9: No file — render email body to PDF (#103) ────────────────────
     let Some(rendered) = inbox_render::email_body_document(
         input.html_body.as_deref(),
         input.text_body.as_deref(),
