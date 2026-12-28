@@ -52,7 +52,14 @@ async fn create_account(
     parse_uuid(&res["account"]["id"])
 }
 
-async fn setup_company_with_feed_and_rule(app: &TestApp, owner: &Actor) -> (Uuid, Uuid, Uuid) {
+#[derive(Clone, Copy)]
+struct FeedFixture {
+    company: Uuid,
+    connection_id: Uuid,
+    feed_id: Uuid,
+}
+
+async fn setup_company_with_feed_and_rule(app: &TestApp, owner: &Actor) -> FeedFixture {
     let company = app.company(owner).await;
     app.open_books(owner, company, "2026-01-01").await;
 
@@ -86,26 +93,28 @@ async fn setup_company_with_feed_and_rule(app: &TestApp, owner: &Actor) -> (Uuid
         .await,
     );
 
-    (company, connection_id, feed_id)
+    FeedFixture {
+        company,
+        connection_id,
+        feed_id,
+    }
 }
 
 async fn seed_bank_txn(
     app: &TestApp,
-    company: Uuid,
-    connection_id: Uuid,
-    feed_id: Uuid,
+    fx: FeedFixture,
     external_id: &str,
     posted_on: &str,
     description: &str,
     amount_cents: i64,
 ) -> Uuid {
-    let mut tx = app.store.begin(company).await.unwrap();
+    let mut tx = app.store.begin(fx.company).await.unwrap();
     let outcome = bank_transactions::insert_imported(
         &mut tx,
-        company,
+        fx.company,
         &NewImportedTransaction {
-            connection_id,
-            feed_account_id: feed_id,
+            connection_id: fx.connection_id,
+            feed_account_id: fx.feed_id,
             external_id,
             posted_on: NaiveDate::parse_from_str(posted_on, "%Y-%m-%d").unwrap(),
             description: Some(description),
@@ -396,11 +405,7 @@ async fn run_phase_recurring_auto_post(app: &TestApp) -> (Actor, Uuid) {
     assert_eq!(lease.leased_until, None);
     assert_eq!(lease.last_status, Some(SchedulerRunStatus::Failed));
     assert!(
-        lease
-            .last_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("period_not_open"),
+        lease.last_error.as_deref().unwrap_or("").contains("period_not_open"),
         "expected period_not_open in lease.last_error, got {:?}",
         lease.last_error
     );
@@ -457,7 +462,10 @@ async fn run_phase_recurring_auto_post(app: &TestApp) -> (Actor, Uuid) {
     assert_eq!(manual_post["posted"].as_array().unwrap().len(), 4);
 
     // Confirm auto_entry now has all 3 occurrences posted (and never double-posted).
-    let auto_after = TestApp::ok(app.run(&owner, company, "recurring.get", json!({ "id": auto_id })).await);
+    let auto_after = TestApp::ok(
+        app.run(&owner, company, "recurring.get", json!({ "id": auto_id }))
+            .await,
+    );
     let statuses: Vec<&str> = auto_after["recurring_entry"]["scheduled_entries"]
         .as_array()
         .unwrap()
@@ -474,21 +482,13 @@ async fn run_phase_autopilot_once_per_day(app: &TestApp) -> Vec<(Actor, Uuid)> {
     let owner = app.person("Owner Autopilot").await;
 
     // Company A: eligible (books open, autopilot_enabled default true)
-    let (company_a, conn_a, feed_a) = setup_company_with_feed_and_rule(app, &owner).await;
-    let txn_a1 = seed_bank_txn(
-        app,
-        company_a,
-        conn_a,
-        feed_a,
-        "nw-day1",
-        "2026-02-09",
-        "NORTHWIND SUPPLIES #101",
-        -4_500,
-    )
-    .await;
+    let fx_a = setup_company_with_feed_and_rule(app, &owner).await;
+    let company_a = fx_a.company;
+    let txn_a1 = seed_bank_txn(app, fx_a, "nw-day1", "2026-02-09", "NORTHWIND SUPPLIES #101", -4_500).await;
 
     // Company B: books open, autopilot_enabled = false
-    let (company_b, conn_b, feed_b) = setup_company_with_feed_and_rule(app, &owner).await;
+    let fx_b = setup_company_with_feed_and_rule(app, &owner).await;
+    let company_b = fx_b.company;
     TestApp::ok(
         app.run(
             &owner,
@@ -498,20 +498,10 @@ async fn run_phase_autopilot_once_per_day(app: &TestApp) -> Vec<(Actor, Uuid)> {
         )
         .await,
     );
-    let txn_b1 = seed_bank_txn(
-        app,
-        company_b,
-        conn_b,
-        feed_b,
-        "nw-b1",
-        "2026-02-09",
-        "NORTHWIND SUPPLIES #201",
-        -3_200,
-    )
-    .await;
+    let txn_b1 = seed_bank_txn(app, fx_b, "nw-b1", "2026-02-09", "NORTHWIND SUPPLIES #201", -3_200).await;
 
     // Company C: books_kept_elsewhere = true
-    let (company_c, _, _) = setup_company_with_feed_and_rule(app, &owner).await;
+    let company_c = setup_company_with_feed_and_rule(app, &owner).await.company;
     TestApp::ok(
         app.run(
             &owner,
@@ -559,9 +549,7 @@ async fn run_phase_autopilot_once_per_day(app: &TestApp) -> Vec<(Actor, Uuid)> {
     app.set_now(Utc.with_ymd_and_hms(2026, 2, 10, 14, 0, 0).unwrap());
     let txn_a2 = seed_bank_txn(
         app,
-        company_a,
-        conn_a,
-        feed_a,
+        fx_a,
         "nw-day1-later",
         "2026-02-10",
         "NORTHWIND SUPPLIES #102",
@@ -602,18 +590,9 @@ async fn run_phase_leases_and_recovery(app: &TestApp) -> (Actor, Uuid) {
     app.set_now(t0);
 
     let owner = app.person("Owner Leases").await;
-    let (company, conn, feed) = setup_company_with_feed_and_rule(app, &owner).await;
-    seed_bank_txn(
-        app,
-        company,
-        conn,
-        feed,
-        "nw-lease-1",
-        "2026-03-09",
-        "NORTHWIND SUPPLIES LEASE",
-        -2_500,
-    )
-    .await;
+    let fx = setup_company_with_feed_and_rule(app, &owner).await;
+    let company = fx.company;
+    seed_bank_txn(app, fx, "nw-lease-1", "2026-03-09", "NORTHWIND SUPPLIES LEASE", -2_500).await;
 
     let exp = create_account(app, &owner, company, "6300", "Insurance Expense", "expense", None).await;
     let cash = create_account(app, &owner, company, "1010", "Checking Two", "asset", Some("cash")).await;
@@ -746,30 +725,12 @@ async fn run_phase_error_isolation_permissions_and_worker(app: &TestApp) {
     let owner_a = app.person("Owner Alpha").await;
     let owner_b = app.person("Owner Beta").await;
 
-    let (company_a, conn_a, feed_a) = setup_company_with_feed_and_rule(app, &owner_a).await;
-    let (company_b, conn_b, feed_b) = setup_company_with_feed_and_rule(app, &owner_b).await;
-    seed_bank_txn(
-        app,
-        company_a,
-        conn_a,
-        feed_a,
-        "nw-alpha",
-        "2026-04-04",
-        "NORTHWIND SUPPLIES ALPHA",
-        -1_900,
-    )
-    .await;
-    seed_bank_txn(
-        app,
-        company_b,
-        conn_b,
-        feed_b,
-        "nw-beta",
-        "2026-04-04",
-        "NORTHWIND SUPPLIES BETA",
-        -2_100,
-    )
-    .await;
+    let fx_a = setup_company_with_feed_and_rule(app, &owner_a).await;
+    let company_a = fx_a.company;
+    let fx_b = setup_company_with_feed_and_rule(app, &owner_b).await;
+    let company_b = fx_b.company;
+    seed_bank_txn(app, fx_a, "nw-alpha", "2026-04-04", "NORTHWIND SUPPLIES ALPHA", -1_900).await;
+    seed_bank_txn(app, fx_b, "nw-beta", "2026-04-04", "NORTHWIND SUPPLIES BETA", -2_100).await;
 
     // Look up Owner Beta's subject so our entitlement fake fails ONLY Company B.
     let mut sub_tx = app.store.begin_unscoped().await.unwrap();
@@ -821,7 +782,10 @@ async fn run_phase_error_isolation_permissions_and_worker(app: &TestApp) {
     assert_eq!(ok_lease.last_status, Some(SchedulerRunStatus::Succeeded));
     assert_eq!(ok_lease.consecutive_failures, 0);
     assert_eq!(ok_lease.last_error, None);
-    assert_eq!(ok_lease.last_run_date, Some(NaiveDate::from_ymd_opt(2026, 4, 5).unwrap()));
+    assert_eq!(
+        ok_lease.last_run_date,
+        Some(NaiveDate::from_ymd_opt(2026, 4, 5).unwrap())
+    );
 
     // Permissions on recurring.post_due_auto vs recurring.post_due:
     // - Viewer is forbidden on recurring.post_due_auto
