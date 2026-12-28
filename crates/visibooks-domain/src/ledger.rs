@@ -1382,6 +1382,65 @@ pub fn canonical_adjustment_request_payload(
     .expect("serialize adjustment request payload")
 }
 
+/// One posted or reversed ledger line included in a deterministic
+/// [`ledger_fingerprint`] SHA-256 digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FingerprintLine {
+    pub id: Uuid,
+    pub date: NaiveDate,
+    pub account_id: Uuid,
+    pub debit: Cents,
+    pub credit: Cents,
+    pub status: EntryStatus,
+}
+
+/// Computes a deterministic SHA-256 hex digest over a set of posted/reversed
+/// ledger lines (drafts are excluded).
+///
+/// Follows the Rails `Books::TaxPackage::CoverData#ledger_fingerprint`
+/// construction (canonical sorted lines fed into SHA-256 hex digest), extended
+/// with `account_id` and `status` so that under VisiBooks' single inclusion
+/// rule (`status IN ('posted', 'reversed')` of every entry type):
+/// - Repeated reads with no ledger changes return the exact same digest.
+/// - Posting any entry on or before `as_of` changes the digest.
+/// - Reversing or void-reversing an entry originally dated on or before
+///   `as_of` changes the digest even when the reversal posts into a later
+///   period (because the original entry's `status` transitions from `posted`
+///   to `reversed`).
+/// - Draft entries never affect the digest.
+pub fn ledger_fingerprint(lines: &[FingerprintLine]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut eligible: Vec<FingerprintLine> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.status != EntryStatus::Draft)
+        .collect();
+    eligible.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.date.cmp(&b.date))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+            .then_with(|| a.debit.cmp(&b.debit))
+            .then_with(|| a.credit.cmp(&b.credit))
+            .then_with(|| a.status.as_str().cmp(b.status.as_str()))
+    });
+
+    let mut digest = Sha256::new();
+    for line in eligible {
+        let record = format!(
+            "{}:{}:{}:{}:{}:{}\n",
+            line.id,
+            line.date,
+            line.account_id,
+            line.debit.0,
+            line.credit.0,
+            line.status.as_str(),
+        );
+        digest.update(record.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3304,5 +3363,98 @@ mod tests {
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
         assert_ne!(p1, p4);
+    }
+
+    #[test]
+    fn ledger_fingerprint_is_deterministic_ignores_drafts_and_detects_status_changes() {
+        // Empty ledger has the standard SHA-256 of empty bytes.
+        let empty = ledger_fingerprint(&[]);
+        assert_eq!(
+            empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(empty.len(), 64);
+
+        let l1 = FingerprintLine {
+            id: acc(10),
+            date: d(2026, 1, 15),
+            account_id: acc(1),
+            debit: Cents(10_000),
+            credit: Cents::ZERO,
+            status: EntryStatus::Posted,
+        };
+        let l2 = FingerprintLine {
+            id: acc(11),
+            date: d(2026, 1, 15),
+            account_id: acc(2),
+            debit: Cents::ZERO,
+            credit: Cents(10_000),
+            status: EntryStatus::Posted,
+        };
+        let draft = FingerprintLine {
+            id: acc(12),
+            date: d(2026, 1, 16),
+            account_id: acc(1),
+            debit: Cents(5_000),
+            credit: Cents::ZERO,
+            status: EntryStatus::Draft,
+        };
+
+        let fp_posted = ledger_fingerprint(&[l1, l2]);
+        assert_ne!(fp_posted, empty);
+        // Input order does not matter.
+        assert_eq!(fp_posted, ledger_fingerprint(&[l2, l1]));
+        // Drafts do not change the fingerprint.
+        assert_eq!(fp_posted, ledger_fingerprint(&[l1, l2, draft]));
+
+        // Reversing (even before adding a later-dated reversing entry) changes the fingerprint.
+        let l1_rev = FingerprintLine {
+            status: EntryStatus::Reversed,
+            ..l1
+        };
+        let l2_rev = FingerprintLine {
+            status: EntryStatus::Reversed,
+            ..l2
+        };
+        let fp_reversed = ledger_fingerprint(&[l1_rev, l2_rev]);
+        assert_ne!(fp_reversed, fp_posted);
+
+        // Changing account, date, or amount changes the fingerprint.
+        let l1_other_acct = FingerprintLine {
+            account_id: acc(99),
+            ..l1
+        };
+        assert_ne!(ledger_fingerprint(&[l1_other_acct, l2]), fp_posted);
+        let l1_other_date = FingerprintLine {
+            date: d(2026, 1, 16),
+            ..l1
+        };
+        assert_ne!(ledger_fingerprint(&[l1_other_date, l2]), fp_posted);
+    }
+
+    proptest! {
+        #[test]
+        fn ledger_fingerprint_is_permutation_invariant_and_hex64(
+            raw in prop::collection::vec((1u128..500, 1u32..28, 1u128..20, 1i64..100_000, any::<bool>(), any::<bool>()), 0..25)
+        ) {
+            let lines: Vec<FingerprintLine> = raw
+                .iter()
+                .map(|&(id, day, acct, amt, is_debit, is_reversed)| FingerprintLine {
+                    id: Uuid::from_u128(id),
+                    date: d(2026, 1, day),
+                    account_id: Uuid::from_u128(acct),
+                    debit: if is_debit { Cents(amt) } else { Cents::ZERO },
+                    credit: if is_debit { Cents::ZERO } else { Cents(amt) },
+                    status: if is_reversed { EntryStatus::Reversed } else { EntryStatus::Posted },
+                })
+                .collect();
+            let mut reversed_order = lines.clone();
+            reversed_order.reverse();
+            let fp1 = ledger_fingerprint(&lines);
+            let fp2 = ledger_fingerprint(&reversed_order);
+            prop_assert_eq!(&fp1, &fp2);
+            prop_assert_eq!(fp1.len(), 64);
+            prop_assert!(fp1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
     }
 }

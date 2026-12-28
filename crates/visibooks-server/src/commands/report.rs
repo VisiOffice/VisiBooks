@@ -346,11 +346,35 @@ async fn trial_balance(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value,
     let segment = resolve_segment_filter(cx, input.segment_type_id, input.segment_id).await?;
 
     let tb_accounts = load_report_accounts(cx).await?;
-    let report = match basis {
+    let (report, ledger_fingerprint) = match basis {
         AccountingBasis::Accrual => {
-            let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, segment).await?;
-            ledger::trial_balance(&lines, &tb_accounts, as_of)
-                .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?
+            let filter = ReportLineFilter {
+                segment_type_id: segment.and_then(|s| s.segment_type_id),
+                segment_id: segment.and_then(|s| s.segment_id),
+                contact_id: None,
+            };
+            let rows = reports::posted_lines_with_dimensions(&mut cx.tx, None, as_of, filter, None).await?;
+            let fp_lines: Vec<ledger::FingerprintLine> = rows
+                .iter()
+                .map(|r| {
+                    let (debit, credit) = match r.line.side {
+                        ledger::Side::Debit => (r.line.amount, visibooks_domain::Cents::ZERO),
+                        ledger::Side::Credit => (visibooks_domain::Cents::ZERO, r.line.amount),
+                    };
+                    ledger::FingerprintLine {
+                        id: r.line_id,
+                        date: r.line.date,
+                        account_id: r.line.account_id,
+                        debit,
+                        credit,
+                        status: r.line.status,
+                    }
+                })
+                .collect();
+            let lines: Vec<ledger::PostedLine> = rows.into_iter().map(|r| r.line).collect();
+            let report = ledger::trial_balance(&lines, &tb_accounts, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?;
+            (report, ledger::ledger_fingerprint(&fp_lines))
         }
         AccountingBasis::Cash => {
             let filter = ReportLineFilter {
@@ -359,18 +383,33 @@ async fn trial_balance(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value,
                 contact_id: None,
             };
             let cash_ledger = load_cash_basis_ledger(cx, as_of, filter, None).await?;
+            let fp_lines: Vec<ledger::FingerprintLine> = cash_ledger
+                .to_detail_lines()
+                .into_iter()
+                .filter(|l| l.entry_date <= as_of)
+                .map(|l| ledger::FingerprintLine {
+                    id: l.id,
+                    date: l.entry_date,
+                    account_id: l.account_id,
+                    debit: l.debit(),
+                    credit: l.credit(),
+                    status: l.status,
+                })
+                .collect();
             let lines = cash_ledger
                 .to_as_of_posted_lines(as_of)
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis trial balance lines failed: {e}")))?;
             let accounts_with_unapplied = cash_basis::accounts_with_synthetic(&tb_accounts);
-            ledger::trial_balance(&lines, &accounts_with_unapplied, as_of)
-                .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?
+            let report = ledger::trial_balance(&lines, &accounts_with_unapplied, as_of)
+                .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?;
+            (report, ledger::ledger_fingerprint(&fp_lines))
         }
     };
 
     Ok(json!({
         "as_of": report.as_of,
         "basis": basis,
+        "ledger_fingerprint": ledger_fingerprint,
         "total_debits": report.total_debits,
         "total_credits": report.total_credits,
         "difference": report.difference,

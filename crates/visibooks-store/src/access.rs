@@ -937,3 +937,54 @@ pub async fn list_all_company_ids(tx: &mut Tx) -> anyhow::Result<Vec<Uuid>> {
         .await?;
     Ok(rows)
 }
+
+/// Grants `agent_key_id` access to each company in `company_ids` (idempotent).
+pub async fn grant_agent_key_companies(
+    tx: &mut Tx,
+    agent_key_id: Uuid,
+    company_ids: &[Uuid],
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    for &company_id in company_ids {
+        sqlx::query(
+            "INSERT INTO agent_key_entity_grants (agent_key_id, granted_company_id, created_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (agent_key_id, granted_company_id) DO NOTHING",
+        )
+        .bind(agent_key_id)
+        .bind(company_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Returns the company IDs explicitly granted to `agent_key_id` in deterministic
+/// order (`granted_company_id ASC`). Empty for single-company keys bound solely
+/// via `agent_keys.company_id`.
+pub async fn list_agent_key_granted_company_ids(tx: &mut Tx, agent_key_id: Uuid) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query_scalar::<_, Uuid>(
+        "SELECT granted_company_id
+         FROM agent_key_entity_grants
+         WHERE agent_key_id = $1
+         ORDER BY granted_company_id ASC",
+    )
+    .bind(agent_key_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows)
+}
+
+/// Creates an agent key and records explicit multi-company entity grants for
+/// every company in `granted_company_ids` in the same transaction.
+pub async fn create_multi_company_agent_key(
+    tx: &mut Tx,
+    new_key: NewAgentKey<'_>,
+    granted_company_ids: &[Uuid],
+) -> anyhow::Result<AgentKey> {
+    let now = new_key.now;
+    let key = create_agent_key_with_options(tx, new_key).await?;
+    grant_agent_key_companies(tx, key.id, granted_company_ids, now).await?;
+    Ok(key)
+}
