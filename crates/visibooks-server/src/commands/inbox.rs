@@ -744,10 +744,18 @@ async fn ingest_receipt(
 
 /// Best-effort extraction of page 1 text from a PDF using `lopdf` for
 /// classification preview (capped at 4000 characters, NUL bytes stripped).
+///
+/// The bytes come from an untrusted sender, and a PDF parser can panic on
+/// malformed input; a panic here would abort the request instead of simply
+/// classifying without page text, so it is caught and treated as "no text".
 fn extract_pdf_first_page_text(bytes: &[u8]) -> Option<String> {
-    let doc = lopdf::Document::load_mem(bytes).ok()?;
-    let first_page = doc.get_pages().keys().copied().min()?;
-    let raw = doc.extract_text(&[first_page]).ok()?;
+    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let doc = lopdf::Document::load_mem(bytes).ok()?;
+        let first_page = doc.get_pages().keys().copied().min()?;
+        doc.extract_text(&[first_page]).ok()
+    }))
+    .ok()
+    .flatten()?;
     let cleaned = raw.replace('\0', "");
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
