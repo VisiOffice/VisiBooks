@@ -36,6 +36,7 @@ pub mod stripe_connect;
 mod stripe_connect_checkout;
 pub mod stripe_payouts;
 pub mod suite_membership;
+pub mod tax_api;
 pub mod webhook_client;
 pub mod webhook_worker;
 pub mod weekly_health_digest_worker;
@@ -248,7 +249,8 @@ pub fn router(state: AppState) -> Router {
             post(email_ingest::handle_webhook).layer(DefaultBodyLimit::max(email_ingest::MAX_EMAIL_INGEST_BODY_BYTES)),
         )
         .merge(payvy_api::routes())
-        .merge(books_v1_api::routes());
+        .merge(books_v1_api::routes())
+        .merge(tax_api::routes());
     if mount_membership_webhook {
         app = app.route(
             suite_membership::MEMBERSHIP_WEBHOOK_PATH,

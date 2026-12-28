@@ -73,11 +73,12 @@ pub struct ReportLineFilter {
     pub contact_id: Option<Uuid>,
 }
 
-/// A [`PostedLine`] paired with its entry-level `contact_id` and (when
-/// requested) the `segment_id` attached to the line for a specific grouping
-/// segment type.
+/// A [`PostedLine`] paired with its journal line ID, entry-level `contact_id`,
+/// and (when requested) the `segment_id` attached to the line for a specific
+/// grouping segment type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostedLineWithDimensions {
+    pub line_id: Uuid,
     pub line: PostedLine,
     pub contact_id: Option<Uuid>,
     pub group_segment_id: Option<Uuid>,
@@ -133,6 +134,7 @@ pub async fn posted_lines_with_dimensions(
     let seg_sql = segment_filter_sql(2, 3);
     let sql = format!(
         "SELECT
+             jl.id AS line_id,
              jl.account_id,
              jl.side,
              jl.amount_cents,
@@ -174,6 +176,7 @@ pub async fn posted_lines_with_dimensions(
             let entry_type = EntryType::parse(raw_type)
                 .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
             Ok(PostedLineWithDimensions {
+                line_id: r.get("line_id"),
                 line: PostedLine {
                     account_id: r.get("account_id"),
                     side,
