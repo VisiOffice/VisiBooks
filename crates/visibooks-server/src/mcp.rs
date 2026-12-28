@@ -2951,9 +2951,7 @@ pub async fn handle(
             };
             let run_id = match (arg_run_id, header_run_id) {
                 (Some(a), Some(b)) if a != b => {
-                    let e = CommandError::Invalid(
-                        "run_id in arguments and X-VisiBooks-Run-Id header disagree".into(),
-                    );
+                    let e = CommandError::Invalid("run_id in arguments and X-VisiBooks-Run-Id header disagree".into());
                     return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response();
                 }
                 (Some(a), _) => Some(a),

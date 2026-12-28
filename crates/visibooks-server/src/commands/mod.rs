@@ -855,7 +855,8 @@ where
         }
         cleanup_blobs(&state.blobs, &commit_blob_deletes).await;
         if !post_commit_outbox.is_empty() {
-            let delivery_actor = crate::outbox::DeliveryActor::from_actor(actor, spec.name, mutation_decision_id, run_id);
+            let delivery_actor =
+                crate::outbox::DeliveryActor::from_actor(actor, spec.name, mutation_decision_id, run_id);
             crate::outbox::dispatch_post_commit_outbox(
                 state,
                 company_id,

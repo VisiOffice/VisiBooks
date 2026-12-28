@@ -19,7 +19,9 @@ use visibooks_store::agent_runs::{self, AgentRunFilter, AgentRunRow};
 use visibooks_store::events::{ActorKind, Event};
 use visibooks_store::{Tx, bank_transactions, journal, new_id, periods, transfers};
 
-use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, journal as journal_cmd, parse, transfer as transfer_cmd};
+use super::{
+    CommandError, Cx, bank_transaction as bank_txn_cmd, journal as journal_cmd, parse, transfer as transfer_cmd,
+};
 use crate::Actor;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -425,9 +427,7 @@ async fn revert(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
                 code: "entry_edited_since_run",
                 entity_type: "journal_entry",
                 entity_id: je_id,
-                detail: format!(
-                    "journal entry {je_id} had line segments modified after this run (event #{ev_id})"
-                ),
+                detail: format!("journal entry {je_id} had line segments modified after this run (event #{ev_id})"),
             });
         }
     }
@@ -579,8 +579,7 @@ async fn revert(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
     for item in &plan.existing_entry_matches {
         match bank_transactions::get_for_update(&mut cx.tx, item.bank_transaction_id).await? {
             Some(txn)
-                if txn.status == TransactionStatus::Matched
-                    && txn.journal_entry_id == Some(item.journal_entry_id) =>
+                if txn.status == TransactionStatus::Matched && txn.journal_entry_id == Some(item.journal_entry_id) =>
             {
                 if let Some(expected_posting_id) = item.posting_id {
                     let active_posting =
@@ -714,8 +713,7 @@ async fn revert(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
 
     // All checks passed: create the revert run and execute every reversal/unlink
     // in one transaction through the existing reversal and undo paths.
-    let revert_run =
-        agent_runs::create_revert_run(&mut cx.tx, cx.company_id, target_run.id, person_id, cx.now).await?;
+    let revert_run = agent_runs::create_revert_run(&mut cx.tx, cx.company_id, target_run.id, person_id, cx.now).await?;
     let prev_run_id = cx.run_id.replace(revert_run.id);
 
     let exec_res = execute_revert_plan(

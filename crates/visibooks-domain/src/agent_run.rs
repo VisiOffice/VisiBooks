@@ -147,9 +147,9 @@ impl AgentRunError {
 pub fn parse_kind_filter(raw: Option<&str>) -> Result<Option<RunKind>, AgentRunError> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(None),
-        Some(v) => RunKind::parse(v).map(Some).ok_or_else(|| AgentRunError::InvalidKind {
-            value: v.to_owned(),
-        }),
+        Some(v) => RunKind::parse(v)
+            .map(Some)
+            .ok_or_else(|| AgentRunError::InvalidKind { value: v.to_owned() }),
     }
 }
 
@@ -466,7 +466,10 @@ fn payload_str(payload: &Value, key: &str) -> Option<String> {
 
 /// Projects a run's chronological events (`ORDER BY id ASC`) into both a
 /// human/API-facing [`RunChangesSummary`] and a deduplicated [`RevertPlan`].
-pub fn analyze_run_events(events: &[RunEventInput], mutation_decisions_count: usize) -> (RunChangesSummary, RevertPlan) {
+pub fn analyze_run_events(
+    events: &[RunEventInput],
+    mutation_decisions_count: usize,
+) -> (RunChangesSummary, RevertPlan) {
     // Ordered maps preserve chronological creation order deterministically.
     let mut entry_order: Vec<Uuid> = Vec::new();
     let mut entries_by_id: HashMap<Uuid, RunEntryRecord> = HashMap::new();
@@ -489,26 +492,22 @@ pub fn analyze_run_events(events: &[RunEventInput], mutation_decisions_count: us
         map: &'a mut HashMap<Uuid, RunEntryRecord>,
         id: Uuid,
     ) -> &'a mut RunEntryRecord {
-        if !map.contains_key(&id) {
+        map.entry(id).or_insert_with(|| {
             order.push(id);
-            map.insert(
-                id,
-                RunEntryRecord {
-                    journal_entry_id: id,
-                    period_id: None,
-                    entry_date: None,
-                    memo: None,
-                    total_debits_cents: Cents::ZERO,
-                    total_credits_cents: Cents::ZERO,
-                    created_in_run: false,
-                    posted_in_run: false,
-                    reversed_in_run: false,
-                    reversal_of_id: None,
-                    origin: RunEntryOrigin::Journal,
-                },
-            );
-        }
-        map.get_mut(&id).expect("entry just inserted")
+            RunEntryRecord {
+                journal_entry_id: id,
+                period_id: None,
+                entry_date: None,
+                memo: None,
+                total_debits_cents: Cents::ZERO,
+                total_credits_cents: Cents::ZERO,
+                created_in_run: false,
+                posted_in_run: false,
+                reversed_in_run: false,
+                reversal_of_id: None,
+                origin: RunEntryOrigin::Journal,
+            }
+        })
     }
 
     for ev in events {
@@ -647,22 +646,19 @@ pub fn analyze_run_events(events: &[RunEventInput], mutation_decisions_count: us
                     payload_uuid(&ev.payload, "right_transaction_id"),
                 ) {
                     let amount = payload_cents(&ev.payload, "amount_cents").unwrap_or(Cents::ZERO);
-                    if !transfers_by_id.contains_key(&match_id) {
+                    transfers_by_id.entry(match_id).or_insert_with(|| {
                         transfer_order.push(match_id);
-                        transfers_by_id.insert(
+                        RunTransferMatchRecord {
                             match_id,
-                            RunTransferMatchRecord {
-                                match_id,
-                                left_transaction_id: left_id,
-                                right_transaction_id: right_id,
-                                journal_entry_id: None,
-                                amount_cents: amount,
-                                confirmed_in_run: false,
-                                unlinked_in_run: false,
-                                event_id: ev.id,
-                            },
-                        );
-                    }
+                            left_transaction_id: left_id,
+                            right_transaction_id: right_id,
+                            journal_entry_id: None,
+                            amount_cents: amount,
+                            confirmed_in_run: false,
+                            unlinked_in_run: false,
+                            event_id: ev.id,
+                        }
+                    });
                 }
             }
             "transfer.confirmed" => {

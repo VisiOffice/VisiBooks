@@ -124,18 +124,12 @@ async fn setup_fixture(app: &TestApp) -> Fixture {
     );
     let connection_id = Uuid::parse_str(conn["connection"]["id"].as_str().unwrap()).unwrap();
     let feeds = conn["connection"]["feed_accounts"].as_array().unwrap();
-    let feed_checking = feeds
-        .iter()
-        .find(|f| f["account_id"] == json!(checking_gl))
-        .unwrap()["id"]
+    let feed_checking = feeds.iter().find(|f| f["account_id"] == json!(checking_gl)).unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let feed_savings = feeds
-        .iter()
-        .find(|f| f["account_id"] == json!(savings_gl))
-        .unwrap()["id"]
+    let feed_savings = feeds.iter().find(|f| f["account_id"] == json!(savings_gl)).unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
@@ -283,8 +277,13 @@ async fn run_id_recorded_on_agent_session_and_system_runs_but_none_for_person() 
 
     // Person's own commands have NO run_id on events, and passing run_id is refused.
     let renamed = TestApp::ok(
-        app.run(&f.owner, f.company, "company.rename", json!({ "name": "Northwind Books" }))
-            .await,
+        app.run(
+            &f.owner,
+            f.company,
+            "company.rename",
+            json!({ "name": "Northwind Books" }),
+        )
+        .await,
     );
     assert!(renamed.get("run_id").is_none());
     let rename_ev_id = renamed["event_ids"][0].as_i64().unwrap();
@@ -393,14 +392,8 @@ async fn run_id_recorded_on_agent_session_and_system_runs_but_none_for_person() 
     // Rejected agent mutation decision (missing Post scope) also records run_id.
     assert_eq!(
         code(
-            app.run_in_run(
-                &agent,
-                f.company,
-                "loan.scan_payments",
-                empty(),
-                session_id
-            )
-            .await
+            app.run_in_run(&agent, f.company, "loan.scan_payments", empty(), session_id)
+                .await
         ),
         "mutation_not_authorized"
     );
@@ -432,7 +425,10 @@ async fn run_id_recorded_on_agent_session_and_system_runs_but_none_for_person() 
     tx.rollback().await.unwrap();
 
     // System run (automation.autopilot) gets its own system run_id automatically.
-    let auto_res = TestApp::ok(app.run(&Actor::System, f.company, "automation.autopilot", empty()).await);
+    let auto_res = TestApp::ok(
+        app.run(&Actor::System, f.company, "automation.autopilot", empty())
+            .await,
+    );
     let sys_run_id: Uuid = auto_res["run_id"].as_str().unwrap().parse().unwrap();
 
     let sys_detail = TestApp::ok(
@@ -483,18 +479,66 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
         .await,
     );
     let pre_je_id: Uuid = pre_draft["journal_entry"]["id"].as_str().unwrap().parse().unwrap();
-    TestApp::ok(app.run(&f.owner, f.company, "journal.post", json!({ "id": pre_je_id })).await);
+    TestApp::ok(
+        app.run(&f.owner, f.company, "journal.post", json!({ "id": pre_je_id }))
+            .await,
+    );
 
     // 2. Seed bank transactions:
     //    - Two rows matching an auto-apply rule ("PINECONE") -> categorizations
     //    - A transfer pair between Checking (-10000) and Savings (+10000) -> transfer match
     //    - One row matching the pre-existing journal entry (-3200) -> existing-entry match
     create_auto_apply_rule(&app, &f, "PINECONE", f.expense_gl).await;
-    let cat_txn_1 = seed_bank_txn(&app, &f, f.feed_checking, "ext-cat-1", "2026-01-11", "PINECONE PAPER CO", -4500).await;
-    let cat_txn_2 = seed_bank_txn(&app, &f, f.feed_checking, "ext-cat-2", "2026-01-12", "PINECONE INK SHOP", -1800).await;
-    let xfer_out = seed_bank_txn(&app, &f, f.feed_checking, "ext-xfer-out", "2026-01-13", "XFER TO SAVINGS", -10000).await;
-    let xfer_in = seed_bank_txn(&app, &f, f.feed_savings, "ext-xfer-in", "2026-01-13", "XFER FROM CHECKING", 10000).await;
-    let match_txn = seed_bank_txn(&app, &f, f.feed_checking, "ext-match-1", "2026-01-10", "CHECK 101", -3200).await;
+    let cat_txn_1 = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-cat-1",
+        "2026-01-11",
+        "PINECONE PAPER CO",
+        -4500,
+    )
+    .await;
+    let cat_txn_2 = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-cat-2",
+        "2026-01-12",
+        "PINECONE INK SHOP",
+        -1800,
+    )
+    .await;
+    let xfer_out = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-xfer-out",
+        "2026-01-13",
+        "XFER TO SAVINGS",
+        -10000,
+    )
+    .await;
+    let xfer_in = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_savings,
+        "ext-xfer-in",
+        "2026-01-13",
+        "XFER FROM CHECKING",
+        10000,
+    )
+    .await;
+    let match_txn = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-match-1",
+        "2026-01-10",
+        "CHECK 101",
+        -3200,
+    )
+    .await;
 
     // 3. Seed an auto-post recurring journal entry due on 2026-01-15 (standalone journal entry).
     seed_due_recurring_entry(&app, &f, 7500, "2026-01-15").await;
@@ -534,11 +578,7 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
         .await,
     );
     assert_eq!(rec_res["posted"].as_array().unwrap().len(), 1);
-    let standalone_je_id: Uuid = rec_res["journal_entry_ids"][0]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let standalone_je_id: Uuid = rec_res["journal_entry_ids"][0].as_str().unwrap().parse().unwrap();
 
     TestApp::ok(
         app.run_in_run(
@@ -636,13 +676,17 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
 
     // Verify preview rolled back everything.
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "journal.get", json!({ "id": standalone_je_id })).await)["journal_entry"]
-            ["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": standalone_je_id }))
+                .await
+        )["journal_entry"]["status"],
         "posted"
     );
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": cat_txn_1 })).await)["transaction"]
-            ["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": cat_txn_1 }))
+                .await
+        )["transaction"]["status"],
         "categorized"
     );
 
@@ -687,21 +731,29 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
 
     // Verify every posted entry from the run is now `reversed` with a linked reversal entry (never deleted!).
     for je_id in [standalone_je_id, transfer_je_id, cat_je_ids[0], cat_je_ids[1]] {
-        let je = TestApp::ok(app.run(&f.owner, f.company, "journal.get", json!({ "id": je_id })).await);
-        assert_eq!(je["journal_entry"]["status"], "reversed", "entry {je_id} should be reversed");
-        let rev_id: Uuid = je["journal_entry"]["reversed_by_id"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let rev = TestApp::ok(app.run(&f.owner, f.company, "journal.get", json!({ "id": rev_id })).await);
+        let je = TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": je_id }))
+                .await,
+        );
+        assert_eq!(
+            je["journal_entry"]["status"], "reversed",
+            "entry {je_id} should be reversed"
+        );
+        let rev_id: Uuid = je["journal_entry"]["reversed_by_id"].as_str().unwrap().parse().unwrap();
+        let rev = TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": rev_id }))
+                .await,
+        );
         assert_eq!(rev["journal_entry"]["status"], "posted");
         assert_eq!(rev["journal_entry"]["entry_type"], "reversing");
         assert_eq!(rev["journal_entry"]["reversal_of_id"], json!(je_id));
     }
 
     // Pre-existing journal entry (only matched, not posted by the run) remains `posted`!
-    let pre_after = TestApp::ok(app.run(&f.owner, f.company, "journal.get", json!({ "id": pre_je_id })).await);
+    let pre_after = TestApp::ok(
+        app.run(&f.owner, f.company, "journal.get", json!({ "id": pre_je_id }))
+            .await,
+    );
     assert_eq!(pre_after["journal_entry"]["status"], "posted");
 
     // All 5 bank transactions are back to `pending` with closed posting history preserved (never deleted!).
@@ -710,7 +762,10 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
             app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": txn_id }))
                 .await,
         );
-        assert_eq!(fetched["transaction"]["status"], "pending", "txn {txn_id} should be pending");
+        assert_eq!(
+            fetched["transaction"]["status"], "pending",
+            "txn {txn_id} should be pending"
+        );
         assert!(fetched["transaction"]["journal_entry_id"].is_null());
         let postings = fetched["postings"].as_array().unwrap();
         assert_eq!(postings.len(), 1, "durable posting history must be preserved");
@@ -739,7 +794,12 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
         .as_array()
         .unwrap()
         .iter()
-        .map(|a| (a["account_id"].as_str().unwrap().to_owned(), a["balance"].as_i64().unwrap()))
+        .map(|a| {
+            (
+                a["account_id"].as_str().unwrap().to_owned(),
+                a["balance"].as_i64().unwrap(),
+            )
+        })
         .collect();
     for acct in tb_after["accounts"].as_array().unwrap() {
         let aid = acct["account_id"].as_str().unwrap();
@@ -774,7 +834,13 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
     assert_eq!(rev_run["run"]["reverts_run_id"], json!(mixed_run_id));
     assert_eq!(rev_run["run"]["actor_kind"], "person");
     assert_eq!(rev_run["run"]["counts"]["entries_reversed"], 4);
-    assert!(rev_run["run"]["events"].as_array().unwrap().iter().all(|e| e["run_id"] == json!(revert_run_id)));
+    assert!(
+        rev_run["run"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["run_id"] == json!(revert_run_id))
+    );
 
     // Trying to revert a revert run is refused.
     assert_eq!(
@@ -824,8 +890,26 @@ async fn refuses_revert_listing_blockers_when_entry_edited_since_run() {
     let f = setup_fixture(&app).await;
 
     create_auto_apply_rule(&app, &f, "OAKWOOD", f.expense_gl).await;
-    let txn1 = seed_bank_txn(&app, &f, f.feed_checking, "ext-oak-1", "2026-01-11", "OAKWOOD HARDWARE", -5200).await;
-    let txn2 = seed_bank_txn(&app, &f, f.feed_checking, "ext-oak-2", "2026-01-12", "OAKWOOD LUMBER", -6300).await;
+    let txn1 = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-oak-1",
+        "2026-01-11",
+        "OAKWOOD HARDWARE",
+        -5200,
+    )
+    .await;
+    let txn2 = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-oak-2",
+        "2026-01-12",
+        "OAKWOOD LUMBER",
+        -6300,
+    )
+    .await;
 
     let run_res = TestApp::ok(app.run(&Actor::System, f.company, "automation.run", empty()).await);
     let run_id: Uuid = run_res["run_id"].as_str().unwrap().parse().unwrap();
@@ -892,17 +976,24 @@ async fn refuses_revert_listing_blockers_when_entry_edited_since_run() {
 
     // Nothing in the run was touched or partially reversed.
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": txn1 })).await)["transaction"]
-            ["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": txn1 }))
+                .await
+        )["transaction"]["status"],
         "categorized"
     );
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": txn2 })).await)["transaction"]
-            ["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": txn2 }))
+                .await
+        )["transaction"]["status"],
         "categorized"
     );
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "agent_run.get", json!({ "id": run_id })).await)["run"]["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "agent_run.get", json!({ "id": run_id }))
+                .await
+        )["run"]["status"],
         "active"
     );
 }
@@ -916,7 +1007,16 @@ async fn refuses_revert_when_period_is_closed_or_later_application_exists() {
 
     // ── Part A: Closed period blocker ────────────────────────────────────────
     create_auto_apply_rule(&app, &f, "BIRCH", f.expense_gl).await;
-    let birch_txn = seed_bank_txn(&app, &f, f.feed_checking, "ext-birch-1", "2026-01-14", "BIRCH COFFEE", -1900).await;
+    let birch_txn = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-birch-1",
+        "2026-01-14",
+        "BIRCH COFFEE",
+        -1900,
+    )
+    .await;
     let run_res = TestApp::ok(app.run(&Actor::System, f.company, "automation.run", empty()).await);
     let closed_run_id: Uuid = run_res["run_id"].as_str().unwrap().parse().unwrap();
 
@@ -950,8 +1050,10 @@ async fn refuses_revert_when_period_is_closed_or_later_application_exists() {
     );
     // Bank transaction remains categorized.
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": birch_txn })).await)["transaction"]
-            ["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": birch_txn }))
+                .await
+        )["transaction"]["status"],
         "categorized"
     );
 
@@ -1016,7 +1118,10 @@ async fn refuses_revert_when_period_is_closed_or_later_application_exists() {
     );
 
     // System worker posts the due invoice in a system run.
-    let post_due = TestApp::ok(app.run(&Actor::System, f.company, "billing_plan.post_due", empty()).await);
+    let post_due = TestApp::ok(
+        app.run(&Actor::System, f.company, "billing_plan.post_due", empty())
+            .await,
+    );
     let inv_run_id: Uuid = post_due["run_id"].as_str().unwrap().parse().unwrap();
     assert_eq!(post_due["posted_count"], 1);
     let inv_list = TestApp::ok(app.run(&f.owner, f.company, "invoice.list", empty()).await);
@@ -1062,7 +1167,16 @@ async fn agent_runs_enforce_company_rls_isolation() {
 
     // Create a system run in Company A.
     create_auto_apply_rule(&app, &f_a, "WILLOW", f_a.expense_gl).await;
-    seed_bank_txn(&app, &f_a, f_a.feed_checking, "ext-willow-1", "2026-01-12", "WILLOW PRINT", -2400).await;
+    seed_bank_txn(
+        &app,
+        &f_a,
+        f_a.feed_checking,
+        "ext-willow-1",
+        "2026-01-12",
+        "WILLOW PRINT",
+        -2400,
+    )
+    .await;
     let run_a_res = TestApp::ok(app.run(&Actor::System, f_a.company, "automation.run", empty()).await);
     let run_a_id: Uuid = run_a_res["run_id"].as_str().unwrap().parse().unwrap();
 
@@ -1129,7 +1243,162 @@ async fn agent_runs_enforce_company_rls_isolation() {
 
     // Sanity check: events table in unscoped tx also returns 0.
     let mut tx_a = app.store.begin(f_a.company).await.unwrap();
-    let evs_a = events::list(&mut tx_a, events::ListEventsFilter::default()).await.unwrap();
+    let evs_a = events::list(&mut tx_a, events::ListEventsFilter::default())
+        .await
+        .unwrap();
     assert!(evs_a.events.iter().any(|e| e.run_id == Some(run_a_id)));
     tx_a.rollback().await.unwrap();
+}
+
+// ── 5. Revert of an agent-session run (inventory adjustment + bank match) ────
+
+#[tokio::test]
+async fn reverts_agent_session_run_including_inventory_and_existing_entry_match() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let f = setup_fixture(&app).await;
+
+    // Setup default inventory accounts and one inventory item.
+    TestApp::ok(
+        app.run(&f.owner, f.company, "inventory_item.setup_accounts", empty())
+            .await,
+    );
+    let item = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "inventory_item.create",
+            json!({ "name": "Cedar Widget", "sku": "CW-100", "default_cost_cents": 1500 }),
+        )
+        .await,
+    );
+    let item_id: Uuid = item["item"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Seed a pre-existing posted entry + pending bank row for the agent to match.
+    let pre_draft = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-14",
+                "memo": "Pre-existing supply purchase",
+                "lines": [
+                    { "account_id": f.expense_gl, "side": "debit", "amount": 2100 },
+                    { "account_id": f.checking_gl, "side": "credit", "amount": 2100 }
+                ]
+            }),
+        )
+        .await,
+    );
+    let pre_je_id: Uuid = pre_draft["journal_entry"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(
+        app.run(&f.owner, f.company, "journal.post", json!({ "id": pre_je_id }))
+            .await,
+    );
+    let match_txn = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-sess-match",
+        "2026-01-14",
+        "SUPPLY CO",
+        -2100,
+    )
+    .await;
+
+    // Agent opens a session and executes both a stock adjustment (posts GL entry + movement)
+    // and an existing-entry bank match under that session's run_id.
+    let (agent, _) = app
+        .agent(
+            f.company,
+            &f.owner,
+            &[Permission::Read, Permission::Prepare, Permission::Post],
+        )
+        .await;
+    let sess = TestApp::ok(
+        app.run(
+            &agent,
+            f.company,
+            "agent_session.open",
+            json!({ "agent": "gemini", "client": "connector" }),
+        )
+        .await,
+    );
+    let session_id: Uuid = sess["session"]["id"].as_str().unwrap().parse().unwrap();
+
+    let adj = TestApp::ok(
+        app.run_in_run(
+            &agent,
+            f.company,
+            "inventory_item.adjust",
+            json!({
+                "item_id": item_id,
+                "quantity_delta": "4",
+                "unit_cost_cents": 1500,
+                "reason": "Found shelf stock during count",
+                "occurred_on": "2026-01-15"
+            }),
+            session_id,
+        )
+        .await,
+    );
+    let adj_je_id: Uuid = adj["journal_entry_id"].as_str().unwrap().parse().unwrap();
+
+    TestApp::ok(
+        app.run_in_run(
+            &agent,
+            f.company,
+            "bank_transaction.match",
+            json!({ "id": match_txn, "journal_entry_id": pre_je_id }),
+            session_id,
+        )
+        .await,
+    );
+
+    // Verify stock on hand is 4 before revert.
+    let on_hand_before = TestApp::ok(
+        app.run(&f.owner, f.company, "inventory_item.get", json!({ "id": item_id }))
+            .await,
+    );
+    assert_eq!(on_hand_before["on_hand"]["quantity"], "4");
+
+    // Person previews and commits revert of the agent session run.
+    let reverted = TestApp::ok(
+        app.confirm(&f.owner, f.company, "agent_run.revert", json!({ "id": session_id }))
+            .await,
+    );
+    assert_eq!(reverted["already_reverted"], false);
+    assert_eq!(reverted["counts"]["entries_reversed"], 1);
+    assert_eq!(reverted["counts"]["existing_entry_matches_unlinked"], 1);
+
+    // Adjustment journal entry is reversed, stock on hand is back to 0 (via reversal movement),
+    // matched bank row is back to pending, and pre-existing journal entry stays posted.
+    assert_eq!(
+        TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": adj_je_id }))
+                .await
+        )["journal_entry"]["status"],
+        "reversed"
+    );
+    let on_hand_after = TestApp::ok(
+        app.run(&f.owner, f.company, "inventory_item.get", json!({ "id": item_id }))
+            .await,
+    );
+    assert_eq!(on_hand_after["on_hand"]["quantity"], "0");
+    assert_eq!(
+        TestApp::ok(
+            app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": match_txn }))
+                .await
+        )["transaction"]["status"],
+        "pending"
+    );
+    assert_eq!(
+        TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": pre_je_id }))
+                .await
+        )["journal_entry"]["status"],
+        "posted"
+    );
 }
