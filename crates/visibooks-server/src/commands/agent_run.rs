@@ -77,8 +77,23 @@ pub(crate) async fn resolve_run_for_dispatch(
             let ensured =
                 agent_runs::ensure_session_run(tx, company_id, session_id, ActorKind::Agent, Some(*key_id), now)
                     .await?;
-            if ensured.is_none() {
+            let Some(run) = ensured else {
                 return Err(CommandError::NotFound("agent_session"));
+            };
+            // The run id is client-supplied: only the agent key that owns the
+            // run may attribute writes to it, and a reverted run takes no more
+            // writes (they would escape the revert already recorded).
+            if run.kind != RunKind::AgentSession || run.actor_kind != "agent" || run.actor_id != Some(*key_id) {
+                return Err(CommandError::refused(
+                    "run_not_owned",
+                    "this run belongs to a different agent key; open your own agent session",
+                ));
+            }
+            if run.reverted_by_run_id.is_some() {
+                return Err(CommandError::refused(
+                    "run_reverted",
+                    "this run was reverted; open a new agent session",
+                ));
             }
             Ok(Some(session_id))
         }
@@ -437,10 +452,17 @@ async fn revert(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
         if !blockers.is_empty() {
             return Err(revert_blocked_error(target_run.id, blockers));
         }
-        return Err(CommandError::refused(
-            "nothing_to_revert",
-            "this run did not post any reversible ledger entries, categorizations, or matches",
-        ));
+        let detail = if plan.not_reverted.is_empty() {
+            "this run did not post any reversible ledger entries, categorizations, or matches".to_owned()
+        } else {
+            let kinds: Vec<&str> = plan.not_reverted.iter().map(|e| e.kind.as_str()).collect();
+            format!(
+                "this run did not post any reversible ledger entries, categorizations, or matches; \
+                 its other changes ({}) cannot be reverted as a run and must be undone individually",
+                kinds.join(", ")
+            )
+        };
+        return Err(CommandError::refused("nothing_to_revert", detail));
     }
 
     // Check adjusting entries, external bank postings, and active subledger applications.
@@ -834,6 +856,8 @@ async fn execute_revert_plan(
             "reverted_categorization_ids": reverted_categorizations.iter().map(|c| c.bank_transaction_id).collect::<Vec<_>>(),
             "reverted_transfer_match_ids": reverted_transfers.iter().map(|t| t.match_id).collect::<Vec<_>>(),
             "reverted_link_ids": reverted_links.iter().map(|l| l.bank_transaction_id).collect::<Vec<_>>(),
+            "not_reverted": plan.not_reverted,
+            "draft_entry_ids_left": plan.draft_entry_ids,
         }),
     )
     .await?;
@@ -850,5 +874,10 @@ async fn execute_revert_plan(
             "links": reverted_links,
         },
         "counts": counts,
+        // Changes revert leaves in place, listed so nothing is silently skipped.
+        "not_reverted": {
+            "events": plan.not_reverted,
+            "draft_entry_ids": plan.draft_entry_ids,
+        },
     }))
 }

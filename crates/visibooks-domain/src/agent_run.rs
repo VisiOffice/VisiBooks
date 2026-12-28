@@ -374,6 +374,23 @@ pub struct RevertPlan {
     pub all_touched_bank_txn_ids: Vec<Uuid>,
     pub all_touched_match_ids: Vec<Uuid>,
     pub max_event_id: Option<i64>,
+    /// Changes recorded in the run that revert does NOT undo (invoices, bills,
+    /// payments, rules, contacts, proposals, ...). Never silently dropped: the
+    /// preview and the commit both list them so the person sees what stays.
+    pub not_reverted: Vec<NotRevertedEvent>,
+}
+
+/// One event in a run that `agent_run.revert` leaves in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotRevertedEvent {
+    pub event_id: i64,
+    pub kind: String,
+    pub entity_id: Option<Uuid>,
+}
+
+/// Event kinds that change nothing a revert would need to undo.
+fn is_non_mutating_run_event(kind: &str) -> bool {
+    kind.starts_with("agent_session.") || kind.starts_with("agent_run.")
 }
 
 impl RevertPlan {
@@ -486,6 +503,7 @@ pub fn analyze_run_events(
     let mut links: Vec<RunLinkRecord> = Vec::new();
     let mut unlinks_count: usize = 0;
     let mut max_event_id: Option<i64> = None;
+    let mut not_reverted: Vec<NotRevertedEvent> = Vec::new();
 
     fn ensure_entry<'a>(
         order: &mut Vec<Uuid>,
@@ -723,7 +741,15 @@ pub fn analyze_run_events(
                     rec.unlinked_in_run = true;
                 }
             }
-            _ => {}
+            other => {
+                if !is_non_mutating_run_event(other) {
+                    not_reverted.push(NotRevertedEvent {
+                        event_id: ev.id,
+                        kind: other.to_owned(),
+                        entity_id: ev.entity_id,
+                    });
+                }
+            }
         }
     }
 
@@ -906,6 +932,7 @@ pub fn analyze_run_events(
         all_touched_bank_txn_ids: touched_bank_txns.into_iter().collect(),
         all_touched_match_ids: touched_matches.into_iter().collect(),
         max_event_id,
+        not_reverted,
     };
 
     (summary, plan)
