@@ -1044,3 +1044,115 @@ pub async fn list_due_extraction_jobs(
         })
         .collect())
 }
+
+// ── Possible-duplicate receipt detection storage (issue #106) ────────────────
+
+use visibooks_domain::Cents;
+use visibooks_domain::receipt_match::{self, DUPLICATE_MAX_CANDIDATES, DuplicateCandidate, DuplicateReceiptInput};
+
+/// Loads up to `limit` other `document_type = 'receipt'` rows in the current
+/// company created at or after `created_since` whose `extracted_total_cents`
+/// falls within `[min_total_cents, max_total_cents]`, newest first.
+pub async fn list_duplicate_candidates(
+    tx: &mut Tx,
+    exclude_id: Uuid,
+    min_total_cents: i64,
+    max_total_cents: i64,
+    created_since: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<ReceiptDocumentRow>> {
+    let sql = format!(
+        "SELECT {RECEIPT_COLS}
+         FROM receipt_documents
+         WHERE document_type = 'receipt'
+           AND id <> $1
+           AND extracted_total_cents IS NOT NULL
+           AND extracted_total_cents >= $2
+           AND extracted_total_cents <= $3
+           AND created_at >= $4
+         ORDER BY created_at DESC, id DESC
+         LIMIT $5"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(exclude_id)
+        .bind(min_total_cents)
+        .bind(max_total_cents)
+        .bind(created_since)
+        .bind(limit.max(0))
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(from_receipt_row).collect()
+}
+
+/// Updates `extraction_result` and `updated_at` on a receipt document.
+pub async fn update_extraction_result(
+    tx: &mut Tx,
+    id: Uuid,
+    extraction_result: &Value,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptDocumentRow>> {
+    let sql = format!(
+        "UPDATE receipt_documents
+         SET extraction_result = $2,
+             updated_at = $3
+         WHERE id = $1
+         RETURNING {RECEIPT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(extraction_result)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_receipt_row).transpose()
+}
+
+/// Re-runs possible-duplicate detection for `doc` inside the caller's
+/// transaction, storing the best match under
+/// `extraction_result.possible_duplicate` or clearing it when none matches.
+pub async fn refresh_possible_duplicate(
+    tx: &mut Tx,
+    doc: ReceiptDocumentRow,
+    now: DateTime<Utc>,
+) -> anyhow::Result<ReceiptDocumentRow> {
+    let target = DuplicateReceiptInput {
+        id: doc.id,
+        total: doc.extracted_total_cents.map(Cents),
+        transaction_date: doc.extracted_transaction_date,
+        merchant_name: doc.extracted_merchant_name.as_deref(),
+        card_last4: doc.extracted_card_last4.as_deref(),
+    };
+
+    let matched = if let Some(total) = target.total
+        && receipt_match::is_duplicate_eligible(&target)
+    {
+        let (min_total, max_total) = receipt_match::duplicate_total_bounds(total);
+        let cutoff = receipt_match::duplicate_window_cutoff(now);
+        let rows =
+            list_duplicate_candidates(tx, doc.id, min_total, max_total, cutoff, DUPLICATE_MAX_CANDIDATES).await?;
+        let candidates: Vec<DuplicateCandidate> = rows
+            .into_iter()
+            .map(|r| DuplicateCandidate {
+                id: r.id,
+                document_type: r.document_type,
+                total: r.extracted_total_cents.map(Cents),
+                transaction_date: r.extracted_transaction_date,
+                merchant_name: r.extracted_merchant_name,
+                card_last4: r.extracted_card_last4,
+                created_at: r.created_at,
+            })
+            .collect();
+        receipt_match::detect_possible_duplicate(&target, &candidates)
+    } else {
+        None
+    };
+
+    let next_result =
+        receipt_match::apply_possible_duplicate_to_extraction_result(&doc.extraction_result, matched.as_ref());
+    if next_result == doc.extraction_result {
+        return Ok(doc);
+    }
+    Ok(update_extraction_result(tx, doc.id, &next_result, now)
+        .await?
+        .unwrap_or(doc))
+}

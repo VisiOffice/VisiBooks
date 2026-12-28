@@ -248,7 +248,7 @@ pub async fn process_extraction_job(
             let missing_json = json!(outcome.missing_required_fields);
             let page_count_i32 = i32::try_from(outcome.page_count).unwrap_or(i32::MAX);
 
-            store_receipts::apply_extraction(
+            let updated = store_receipts::apply_extraction(
                 &mut tx,
                 receipt_id,
                 ApplyReceiptExtraction {
@@ -271,7 +271,12 @@ pub async fn process_extraction_job(
             )
             .await?;
 
-            // SEAM(#106): run possible duplicate detection on `receipt_id` once #106 lands.
+            let possible_duplicate_id = if let Some(updated_doc) = updated {
+                let checked = store_receipts::refresh_possible_duplicate(&mut tx, updated_doc, now).await?;
+                visibooks_domain::receipt::possible_duplicate_summary(&checked.extraction_result).0
+            } else {
+                None
+            };
 
             store_receipts::mark_extraction_job_completed(&mut tx, job_id, now).await?;
             events::append(
@@ -294,6 +299,7 @@ pub async fn process_extraction_job(
                         "confidence_level": outcome.confidence_level,
                         "page_count": page_count_i32,
                         "missing_required_fields": outcome.missing_required_fields,
+                        "possible_duplicate_receipt_document_id": possible_duplicate_id,
                     }),
                     at: now,
                 },

@@ -69,6 +69,7 @@ pub mod public_invoice;
 pub mod receipt;
 pub mod receipt_coverage;
 pub mod receipt_extract;
+pub mod receipt_match;
 pub mod reconciliation;
 pub mod recurring;
 pub mod reminder;

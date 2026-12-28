@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use base64::Engine;
@@ -7,13 +8,16 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use visibooks_domain::Cents;
 use visibooks_domain::attachment::{self, AllowedContentType, RecordType};
+use visibooks_domain::bank_transaction::TransactionStatus;
 use visibooks_domain::document_classifier::DocumentType;
 use visibooks_domain::receipt::{
     self, DOWNLOAD_URL_TTL_SECS, HandoffDestination, HandoffStatus, MAX_RECEIPT_BASE64_LEN, ReceiptDocumentType,
     ReceiptError, ReceiptSource, ReceiptStatus, STATS_WINDOW_DAYS, StatusInput,
 };
 use visibooks_domain::receipt_coverage::DEFAULT_WINDOW_DAYS;
+use visibooks_domain::receipt_match::{self, MatchReason, ReceiptMatchInput, TransactionMatchCandidate};
 use visibooks_store::attachments::{self as store_attachments, NewAttachment};
 use visibooks_store::events::ActorKind;
 use visibooks_store::receipt_coverage as store_receipt_coverage;
@@ -40,6 +44,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "receipt.list_handoffs" => list_handoffs(cx, parse(input)?).await,
         "receipt.reextract" => reextract(cx, parse(input)?).await,
         "receipt.process_extractions" => process_extractions(cx, parse(input)?).await,
+        "receipt.match_candidates" => match_candidates(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -549,7 +554,8 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
     .await?
     .ok_or(CommandError::NotFound("receipt_document"))?;
 
-    // SEAM(#106): re-run possible duplicate detection on updated extracted fields once #106 lands.
+    let updated = receipts::refresh_possible_duplicate(&mut cx.tx, updated, cx.now).await?;
+    let (dup_id, _) = receipt::possible_duplicate_summary(&updated.extraction_result);
 
     cx.emit(
         "receipt.updated",
@@ -565,6 +571,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             "extracted_currency": updated.extracted_currency,
             "extracted_card_last4": updated.extracted_card_last4,
             "contact_id": updated.contact_id,
+            "possible_duplicate_receipt_document_id": dup_id,
         }),
     )
     .await?;
@@ -910,4 +917,89 @@ async fn process_extractions(cx: &mut Cx<'_>, input: ProcessExtractionsInput) ->
     serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
 }
 
-// SEAM(#106): `receipt.match_candidates` will score imported transaction candidates once #106 lands.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatchCandidatesInput {
+    id: Uuid,
+}
+
+#[derive(Serialize)]
+struct SerializedMatchCandidate {
+    transaction_id: Uuid,
+    posted_on: NaiveDate,
+    description: Option<String>,
+    memo: Option<String>,
+    amount_minor: Cents,
+    currency: String,
+    status: TransactionStatus,
+    feed_account_name: String,
+    contact_name: Option<String>,
+    attachment_count: i64,
+    confidence: f64,
+    reasons: Vec<MatchReason>,
+}
+
+async fn match_candidates(cx: &mut Cx<'_>, input: MatchCandidatesInput) -> Result<Value, CommandError> {
+    let doc = receipts::get(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("receipt_document"))?;
+
+    let date_range = doc.extracted_transaction_date.map(receipt_match::match_date_bounds);
+    let amount_range = doc
+        .extracted_total_cents
+        .map(Cents)
+        .map(receipt_match::match_amount_bounds);
+
+    let rows = bank_transactions::list_receipt_match_candidates(&mut cx.tx, date_range, amount_range).await?;
+
+    let receipt_input = ReceiptMatchInput {
+        merchant_name: doc.extracted_merchant_name.as_deref(),
+        total: doc.extracted_total_cents.map(Cents),
+        transaction_date: doc.extracted_transaction_date,
+        card_last4: doc.extracted_card_last4.as_deref(),
+    };
+
+    let domain_candidates: Vec<TransactionMatchCandidate> = rows
+        .iter()
+        .map(|r| TransactionMatchCandidate {
+            transaction_id: r.id,
+            posted_on: r.posted_on,
+            amount: r.amount_cents,
+            status: r.status,
+            description: r.description.clone(),
+            memo: r.memo.clone(),
+            contact_name: r.contact_name.clone(),
+        })
+        .collect();
+
+    let ranked = receipt_match::rank_transaction_matches(&receipt_input, &domain_candidates);
+    let top_ids: Vec<Uuid> = ranked.iter().map(|c| c.transaction_id).collect();
+    let attachment_counts =
+        store_attachments::counts_for_records(&mut cx.tx, RecordType::ImportedTransaction, &top_ids).await?;
+
+    let by_id: HashMap<Uuid, _> = rows.into_iter().map(|r| (r.id, r)).collect();
+    let mut serialized = Vec::with_capacity(ranked.len());
+    for scored in ranked {
+        if let Some(txn) = by_id.get(&scored.transaction_id) {
+            serialized.push(SerializedMatchCandidate {
+                transaction_id: txn.id,
+                posted_on: txn.posted_on,
+                description: txn.description.clone(),
+                memo: txn.memo.clone(),
+                amount_minor: txn.amount_cents,
+                currency: txn.currency.clone(),
+                status: txn.status,
+                feed_account_name: txn.feed_account_name.clone(),
+                contact_name: txn.contact_name.clone(),
+                attachment_count: attachment_counts.get(&txn.id).copied().unwrap_or(0),
+                confidence: scored.confidence(),
+                reasons: scored.reasons,
+            });
+        }
+    }
+
+    Ok(json!({
+        "receipt_document_id": doc.id,
+        "candidates": serialized,
+    }))
+}
