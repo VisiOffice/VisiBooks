@@ -892,7 +892,7 @@ async fn own_sending_domain_ignored_file_validation_and_seam_103_stubs() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"], "File must be under 20 MB");
 
-    // 3. SEAM(#103) `.docx` stub returns 422 "Could not read the Word document".
+    // 3. An unreadable `.docx` returns 422 "Could not read the Word document" (#103).
     let (status, body) = post_multipart(
         &app,
         &token,
@@ -906,7 +906,7 @@ async fn own_sending_domain_ignored_file_validation_and_seam_103_stubs() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["error"], "Could not read the Word document");
 
-    // 4. SEAM(#103) body-only stub returns 422 "Missing file or email body".
+    // 4. A body-only message is rendered to a PDF receipt document (#103).
     let (status, body) = post_form(
         &app,
         &token,
@@ -921,8 +921,9 @@ async fn own_sending_domain_ignored_file_validation_and_seam_103_stubs() {
         ],
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(body["error"], "Missing file or email body");
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["kind"], "receipt");
+    assert_eq!(body["generated_from"], "email_body");
 
     // Missing both file and body -> 422 "Missing file or email body".
     let (status, body) = post_form(&app, &token, Some(TEST_SECRET), &[("filename", "test.pdf")]).await;
@@ -1212,12 +1213,14 @@ async fn json_payload_seam_stubs_and_contact_merge_route_reassignment() {
     let Some(mut app) = TestApp::new().await else { return };
     configure_ingest(&mut app);
 
-    // Direct SEAM(#103) and SEAM(#126) stub checks.
-    assert!(visibooks_server::inbox_render::docx_document(&docx_bytes(b"x"), None, None, None).is_none());
-    assert!(
+    // Direct rendering adapter (#103) and digest-reply token (#126) checks.
+    assert!(visibooks_server::inbox_render::docx_document(&docx_bytes(b"x"), None, None, None, None).is_none());
+    let rendered =
         visibooks_server::inbox_render::email_body_document(Some("<p>Receipt</p>"), Some("Receipt"), None, None, None)
-            .is_none()
-    );
+            .expect("email body renders");
+    assert_eq!(rendered.generated_from, "email_body");
+    assert!(rendered.pdf.starts_with(b"%PDF-"));
+    assert_eq!(rendered.source_text, "Receipt");
     assert!(
         !visibooks_server::digest_reply::has_reply_token(&app.state, "dr_abc123456789")
             .await
@@ -1306,4 +1309,37 @@ async fn json_payload_seam_stubs_and_contact_merge_route_reassignment() {
             .unwrap();
     assert_eq!(routed_contact, Some(vendor_a_id));
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn image_classified_as_bill_is_handed_off_as_pdf() {
+    let Some(mut app) = TestApp::new().await else { return };
+    configure_ingest(&mut app);
+    let owner = app.person("Pat Owner").await;
+    let company = app.company(&owner).await;
+    let token = create_token(&app, &owner, company).await;
+
+    let img = image::RgbImage::from_pixel(40, 30, image::Rgb([200, 200, 200]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+
+    let (status, body) = post_multipart(
+        &app,
+        &token,
+        Some(TEST_SECRET),
+        MultipartBuilder::new()
+            .field("email_from", "billing@northwind.example")
+            .field("email_subject", "Invoice 3301 due net 30")
+            .file("invoice-3301.png", "image/png", &png),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["kind"], "bill");
+
+    let handoffs = TestApp::ok(app.run(&owner, company, "receipt.list_handoffs", empty()).await);
+    let h = &handoffs["handoffs"].as_array().unwrap()[0];
+    assert_eq!(h["content_type"], "application/pdf", "{h}");
+    assert!(h["filename"].as_str().unwrap().ends_with(".pdf"), "{h}");
 }
