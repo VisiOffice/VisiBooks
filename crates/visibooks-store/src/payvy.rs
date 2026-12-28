@@ -418,3 +418,82 @@ pub async fn upsert_for_import(
         }
     }
 }
+
+/// Attaches the serialized JSON result of a committed command onto a claimed
+/// `command_idempotency` receipt inside the same transaction.
+pub async fn attach_command_result(
+    tx: &mut Tx,
+    receipt_id: Uuid,
+    actor_tag: &str,
+    command_name: &str,
+    response_body: &str,
+    now: DateTime<Utc>,
+) -> Result<PayvyReceipt, PayvyStoreError> {
+    let sql = format!(
+        "UPDATE payvy_receipts \
+         SET request_method = $2, request_path = $3, response_status = 200, \
+             response_body = $4, updated_at = $5 \
+         WHERE id = $1 \
+         RETURNING {COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(receipt_id)
+        .bind(actor_tag)
+        .bind(command_name)
+        .bind(response_body)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    from_row(&row).map_err(PayvyStoreError::Db)
+}
+
+/// Discovers distinct company IDs that have at least one `command_idempotency`
+/// receipt created strictly before `cutoff`.
+///
+/// Must be called inside an unscoped transaction (`Store::begin_unscoped`);
+/// relies on the narrow SELECT-only `payvy_receipts_idempotency_purge_worker_lookup`
+/// RLS policy and immediately clears the GUC afterwards.
+pub async fn list_companies_with_expired_command_receipts(
+    tx: &mut Tx,
+    cutoff: DateTime<Utc>,
+) -> anyhow::Result<Vec<Uuid>> {
+    sqlx::query("SELECT set_config('visibooks.idempotency_purge_worker', '1', true)")
+        .execute(&mut **tx)
+        .await?;
+
+    let rows: Result<Vec<Uuid>, _> = sqlx::query_scalar(
+        "SELECT DISTINCT company_id
+         FROM payvy_receipts
+         WHERE kind = 'command_idempotency'
+           AND created_at < $1
+         ORDER BY company_id ASC",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut **tx)
+    .await;
+
+    if rows.is_ok() {
+        sqlx::query("SELECT set_config('visibooks.idempotency_purge_worker', '', true)")
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    Ok(rows?)
+}
+
+/// Deletes `command_idempotency` receipts created strictly before `cutoff` in
+/// the current company-scoped transaction (enforced by forced RLS).
+///
+/// Never deletes `bill`, `vendor_payment`, or `http_idempotency` rows.
+pub async fn purge_expired_command_receipts(tx: &mut Tx, cutoff: DateTime<Utc>) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "DELETE FROM payvy_receipts
+         WHERE kind = 'command_idempotency'
+           AND created_at < $1",
+    )
+    .bind(cutoff)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected())
+}

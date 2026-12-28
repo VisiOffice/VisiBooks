@@ -15,6 +15,7 @@ pub mod entitlement;
 pub mod expo_push;
 pub mod health_snapshot_worker;
 pub mod http_resilience;
+pub mod idempotency_purge_worker;
 pub mod inbox_render;
 pub mod invariants;
 pub mod mailer;
@@ -139,6 +140,8 @@ pub struct AppState {
     /// Master outbound switch (`VISIBOOKS_OUTBOUND`, #6). Defaults to `On` for
     /// tests and local development; deployed config defaults it to `off`.
     pub outbound: outbound::OutboundMode,
+    /// Retention window in days for command-dispatcher idempotency receipts (#276).
+    pub idempotency_retention_days: i64,
 }
 
 impl AppState {
@@ -185,6 +188,7 @@ impl AppState {
             narrative_selector: Arc::new(narrative_selector::UnconfiguredNarrativeSelector),
             http_timeouts: http_resilience::HttpTimeouts::default(),
             outbound: outbound::OutboundMode::default(),
+            idempotency_retention_days: visibooks_domain::payvy::DEFAULT_COMMAND_IDEMPOTENCY_RETENTION_DAYS,
         }
     }
 
@@ -628,14 +632,40 @@ pub struct CommandRequest {
     #[serde(default)]
     pub preview: bool,
     pub confirm_token: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 async fn run_command(
     State(state): State<AppState>,
     actor: auth::Authenticated,
     Path((company_id, name)): Path<(Uuid, String)>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<CommandRequest>,
 ) -> Response {
+    let header_key = match headers.get("idempotency-key") {
+        None => None,
+        Some(raw) => match raw.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => {
+                return error_response(&CommandError::Invalid(
+                    "Idempotency-Key header must be valid UTF-8".into(),
+                ));
+            }
+        },
+    };
+    let idempotency_key = match (req.idempotency_key, header_key) {
+        (Some(body_k), Some(hdr_k)) => {
+            if body_k.trim() != hdr_k.trim() {
+                return error_response(&CommandError::Invalid(
+                    "idempotency_key in request body and Idempotency-Key header disagree".into(),
+                ));
+            }
+            Some(body_k)
+        }
+        (Some(k), None) | (None, Some(k)) => Some(k),
+        (None, None) => None,
+    };
     let input = if req.input.is_null() { json!({}) } else { req.input };
     let mode = if req.preview {
         Mode::Preview
@@ -644,7 +674,17 @@ async fn run_command(
             confirm_token: req.confirm_token,
         }
     };
-    match commands::run(&state, &actor.0, company_id, &name, input, mode).await {
+    match commands::run_with_idempotency(
+        &state,
+        &actor.0,
+        company_id,
+        &name,
+        input,
+        mode,
+        idempotency_key.as_deref(),
+    )
+    .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => error_response(&e),
     }

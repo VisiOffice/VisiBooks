@@ -345,6 +345,13 @@ struct Args {
         default_value_t = DEFAULT_LONG_REQUEST_TIMEOUT.as_secs()
     )]
     long_request_timeout_secs: u64,
+    /// Retention window in days for command-dispatcher idempotency receipts (1-3650).
+    #[arg(
+        long,
+        env = "VISIBOOKS_IDEMPOTENCY_RETENTION_DAYS",
+        default_value_t = visibooks_domain::payvy::DEFAULT_COMMAND_IDEMPOTENCY_RETENTION_DAYS
+    )]
+    idempotency_retention_days: i64,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -735,6 +742,9 @@ async fn main() -> anyhow::Result<()> {
 
     let pool_config = parse_pool_config(&args)?;
     let http_timeouts = parse_http_timeouts(&args);
+    let idempotency_retention_days =
+        visibooks_domain::payvy::validate_command_idempotency_retention_days(args.idempotency_retention_days)
+            .map_err(|msg| anyhow::anyhow!("--idempotency-retention-days: {msg}"))?;
     let store = if args.migrate_on_boot {
         Store::connect_with_config(database_url, pool_config).await?
     } else {
@@ -781,6 +791,7 @@ async fn main() -> anyhow::Result<()> {
     state.payvy_inbound_domain = payvy_inbound_domain;
     state.http_timeouts = http_timeouts;
     state.outbound = args.outbound;
+    state.idempotency_retention_days = idempotency_retention_days;
     if args.outbound.is_off() {
         let skipped =
             WorkerSpawnPlan::for_mode(args.outbound, suite_organisations.is_some()).skipped_outbound_workers();
@@ -884,11 +895,14 @@ async fn main() -> anyhow::Result<()> {
         .receipt_extraction
         .then(|| ReceiptExtractionWorker::start(state.clone()));
     let scheduler_worker = visibooks_server::scheduler_worker::SchedulerWorker::start(state.clone());
+    let idempotency_purge_worker =
+        visibooks_server::idempotency_purge_worker::IdempotencyPurgeWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, log_format = %args.log_format, "listening");
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    idempotency_purge_worker.close().await;
     scheduler_worker.close().await;
     if let Some(w) = daily_digest_worker {
         w.close().await;
@@ -1377,6 +1391,7 @@ mod tests {
             db_statement_timeout_ms: DEFAULT_STATEMENT_TIMEOUT.as_millis() as u64,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT.as_secs(),
             long_request_timeout_secs: DEFAULT_LONG_REQUEST_TIMEOUT.as_secs(),
+            idempotency_retention_days: visibooks_domain::payvy::DEFAULT_COMMAND_IDEMPOTENCY_RETENTION_DAYS,
         }
     }
 
