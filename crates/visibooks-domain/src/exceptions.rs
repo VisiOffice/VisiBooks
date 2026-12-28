@@ -2836,7 +2836,10 @@ mod tests {
         assert_eq!(report.items[0].category, ExceptionCategory::DisconnectedFeed);
         assert_eq!(report.items[1].category, ExceptionCategory::MissingReceiptBackup);
         assert_eq!(report.items[1].severity, ExceptionSeverity::Warning);
-        assert_eq!(report.items[1].resource_type, ExceptionResourceType::ImportedTransaction);
+        assert_eq!(
+            report.items[1].resource_type,
+            ExceptionResourceType::ImportedTransaction
+        );
         assert_eq!(report.items[1].resource_id, txn_warn);
         assert_eq!(report.items[1].exception_age_days, Some(4));
         assert_eq!(report.items[2].category, ExceptionCategory::MissingReceiptBackup);

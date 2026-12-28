@@ -266,10 +266,14 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
 
     let cutoff = cx.now - chrono::Duration::days(STATS_WINDOW_DAYS);
     let stats = receipts::stats_since(&mut cx.tx, cutoff).await?;
-    let coverage =
-        store_receipt_coverage::evaluate_for_company(&mut cx.tx, cx.company_id, cx.now.date_naive(), DEFAULT_WINDOW_DAYS)
-            .await?
-            .summary;
+    let coverage = store_receipt_coverage::evaluate_for_company(
+        &mut cx.tx,
+        cx.company_id,
+        cx.now.date_naive(),
+        DEFAULT_WINDOW_DAYS,
+    )
+    .await?
+    .summary;
 
     let serialized: Vec<SerializedReceipt> = docs.iter().map(serialize_document).collect();
 

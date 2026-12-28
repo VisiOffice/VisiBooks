@@ -493,7 +493,9 @@ mod tests {
             ),
             txn(
                 today - Duration::days(1),
-                Some("ORIG CO NAME:REGIONAL CREDIT LOAN ORIG ID:9100000123 CO ENTRY DESCR:PAYMENT SEC:CCD TRACE#:001122334455"),
+                Some(
+                    "ORIG CO NAME:REGIONAL CREDIT LOAN ORIG ID:9100000123 CO ENTRY DESCR:PAYMENT SEC:CCD TRACE#:001122334455",
+                ),
                 None,
                 -22_000,
                 TransactionStatus::Pending,
@@ -546,7 +548,10 @@ mod tests {
         assert_eq!(report.summary.missing_transaction_count, 1);
         assert_eq!(report.summary.missing_spend_cents, Cents(36_000));
         assert_eq!(report.exception_items.len(), 1);
-        assert_eq!(report.exception_items[0].title, "Receipt missing for Metro Pest Services");
+        assert_eq!(
+            report.exception_items[0].title,
+            "Receipt missing for Metro Pest Services"
+        );
     }
 
     #[test]
@@ -558,25 +563,88 @@ mod tests {
 
         let rows = vec![
             // Exactly on window start -> included
-            txn(d(2026, 7, 1), Some("Cascade Printing"), None, -8_000, TransactionStatus::Pending, 0),
+            txn(
+                d(2026, 7, 1),
+                Some("Cascade Printing"),
+                None,
+                -8_000,
+                TransactionStatus::Pending,
+                0,
+            ),
             // Exactly on as_of -> included
-            txn(d(2026, 7, 30), Some("Summit Hardware"), None, -4_000, TransactionStatus::Matched, 1),
+            txn(
+                d(2026, 7, 30),
+                Some("Summit Hardware"),
+                None,
+                -4_000,
+                TransactionStatus::Matched,
+                1,
+            ),
             // One day before window start -> excluded
-            txn(d(2026, 6, 30), Some("Old Vendor"), None, -50_000, TransactionStatus::Pending, 0),
+            txn(
+                d(2026, 6, 30),
+                Some("Old Vendor"),
+                None,
+                -50_000,
+                TransactionStatus::Pending,
+                0,
+            ),
             // After as_of -> excluded
-            txn(d(2026, 7, 31), Some("Future Vendor"), None, -50_000, TransactionStatus::Pending, 0),
+            txn(
+                d(2026, 7, 31),
+                Some("Future Vendor"),
+                None,
+                -50_000,
+                TransactionStatus::Pending,
+                0,
+            ),
             // Ignored -> excluded
-            txn(d(2026, 7, 15), Some("Ignored Vendor"), None, -20_000, TransactionStatus::Ignored, 0),
+            txn(
+                d(2026, 7, 15),
+                Some("Ignored Vendor"),
+                None,
+                -20_000,
+                TransactionStatus::Ignored,
+                0,
+            ),
             // Positive inflow -> excluded
-            txn(d(2026, 7, 15), Some("Customer Deposit"), None, 50_000, TransactionStatus::Pending, 0),
+            txn(
+                d(2026, 7, 15),
+                Some("Customer Deposit"),
+                None,
+                50_000,
+                TransactionStatus::Pending,
+                0,
+            ),
             // Zero amount -> excluded
             txn(d(2026, 7, 15), Some("Zero Row"), None, 0, TransactionStatus::Pending, 0),
             // Blank description + blank memo -> excluded
-            txn(d(2026, 7, 15), Some("   "), Some("\t\n"), -20_000, TransactionStatus::Pending, 0),
+            txn(
+                d(2026, 7, 15),
+                Some("   "),
+                Some("\t\n"),
+                -20_000,
+                TransactionStatus::Pending,
+                0,
+            ),
             // Exclusion pattern matched via memo -> excluded
-            txn(d(2026, 7, 15), Some("Monthly Draw"), Some("ACH transfer"), -20_000, TransactionStatus::Pending, 0),
+            txn(
+                d(2026, 7, 15),
+                Some("Monthly Draw"),
+                Some("ACH transfer"),
+                -20_000,
+                TransactionStatus::Pending,
+                0,
+            ),
             // Blank description but non-blank non-excluded memo -> included, falls back to transaction id in title
-            txn(d(2026, 7, 25), None, Some("Job site lumber"), -9_500, TransactionStatus::Resolved, 0),
+            txn(
+                d(2026, 7, 25),
+                None,
+                Some("Job site lumber"),
+                -9_500,
+                TransactionStatus::Resolved,
+                0,
+            ),
         ];
 
         let report = evaluate_receipt_coverage(&rows, today, DEFAULT_WINDOW_DAYS, &matcher);
@@ -587,7 +655,11 @@ mod tests {
         assert_eq!(report.summary.missing_spend_cents, Cents(17_500));
         assert_eq!(report.summary.high_risk_missing_count, 2);
         assert_eq!(report.summary.coverage_pct, 33.3);
-        assert!(report.exception_items[0].title.starts_with("Receipt missing for transaction "));
+        assert!(
+            report.exception_items[0]
+                .title
+                .starts_with("Receipt missing for transaction ")
+        );
     }
 
     #[test]
@@ -611,17 +683,59 @@ mod tests {
         let matcher = ExclusionMatcher::default_matcher();
 
         // Below high-risk ($74.99) -> not an exception item
-        let below_high_risk = txn(today - Duration::days(20), Some("Small Cafe"), None, -7_499, TransactionStatus::Pending, 0);
+        let below_high_risk = txn(
+            today - Duration::days(20),
+            Some("Small Cafe"),
+            None,
+            -7_499,
+            TransactionStatus::Pending,
+            0,
+        );
         // Exactly high-risk ($75.00), 13 days old -> info
-        let info_edge = txn(today - Duration::days(13), Some("Midway Supply"), None, -7_500, TransactionStatus::Pending, 0);
+        let info_edge = txn(
+            today - Duration::days(13),
+            Some("Midway Supply"),
+            None,
+            -7_500,
+            TransactionStatus::Pending,
+            0,
+        );
         // Under $250 ($249.99), 10 days old -> info (ports receipt_coverage_spec.rb)
-        let info_mid = txn(today - Duration::days(10), Some("Northwind Depot"), None, -16_400, TransactionStatus::Pending, 0);
+        let info_mid = txn(
+            today - Duration::days(10),
+            Some("Northwind Depot"),
+            None,
+            -16_400,
+            TransactionStatus::Pending,
+            0,
+        );
         // Under $250 ($120.00), exactly 14 days old -> warning
-        let warn_age = txn(today - Duration::days(14), Some("Aged Vendor"), None, -12_000, TransactionStatus::Pending, 0);
+        let warn_age = txn(
+            today - Duration::days(14),
+            Some("Aged Vendor"),
+            None,
+            -12_000,
+            TransactionStatus::Pending,
+            0,
+        );
         // Exactly $250.00, 1 day old -> warning
-        let warn_amount_edge = txn(today - Duration::days(1), Some("Exact Threshold Co"), None, -25_000, TransactionStatus::Pending, 0);
+        let warn_amount_edge = txn(
+            today - Duration::days(1),
+            Some("Exact Threshold Co"),
+            None,
+            -25_000,
+            TransactionStatus::Pending,
+            0,
+        );
         // Very large ($950.00) and 29 days old -> warning, NEVER critical
-        let warn_huge = txn(today - Duration::days(29), Some("Major Contractor"), None, -95_000, TransactionStatus::Categorized, 0);
+        let warn_huge = txn(
+            today - Duration::days(29),
+            Some("Major Contractor"),
+            None,
+            -95_000,
+            TransactionStatus::Categorized,
+            0,
+        );
 
         let rows = vec![
             below_high_risk,
@@ -647,7 +761,12 @@ mod tests {
         assert_eq!(by_id[&warn_age.id].age_days, 14);
         assert_eq!(by_id[&warn_amount_edge.id].severity, ExceptionSeverity::Warning);
         assert_eq!(by_id[&warn_huge.id].severity, ExceptionSeverity::Warning);
-        assert!(report.exception_items.iter().all(|i| i.severity != ExceptionSeverity::Critical));
+        assert!(
+            report
+                .exception_items
+                .iter()
+                .all(|i| i.severity != ExceptionSeverity::Critical)
+        );
     }
 
     #[test]
