@@ -430,6 +430,7 @@ impl TableImporter for RecurringEntriesImporter {
                     entry_type,
                     schedule_horizon_months,
                     source,
+                    auto_post: false,
                     lines: prepared_lines
                         .iter()
                         .map(|l| RecurringLine {

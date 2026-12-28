@@ -122,6 +122,8 @@ struct UpdateSettings {
     processing_fee_account_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     receipt_coverage_exclusion_patterns: Option<Option<Vec<String>>>,
+    recurring_auto_post_enabled: Option<bool>,
+    autopilot_enabled: Option<bool>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -378,6 +380,24 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             );
             next.receipt_coverage_exclusion_patterns = normalized;
         }
+    }
+    if let Some(v) = input.recurring_auto_post_enabled
+        && v != before.recurring_auto_post_enabled
+    {
+        changes.insert(
+            "recurring_auto_post_enabled".into(),
+            json!({ "from": before.recurring_auto_post_enabled, "to": v }),
+        );
+        next.recurring_auto_post_enabled = v;
+    }
+    if let Some(v) = input.autopilot_enabled
+        && v != before.autopilot_enabled
+    {
+        changes.insert(
+            "autopilot_enabled".into(),
+            json!({ "from": before.autopilot_enabled, "to": v }),
+        );
+        next.autopilot_enabled = v;
     }
 
     if changes.is_empty() {

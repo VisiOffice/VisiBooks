@@ -17,7 +17,7 @@ use visibooks_domain::recurring::{Frequency, RecurringSource, RecurringStatus, S
 use crate::{Tx, new_id};
 
 const RECURRING_COLS: &str = "id, name, memo, status, frequency, posting_day, start_date, end_date, \
-    entry_type, schedule_horizon_months, source, current_rule_version_id, created_by, created_at, updated_at";
+    entry_type, schedule_horizon_months, source, auto_post, current_rule_version_id, created_by, created_at, updated_at";
 
 const VERSION_COLS: &str = "id, recurring_entry_id, version_number, definition_sha256, snapshot, \
     evidence, source, created_by, created_at";
@@ -38,6 +38,7 @@ pub struct RecurringEntryRow {
     pub entry_type: ManualEntryType,
     pub schedule_horizon_months: u16,
     pub source: RecurringSource,
+    pub auto_post: bool,
     pub current_rule_version_id: Option<Uuid>,
     pub created_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
@@ -128,6 +129,7 @@ pub struct NewRecurringEntry<'a> {
     pub entry_type: ManualEntryType,
     pub schedule_horizon_months: u16,
     pub source: RecurringSource,
+    pub auto_post: bool,
     pub created_by: Option<Uuid>,
 }
 
@@ -141,6 +143,7 @@ pub struct UpdateRecurringEntry<'a> {
     pub entry_type: ManualEntryType,
     pub schedule_horizon_months: u16,
     pub source: RecurringSource,
+    pub auto_post: bool,
 }
 
 pub struct NewRecurringLine<'a> {
@@ -214,6 +217,7 @@ fn entry_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<RecurringEntryRow
         entry_type,
         schedule_horizon_months,
         source,
+        auto_post: r.get("auto_post"),
         current_rule_version_id: r.get("current_rule_version_id"),
         created_by: r.get("created_by"),
         created_at: r.get("created_at"),
@@ -431,8 +435,8 @@ pub async fn create(
         "INSERT INTO recurring_journal_entries (
              id, company_id, name, memo, status, frequency, posting_day,
              start_date, end_date, entry_type, schedule_horizon_months, source,
-             created_by, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)",
+             auto_post, created_by, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
     )
     .bind(id)
     .bind(company_id)
@@ -445,6 +449,7 @@ pub async fn create(
     .bind(entry_type.as_str())
     .bind(i16::try_from(new.schedule_horizon_months)?)
     .bind(new.source.as_str())
+    .bind(new.auto_post)
     .bind(new.created_by)
     .bind(now)
     .execute(&mut **tx)
@@ -477,7 +482,8 @@ pub async fn update(
              entry_type = $8,
              schedule_horizon_months = $9,
              source = $10,
-             updated_at = $11
+             auto_post = $11,
+             updated_at = $12
          WHERE id = $1",
     )
     .bind(id)
@@ -490,6 +496,7 @@ pub async fn update(
     .bind(entry_type.as_str())
     .bind(i16::try_from(patch.schedule_horizon_months)?)
     .bind(patch.source.as_str())
+    .bind(patch.auto_post)
     .bind(now)
     .execute(&mut **tx)
     .await?;
@@ -933,4 +940,23 @@ pub async fn mark_scheduled_skipped(
         .fetch_optional(&mut **tx)
         .await?;
     row.as_ref().map(scheduled_from_row).transpose()
+}
+
+/// Lists pending scheduled entry IDs due on or before `as_of` for active
+/// recurring journal entries whose own `auto_post` setting is `true`.
+pub async fn list_due_pending_auto_post_ids(tx: &mut Tx, as_of: NaiveDate) -> anyhow::Result<Vec<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT s.id
+         FROM scheduled_entries s
+         JOIN recurring_journal_entries r ON r.id = s.recurring_entry_id
+         WHERE r.status = 'active'
+           AND r.auto_post = true
+           AND s.status = 'pending'
+           AND s.scheduled_date <= $1
+         ORDER BY s.scheduled_date ASC, s.id ASC",
+    )
+    .bind(as_of)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(ids)
 }
