@@ -9,8 +9,8 @@
 //! - Records per-company errors without aborting other companies or killing the
 //!   worker loop.
 //!
-//! Note: vendor-baseline recomputation (Payvy) and weekly health digest email
-//! delivery (`SEAM(#126)`) are intentionally excluded here.
+//! Note: vendor-baseline recomputation (Payvy) is intentionally excluded here.
+//! Weekly health digest email delivery runs in [`crate::weekly_health_digest_worker`].
 
 use std::sync::Mutex;
 use std::time::Duration;

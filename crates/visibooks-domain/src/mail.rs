@@ -59,6 +59,9 @@ pub enum EmailKind {
     PeriodClosed,
     PeriodReopened,
     ReconciliationInvalidated,
+    WeeklyHealthDigest,
+    DailyDigest,
+    DigestReplyResult,
 }
 
 impl EmailKind {
@@ -75,6 +78,9 @@ impl EmailKind {
             EmailKind::PeriodClosed => "period_closed",
             EmailKind::PeriodReopened => "period_reopened",
             EmailKind::ReconciliationInvalidated => "reconciliation_invalidated",
+            EmailKind::WeeklyHealthDigest => "weekly_health_digest",
+            EmailKind::DailyDigest => "daily_digest",
+            EmailKind::DigestReplyResult => "digest_reply_result",
         }
     }
 
@@ -91,6 +97,9 @@ impl EmailKind {
             "period_closed" => EmailKind::PeriodClosed,
             "period_reopened" => EmailKind::PeriodReopened,
             "reconciliation_invalidated" => EmailKind::ReconciliationInvalidated,
+            "weekly_health_digest" => EmailKind::WeeklyHealthDigest,
+            "daily_digest" => EmailKind::DailyDigest,
+            "digest_reply_result" => EmailKind::DigestReplyResult,
             _ => return None,
         })
     }

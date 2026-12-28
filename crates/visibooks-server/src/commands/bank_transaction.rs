@@ -374,7 +374,7 @@ async fn suggestions(cx: &mut Cx<'_>, input: SuggestionsInput) -> Result<Value, 
 
 // ── bank_transaction.ignore & bulk_ignore ─────────────────────────────────────
 
-async fn ignore_one(cx: &mut Cx<'_>, id: Uuid) -> Result<ImportedTransaction, CommandError> {
+pub(crate) async fn ignore_one(cx: &mut Cx<'_>, id: Uuid) -> Result<ImportedTransaction, CommandError> {
     let before = bank_transactions::get_for_update(&mut cx.tx, id)
         .await?
         .ok_or(CommandError::NotFound("bank_transaction"))?;

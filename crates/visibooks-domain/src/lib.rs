@@ -28,6 +28,7 @@ pub mod contact_statement_pdf;
 pub mod credit_note;
 pub mod csv_import;
 pub mod debit_note;
+pub mod digest;
 pub mod document_classifier;
 pub mod email_ingest;
 pub mod exceptions;

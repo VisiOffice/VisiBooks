@@ -928,3 +928,12 @@ pub async fn suspend_company_agent_keys(
         .await?;
     Ok(rows.iter().map(agent_key).collect())
 }
+
+/// Lists all company IDs in deterministic order (used by background workers
+/// that process companies one by one inside company-scoped transactions).
+pub async fn list_all_company_ids(tx: &mut Tx) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query_scalar::<_, Uuid>("SELECT id FROM companies ORDER BY id ASC")
+        .fetch_all(&mut **tx)
+        .await?;
+    Ok(rows)
+}

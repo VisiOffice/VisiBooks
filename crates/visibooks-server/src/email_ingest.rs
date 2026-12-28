@@ -5,9 +5,9 @@
 //! 0. Disabled when no shared secret is configured on the server (`503`).
 //! 1. Shared-secret header (`X-VisiBooks-Email-Secret`) compared in constant
 //!    time (`401` otherwise).
-//! 2. Digest reply token (`SEAM(#126)`): attachments refused with `422` so the
-//!    worker sends the body; dispatches `digest_reply::receive(cx, envelope, body)`
-//!    when resolved (answers `404` for unknown tokens until `#126` lands).
+//! 2. Digest reply token (#126): attachments refused with `422` so the worker
+//!    sends the body; a known reply token is handed to
+//!    `digest_reply::receive(&state, envelope, body)`.
 //! 3. Company inbox token lookup via `settings::company_for_inbox_token`
 //!    (`404` if unknown/revoked).
 //! 4. Steps 4–9: delegates to the system-actor command `inbox.ingest` inside a
@@ -25,14 +25,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use visibooks_domain::commands::{CommandSpec, RiskTier};
 use visibooks_domain::email_ingest::{
     EMAIL_INGEST_SECRET_HEADER, MAX_DIGEST_HTML_CHARS, MAX_DIGEST_SUBJECT_CHARS, MAX_DIGEST_TEXT_CHARS,
     is_auto_submitted, is_digest_reply_token_shape, is_own_sending_domain, parse_dropped_attachments_param,
     parse_email_headers_param, parse_multipart_form_data, sanitize_dropped_attachments, sanitize_email_headers,
     truncate_chars, verify_shared_secret,
 };
-use visibooks_domain::permissions::Permission;
 use visibooks_store::settings;
 
 use crate::commands::{self, CommandError, Mode};
@@ -106,15 +104,6 @@ struct ParsedWebhookRequest {
     file: Option<ParsedWebhookFile>,
 }
 
-const DIGEST_REPLY_SPEC: CommandSpec = CommandSpec {
-    name: "inbox.digest_reply",
-    summary: "SEAM(#126): System-only handler invoking digest_reply::receive inside a command transaction.",
-    tier: RiskTier::Routine,
-    person_only: false,
-    permission: Permission::Admin,
-    input_schema: visibooks_domain::commands::NO_INPUT,
-};
-
 pub async fn handle_webhook(
     State(state): State<AppState>,
     Path(token): Path<String>,
@@ -149,7 +138,7 @@ pub async fn handle_webhook(
         }
     };
 
-    // ── Step 2: Daily digest reply token (SEAM(#126)) ────────────────────────
+    // ── Step 2: Daily digest reply token (#126) ──────────────────────────────
     let mut tx = match state.store.begin_unscoped().await {
         Ok(tx) => tx,
         Err(err) => {
@@ -158,8 +147,8 @@ pub async fn handle_webhook(
         }
     };
 
-    let digest_company = match digest_reply::lookup_company(&mut tx, &token).await {
-        Ok(c) => c,
+    let is_digest_reply = match digest_reply::has_reply_token(&state, &token).await {
+        Ok(found) => found,
         Err(err) => {
             tx.rollback().await.ok();
             tracing::error!(error = ?err, "failed looking up digest reply token");
@@ -167,9 +156,9 @@ pub async fn handle_webhook(
         }
     };
 
-    if let Some(company_id) = digest_company {
+    if is_digest_reply {
         tx.rollback().await.ok();
-        return handle_digest_reply(&state, cfg, company_id, &token, &parsed).await;
+        return handle_digest_reply(&state, cfg, &token, &parsed).await;
     }
 
     if is_digest_reply_token_shape(&token) {
@@ -266,7 +255,6 @@ pub async fn handle_webhook(
 async fn handle_digest_reply(
     state: &AppState,
     cfg: &EmailIngestConfig,
-    company_id: uuid::Uuid,
     token: &str,
     parsed: &ParsedWebhookRequest,
 ) -> Response {
@@ -291,8 +279,8 @@ async fn handle_digest_reply(
     }
 
     let envelope = DigestReplyEnvelope {
-        token: token.to_owned(),
-        from: parsed.email_from.clone().unwrap_or_default(),
+        reply_token: token.to_owned(),
+        envelope_from: parsed.email_from.clone().unwrap_or_default(),
         header_from: parsed
             .email_headers
             .get("header_from")
@@ -307,43 +295,30 @@ async fn handle_digest_reply(
             .email_subject
             .as_deref()
             .map(|s| truncate_chars(s, MAX_DIGEST_SUBJECT_CHARS)),
-        auto_submitted: false,
-        received_at: parsed.email_received_at,
+        // Auto-submitted messages were already ignored above.
+        auto_submitted: None,
     };
     let reply_body = DigestReplyBody {
-        text_body: truncate_chars(parsed.text_body.as_deref().unwrap_or(""), MAX_DIGEST_TEXT_CHARS),
-        html_body: truncate_chars(parsed.html_body.as_deref().unwrap_or(""), MAX_DIGEST_HTML_CHARS),
+        text_body: parsed
+            .text_body
+            .as_deref()
+            .map(|t| truncate_chars(t, MAX_DIGEST_TEXT_CHARS)),
+        html_body: parsed
+            .html_body
+            .as_deref()
+            .map(|h| truncate_chars(h, MAX_DIGEST_HTML_CHARS)),
     };
 
-    // SEAM(#126): delegate to `digest_reply::receive(cx, envelope, body)` inside a
-    // system command transaction.
-    let res = commands::run_spec(
-        state,
-        &Actor::System,
-        company_id,
-        &DIGEST_REPLY_SPEC,
-        json!({}),
-        Mode::Commit { confirm_token: None },
-        move |cx, _input| {
-            Box::pin(async move {
-                let outcome = digest_reply::receive(cx, &envelope, &reply_body).await?;
-                Ok(json!({ "accepted": outcome.accepted }))
-            })
-        },
-    )
-    .await;
-
-    match res {
+    // `digest_reply::receive` (#126) opens its own transactions and runs one
+    // person-scoped command per company line, so it is called directly here.
+    match digest_reply::receive(state, envelope, reply_body).await {
         Ok(_) => (
             StatusCode::ACCEPTED,
             Json(json!({ "status": "accepted", "kind": "digest_reply" })),
         )
             .into_response(),
-        Err(CommandError::NotFound(_)) => {
+        Err(digest_reply::DigestReplyError::NotFound) => {
             (StatusCode::NOT_FOUND, Json(json!({ "error": "Unknown inbox token" }))).into_response()
-        }
-        Err(CommandError::Refused { detail, .. } | CommandError::Invalid(detail)) => {
-            (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": detail }))).into_response()
         }
         Err(err) => {
             tracing::error!(error = ?err, "digest reply handler failed");

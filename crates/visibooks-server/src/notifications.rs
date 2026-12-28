@@ -12,9 +12,9 @@
 //! 5. Email validation and installation-wide `email_suppressions` check (for
 //!    `email` channel).
 //!
-//! SEAM(#126): Weekly health digest and daily/weekly digest senders will call
-//! [`recipients`] with `NotificationType::WeeklyHealth` and
-//! `NotificationChannel::Email` once #108 health snapshots and #126 land.
+//! Weekly health digest (`digest.send_weekly_health` / `WeeklyHealthDigestWorker`)
+//! calls [`recipients`] with `NotificationType::WeeklyHealth` and
+//! `NotificationChannel::Email`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -858,6 +858,154 @@ pub(crate) async fn enqueue_invoice_paid_push_in_tx(
 ) -> Result<(), CommandError> {
     let content = build_invoice_paid_push(invoice_id, contact_name, amount_cents, currency);
     enqueue_push_content_in_tx(cx, content, "invoice", invoice_id).await
+}
+
+/// Outcome of enqueueing weekly health digest emails inside `digest.send_weekly_health`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WeeklyHealthEnqueueOutcome {
+    pub queued_count: usize,
+    pub skipped_count: usize,
+    pub rate_limited_count: usize,
+}
+
+/// Enqueues `weekly_health` digest emails for all eligible company members
+/// through [`recipients`] and `email_outbox`, recording every skip, rate-limit,
+/// and delivery in `notification_deliveries`.
+pub(crate) async fn enqueue_weekly_health_digest_in_tx(
+    cx: &mut Cx<'_>,
+    functional_currency: &str,
+    digest: &visibooks_domain::exceptions::WeeklyHealthDigestPayload,
+) -> Result<WeeklyHealthEnqueueOutcome, CommandError> {
+    let resolved = recipients(
+        &mut cx.tx,
+        cx.company_id,
+        NotificationType::WeeklyHealth,
+        NotificationChannel::Email,
+    )
+    .await?;
+    let metadata = json!({
+        "health_score": digest.health_score,
+        "direction": digest.direction,
+        "subject_line": digest.subject_line,
+    });
+    log_skipped_recipients(
+        &mut cx.tx,
+        cx.company_id,
+        NotificationType::WeeklyHealth,
+        NotificationChannel::Email,
+        &resolved.skipped,
+        &metadata,
+        cx.now,
+    )
+    .await?;
+
+    let mut outcome = WeeklyHealthEnqueueOutcome {
+        queued_count: 0,
+        skipped_count: resolved.skipped.len(),
+        rate_limited_count: 0,
+    };
+    if resolved.eligible.is_empty() {
+        return Ok(outcome);
+    }
+
+    let cfg = cx.mailer.config();
+    let from_email = cfg.from_email.clone();
+    let app_origin = cfg.app_origin.clone();
+    let sent_date = cx.now.date_naive();
+    let cap = mail::daily_email_cap_for_plan(cx.entitlement_plan.as_deref());
+
+    for rec in resolved.eligible {
+        let rendered = visibooks_domain::digest::build_weekly_health_digest_email(
+            &visibooks_domain::digest::WeeklyHealthDigestEmailInput {
+                from_email: &from_email,
+                app_origin: &app_origin,
+                recipient_email: &rec.email,
+                recipient_name: &rec.name,
+                functional_currency,
+                digest,
+            },
+        );
+        let outbound = into_outbound_email(rendered);
+        let cap_attempt = mail_store::try_consume_daily_cap(&mut cx.tx, cx.company_id, sent_date, cap, cx.now).await?;
+        if matches!(cap_attempt, CapAttempt::Exceeded { .. }) {
+            let outbox_row = mail_store::record_outbox(
+                &mut cx.tx,
+                cx.company_id,
+                NewOutboxEntry {
+                    kind: outbound.kind,
+                    recipients: &outbound.to,
+                    from_address: &outbound.from,
+                    subject: &outbound.subject,
+                    related_record_type: Some("company"),
+                    related_record_id: Some(cx.company_id),
+                    status: OutboxStatus::SkippedDailyCap,
+                    error: Some("daily email limit reached"),
+                    provider_message_id: None,
+                    sent_at: None,
+                },
+                cx.now,
+            )
+            .await?;
+            store_notif::record_delivery(
+                &mut cx.tx,
+                cx.company_id,
+                NewNotificationDelivery {
+                    person_id: rec.person_id,
+                    notification_type: NotificationType::WeeklyHealth,
+                    channel: NotificationChannel::Email,
+                    outcome: NotificationDeliveryOutcome::Skipped,
+                    reason: Some("rate_limited"),
+                    metadata: &metadata,
+                    outbox_id: Some(outbox_row.id),
+                    push_queue_id: None,
+                },
+                cx.now,
+            )
+            .await?;
+            outcome.rate_limited_count += 1;
+            continue;
+        }
+
+        let payload = serde_json::to_value(&outbound).map_err(|e| CommandError::Internal(e.into()))?;
+        let notif_ctx = serde_json::to_value(NotificationEmailContext {
+            notification_type: NotificationType::WeeklyHealth,
+            recipients: vec![NotificationEmailRecipientRef {
+                person_id: rec.person_id,
+                email: rec.email,
+            }],
+            metadata: metadata.clone(),
+        })
+        .map_err(|e| CommandError::Internal(e.into()))?;
+
+        let row = mail_store::enqueue_notification_outbox(
+            &mut cx.tx,
+            cx.company_id,
+            QueuedOutboxEntry {
+                kind: outbound.kind,
+                recipients: &outbound.to,
+                from_address: &outbound.from,
+                subject: &outbound.subject,
+                related_record_type: Some("company"),
+                related_record_id: Some(cx.company_id),
+                payload: &payload,
+                sent_date: Some(sent_date),
+                auto_send: true,
+                attach_pdf: false,
+                max_attempts: None,
+            },
+            &notif_ctx,
+            cx.now,
+        )
+        .await?;
+
+        cx.defer_outbox_delivery_after_commit(PendingOutboxDispatch {
+            outbox_id: row.id,
+            kind: OutboxDispatchKind::NotificationEmail,
+        });
+        outcome.queued_count += 1;
+    }
+
+    Ok(outcome)
 }
 
 /// Enqueues `invoice_overdue` mobile push notifications when a reminder with

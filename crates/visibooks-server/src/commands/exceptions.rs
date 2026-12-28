@@ -143,9 +143,8 @@ async fn load_trends_for_company(
     ))
 }
 
-/// SEAM(#126): Builds the structured weekly health digest payload for one
-/// company so notification preferences (#111) and weekly digest email delivery
-/// (#126) can render and send it without duplicating scoring or trend logic.
+/// Builds the structured weekly health digest payload for one company, consumed
+/// by `digest.send_weekly_health` and `WeeklyHealthDigestWorker` (#111 / #126).
 pub async fn build_weekly_health_digest_for_company(
     tx: &mut Tx,
     company_id: Uuid,
