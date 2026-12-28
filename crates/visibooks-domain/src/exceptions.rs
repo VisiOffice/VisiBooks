@@ -11,8 +11,8 @@
 //!
 //! Unbuilt categories left as explicit seams:
 //! - `SEAM(#107)`: `missing_receipt_backup` waits for receipt coverage (#107).
-//! - `SEAM(#126)`: weekly health digest email delivery and notification
-//!   preferences (#111/#126) will call [`build_weekly_health_digest`].
+//! - Weekly health digest payload is consumed by `digest.send_weekly_health`
+//!   and `WeeklyHealthDigestWorker` (#111/#126).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2103,7 +2103,7 @@ pub fn compute_process_insights(
     }
 }
 
-// ── SEAM(#126): Weekly health digest payload for future email/notifications ──
+// ── Weekly health digest payload ─────────────────────────────────────────────
 
 /// Top suggested action surfaced in the weekly health digest payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2115,9 +2115,8 @@ pub struct DigestSuggestedAction {
     pub category_label: String,
 }
 
-/// Pure data payload consumed by the future weekly health digest email and push
-/// notification jobs (`SEAM(#126)` / `#111`). No email or notification is sent
-/// by issue #108.
+/// Pure data payload consumed by `digest.send_weekly_health` and
+/// `WeeklyHealthDigestWorker` (#111 / #126).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WeeklyHealthDigestPayload {
     pub company_name: String,
@@ -2135,9 +2134,8 @@ pub struct WeeklyHealthDigestPayload {
     pub subject_line: String,
 }
 
-/// SEAM(#126): Builds the structured weekly health digest payload for a company
-/// so #111/#126 notification delivery can render and send it without duplicating
-/// health scoring, driver ranking, or subject-line logic.
+/// Builds the structured weekly health digest payload for a company without
+/// duplicating health scoring, driver ranking, or subject-line logic.
 pub fn build_weekly_health_digest(
     company_name: impl Into<String>,
     exceptions: &ExceptionsReport,

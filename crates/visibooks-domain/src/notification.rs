@@ -4,9 +4,8 @@
 //!
 //! No I/O, no clock, no database.
 //!
-//! SEAM(#126): `NotificationType::WeeklyHealth` and `DigestFrequency` are stored
-//! and exposed here so weekly/daily digest jobs (#126) can read them through the
-//! single `notifications::recipients` resolver without schema changes.
+//! `NotificationType::WeeklyHealth` and `DigestFrequency` are stored and
+//! honored by weekly health and daily/weekly digest senders (#111 / #126).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -87,7 +86,7 @@ pub enum NotificationType {
     ReconInvalidated,
     PeriodClosed,
     PeriodReopened,
-    /// Stored and honored by preferences; sending lands in #126 (`SEAM(#126)`).
+    /// Honored by `digest.send_weekly_health` and `WeeklyHealthDigestWorker`.
     WeeklyHealth,
     PaymentInitiated,
     PaymentFailed,
@@ -284,7 +283,8 @@ pub const CATALOGUE: &[NotificationCatalogueEntry] = &[
     },
 ];
 
-/// Digest email frequency stored on notification settings (used by #126, `SEAM(#126)`).
+/// Digest email frequency stored on notification settings (honored by
+/// `digest.send_daily`, `DailyDigestWorker`, and `/public/books/digest/{token}`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DigestFrequency {

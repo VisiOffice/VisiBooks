@@ -23,6 +23,7 @@ pub mod contacts;
 pub mod credit_notes;
 pub mod csv_uploads;
 pub mod debit_notes;
+pub mod digests;
 pub mod email_ingest;
 pub mod events;
 pub mod exceptions;

@@ -7,7 +7,9 @@ pub mod books_v1_api;
 pub mod commands;
 pub mod confirm;
 pub mod credentials;
+pub mod daily_digest_worker;
 pub mod digest_reply;
+pub mod digest_settings;
 pub mod email_ingest;
 pub mod entitlement;
 pub mod expo_push;
@@ -33,6 +35,7 @@ pub mod stripe_payouts;
 pub mod suite_membership;
 pub mod webhook_client;
 pub mod webhook_worker;
+pub mod weekly_health_digest_worker;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -112,6 +115,10 @@ pub struct AppState {
     /// Inbound email ingest webhook configuration (shared secret + own sending
     /// domains). `None` disables `POST /webhooks/books/email_ingest/{token}` (#100).
     pub email_ingest: Option<Arc<email_ingest::EmailIngestConfig>>,
+    /// HMAC-SHA256 key signing expiring public digest-settings links & CSRF tokens (#126).
+    pub digest_settings_key: digest_settings::DigestSettingsKey,
+    /// Optional model reader for ambiguous daily digest email replies (disabled by default, #126).
+    pub digest_reply_reader: Arc<dyn digest_reply::DigestReplyReader>,
 }
 
 impl AppState {
@@ -122,6 +129,8 @@ impl AppState {
             credentials::CredentialCipher::from_subkey(confirm.derive_subkey(credentials::CREDENTIALS_KEY_PURPOSE));
         let pause_reminders_key =
             public_invoice::PauseRemindersKey::from_subkey(confirm.derive_subkey(b"visibooks-pause-reminders-v1"));
+        let digest_settings_key =
+            digest_settings::DigestSettingsKey::from_subkey(confirm.derive_subkey(b"visibooks-digest-settings-v1"));
         let default_blob_dir = std::env::temp_dir().join(format!("visibooks-blobs-{}", std::process::id()));
         Self {
             store,
@@ -148,6 +157,8 @@ impl AppState {
             payvy_inbound_domain: None,
             expo_push: Arc::new(expo_push::DisabledExpoPush),
             email_ingest: None,
+            digest_settings_key,
+            digest_reply_reader: Arc::new(digest_reply::DisabledDigestReplyReader),
         }
     }
 
@@ -204,6 +215,10 @@ pub fn router(state: AppState) -> Router {
         .route("/public/pay/{token}", get(public_invoice::pay))
         .route("/public/pay/{token}/checkout", post(public_invoice::create_checkout))
         .route("/public/pay/{token}/success", get(public_invoice::success))
+        .route(
+            "/public/books/digest/{token}",
+            get(digest_settings::show).post(digest_settings::update),
+        )
         .route(
             stripe_connect::STRIPE_CONNECT_WEBHOOK_PATH,
             post(stripe_connect::handle_webhook)

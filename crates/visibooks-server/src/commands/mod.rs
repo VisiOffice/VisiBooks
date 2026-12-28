@@ -27,6 +27,7 @@ pub(crate) mod contact_statement;
 mod credit_note;
 mod csv_import;
 mod debit_note;
+pub mod digest;
 mod document;
 mod escrow_change;
 pub mod exceptions;
@@ -261,6 +262,7 @@ pub enum Mode {
 /// What a running command can see and do.
 pub struct Cx<'a> {
     pub tx: Tx,
+    pub(crate) state: &'a AppState,
     pub store: &'a Store,
     pub company_id: Uuid,
     pub actor: &'a Actor,
@@ -711,6 +713,7 @@ where
 
     let mut cx = Cx {
         tx,
+        state,
         store: &state.store,
         company_id,
         actor,
@@ -867,6 +870,8 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "connection" | "feed_account" => connection::run(cx, name, input).await,
         "csv_import" => csv_import::run(cx, name, input).await,
         "debit_note" => debit_note::run(cx, name, input).await,
+        "digest" => digest::run(cx, name, input).await,
+        "digest_reply" => digest::run_reply(cx, name, input).await,
         "document" => document::run(cx, name, input).await,
         "invoice" => invoice::run(cx, name, input).await,
         "escrow_change" => escrow_change::run(cx, name, input).await,

@@ -1218,16 +1218,11 @@ async fn json_payload_seam_stubs_and_contact_merge_route_reassignment() {
         visibooks_server::inbox_render::email_body_document(Some("<p>Receipt</p>"), Some("Receipt"), None, None, None)
             .is_none()
     );
-    {
-        let mut tx = app.store.begin_unscoped().await.unwrap();
-        assert_eq!(
-            visibooks_server::digest_reply::lookup_company(&mut tx, "dr_abc123456789")
-                .await
-                .unwrap(),
-            None
-        );
-        tx.rollback().await.unwrap();
-    }
+    assert!(
+        !visibooks_server::digest_reply::has_reply_token(&app.state, "dr_abc123456789")
+            .await
+            .unwrap()
+    );
 
     let owner = app.person("Pat Owner").await;
     let company = app.company(&owner).await;

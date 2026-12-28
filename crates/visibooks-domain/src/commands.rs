@@ -28,6 +28,8 @@ mod contact_statement;
 mod credit_note;
 mod csv_import;
 mod debit_note;
+mod digest;
+mod digest_reply;
 mod document;
 mod escrow_change;
 mod exception_dismissal;
@@ -149,6 +151,8 @@ pub const AREAS: &[&[CommandSpec]] = &[
     credit_note::COMMANDS,
     csv_import::COMMANDS,
     debit_note::COMMANDS,
+    digest::COMMANDS,
+    digest_reply::COMMANDS,
     document::COMMANDS,
     escrow_change::COMMANDS,
     exception_dismissal::COMMANDS,
