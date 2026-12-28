@@ -24,6 +24,9 @@ pub const EXTERNAL_SOURCE_PAYVY: &str = "payvy";
 pub const PAYVY_END_REASON_PAYMENT_VOIDED: &str = "payvy_payment_voided";
 pub const MAX_EXTERNAL_ID_LEN: usize = 200;
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
+pub const DEFAULT_COMMAND_IDEMPOTENCY_RETENTION_DAYS: i64 = 30;
+pub const MIN_COMMAND_IDEMPOTENCY_RETENTION_DAYS: i64 = 1;
+pub const MAX_COMMAND_IDEMPOTENCY_RETENTION_DAYS: i64 = 3650;
 pub const MAX_DOCUMENT_URL_BYTES: usize = 2048;
 pub const MAX_NOTES_BYTES: usize = 4000;
 pub const MAX_DESCRIPTION_BYTES: usize = 4000;
@@ -42,6 +45,7 @@ pub enum PayvyReceiptKind {
     Bill,
     VendorPayment,
     HttpIdempotency,
+    CommandIdempotency,
 }
 
 impl PayvyReceiptKind {
@@ -50,6 +54,7 @@ impl PayvyReceiptKind {
             PayvyReceiptKind::Bill => "bill",
             PayvyReceiptKind::VendorPayment => "vendor_payment",
             PayvyReceiptKind::HttpIdempotency => "http_idempotency",
+            PayvyReceiptKind::CommandIdempotency => "command_idempotency",
         }
     }
 
@@ -58,6 +63,7 @@ impl PayvyReceiptKind {
             "bill" => PayvyReceiptKind::Bill,
             "vendor_payment" => PayvyReceiptKind::VendorPayment,
             "http_idempotency" => PayvyReceiptKind::HttpIdempotency,
+            "command_idempotency" => PayvyReceiptKind::CommandIdempotency,
             _ => return None,
         })
     }
@@ -79,11 +85,12 @@ impl PayvyReceiptKind {
     /// - For [`PayvyReceiptKind::VendorPayment`]: `bank_reference` is transport
     ///   metadata learned after posting and excluded from the financial hash.
     /// - For [`PayvyReceiptKind::HttpIdempotency`]: raw body bytes are hashed verbatim.
+    /// - For [`PayvyReceiptKind::CommandIdempotency`]: canonical JSON of the full command input is hashed.
     pub const fn excluded_hash_fields(self) -> &'static [&'static str] {
         match self {
             PayvyReceiptKind::Bill => &["document_url"],
             PayvyReceiptKind::VendorPayment => &["bank_reference"],
-            PayvyReceiptKind::HttpIdempotency => &[],
+            PayvyReceiptKind::HttpIdempotency | PayvyReceiptKind::CommandIdempotency => &[],
         }
     }
 }
@@ -403,6 +410,36 @@ pub fn compute_body_hash(kind: PayvyReceiptKind, body: &Map<String, Value>) -> S
     }
     let canonical = canonical_json_string(&Value::Object(filtered));
     hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Computes the lowercase 64-char hex SHA-256 of the canonical JSON of a
+/// command dispatcher input value.
+pub fn compute_command_input_hash(input: &Value) -> String {
+    let canonical = canonical_json_string(input);
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Builds the unambiguous per-company receipt key for
+/// [`PayvyReceiptKind::CommandIdempotency`], scoping by `(actor, command, key)`.
+///
+/// `actor_tag` (`person:<uuid>`, `agent:<uuid>`, `system`) and `command_name`
+/// (`<area>.<verb>`) never contain `|`, so `<actor_tag>|<command_name>|<key>`
+/// is injective for every valid printable key.
+pub fn command_idempotency_receipt_key(actor_tag: &str, command_name: &str, key: &str) -> String {
+    debug_assert!(!actor_tag.is_empty() && !actor_tag.contains('|'));
+    debug_assert!(!command_name.is_empty() && !command_name.contains('|'));
+    format!("{actor_tag}|{command_name}|{key}")
+}
+
+/// Validates a command-idempotency retention window in days (`1..=3650`).
+pub fn validate_command_idempotency_retention_days(days: i64) -> Result<i64, String> {
+    if (MIN_COMMAND_IDEMPOTENCY_RETENTION_DAYS..=MAX_COMMAND_IDEMPOTENCY_RETENTION_DAYS).contains(&days) {
+        Ok(days)
+    } else {
+        Err(format!(
+            "older_than_days must be between {MIN_COMMAND_IDEMPOTENCY_RETENTION_DAYS} and {MAX_COMMAND_IDEMPOTENCY_RETENTION_DAYS}"
+        ))
+    }
 }
 
 /// Validates the optional catalog page `limit` (default 25, 1..=100).
@@ -1316,5 +1353,52 @@ mod tests {
             prop_assert!(validate_idempotency_key(&"x".repeat(256)).is_err());
             prop_assert!(validate_idempotency_key("bad\nkey").is_err());
         }
+
+        #[test]
+        fn command_idempotency_receipt_key_is_injective_and_input_hash_is_order_invariant(
+            actor_a in "(person:[0-9a-f-]{36}|agent:[0-9a-f-]{36}|system)",
+            actor_b in "(person:[0-9a-f-]{36}|agent:[0-9a-f-]{36}|system)",
+            cmd_a in "[a-z][a-z0-9_]{1,15}\\.[a-z][a-z0-9_]{1,15}",
+            cmd_b in "[a-z][a-z0-9_]{1,15}\\.[a-z][a-z0-9_]{1,15}",
+            key_a in "[a-zA-Z0-9|._:/ -]{1,64}",
+            key_b in "[a-zA-Z0-9|._:/ -]{1,64}",
+            x in -10_000i64..10_000i64,
+            y in "[a-zA-Z0-9 _-]{0,20}",
+        ) {
+            let rk_a = command_idempotency_receipt_key(&actor_a, &cmd_a, &key_a);
+            let rk_b = command_idempotency_receipt_key(&actor_b, &cmd_b, &key_b);
+            prop_assert_eq!(rk_a == rk_b, (actor_a, cmd_a, key_a) == (actor_b, cmd_b, key_b));
+
+            let mut m1 = Map::new();
+            m1.insert("x".into(), json!(x));
+            m1.insert("y".into(), json!(y.clone()));
+            let mut m2 = Map::new();
+            m2.insert("y".into(), json!(y));
+            m2.insert("x".into(), json!(x));
+            let h1 = compute_command_input_hash(&Value::Object(m1));
+            let h2 = compute_command_input_hash(&Value::Object(m2));
+            prop_assert_eq!(&h1, &h2);
+            prop_assert_eq!(h1.len(), 64);
+        }
+    }
+
+    #[test]
+    fn command_idempotency_kind_and_retention_validation() {
+        assert_eq!(
+            PayvyReceiptKind::parse("command_idempotency"),
+            Some(PayvyReceiptKind::CommandIdempotency)
+        );
+        assert_eq!(PayvyReceiptKind::CommandIdempotency.as_str(), "command_idempotency");
+        assert!(PayvyReceiptKind::CommandIdempotency.excluded_hash_fields().is_empty());
+
+        assert_eq!(validate_command_idempotency_retention_days(1), Ok(1));
+        assert_eq!(
+            validate_command_idempotency_retention_days(DEFAULT_COMMAND_IDEMPOTENCY_RETENTION_DAYS),
+            Ok(30)
+        );
+        assert_eq!(validate_command_idempotency_retention_days(3650), Ok(3650));
+        assert!(validate_command_idempotency_retention_days(0).is_err());
+        assert!(validate_command_idempotency_retention_days(-7).is_err());
+        assert!(validate_command_idempotency_retention_days(3651).is_err());
     }
 }

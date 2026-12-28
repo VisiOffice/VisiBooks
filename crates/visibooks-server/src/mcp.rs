@@ -935,6 +935,14 @@ fn finalize_tool(
     if spec.tier != RiskTier::Read {
         schema["properties"]["preview"] =
             json!({ "type": "boolean", "description": "Run it, report the effect, and change nothing." });
+        if schema["properties"].get("idempotency_key").is_none() {
+            schema["properties"]["idempotency_key"] = json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "description": "Optional idempotency key (1-255 printable characters). Retrying the same command with the same key and input returns the stored result without running again; reusing the key with different input is refused."
+            });
+        }
         if dry_run_default {
             schema["properties"]["dry_run"] = json!({
                 "type": "boolean",
@@ -1076,15 +1084,22 @@ fn extract_optional_string(obj: &mut Map<String, Value>, key: &str) -> Result<Op
     }
 }
 
+fn command_owns_idempotency_key(spec: &CommandSpec) -> bool {
+    let schema: Value = serde_json::from_str(spec.input_schema).expect("registry schemas are tested");
+    schema["properties"].get("idempotency_key").is_some()
+}
+
 fn extract_call_control(
     args: &mut Value,
     tier: RiskTier,
     dry_run_default: bool,
     is_rails_verb: bool,
-) -> Result<Mode, CommandError> {
+    extract_idempotency_key: bool,
+) -> Result<(Mode, Option<String>), CommandError> {
     let mut preview_arg = None;
     let mut dry_run_arg = None;
     let mut confirm_token = None;
+    let mut idempotency_key = None;
 
     if let Some(obj) = args.as_object_mut() {
         if is_rails_verb {
@@ -1096,16 +1111,20 @@ fn extract_call_control(
             dry_run_arg = extract_optional_bool(obj, "dry_run")?;
         }
         confirm_token = extract_optional_string(obj, "confirm_token")?;
+        if extract_idempotency_key {
+            idempotency_key = extract_optional_string(obj, "idempotency_key")?;
+        }
     }
 
     let preview = verb_map::resolve_preview_mode(tier, dry_run_default, preview_arg, dry_run_arg)
         .map_err(|msg| CommandError::Invalid(msg.into()))?;
 
-    Ok(if preview {
+    let mode = if preview {
         Mode::Preview
     } else {
         Mode::Commit { confirm_token }
-    })
+    };
+    Ok((mode, idempotency_key))
 }
 
 // ── Rails verb input adapters ─────────────────────────────────────────────────
@@ -2900,11 +2919,12 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
             if args.is_null() {
                 args = json!({});
             }
-            let mode = match extract_call_control(
+            let (mode, idempotency_key) = match extract_call_control(
                 &mut args,
                 spec.tier,
                 resolved.dry_run_default(),
                 resolved.rails_verb().is_some(),
+                !command_owns_idempotency_key(spec),
             ) {
                 Ok(m) => m,
                 Err(e) => return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response(),
@@ -2944,7 +2964,17 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
                     }
                 };
             }
-            match crate::commands::run(&state, &actor.0, company_id, spec.name, args, mode).await {
+            match crate::commands::run_with_idempotency(
+                &state,
+                &actor.0,
+                company_id,
+                spec.name,
+                args,
+                mode,
+                idempotency_key.as_deref(),
+            )
+            .await
+            {
                 Ok(v) => {
                     json!({ "content": [{ "type": "text", "text": v.to_string() }], "structuredContent": v })
                 }
@@ -2995,33 +3025,48 @@ mod tests {
         assert_eq!(tool["name"], "synthetic_dry_run_verb");
         assert_eq!(tool["inputSchema"]["properties"]["dry_run"]["default"], true);
         assert_eq!(tool["inputSchema"]["properties"]["entity"]["type"], "string");
+        assert_eq!(tool["inputSchema"]["properties"]["idempotency_key"]["type"], "string");
         assert!(tool["description"].as_str().unwrap().contains("Dry-run by default"));
 
         // Omitting dry_run/preview defaults to Preview mode, and entity is stripped.
         let mut args = json!({ "entity": "Acme LLC" });
-        let mode = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap();
+        let (mode, idem) = extract_call_control(&mut args, RiskTier::Routine, true, true, true).unwrap();
         assert!(matches!(mode, Mode::Preview));
+        assert_eq!(idem, None);
         assert_eq!(args, json!({}));
 
-        // Explicit dry_run: false switches to Commit mode.
-        let mut args = json!({ "entity": "Acme LLC", "dry_run": false });
-        let mode = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap();
+        // Explicit dry_run: false switches to Commit mode and extracts idempotency_key.
+        let mut args = json!({ "entity": "Acme LLC", "dry_run": false, "idempotency_key": "k-123" });
+        let (mode, idem) = extract_call_control(&mut args, RiskTier::Routine, true, true, true).unwrap();
         assert!(matches!(mode, Mode::Commit { confirm_token: None }));
+        assert_eq!(idem.as_deref(), Some("k-123"));
         assert_eq!(args, json!({}));
+
+        // Commands that own their own idempotency_key keep it in args untouched.
+        let mut args = json!({ "idempotency_key": "adj-1" });
+        let (mode, idem) = extract_call_control(&mut args, RiskTier::Routine, false, false, false).unwrap();
+        assert!(matches!(mode, Mode::Commit { confirm_token: None }));
+        assert_eq!(idem, None);
+        assert_eq!(args, json!({ "idempotency_key": "adj-1" }));
 
         // Explicit preview: false also switches to Commit mode.
         let mut args = json!({ "preview": false });
-        let mode = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap();
+        let (mode, _) = extract_call_control(&mut args, RiskTier::Routine, true, true, true).unwrap();
         assert!(matches!(mode, Mode::Commit { confirm_token: None }));
 
         // Conflicting preview and dry_run is rejected.
         let mut args = json!({ "preview": true, "dry_run": false });
-        let err = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap_err();
+        let err = extract_call_control(&mut args, RiskTier::Routine, true, true, true).unwrap_err();
         assert_eq!(err.code(), "invalid_input");
 
         // Non-boolean dry_run is rejected.
         let mut args = json!({ "dry_run": "false" });
-        let err = extract_call_control(&mut args, RiskTier::Routine, true, true).unwrap_err();
+        let err = extract_call_control(&mut args, RiskTier::Routine, true, true, true).unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+
+        // Non-string idempotency_key is rejected.
+        let mut args = json!({ "idempotency_key": 42 });
+        let err = extract_call_control(&mut args, RiskTier::Routine, true, true, true).unwrap_err();
         assert_eq!(err.code(), "invalid_input");
     }
 
