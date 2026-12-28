@@ -1901,14 +1901,14 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
     assert_eq!(p_lines[3]["side"], "credit");
     assert_eq!(p_lines[3]["amount"], 34);
 
-    // Approve and post it, then post a $5.00 expense on 2026-01-20 -> negative net income (-500).
+    // Approve and post it (closes FY 2026), then post a $5.00 expense in FY 2027 -> negative net income (-500).
     let split3_id: Uuid = split3["proposal"]["id"].as_str().unwrap().parse().unwrap();
     TestApp::ok(
         app.run(&owner, company, "proposal.approve", json!({ "id": split3_id }))
             .await,
     );
 
-    post_simple_entry(&app, &owner, company, expense, bank, "2026-01-20", "Loss exp", 500).await;
+    post_simple_entry(&app, &owner, company, expense, bank, "2027-01-20", "Loss exp", 500).await;
 
     let loss_prop = TestApp::ok(
         app.run(
@@ -1919,8 +1919,8 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
                 "kind": "closing_entry",
                 "rationale": "Closing net loss debits equity accounts.",
                 "payload": {
-                    "close_date": "2026-01-25",
-                    "entry_date": "2026-01-25",
+                    "close_date": "2027-01-25",
+                    "entry_date": "2027-01-25",
                     "memo": "Custom loss close",
                     "splits": [{ "account_number": "3100", "percent": "100" }],
                 }
@@ -1946,13 +1946,13 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
     );
     assert_eq!(loss_approved["proposal"]["status"], "approved");
 
-    // 6. Closed target period on entry_date: refused at proposal time AND revalidated at approval time.
+    // 6. Closed target period on entry_date (FY 2028): refused at proposal time AND revalidated at approval time.
     let feb = TestApp::ok(
         app.run(
             &owner,
             company,
             "period.create",
-            json!({ "name": "February 2026", "start_date": "2026-02-01", "end_date": "2026-02-28" }),
+            json!({ "name": "February 2028", "start_date": "2028-02-01", "end_date": "2028-02-29" }),
         )
         .await,
     );
@@ -1963,7 +1963,7 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
         company,
         bank,
         revenue,
-        "2026-01-28",
+        "2028-01-28",
         "Late Jan sale",
         2_000,
     )
@@ -1978,8 +1978,8 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
                 "kind": "closing_entry",
                 "rationale": "Close late Jan revenue into February before February closes.",
                 "payload": {
-                    "close_date": "2026-01-31",
-                    "entry_date": "2026-02-01",
+                    "close_date": "2028-01-31",
+                    "entry_date": "2028-02-01",
                     "splits": [{ "account_number": "3100", "percent": "100" }],
                 }
             }),
@@ -2008,8 +2008,8 @@ async fn closing_entry_rounding_negative_income_and_validation_refusals() {
                     "kind": "closing_entry",
                     "rationale": "Attempting to propose closing entry into already-closed February.",
                     "payload": {
-                        "close_date": "2026-01-31",
-                        "entry_date": "2026-02-01",
+                        "close_date": "2028-01-31",
+                        "entry_date": "2028-02-01",
                         "splits": [{ "account_number": "3100", "percent": "100" }],
                     }
                 })
@@ -2088,4 +2088,649 @@ async fn closing_entry_refuses_to_close_the_same_year_twice() {
 
     // A fresh proposal is refused up front.
     assert_eq!(code(propose().await), "closing_entry_exists");
+}
+
+/// Issue #272 part 2: Closing entry proposals store `close_date`, `net_income`,
+/// and `pl_nets_sha256`; on approval, if any P&L balance through `close_date`
+/// changed (including net-income-neutral reclassifications), approval fails
+/// with `closing_entry_stale` and tells the reviewer to re-propose. Activity
+/// after `close_date` or balance-sheet-only entries do not stale the proposal.
+#[tokio::test]
+async fn closing_entry_refuses_stale_proposal_when_pl_changes_before_approval() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Alice Owner").await;
+    let company = app.company(&owner).await;
+    app.open_books(&owner, company, "2025-12-01").await;
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "period.create",
+            json!({ "name": "January 2026", "start_date": "2026-01-01", "end_date": "2026-01-31" }),
+        )
+        .await,
+    );
+
+    let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+    let loan = create_account(&app, &owner, company, "2010", "Line of Credit", "liability").await;
+    let revenue = create_account(&app, &owner, company, "4010", "Service Income", "revenue").await;
+    let exp_a = create_account(&app, &owner, company, "5010", "Repairs", "expense").await;
+    let exp_b = create_account(&app, &owner, company, "5020", "Supplies", "expense").await;
+    create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+    let (agent, _) = app
+        .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+        .await;
+
+    post_simple_entry(&app, &owner, company, cash, revenue, "2025-12-10", "Dec sales", 100_000).await;
+    post_simple_entry(&app, &owner, company, exp_a, cash, "2025-12-15", "Dec repairs", 30_000).await;
+
+    // 1. Propose closing entry; payload stores close_date, net_income, and pl_nets_sha256.
+    let prop1 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Close FY 2025 P&L into retained earnings.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(prop1["proposal"]["payload"]["close_date"], "2025-12-31");
+    assert_eq!(prop1["proposal"]["payload"]["net_income"], 70_000);
+    assert_eq!(
+        prop1["proposal"]["payload"]["pl_nets_sha256"].as_str().unwrap().len(),
+        64
+    );
+    let prop1_id: Uuid = prop1["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Post additional revenue on or before close_date -> prop1 becomes stale.
+    post_simple_entry(
+        &app,
+        &owner,
+        company,
+        cash,
+        revenue,
+        "2025-12-28",
+        "Late Dec sale",
+        25_000,
+    )
+    .await;
+
+    let failed1 = TestApp::ok(
+        app.run(&owner, company, "proposal.approve", json!({ "id": prop1_id }))
+            .await,
+    );
+    assert_eq!(failed1["proposal"]["status"], "failed");
+    assert_eq!(failed1["proposal"]["result"]["error"]["code"], "closing_entry_stale");
+    assert!(
+        failed1["proposal"]["result"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("re-propose")
+    );
+    // No closing entry was posted.
+    let entries = TestApp::ok(app.run(&owner, company, "journal.list", empty()).await);
+    assert!(
+        entries["journal_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["entry_type"] != "closing")
+    );
+
+    // 2. Re-propose, then post a net-income-neutral reclassification between exp_a and exp_b on 2025-12-29.
+    let prop2 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Re-proposed FY 2025 close after late Dec sale.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(prop2["net_income"], 95_000);
+    let prop2_id: Uuid = prop2["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+    post_simple_entry(
+        &app,
+        &owner,
+        company,
+        exp_b,
+        exp_a,
+        "2025-12-29",
+        "Reclass repairs to supplies",
+        10_000,
+    )
+    .await;
+
+    let failed2 = TestApp::ok(
+        app.run(&owner, company, "proposal.approve", json!({ "id": prop2_id }))
+            .await,
+    );
+    assert_eq!(failed2["proposal"]["status"], "failed");
+    assert_eq!(failed2["proposal"]["result"]["error"]["code"], "closing_entry_stale");
+
+    // 3. Re-propose again; posting a new-year entry (after close_date) and a balance-sheet-only entry
+    //    on or before close_date does NOT stale the proposal, and approval zeroes every P&L account.
+    let prop3 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Re-proposed FY 2025 close after expense reclassification.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let prop3_id: Uuid = prop3["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+    post_simple_entry(&app, &owner, company, cash, loan, "2025-12-30", "Loan draw", 50_000).await;
+    post_simple_entry(
+        &app,
+        &owner,
+        company,
+        cash,
+        revenue,
+        "2026-01-10",
+        "Jan 2026 sale",
+        15_000,
+    )
+    .await;
+
+    let approved = TestApp::ok(
+        app.run(&owner, company, "proposal.approve", json!({ "id": prop3_id }))
+            .await,
+    );
+    assert_eq!(approved["proposal"]["status"], "approved");
+
+    // All 2025 P&L accounts net to zero as of 2026-01-05 (after closing entry, before 2026-01-10).
+    let tb = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "report.trial_balance",
+            json!({ "as_of": "2026-01-05" }),
+        )
+        .await,
+    );
+    for acct_num in ["4010", "5010", "5020"] {
+        let row = tb["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["account_number"] == acct_num)
+            .unwrap();
+        assert_eq!(row["balance"], 0, "{acct_num} should be zeroed by fresh closing entry");
+    }
+}
+
+/// Issue #272 part 3: One duplicate-closing rule for the fiscal year, applied
+/// at both prepare and approve regardless of whether the closing entry is dated
+/// on `close_date` or the day after, covering both draft and posted closing
+/// entries and respecting `fiscal_year_start_month`.
+#[tokio::test]
+async fn closing_entry_duplicate_guard_enforces_one_per_fiscal_year_across_dates() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Alice Owner").await;
+
+    // ── Subtest A: Approve Jan 1 first, then Dec 31 proposal fails on approve AND on prepare ──
+    {
+        let company = app.company(&owner).await;
+        app.open_books(&owner, company, "2025-12-01").await;
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "period.create",
+                json!({ "name": "January 2026", "start_date": "2026-01-01", "end_date": "2026-01-31" }),
+            )
+            .await,
+        );
+        let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+        let revenue = create_account(&app, &owner, company, "4010", "Rent Income", "revenue").await;
+        create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+        let (agent, _) = app
+            .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+            .await;
+        post_simple_entry(&app, &owner, company, cash, revenue, "2025-12-15", "Dec rent", 100_000).await;
+
+        let p_on_close = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Close FY 2025 on close_date itself.",
+                    "payload": {
+                        "close_date": "2025-12-31",
+                        "entry_date": "2025-12-31",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        let p_day_after = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Close FY 2025 on default next day.",
+                    "payload": {
+                        "close_date": "2025-12-31",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        let on_close_id: Uuid = p_on_close["proposal"]["id"].as_str().unwrap().parse().unwrap();
+        let day_after_id: Uuid = p_day_after["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+        // Approve the 2026-01-01 closing entry first.
+        let approved_jan1 = TestApp::ok(
+            app.run(&owner, company, "proposal.approve", json!({ "id": day_after_id }))
+                .await,
+        );
+        let jan1_je_id: Uuid = approved_jan1["proposal"]["result"]["journal_entry_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // Approving the competing 2025-12-31 proposal (one day earlier) MUST fail with closing_entry_exists.
+        let failed_dec31 = TestApp::ok(
+            app.run(&owner, company, "proposal.approve", json!({ "id": on_close_id }))
+                .await,
+        );
+        assert_eq!(failed_dec31["proposal"]["status"], "failed");
+        assert_eq!(
+            failed_dec31["proposal"]["result"]["error"]["code"],
+            "closing_entry_exists"
+        );
+
+        // Preparing a fresh proposal dated ON close_date (2025-12-31) MUST be refused up front.
+        assert_eq!(
+            code(
+                app.run(
+                    &agent,
+                    company,
+                    "proposal.create",
+                    json!({
+                        "kind": "closing_entry",
+                        "rationale": "Attempting second close dated on close_date.",
+                        "payload": {
+                            "close_date": "2025-12-31",
+                            "entry_date": "2025-12-31",
+                            "splits": [{ "account_number": "3240", "percent": "100" }],
+                        }
+                    }),
+                )
+                .await
+            ),
+            "closing_entry_exists"
+        );
+
+        // Reversing the 2026-01-01 closing entry clears the guard and allows re-closing FY 2025.
+        TestApp::ok(
+            app.confirm(&owner, company, "journal.reverse", json!({ "id": jan1_je_id }))
+                .await,
+        );
+        let reopened_prop = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Re-close FY 2025 after reversing prior closing entry.",
+                    "payload": {
+                        "close_date": "2025-12-31",
+                        "entry_date": "2025-12-31",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        let reopened_id: Uuid = reopened_prop["proposal"]["id"].as_str().unwrap().parse().unwrap();
+        let reopened_approved = TestApp::ok(
+            app.run(&owner, company, "proposal.approve", json!({ "id": reopened_id }))
+                .await,
+        );
+        assert_eq!(reopened_approved["proposal"]["status"], "approved");
+    }
+
+    // ── Subtest B: Approve Dec 31 first, then Jan 1 proposal fails on approve AND both dates refused on prepare ──
+    {
+        let company = app.company(&owner).await;
+        app.open_books(&owner, company, "2025-12-01").await;
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "period.create",
+                json!({ "name": "January 2026", "start_date": "2026-01-01", "end_date": "2026-01-31" }),
+            )
+            .await,
+        );
+        let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+        let revenue = create_account(&app, &owner, company, "4010", "Rent Income", "revenue").await;
+        create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+        let (agent, _) = app
+            .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+            .await;
+        post_simple_entry(&app, &owner, company, cash, revenue, "2025-12-15", "Dec rent", 100_000).await;
+
+        let p_on_close = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Close FY 2025 on Dec 31.",
+                    "payload": {
+                        "close_date": "2025-12-31",
+                        "entry_date": "2025-12-31",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        let p_day_after = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Close FY 2025 on Jan 1.",
+                    "payload": {
+                        "close_date": "2025-12-31",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        let on_close_id: Uuid = p_on_close["proposal"]["id"].as_str().unwrap().parse().unwrap();
+        let day_after_id: Uuid = p_day_after["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+        // Approve Dec 31 first.
+        TestApp::ok(
+            app.run(&owner, company, "proposal.approve", json!({ "id": on_close_id }))
+                .await,
+        );
+
+        // Approving the competing Jan 1 proposal fails with closing_entry_exists (not stale).
+        let failed_jan1 = TestApp::ok(
+            app.run(&owner, company, "proposal.approve", json!({ "id": day_after_id }))
+                .await,
+        );
+        assert_eq!(failed_jan1["proposal"]["status"], "failed");
+        assert_eq!(
+            failed_jan1["proposal"]["result"]["error"]["code"],
+            "closing_entry_exists"
+        );
+
+        // Fresh proposals for either date are refused up front with closing_entry_exists.
+        for entry_date in ["2025-12-31", "2026-01-01"] {
+            assert_eq!(
+                code(
+                    app.run(
+                        &agent,
+                        company,
+                        "proposal.create",
+                        json!({
+                            "kind": "closing_entry",
+                            "rationale": "Attempting duplicate close after Dec 31 close posted.",
+                            "payload": {
+                                "close_date": "2025-12-31",
+                                "entry_date": entry_date,
+                                "splits": [{ "account_number": "3240", "percent": "100" }],
+                            }
+                        }),
+                    )
+                    .await
+                ),
+                "closing_entry_exists"
+            );
+        }
+    }
+
+    // ── Subtest C: Live DRAFT closing entry blocks prepare for the same fiscal year ──
+    {
+        let company = app.company(&owner).await;
+        app.open_books(&owner, company, "2025-12-01").await;
+        let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+        let revenue = create_account(&app, &owner, company, "4010", "Sales", "revenue").await;
+        let equity = create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+        let (agent, _) = app
+            .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+            .await;
+        let dec_entry = post_simple_entry(&app, &owner, company, cash, revenue, "2025-12-15", "Dec sale", 50_000).await;
+        let dec_period_id: Uuid = TestApp::ok(
+            app.run(&owner, company, "journal.get", json!({ "id": dec_entry }))
+                .await,
+        )["journal_entry"]["period_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // Insert a live draft closing entry dated 2025-12-31.
+        {
+            let mut tx = app.store.begin(company).await.unwrap();
+            let draft_id = visibooks_store::new_id();
+            sqlx::query(
+                "INSERT INTO journal_entries (id, company_id, period_id, entry_date, memo, status, entry_type, source, kind, edit_revision, created_at, updated_at)
+                 VALUES ($1, $2, $3, '2025-12-31', 'Draft close', 'draft', 'closing', 'manual', 'normal', 0, $4, $4)",
+            )
+            .bind(draft_id)
+            .bind(company)
+            .bind(dec_period_id)
+            .bind(app.now())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO journal_lines (id, company_id, journal_entry_id, account_id, side, amount_cents, position, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, 'debit', 50000, 1, $6, $6),
+                        ($5, $2, $3, $7, 'credit', 50000, 2, $6, $6)",
+            )
+            .bind(visibooks_store::new_id())
+            .bind(company)
+            .bind(draft_id)
+            .bind(revenue)
+            .bind(visibooks_store::new_id())
+            .bind(app.now())
+            .bind(equity)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        for entry_date in ["2025-12-31", "2026-01-01"] {
+            assert_eq!(
+                code(
+                    app.run(
+                        &agent,
+                        company,
+                        "proposal.create",
+                        json!({
+                            "kind": "closing_entry",
+                            "rationale": "Attempting close while a draft closing entry exists.",
+                            "payload": {
+                                "close_date": "2025-12-31",
+                                "entry_date": entry_date,
+                                "splits": [{ "account_number": "3240", "percent": "100" }],
+                            }
+                        }),
+                    )
+                    .await
+                ),
+                "closing_entry_exists"
+            );
+        }
+    }
+
+    // ── Subtest D: Non-calendar fiscal year (July 1 - June 30) ──
+    {
+        let company = {
+            let mut tx = app.store.begin_unscoped().await.unwrap();
+            let c = visibooks_store::access::create_company_with_options(
+                &mut tx,
+                "Northwind FY7 LLC",
+                "USD",
+                7,
+                person_id(&owner),
+                app.now(),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            c.id
+        };
+        app.open_books(&owner, company, "2025-06-01").await;
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "period.create",
+                json!({ "name": "July 2025", "start_date": "2025-07-01", "end_date": "2025-07-31" }),
+            )
+            .await,
+        );
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "period.create",
+                json!({ "name": "June 2026", "start_date": "2026-06-01", "end_date": "2026-06-30" }),
+            )
+            .await,
+        );
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "period.create",
+                json!({ "name": "July 2026", "start_date": "2026-07-01", "end_date": "2026-07-31" }),
+            )
+            .await,
+        );
+        let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+        let revenue = create_account(&app, &owner, company, "4010", "Sales", "revenue").await;
+        create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+        let (agent, _) = app
+            .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+            .await;
+
+        // Close FY 2024-2025 (ends 2025-06-30) with default entry_date 2025-07-01.
+        post_simple_entry(&app, &owner, company, cash, revenue, "2025-06-15", "FY25 sale", 40_000).await;
+        let fy25 = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Close FY 2024-2025 on default July 1.",
+                    "payload": {
+                        "close_date": "2025-06-30",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "proposal.approve",
+                json!({ "id": fy25["proposal"]["id"] }),
+            )
+            .await,
+        );
+
+        // Next fiscal year (FY 2025-2026, ending 2026-06-30) is NOT blocked by 2025-07-01.
+        post_simple_entry(&app, &owner, company, cash, revenue, "2026-06-15", "FY26 sale", 60_000).await;
+        let fy26 = TestApp::ok(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Close FY 2025-2026 on June 30.",
+                    "payload": {
+                        "close_date": "2026-06-30",
+                        "entry_date": "2026-06-30",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await,
+        );
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "proposal.approve",
+                json!({ "id": fy26["proposal"]["id"] }),
+            )
+            .await,
+        );
+
+        // Closing FY 2025-2026 again on 2026-07-01 IS blocked.
+        assert_eq!(
+            code(
+                app.run(
+                    &agent,
+                    company,
+                    "proposal.create",
+                    json!({
+                        "kind": "closing_entry",
+                        "rationale": "Attempting duplicate close of FY 2025-2026 on July 1.",
+                        "payload": {
+                            "close_date": "2026-06-30",
+                            "splits": [{ "account_number": "3240", "percent": "100" }],
+                        }
+                    }),
+                )
+                .await
+            ),
+            "closing_entry_exists"
+        );
+    }
 }

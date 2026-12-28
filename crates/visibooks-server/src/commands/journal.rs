@@ -1333,6 +1333,19 @@ async fn set_contact(cx: &mut Cx<'_>, input: SetContactInput) -> Result<Value, C
         .await?
         .ok_or(CommandError::NotFound("journal_entry"))?;
 
+    let period = periods::get_for_update(&mut cx.tx, before.period_id)
+        .await?
+        .ok_or_else(|| CommandError::refused("period_not_found", "period not found"))?;
+    if !period_window(&period).accepts_postings() {
+        return Err(CommandError::refused(
+            "period_closed",
+            format!(
+                "period '{}' ({} to {}) is closed; cannot change contact on an entry in a closed period",
+                period.name, period.start_date, period.end_date
+            ),
+        ));
+    }
+
     if before.contact_id == next_contact_id {
         return Err(CommandError::NoChange("journal.set_contact"));
     }
@@ -1513,7 +1526,7 @@ pub(crate) async fn reverse_entry_in_tx(
         })
         .collect();
 
-    let (updated_orig, reversal) = journal::create_reversal(
+    let (updated_orig, reversal, rev_line_ids) = journal::create_reversal_returning_line_ids(
         &mut cx.tx,
         cx.company_id,
         NewReversalEntry {
@@ -1530,7 +1543,7 @@ pub(crate) async fn reverse_entry_in_tx(
     .await?
     .ok_or_else(|| ledger_err(LedgerError::EntryAlreadyReversed))?;
 
-    copy_segments_by_position(cx, &orig_lines, reversal.id).await?;
+    copy_segments_for_reversal(cx, &orig_lines, &rev_line_ids).await?;
 
     let lineage_end_reason = if is_void {
         "journal_entry_void_reversed"
@@ -1575,26 +1588,27 @@ async fn execute_reversal(
     }))
 }
 
-/// Copies each original line's segments onto the reversal line in the same
-/// position, so segment reports net to zero once an entry is reversed.
-async fn copy_segments_by_position(
+/// Copies each original line's segments onto its paired reversal line (by
+/// creation-order pairing `(orig_lines[i], rev_line_ids[i])`), so segment
+/// reports net to zero even when multiple lines share the same `position`.
+async fn copy_segments_for_reversal(
     cx: &mut Cx<'_>,
     orig_lines: &[JournalLineRow],
-    reversal_id: Uuid,
+    rev_line_ids: &[Uuid],
 ) -> Result<(), CommandError> {
+    debug_assert_eq!(orig_lines.len(), rev_line_ids.len());
     let orig_ids: Vec<Uuid> = orig_lines.iter().map(|l| l.id).collect();
     let segs_by_line = segments::list_line_segments_for_lines(&mut cx.tx, &orig_ids).await?;
     if segs_by_line.is_empty() {
         return Ok(());
     }
-    let rev_lines = journal::list_lines(&mut cx.tx, reversal_id).await?;
-    for orig in orig_lines {
+    for (orig, rev_line_id) in orig_lines.iter().zip(rev_line_ids.iter()) {
         let Some(segs) = segs_by_line.get(&orig.id) else {
             continue;
         };
-        let Some(rev) = rev_lines.iter().find(|r| r.position == orig.position) else {
+        if segs.is_empty() {
             continue;
-        };
+        }
         let assignments: Vec<LineSegmentAssignment> = segs
             .iter()
             .map(|s| LineSegmentAssignment {
@@ -1602,7 +1616,7 @@ async fn copy_segments_by_position(
                 segment_id: s.segment_id,
             })
             .collect();
-        segments::insert_line_segments(&mut cx.tx, cx.company_id, rev.id, &assignments, cx.now)
+        segments::insert_line_segments(&mut cx.tx, cx.company_id, *rev_line_id, &assignments, cx.now)
             .await
             .map_err(map_segment_write_err)?;
     }

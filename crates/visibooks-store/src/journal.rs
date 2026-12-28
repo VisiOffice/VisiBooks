@@ -714,6 +714,20 @@ pub async fn create_reversal(
     lines: &[NewJournalLine<'_>],
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<(JournalEntryRow, JournalEntryRow)>> {
+    Ok(create_reversal_returning_line_ids(tx, company_id, new, lines, now)
+        .await?
+        .map(|(orig, rev, _)| (orig, rev)))
+}
+
+/// Same as [`create_reversal`], also returning the newly inserted reversal
+/// `journal_lines.id` values in the exact order of `lines`.
+pub async fn create_reversal_returning_line_ids(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewReversalEntry<'_>,
+    lines: &[NewJournalLine<'_>],
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<(JournalEntryRow, JournalEntryRow, Vec<Uuid>)>> {
     let reversal_id = new_id();
     sqlx::query(
         "INSERT INTO journal_entries (
@@ -734,7 +748,7 @@ pub async fn create_reversal(
     .execute(&mut **tx)
     .await?;
 
-    insert_lines(tx, company_id, reversal_id, lines, now).await?;
+    let line_ids = insert_lines(tx, company_id, reversal_id, lines, now).await?;
 
     let reversal = mark_posted(tx, reversal_id, now)
         .await?
@@ -756,7 +770,7 @@ pub async fn create_reversal(
         return Ok(None);
     };
 
-    Ok(Some((updated_original, reversal)))
+    Ok(Some((updated_original, reversal, line_ids)))
 }
 
 pub async fn set_contact(
@@ -881,6 +895,19 @@ pub struct DraftEntrySummary {
     pub id: Uuid,
     pub entry_date: NaiveDate,
     pub memo: Option<String>,
+}
+
+/// Acquires a transaction-scoped advisory lock for `(company_id, fy_start)` so
+/// concurrent approvals of competing closing entries for the same fiscal year
+/// serialize cleanly even when they target different accounting periods (e.g.
+/// Dec 31 vs Jan 1).
+pub async fn acquire_closing_lock(tx: &mut Tx, company_id: Uuid, fy_start: NaiveDate) -> anyhow::Result<()> {
+    let lock_key = format!("visibooks-closing:{company_id}:{fy_start}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 /// Returns the id and date of a draft or posted (not reversed) closing entry

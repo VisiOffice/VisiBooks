@@ -3712,3 +3712,436 @@ async fn linked_adjustment_concurrent_retries_and_conflicting_key() {
     };
     assert_eq!(loser.code(), "idempotency_conflict");
 }
+
+/// Issue #272 part 1: Reversing an entry whose lines share duplicate `position`
+/// values must pair reversal lines with original lines by creation order rather
+/// than matching by `position`, so neither `duplicate_line_segment_type` nor
+/// misassigned/missing segments occur on `journal.reverse` or
+/// `journal.void_reverse`.
+#[tokio::test]
+async fn reversal_copies_segments_by_line_order_with_duplicate_positions() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+    TestApp::ok(
+        app.run(&owner, c, "settings.update", json!({ "segmentation_enabled": true }))
+            .await,
+    );
+
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let exp_repairs = create_account(&app, &owner, c, json!({ "name": "Repairs", "account_type": "expense" })).await;
+    let exp_supplies = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Supplies", "account_type": "expense" }),
+    )
+    .await;
+
+    let prop_type_id: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Property", "code": "property", "position": 0 }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let dept_type_id: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment_type.create",
+            json!({ "name": "Department", "code": "department", "position": 1 }),
+        )
+        .await,
+    )["segment_type"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let seg_alpha: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": prop_type_id, "name": "Northwind Plaza", "code": "northwind" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let seg_beta: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": prop_type_id, "name": "Harbor View", "code": "harbor" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let seg_ops: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "segment.create",
+            json!({ "segment_type_id": dept_type_id, "name": "Operations", "code": "ops" }),
+        )
+        .await,
+    )["segment"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Case 1: Three lines all at the SAME position (1):
+    // - Line 1 (Repairs, $100) has Property=Alpha
+    // - Line 2 (Supplies, $200) has Property=Beta (same segment_type as Line 1; previously failed with duplicate_line_segment_type)
+    // - Line 3 (Cash, $300) has Department=Ops (different segment_type; previously got copied onto Line 1 leaving Line 3 unsegmented)
+    let created = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-15",
+                "memo": "Duplicate position entry",
+                "lines": [
+                    {
+                        "account_id": exp_repairs,
+                        "side": "debit",
+                        "amount": 10_000,
+                        "memo": "Line A",
+                        "position": 1,
+                        "segments": [{ "segment_type_id": prop_type_id, "segment_id": seg_alpha }]
+                    },
+                    {
+                        "account_id": exp_supplies,
+                        "side": "debit",
+                        "amount": 20_000,
+                        "memo": "Line B",
+                        "position": 1,
+                        "segments": [{ "segment_type_id": prop_type_id, "segment_id": seg_beta }]
+                    },
+                    {
+                        "account_id": cash,
+                        "side": "credit",
+                        "amount": 30_000,
+                        "memo": "Line C",
+                        "position": 1,
+                        "segments": [{ "segment_type_id": dept_type_id, "segment_id": seg_ops }]
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let orig_id: Uuid = created["journal_entry"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": orig_id })).await);
+
+    let rev = TestApp::ok(
+        app.confirm(&owner, c, "journal.reverse", json!({ "id": orig_id }))
+            .await,
+    );
+    let rev_lines = rev["reversal"]["lines"].as_array().unwrap();
+    assert_eq!(rev_lines.len(), 3);
+
+    // Match each reversal line by account_id and verify it got ONLY its paired original line's segments.
+    let find_rev = |acct: Uuid| {
+        rev_lines
+            .iter()
+            .find(|l| l["account_id"] == acct.to_string())
+            .expect("reversal line for account")
+    };
+    let rev_repairs = find_rev(exp_repairs);
+    assert_eq!(rev_repairs["side"], "credit");
+    assert_eq!(rev_repairs["amount"], 10_000);
+    let rev_repairs_segs: Vec<&str> = rev_repairs["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["segment_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rev_repairs_segs, vec![seg_alpha.to_string()]);
+
+    let rev_supplies = find_rev(exp_supplies);
+    assert_eq!(rev_supplies["side"], "credit");
+    assert_eq!(rev_supplies["amount"], 20_000);
+    let rev_supplies_segs: Vec<&str> = rev_supplies["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["segment_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rev_supplies_segs, vec![seg_beta.to_string()]);
+
+    let rev_cash = find_rev(cash);
+    assert_eq!(rev_cash["side"], "debit");
+    assert_eq!(rev_cash["amount"], 30_000);
+    let rev_cash_segs: Vec<&str> = rev_cash["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["segment_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rev_cash_segs, vec![seg_ops.to_string()]);
+
+    // Segment P&L nets to zero for both Property segments after reversal.
+    for seg_id in [seg_alpha, seg_beta] {
+        let pl = TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "report.profit_loss",
+                json!({
+                    "from": "2026-01-01",
+                    "to": "2026-01-31",
+                    "segment_type_id": prop_type_id,
+                    "segment_id": seg_id
+                }),
+            )
+            .await,
+        );
+        assert_eq!(pl["expense_total"], 0);
+        assert_eq!(pl["net_income"], 0);
+    }
+
+    // Case 2: Void reversal into a later open period with duplicate positions also pairs segments accurately.
+    let created2 = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.create",
+            json!({
+                "entry_date": "2026-01-20",
+                "memo": "Duplicate position void test",
+                "lines": [
+                    {
+                        "account_id": exp_repairs,
+                        "side": "debit",
+                        "amount": 5_000,
+                        "position": 7,
+                        "segments": [{ "segment_type_id": prop_type_id, "segment_id": seg_alpha }]
+                    },
+                    {
+                        "account_id": exp_supplies,
+                        "side": "debit",
+                        "amount": 7_500,
+                        "position": 7,
+                        "segments": [
+                            { "segment_type_id": prop_type_id, "segment_id": seg_beta },
+                            { "segment_type_id": dept_type_id, "segment_id": seg_ops }
+                        ]
+                    },
+                    {
+                        "account_id": cash,
+                        "side": "credit",
+                        "amount": 12_500,
+                        "position": 7
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let orig2_id: Uuid = created2["journal_entry"]["id"].as_str().unwrap().parse().unwrap();
+    let jan_period_id: Uuid = created2["journal_entry"]["period_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": orig2_id })).await);
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_period_id })).await);
+
+    let void_rev = TestApp::ok(
+        app.confirm(
+            &owner,
+            c,
+            "journal.void_reverse",
+            json!({ "id": orig2_id, "void_date": "2026-02-05" }),
+        )
+        .await,
+    );
+    let v_lines = void_rev["reversal"]["lines"].as_array().unwrap();
+    assert_eq!(v_lines.len(), 3);
+    let v_find = |acct: Uuid| v_lines.iter().find(|l| l["account_id"] == acct.to_string()).unwrap();
+
+    let v_repairs_segs: Vec<&str> = v_find(exp_repairs)["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["segment_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(v_repairs_segs, vec![seg_alpha.to_string()]);
+
+    let mut v_supplies_segs: Vec<&str> = v_find(exp_supplies)["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["segment_id"].as_str().unwrap())
+        .collect();
+    v_supplies_segs.sort();
+    let mut expected_supplies = vec![seg_beta.to_string(), seg_ops.to_string()];
+    expected_supplies.sort();
+    assert_eq!(v_supplies_segs, expected_supplies);
+
+    assert!(v_find(cash)["segments"].as_array().unwrap().is_empty());
+}
+
+/// Issue #272 part 4: `journal.set_contact` must be refused with `period_closed`
+/// when the entry belongs to a closed period (protecting closed-period P&L by
+/// contact), while remaining allowed in open periods (and after reopening).
+#[tokio::test]
+async fn set_contact_refused_in_closed_period_and_allowed_in_open_period() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(&app, &owner, c, json!({ "name": "Cash", "account_type": "asset" })).await;
+    let rev = create_account(&app, &owner, c, json!({ "name": "Sales", "account_type": "revenue" })).await;
+    let (agent, _) = app
+        .agent(c, &owner, &[Permission::Read, Permission::Prepare, Permission::Post])
+        .await;
+
+    let contact_a: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Northwind Client", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let contact_b: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Harbor Client", "contact_type": "customer" }),
+        )
+        .await,
+    )["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let draft = create_draft(&app, &owner, c, None, "2026-01-15", "Jan invoice", cash, rev, 50_000).await;
+    let entry_id: Uuid = draft["id"].as_str().unwrap().parse().unwrap();
+    let period_id: Uuid = draft["period_id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": entry_id })).await);
+
+    // Allowed in open period (both for person and Post-scoped agent).
+    let tagged = TestApp::ok(
+        app.run(
+            &agent,
+            c,
+            "journal.set_contact",
+            json!({ "id": entry_id, "contact_id": contact_a }),
+        )
+        .await,
+    );
+    assert_eq!(tagged["journal_entry"]["contact_id"], contact_a.to_string());
+
+    let pl_a_before = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-01-01", "to": "2026-01-31", "contact_id": contact_a }),
+        )
+        .await,
+    );
+    assert_eq!(pl_a_before["revenue_total"], 50_000);
+
+    // Close the period: changing, clearing, or repeating contact_id is refused with `period_closed`.
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": period_id })).await);
+
+    for actor in [&owner, &agent] {
+        assert_eq!(
+            code(
+                app.run(
+                    actor,
+                    c,
+                    "journal.set_contact",
+                    json!({ "id": entry_id, "contact_id": contact_b }),
+                )
+                .await
+            ),
+            "period_closed"
+        );
+        assert_eq!(
+            code(
+                app.run(
+                    actor,
+                    c,
+                    "journal.set_contact",
+                    json!({ "id": entry_id, "contact_id": null }),
+                )
+                .await
+            ),
+            "period_closed"
+        );
+    }
+
+    // Closed-period entry and P&L-by-contact are untouched.
+    let after_closed = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": entry_id })).await);
+    assert_eq!(after_closed["journal_entry"]["contact_id"], contact_a.to_string());
+    let pl_a_after = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-01-01", "to": "2026-01-31", "contact_id": contact_a }),
+        )
+        .await,
+    );
+    assert_eq!(pl_a_after["revenue_total"], 50_000);
+    let pl_b_after = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "report.profit_loss",
+            json!({ "from": "2026-01-01", "to": "2026-01-31", "contact_id": contact_b }),
+        )
+        .await,
+    );
+    assert_eq!(pl_b_after["revenue_total"], 0);
+
+    // Reopening the period allows `journal.set_contact` again.
+    TestApp::ok(
+        app.confirm(&owner, c, "period.reopen", json!({ "id": period_id }))
+            .await,
+    );
+    let retagged = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "journal.set_contact",
+            json!({ "id": entry_id, "contact_id": contact_b }),
+        )
+        .await,
+    );
+    assert_eq!(retagged["journal_entry"]["contact_id"], contact_b.to_string());
+}
