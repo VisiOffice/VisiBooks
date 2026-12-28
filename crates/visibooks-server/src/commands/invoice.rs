@@ -1652,7 +1652,25 @@ struct InvoiceRenderContext<'a> {
     tax_rate_label: Option<&'a str>,
 }
 
-fn render_invoice_pdf_with_context(ctx: &InvoiceRenderContext<'_>) -> Vec<u8> {
+/// Renders an invoice PDF off the Tokio worker thread via `spawn_blocking`.
+async fn render_invoice_pdf_with_context(ctx: &InvoiceRenderContext<'_>) -> anyhow::Result<Vec<u8>> {
+    let company_name = ctx.company_name.to_owned();
+    let invoice_number = ctx.inv.invoice_number.clone();
+    let status = ctx.inv.status;
+    let issue_date = ctx.inv.issue_date;
+    let due_date = ctx.inv.due_date;
+    let currency = ctx.inv.currency.clone();
+    let contact_name = ctx.contact.name.clone();
+    let contact_email = ctx.contact.email.clone();
+    let billing_address = ctx.contact.billing_address.clone();
+    let subtotal_cents = ctx.inv.subtotal_cents;
+    let discount_cents = ctx.inv.discount_cents;
+    let tax_cents = ctx.inv.tax_cents;
+    let tax_rate_label = ctx.tax_rate_label.map(str::to_owned);
+    let total_cents = ctx.inv.total_cents;
+    let amount_paid_cents = ctx.inv.amount_paid_cents;
+    let balance_due_cents = ctx.inv.balance_due_cents;
+    let notes = ctx.inv.notes.clone();
     let pdf_lines: Vec<InvoicePdfLine> = ctx
         .lines
         .iter()
@@ -1663,34 +1681,39 @@ fn render_invoice_pdf_with_context(ctx: &InvoiceRenderContext<'_>) -> Vec<u8> {
             amount_cents: l.amount_cents,
         })
         .collect();
-    invoice_pdf::render_invoice_pdf(&InvoicePdfInput {
-        company_name: ctx.company_name,
-        invoice_number: ctx.inv.invoice_number.as_deref(),
-        status: ctx.inv.status,
-        issue_date: ctx.inv.issue_date,
-        due_date: ctx.inv.due_date,
-        currency: &ctx.inv.currency,
-        contact_name: &ctx.contact.name,
-        contact_email: ctx.contact.email.as_deref(),
-        billing_address: &ctx.contact.billing_address,
-        subtotal_cents: ctx.inv.subtotal_cents,
-        discount_cents: ctx.inv.discount_cents,
-        tax_cents: ctx.inv.tax_cents,
-        tax_rate_label: ctx.tax_rate_label,
-        total_cents: ctx.inv.total_cents,
-        amount_paid_cents: ctx.inv.amount_paid_cents,
-        balance_due_cents: ctx.inv.balance_due_cents,
-        notes: ctx.inv.notes.as_deref(),
-        lines: &pdf_lines,
+
+    tokio::task::spawn_blocking(move || {
+        invoice_pdf::render_invoice_pdf(&InvoicePdfInput {
+            company_name: &company_name,
+            invoice_number: invoice_number.as_deref(),
+            status,
+            issue_date,
+            due_date,
+            currency: &currency,
+            contact_name: &contact_name,
+            contact_email: contact_email.as_deref(),
+            billing_address: &billing_address,
+            subtotal_cents,
+            discount_cents,
+            tax_cents,
+            tax_rate_label: tax_rate_label.as_deref(),
+            total_cents,
+            amount_paid_cents,
+            balance_due_cents,
+            notes: notes.as_deref(),
+            lines: &pdf_lines,
+        })
     })
+    .await
+    .map_err(|e| anyhow::anyhow!("invoice PDF rendering task failed: {e}"))
 }
 
-fn build_outbound_invoice_email(
+async fn build_outbound_invoice_email(
     cx: &Cx<'_>,
     ctx: &InvoiceRenderContext<'_>,
     recipients: Vec<String>,
     attach_pdf: bool,
-) -> OutboundEmail {
+) -> Result<OutboundEmail, CommandError> {
     let number_label = ctx.inv.invoice_number.as_deref().unwrap_or("Draft");
     let email_lines: Vec<InvoiceEmailLine> = ctx
         .lines
@@ -1735,7 +1758,9 @@ fn build_outbound_invoice_email(
 
     let mut attachments = Vec::new();
     if attach_pdf {
-        let pdf_bytes = render_invoice_pdf_with_context(ctx);
+        let pdf_bytes = render_invoice_pdf_with_context(ctx)
+            .await
+            .map_err(CommandError::Internal)?;
         attachments.push(MailAttachment {
             filename: rendered.attachment_filename,
             content_type: PDF_CONTENT_TYPE.to_owned(),
@@ -1743,7 +1768,7 @@ fn build_outbound_invoice_email(
         });
     }
 
-    OutboundEmail {
+    Ok(OutboundEmail {
         kind: EmailKind::InvoicePosted,
         from: rendered.from,
         to: rendered.to,
@@ -1755,7 +1780,7 @@ fn build_outbound_invoice_email(
         html_body: Some(rendered.html_body),
         headers: rendered.headers,
         attachments,
-    }
+    })
 }
 
 /// Renders an invoice PDF and returns a signed download URL through the
@@ -1787,7 +1812,9 @@ async fn pdf(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
         contact: &contact,
         tax_rate_label: tax_rate_label.as_deref(),
     };
-    let pdf_bytes = render_invoice_pdf_with_context(&render_ctx);
+    let pdf_bytes = render_invoice_pdf_with_context(&render_ctx)
+        .await
+        .map_err(CommandError::Internal)?;
     let sha256 = hex::encode(Sha256::digest(&pdf_bytes));
     let byte_size = i64::try_from(pdf_bytes.len()).map_err(|_| CommandError::Invalid("pdf size overflow".into()))?;
     let filename = mail::invoice_pdf_filename(inv.id, inv.invoice_number.as_deref());
@@ -1902,7 +1929,7 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         contact: &contact,
         tax_rate_label: tax_rate_label.as_deref(),
     };
-    let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, input.attach_pdf);
+    let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, input.attach_pdf).await?;
 
     if cx.preview {
         // Preview never dispatches an external email; transaction rolls back.
@@ -2095,7 +2122,7 @@ async fn auto_send_posted_invoice(
             "recipient_suppressed: all recipients are suppressed ({})",
             filtered.suppressed.join(", ")
         );
-        let outbound = build_outbound_invoice_email(cx, &render_ctx, raw_recipients, false);
+        let outbound = build_outbound_invoice_email(cx, &render_ctx, raw_recipients, false).await?;
         let outbox = mail_store::record_outbox(
             &mut cx.tx,
             cx.company_id,
@@ -2151,7 +2178,7 @@ async fn auto_send_posted_invoice(
     let cap_result = mail_store::try_consume_daily_cap(&mut cx.tx, cx.company_id, sent_date, cap, cx.now).await?;
     if let CapAttempt::Exceeded { cap, .. } = cap_result {
         let err_msg = format!("daily email limit reached ({cap})");
-        let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, false);
+        let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, false).await?;
         let outbox = mail_store::record_outbox(
             &mut cx.tx,
             cx.company_id,
@@ -2207,7 +2234,7 @@ async fn auto_send_posted_invoice(
         ));
     }
 
-    let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, true);
+    let outbound = build_outbound_invoice_email(cx, &render_ctx, recipients, true).await?;
 
     if cx.preview {
         let outbox = mail_store::record_outbox(
@@ -2345,7 +2372,7 @@ pub(crate) async fn render_public_invoice_pdf_in_tx(
         contact,
         tax_rate_label: tax_rate_label.as_deref(),
     };
-    let bytes = render_invoice_pdf_with_context(&render_ctx);
+    let bytes = render_invoice_pdf_with_context(&render_ctx).await?;
     let filename = mail::invoice_pdf_filename(inv.id, inv.invoice_number.as_deref());
     Ok((bytes, filename))
 }

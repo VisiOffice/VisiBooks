@@ -185,7 +185,7 @@ struct StoredClosingEntryPayload {
 }
 
 /// Computes the trial balance as of `as_of` via the single shared report
-/// pipeline (`accounts::list` + `reports::posted_lines_as_of` +
+/// pipeline (`accounts::list` + `reports::posted_totals_as_of` +
 /// `ledger::trial_balance`).
 async fn compute_trial_balance_as_of(cx: &mut Cx<'_>, as_of: NaiveDate) -> Result<TrialBalance, CommandError> {
     let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
@@ -200,7 +200,7 @@ async fn compute_trial_balance_as_of(cx: &mut Cx<'_>, as_of: NaiveDate) -> Resul
             active: a.active,
         })
         .collect();
-    let posted_lines = reports::posted_lines_as_of(&mut cx.tx, as_of, None).await?;
+    let posted_lines = reports::posted_totals_as_of(&mut cx.tx, as_of, None).await?;
     ledger::trial_balance(&posted_lines, &tb_accounts, as_of)
         .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))
 }

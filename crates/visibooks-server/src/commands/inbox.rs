@@ -337,14 +337,17 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
                     .filename
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .or(file.filename.as_deref());
-                let Some(rendered) = inbox_render::docx_document(
-                    &bytes,
+                    .or(file.filename.as_deref())
+                    .map(str::to_owned);
+                let Some(rendered) = inbox_render::docx_document_async(
+                    bytes,
                     docx_filename,
-                    meta.email_subject.as_deref(),
-                    meta.email_from.as_deref(),
+                    meta.email_subject.clone(),
+                    meta.email_from.clone(),
                     meta.email_received_at,
-                ) else {
+                )
+                .await
+                else {
                     return Err(CommandError::refused(
                         "docx_render_failed",
                         "Could not read the Word document",
@@ -361,7 +364,7 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
                 let filename = sanitize_email_filename(raw_name, content_type.extension());
                 let sha256 = hex::encode(Sha256::digest(&bytes));
                 let first_page_text = if content_type == AllowedContentType::Pdf {
-                    extract_pdf_first_page_text(&bytes)
+                    extract_pdf_first_page_text_async(bytes.clone()).await
                 } else {
                     None
                 };
@@ -379,7 +382,8 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
                     // An image classified as a bill is handed to Payvy as a one-page
                     // PDF (#103); if it cannot be converted the original is kept.
                     if content_type != AllowedContentType::Pdf
-                        && let Some(pdf) = inbox_render::image_pdf(&bytes, content_type.as_str())
+                        && let Some(pdf) =
+                            inbox_render::image_pdf_async(bytes.clone(), content_type.as_str().to_owned()).await
                     {
                         let pdf_sha256 = hex::encode(Sha256::digest(&pdf));
                         let pdf_filename = match filename.rsplit_once('.') {
@@ -430,13 +434,15 @@ async fn ingest(cx: &mut Cx<'_>, input: InboxIngestInput) -> Result<Value, Comma
     }
 
     // ── Step 9: No file — render email body to PDF (#103) ────────────────────
-    let Some(rendered) = inbox_render::email_body_document(
-        input.html_body.as_deref(),
-        input.text_body.as_deref(),
-        meta.email_subject.as_deref(),
-        meta.email_from.as_deref(),
+    let Some(rendered) = inbox_render::email_body_document_async(
+        input.html_body,
+        input.text_body,
+        meta.email_subject.clone(),
+        meta.email_from.clone(),
         meta.email_received_at,
-    ) else {
+    )
+    .await
+    else {
         return Err(CommandError::refused(
             "missing_file_or_body",
             "Missing file or email body",
@@ -776,6 +782,13 @@ async fn ingest_receipt(
 /// The bytes come from an untrusted sender, and a PDF parser can panic on
 /// malformed input; a panic here would abort the request instead of simply
 /// classifying without page text, so it is caught and treated as "no text".
+async fn extract_pdf_first_page_text_async(bytes: Vec<u8>) -> Option<String> {
+    tokio::task::spawn_blocking(move || extract_pdf_first_page_text(&bytes))
+        .await
+        .ok()
+        .flatten()
+}
+
 fn extract_pdf_first_page_text(bytes: &[u8]) -> Option<String> {
     let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let doc = lopdf::Document::load_mem(bytes).ok()?;

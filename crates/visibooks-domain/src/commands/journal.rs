@@ -4,11 +4,11 @@ use crate::permissions::Permission;
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "journal.list",
-        summary: "List journal entries newest first, optionally filtered by status, date range, or account.",
+        summary: "List journal entries newest first, optionally filtered by status, date range, or account, with keyset pagination.",
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["draft","posted","reversed"]},"from":{"type":"string","format":"date"},"to":{"type":"string","format":"date"},"account_id":{"type":"string","format":"uuid"}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"status":{"type":"string","enum":["draft","posted","reversed"]},"from":{"type":"string","format":"date"},"to":{"type":"string","format":"date"},"account_id":{"type":"string","format":"uuid"},"cursor":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
     },
     CommandSpec {
         name: "journal.get",

@@ -9,7 +9,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::attachment::RecordType;
 use visibooks_domain::ledger::{
     self, AdjustmentEligibilityInput, AdjustmentIneligibleReason, EntryKind, EntrySource, EntryStatus, EntryTotals,
-    EntryType, JournalEntry, JournalLine, LedgerError, ManualEntryType, PeriodWindow, PostingContext, Side,
+    EntryType, JOURNAL_LIST_DEFAULT_LIMIT, JOURNAL_LIST_MAX_LIMIT, JournalEntry, JournalLine, JournalListCursor,
+    LedgerError, ManualEntryType, PeriodWindow, PostingContext, Side,
 };
 use visibooks_domain::permissions::{self, Permission, Role};
 use visibooks_domain::segment::{self as domain_segment, LineSegmentAssignment, SegmentCheckLine, SegmentError};
@@ -509,6 +510,8 @@ struct ListInput {
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
     account_id: Option<Uuid>,
+    cursor: Option<String>,
+    limit: Option<i64>,
 }
 
 async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> {
@@ -517,18 +520,37 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
     {
         return Err(CommandError::Invalid("to date must be on or after from date".into()));
     }
-    let items = journal::list(
+    let limit = match input.limit {
+        Some(n) if n < 1 || n > JOURNAL_LIST_MAX_LIMIT as i64 => {
+            return Err(CommandError::Invalid(format!(
+                "limit must be between 1 and {JOURNAL_LIST_MAX_LIMIT}"
+            )));
+        }
+        Some(n) => n as usize,
+        None => JOURNAL_LIST_DEFAULT_LIMIT,
+    };
+    let cursor = match input.cursor.as_deref() {
+        Some(raw) => Some(JournalListCursor::decode(raw).map_err(|_| CommandError::Invalid("invalid cursor".into()))?),
+        None => None,
+    };
+    let page = journal::list_page(
         &mut cx.tx,
         ListFilter {
             status: input.status,
             from: input.from,
             to: input.to,
             account_id: input.account_id,
+            cursor,
+            limit: Some(limit),
         },
     )
     .await?;
-    let serialized: Vec<Value> = items.into_iter().map(serialize_summary).collect();
-    Ok(json!({ "journal_entries": serialized }))
+    let serialized: Vec<Value> = page.entries.into_iter().map(serialize_summary).collect();
+    Ok(json!({
+        "journal_entries": serialized,
+        "has_more": page.has_more,
+        "next_cursor": page.next_cursor.map(JournalListCursor::encode),
+    }))
 }
 
 #[derive(Deserialize)]

@@ -624,6 +624,8 @@ async fn autopilot_as_system(
         Some("books_kept_elsewhere")
     } else if company_settings.ledger_start_date.is_none() {
         Some("ledger_start_date_missing")
+    } else if !company_settings.autopilot_enabled {
+        Some("autopilot_disabled")
     } else {
         None
     };

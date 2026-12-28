@@ -14,6 +14,7 @@ pub mod email_ingest;
 pub mod entitlement;
 pub mod expo_push;
 pub mod health_snapshot_worker;
+pub mod http_resilience;
 pub mod inbox_render;
 pub mod invariants;
 pub mod mailer;
@@ -29,6 +30,7 @@ pub mod push_outbox;
 pub mod receipt_extraction_worker;
 pub mod receipt_extractor;
 pub mod reminder_worker;
+pub mod scheduler_worker;
 pub mod ses_webhook;
 pub mod statement_scheduler;
 pub mod storage;
@@ -131,6 +133,8 @@ pub struct AppState {
     pub receipt_image_preprocessor: Arc<dyn receipt_extractor::ImagePreprocessor>,
     /// Optional model selector for grounded P&L report narratives (unconfigured by default, #110).
     pub narrative_selector: Arc<dyn narrative_selector::NarrativeSelector>,
+    /// Per-request HTTP timeouts (default + long-running endpoints, #274).
+    pub http_timeouts: http_resilience::HttpTimeouts,
 }
 
 impl AppState {
@@ -175,6 +179,7 @@ impl AppState {
             receipt_ocr: Arc::new(receipt_extractor::UnconfiguredOcr),
             receipt_image_preprocessor: Arc::new(receipt_extractor::RustImagePreprocessor),
             narrative_selector: Arc::new(narrative_selector::UnconfiguredNarrativeSelector),
+            http_timeouts: http_resilience::HttpTimeouts::default(),
         }
     }
 
@@ -273,11 +278,16 @@ pub fn router(state: AppState) -> Router {
                 post(suite_membership::handle_invitation_accept_post),
             );
     }
+    let timeouts = state.http_timeouts;
     let mut app = app.with_state(state);
     if let Some(auth_routes) = webauth_router {
         app = app.merge(auth_routes);
     }
-    app
+    app.layer(axum::middleware::from_fn_with_state(
+        timeouts,
+        http_resilience::request_timeout_middleware,
+    ))
+    .layer(axum::middleware::from_fn(http_resilience::request_id_middleware))
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -731,9 +741,16 @@ async fn download_blob(State(state): State<AppState>, Query(q): Query<DownloadQu
 
 pub fn error_response(e: &CommandError) -> Response {
     if let CommandError::Internal(err) = e {
-        tracing::error!(error = ?err, "command failed");
+        if visibooks_store::is_statement_timeout_anyhow(err) {
+            tracing::warn!(error = ?err, "database statement timed out");
+        } else {
+            tracing::error!(error = ?err, "command failed");
+        }
     }
     let message = match e {
+        CommandError::Internal(err) if visibooks_store::is_statement_timeout_anyhow(err) => {
+            "database statement timed out".to_owned()
+        }
         CommandError::Internal(_) => "internal error".to_owned(),
         other => other.to_string(),
     };

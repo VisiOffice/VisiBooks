@@ -297,9 +297,10 @@ async fn run_isolated(
 /// reading through the single report inclusion rule and cash-basis transform.
 pub fn trial_balance_ties<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
     Box::pin(async move {
-        // Every posted or reversed line, as report.trial_balance reads them.
+        // Every posted or reversed line, aggregated per account and side through
+        // the single report inclusion rule (matching report.trial_balance).
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let accrual_lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let accrual_lines = reports::posted_totals_as_of(cx.tx, all_time, None).await?;
 
         let all_accounts = accounts::list(cx.tx, None, None).await?;
         let metas: Vec<CashBasisAccountMeta> = all_accounts
@@ -399,7 +400,7 @@ pub fn inventory_ties_to_its_movements<'a>(cx: &'a mut CheckContext<'_>) -> Chec
 
         let stock_ids: std::collections::HashSet<Uuid> = stock_accounts.iter().map(|a| a.id).collect();
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let lines = reports::posted_totals_as_of(cx.tx, all_time, None).await?;
         let mut gl_minor: i64 = 0;
         for line in &lines {
             if stock_ids.contains(&line.account_id) {
@@ -579,7 +580,7 @@ pub fn subledger_matches_control<'a>(cx: &'a mut CheckContext<'_>) -> CheckFutur
 
         // Single report inclusion rule: posted and reversed entries of every type.
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let lines = reports::posted_totals_as_of(cx.tx, all_time, None).await?;
         let mut gl_minor = Cents::ZERO;
         for line in &lines {
             if ap_id_set.contains(&line.account_id) {
@@ -646,7 +647,7 @@ pub fn clearing_comes_back_to_zero<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
         };
 
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let lines = reports::posted_totals_as_of(cx.tx, all_time, None).await?;
         let mut balance_minor: i64 = 0;
         for line in &lines {
             if line.account_id == account.id {
@@ -750,7 +751,7 @@ pub fn intercompany_balances_agree<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
             .unwrap_or_default();
 
         let all_time = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).expect("valid date");
-        let our_lines = reports::posted_lines_as_of(cx.tx, all_time, None).await?;
+        let our_lines = reports::posted_totals_as_of_by_entry_type(cx.tx, all_time, None).await?;
         let our_income_ids: std::collections::HashSet<Uuid> = by_counterparty
             .values()
             .flatten()
@@ -805,7 +806,7 @@ pub fn intercompany_balances_agree<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
             let their_nets = if their_accts.is_empty() {
                 BTreeMap::new()
             } else {
-                let their_lines = reports::posted_lines_as_of(&mut other_tx, all_time, None).await?;
+                let their_lines = reports::posted_totals_as_of_by_entry_type(&mut other_tx, all_time, None).await?;
                 let their_income_ids: std::collections::HashSet<Uuid> = their_accts
                     .iter()
                     .filter(|a| matches!(a.account_type, AccountType::Revenue | AccountType::Expense))

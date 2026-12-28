@@ -68,6 +68,8 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "accepted_payment_methods": ["card"],
                 "payvy_inbound_address": null,
                 "receipt_coverage_exclusion_patterns": null,
+                "recurring_auto_post_enabled": true,
+                "autopilot_enabled": true,
             })
         );
     }

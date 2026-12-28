@@ -57,6 +57,7 @@ pub mod recurring;
 pub mod reminders;
 pub mod reports;
 pub mod rules;
+pub mod scheduler;
 pub mod search;
 pub mod segments;
 pub mod sender_resolution;
@@ -74,6 +75,8 @@ pub mod vendor_credits;
 pub mod vendor_payments;
 pub mod webhooks;
 
+use std::time::Duration;
+
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -82,17 +85,110 @@ pub type Tx = Transaction<'static, Postgres>;
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// Postgres SQLSTATE `query_canceled`, raised when `statement_timeout` expires.
+const PG_QUERY_CANCELED: &str = "57014";
+
+/// Default maximum Postgres connections per server process.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 20;
+/// Default time to wait when acquiring a connection from the pool.
+pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default Postgres `statement_timeout` applied locally to request transactions.
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connection pool and transaction timeout settings for [`Store`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolConfig {
+    pub max_connections: u32,
+    pub acquire_timeout: Duration,
+    /// Transaction-local Postgres `statement_timeout`. `None` (or zero duration)
+    /// disables the per-transaction timeout.
+    pub statement_timeout: Option<Duration>,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
+            statement_timeout: Some(DEFAULT_STATEMENT_TIMEOUT),
+        }
+    }
+}
+
+/// Returns `true` when `err` is Postgres SQLSTATE `57014` (`query_canceled`,
+/// raised on `statement_timeout`).
+pub fn is_statement_timeout_sqlx(err: &sqlx::Error) -> bool {
+    matches!(
+        err,
+        sqlx::Error::Database(db) if db.code().as_deref() == Some(PG_QUERY_CANCELED)
+    )
+}
+
+/// Walks an [`anyhow::Error`] chain and returns `true` if any cause is a
+/// Postgres statement timeout (`57014`).
+pub fn is_statement_timeout_anyhow(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<sqlx::Error>()
+            .is_some_and(is_statement_timeout_sqlx)
+    })
+}
+
+fn timeout_ms_string(timeout: Option<Duration>) -> Option<String> {
+    let dur = timeout.filter(|d| !d.is_zero())?;
+    let ms = u64::try_from(dur.as_millis()).unwrap_or(u64::MAX).max(1);
+    Some(format!("{ms}ms"))
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    statement_timeout: Option<Duration>,
 }
 
 impl Store {
-    /// Connects and runs pending migrations.
+    /// Connects with [`PoolConfig::default`] pool sizing but **no**
+    /// `statement_timeout`, and runs pending migrations.
+    ///
+    /// Batch callers (the Rails importer, import verification, tests) use this
+    /// and must not have long bulk statements cancelled. The HTTP server opts
+    /// in to the request statement timeout through [`Store::connect_with_config`].
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new().max_connections(10).connect(database_url).await?;
+        Self::connect_with_config(
+            database_url,
+            PoolConfig {
+                statement_timeout: None,
+                ..PoolConfig::default()
+            },
+        )
+        .await
+    }
+
+    /// Connects with explicit [`PoolConfig`] and runs pending migrations.
+    pub async fn connect_with_config(database_url: &str, config: PoolConfig) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(config.max_connections.max(1))
+            .acquire_timeout(config.acquire_timeout)
+            .connect(database_url)
+            .await?;
         MIGRATOR.run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            statement_timeout: config.statement_timeout.filter(|d| !d.is_zero()),
+        })
+    }
+
+    /// Returns a clone of this [`Store`] handle using `timeout` as the
+    /// transaction-local `statement_timeout` for subsequent transactions.
+    pub fn with_statement_timeout(&self, timeout: Option<Duration>) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            statement_timeout: timeout.filter(|d| !d.is_zero()),
+        }
+    }
+
+    pub fn statement_timeout(&self) -> Option<Duration> {
+        self.statement_timeout
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -102,10 +198,21 @@ impl Store {
     /// A transaction scoped to one company by row-level security.
     pub async fn begin(&self, company_id: Uuid) -> anyhow::Result<Tx> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+        if let Some(timeout_str) = timeout_ms_string(self.statement_timeout) {
+            sqlx::query(
+                "SELECT set_config('visibooks.company_id', $1, true),
+                        set_config('statement_timeout', $2, true)",
+            )
             .bind(company_id.to_string())
+            .bind(timeout_str)
             .execute(&mut *tx)
             .await?;
+        } else {
+            sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         Ok(tx)
     }
 
@@ -113,21 +220,51 @@ impl Store {
     /// row-level security, so every query inside sees one consistent MVCC
     /// snapshot of the company's books.
     pub async fn begin_repeatable_read_only(&self, company_id: Uuid) -> anyhow::Result<Tx> {
+        self.begin_repeatable_read_only_with_timeout(company_id, self.statement_timeout)
+            .await
+    }
+
+    /// Same as [`Store::begin_repeatable_read_only`] with an explicit
+    /// transaction-local `statement_timeout` override (e.g. a longer limit for
+    /// ledger exports).
+    pub async fn begin_repeatable_read_only_with_timeout(
+        &self,
+        company_id: Uuid,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<Tx> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+        if let Some(timeout_str) = timeout_ms_string(timeout) {
+            sqlx::query(
+                "SELECT set_config('visibooks.company_id', $1, true),
+                        set_config('statement_timeout', $2, true)",
+            )
             .bind(company_id.to_string())
+            .bind(timeout_str)
             .execute(&mut *tx)
             .await?;
+        } else {
+            sqlx::query("SELECT set_config('visibooks.company_id', $1, true)")
+                .bind(company_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         Ok(tx)
     }
 
     /// A transaction with no company scope: only the access tables (people,
     /// companies, grants, agent keys) are visible. Company tables return no rows.
     pub async fn begin_unscoped(&self) -> anyhow::Result<Tx> {
-        Ok(self.pool.begin().await?)
+        let mut tx = self.pool.begin().await?;
+        if let Some(timeout_str) = timeout_ms_string(self.statement_timeout) {
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(timeout_str)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(tx)
     }
 
     pub async fn ping(&self) -> anyhow::Result<()> {
