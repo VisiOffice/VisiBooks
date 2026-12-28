@@ -348,33 +348,11 @@ async fn trial_balance(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value,
     let tb_accounts = load_report_accounts(cx).await?;
     let (report, ledger_fingerprint) = match basis {
         AccountingBasis::Accrual => {
-            let filter = ReportLineFilter {
-                segment_type_id: segment.and_then(|s| s.segment_type_id),
-                segment_id: segment.and_then(|s| s.segment_id),
-                contact_id: None,
-            };
-            let rows = reports::posted_lines_with_dimensions(&mut cx.tx, None, as_of, filter, None).await?;
-            let fp_lines: Vec<ledger::FingerprintLine> = rows
-                .iter()
-                .map(|r| {
-                    let (debit, credit) = match r.line.side {
-                        ledger::Side::Debit => (r.line.amount, visibooks_domain::Cents::ZERO),
-                        ledger::Side::Credit => (visibooks_domain::Cents::ZERO, r.line.amount),
-                    };
-                    ledger::FingerprintLine {
-                        id: r.line_id,
-                        date: r.line.date,
-                        account_id: r.line.account_id,
-                        debit,
-                        credit,
-                        status: r.line.status,
-                    }
-                })
-                .collect();
-            let lines: Vec<ledger::PostedLine> = rows.into_iter().map(|r| r.line).collect();
+            let lines = reports::posted_totals_as_of(&mut cx.tx, as_of, segment).await?;
             let report = ledger::trial_balance(&lines, &tb_accounts, as_of)
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?;
-            (report, ledger::ledger_fingerprint(&fp_lines))
+            let fingerprint = reports::ledger_fingerprint_as_of(&mut cx.tx, as_of, segment).await?;
+            (report, fingerprint)
         }
         AccountingBasis::Cash => {
             let filter = ReportLineFilter {
@@ -427,7 +405,7 @@ async fn balance_sheet(cx: &mut Cx<'_>, input: AsOfReportInput) -> Result<Value,
     let tb_accounts = load_report_accounts(cx).await?;
     let report = match basis {
         AccountingBasis::Accrual => {
-            let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, segment).await?;
+            let lines = reports::posted_totals_as_of(&mut cx.tx, as_of, segment).await?;
             ledger::balance_sheet(&lines, &tb_accounts, as_of)
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?
         }
@@ -913,10 +891,11 @@ async fn snapshot(cx: &mut Cx<'_>, input: SnapshotInput) -> Result<Value, Comman
     let tb_accounts = load_report_accounts(cx).await?;
     let (bs, pl) = match basis {
         AccountingBasis::Accrual => {
-            let lines = reports::posted_lines_as_of(&mut cx.tx, as_of, None).await?;
-            let bs = ledger::balance_sheet(&lines, &tb_accounts, as_of)
+            let bs_lines = reports::posted_totals_as_of(&mut cx.tx, as_of, None).await?;
+            let bs = ledger::balance_sheet(&bs_lines, &tb_accounts, as_of)
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("balance sheet calculation failed: {e}")))?;
-            let pl = ledger::profit_loss_totals(&lines, &tb_accounts, from, as_of)
+            let pl_lines = reports::posted_totals_in_range(&mut cx.tx, Some(from), as_of, true, None).await?;
+            let pl = ledger::profit_loss_totals(&pl_lines, &tb_accounts, from, as_of)
                 .map_err(|e| CommandError::Internal(anyhow::anyhow!("profit & loss calculation failed: {e}")))?;
             (bs, pl)
         }
@@ -1915,6 +1894,7 @@ struct ConsolidationInput {
 async fn load_consolidation_entity_in_tx(
     tx: &mut visibooks_store::Tx,
     company: &visibooks_store::access::Company,
+    from: NaiveDate,
     to: NaiveDate,
     basis: AccountingBasis,
 ) -> Result<visibooks_domain::consolidation::ConsolidationEntityInput, CommandError> {
@@ -1937,8 +1917,9 @@ async fn load_consolidation_entity_in_tx(
 
     let (balance_sheet_lines, income_lines) = match basis {
         AccountingBasis::Accrual => {
-            let lines = reports::posted_lines_as_of(tx, to, None).await?;
-            (lines.clone(), lines)
+            let bs_lines = reports::posted_totals_as_of(tx, to, None).await?;
+            let is_lines = reports::posted_totals_in_range(tx, Some(from), to, true, None).await?;
+            (bs_lines, is_lines)
         }
         AccountingBasis::Cash => {
             let metas: Vec<CashBasisAccountMeta> = raw_accounts
@@ -2097,10 +2078,10 @@ async fn consolidation_report(cx: &mut Cx<'_>, input: ConsolidationInput) -> Res
     let mut entity_inputs = Vec::with_capacity(companies.len());
     for company in &companies {
         if company.id == cx.company_id {
-            entity_inputs.push(load_consolidation_entity_in_tx(&mut cx.tx, company, to, basis).await?);
+            entity_inputs.push(load_consolidation_entity_in_tx(&mut cx.tx, company, from, to, basis).await?);
         } else {
             let mut co_tx = cx.store.begin_repeatable_read_only(company.id).await?;
-            let loaded = load_consolidation_entity_in_tx(&mut co_tx, company, to, basis).await;
+            let loaded = load_consolidation_entity_in_tx(&mut co_tx, company, from, to, basis).await;
             co_tx.rollback().await.ok();
             entity_inputs.push(loaded?);
         }

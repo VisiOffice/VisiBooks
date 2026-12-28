@@ -342,7 +342,7 @@ async fn load_ar_control_account(
 
     let mut balances_by_id: HashMap<Uuid, Cents> = HashMap::new();
     if !tb_accounts.is_empty() {
-        let posted_lines = reports::posted_lines_as_of(tx, as_of, None).await?;
+        let posted_lines = reports::posted_totals_as_of(tx, as_of, None).await?;
         let ar_lines: Vec<_> = posted_lines
             .into_iter()
             .filter(|l| ar_ids.contains(&l.account_id))

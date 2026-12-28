@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::Parser;
@@ -9,6 +10,7 @@ use visibooks_server::entitlement::SuiteEntitlement;
 use visibooks_server::expo_push::{
     DEFAULT_EXPO_PUSH_ENDPOINT, DisabledExpoPush, ExpoPush, ExpoPushConfig, HttpExpoPush,
 };
+use visibooks_server::http_resilience::{DEFAULT_LONG_REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, HttpTimeouts};
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::outbox::OutboxRetryWorker;
@@ -29,7 +31,7 @@ use visibooks_server::stripe_payouts::{
 };
 use visibooks_server::suite_membership::{MembershipReconciler, WebhookConfig};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
-use visibooks_store::Store;
+use visibooks_store::{DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT, PoolConfig, Store};
 
 const DEFAULT_CLIENT_SECRET_ENV: &str = "VISIBOOKS_AUTH_CLIENT_SECRET";
 const DEFAULT_S3_SECRET_ENV: &str = "VISIBOOKS_S3_SECRET_ACCESS_KEY";
@@ -275,6 +277,39 @@ struct Args {
     /// for PDF receipt text extraction (falls back to pure-Rust `lopdf`).
     #[arg(long, env = "VISIBOOKS_RECEIPT_PDFTOTEXT_ENABLED", default_value_t = false)]
     receipt_pdftotext_enabled: bool,
+    /// Maximum Postgres connections in the pool.
+    #[arg(long, env = "VISIBOOKS_DB_MAX_CONNECTIONS", default_value_t = DEFAULT_MAX_CONNECTIONS)]
+    db_max_connections: u32,
+    /// Timeout in seconds when acquiring a Postgres connection from the pool.
+    #[arg(
+        long,
+        env = "VISIBOOKS_DB_ACQUIRE_TIMEOUT_SECS",
+        default_value_t = DEFAULT_ACQUIRE_TIMEOUT.as_secs()
+    )]
+    db_acquire_timeout_secs: u64,
+    /// Postgres `statement_timeout` in milliseconds applied to request
+    /// transactions (`0` disables).
+    #[arg(
+        long,
+        env = "VISIBOOKS_DB_STATEMENT_TIMEOUT_MS",
+        default_value_t = DEFAULT_STATEMENT_TIMEOUT.as_millis() as u64
+    )]
+    db_statement_timeout_ms: u64,
+    /// Default HTTP request timeout in seconds (`0` disables).
+    #[arg(
+        long,
+        env = "VISIBOOKS_REQUEST_TIMEOUT_SECS",
+        default_value_t = DEFAULT_REQUEST_TIMEOUT.as_secs()
+    )]
+    request_timeout_secs: u64,
+    /// HTTP request timeout in seconds for long-running endpoints such as
+    /// ledger exports, CSV imports, and consolidations (`0` exempts them).
+    #[arg(
+        long,
+        env = "VISIBOOKS_LONG_REQUEST_TIMEOUT_SECS",
+        default_value_t = DEFAULT_LONG_REQUEST_TIMEOUT.as_secs()
+    )]
+    long_request_timeout_secs: u64,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -533,7 +568,17 @@ async fn main() -> anyhow::Result<()> {
     let suite_organisations = parse_organisations(&args, suite_cfg.as_ref())?;
     let membership_webhook = parse_membership_webhook(&args, suite_cfg.as_ref(), |name| std::env::var(name))?;
 
-    let store = Store::connect(&args.database_url).await?;
+    let pool_config = parse_pool_config(&args)?;
+    let http_timeouts = parse_http_timeouts(&args);
+    let store = Store::connect_with_config(&args.database_url, pool_config).await?;
+    tracing::info!(
+        max_connections = pool_config.max_connections,
+        acquire_timeout_secs = pool_config.acquire_timeout.as_secs(),
+        statement_timeout_ms = pool_config.statement_timeout.map(|d| d.as_millis() as u64),
+        request_timeout_secs = http_timeouts.default.map(|d| d.as_secs()),
+        long_request_timeout_secs = http_timeouts.long_running.map(|d| d.as_secs()),
+        "database pool and HTTP timeouts configured"
+    );
     let confirm = match args.confirm_key.as_deref() {
         Some(hex_key) => ConfirmKey::new(&hex::decode(hex_key)?),
         None => ConfirmKey::random(),
@@ -564,6 +609,7 @@ async fn main() -> anyhow::Result<()> {
     state.ses_webhook.allowed_topic_arns = parse_ses_sns_topic_arns(&args);
     state.webhook_http = Arc::new(visibooks_server::webhook_client::ReqwestWebhookHttpClient::new());
     state.payvy_inbound_domain = payvy_inbound_domain;
+    state.http_timeouts = http_timeouts;
     tracing::info!(storage = %blob_summary, "blob storage configured");
     tracing::info!(mailer = %mail_summary, "mailer configured");
     tracing::info!(expo_push = %expo_push_summary, "mobile push configured");
@@ -1012,6 +1058,28 @@ fn parse_receipt_ocr(
     Ok((Arc::new(client), summary))
 }
 
+fn parse_pool_config(args: &Args) -> anyhow::Result<PoolConfig> {
+    if args.db_max_connections == 0 {
+        bail!("--db-max-connections (VISIBOOKS_DB_MAX_CONNECTIONS) must be at least 1");
+    }
+    if args.db_acquire_timeout_secs == 0 {
+        bail!("--db-acquire-timeout-secs (VISIBOOKS_DB_ACQUIRE_TIMEOUT_SECS) must be at least 1");
+    }
+    Ok(PoolConfig {
+        max_connections: args.db_max_connections,
+        acquire_timeout: Duration::from_secs(args.db_acquire_timeout_secs),
+        statement_timeout: (args.db_statement_timeout_ms > 0)
+            .then(|| Duration::from_millis(args.db_statement_timeout_ms)),
+    })
+}
+
+fn parse_http_timeouts(args: &Args) -> HttpTimeouts {
+    HttpTimeouts {
+        default: (args.request_timeout_secs > 0).then(|| Duration::from_secs(args.request_timeout_secs)),
+        long_running: (args.long_request_timeout_secs > 0).then(|| Duration::from_secs(args.long_request_timeout_secs)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,6 +1145,11 @@ mod tests {
             google_document_ai_location: DEFAULT_DOCUMENT_AI_LOCATION.into(),
             google_cloud_credentials_env: None,
             receipt_pdftotext_enabled: false,
+            db_max_connections: DEFAULT_MAX_CONNECTIONS,
+            db_acquire_timeout_secs: DEFAULT_ACQUIRE_TIMEOUT.as_secs(),
+            db_statement_timeout_ms: DEFAULT_STATEMENT_TIMEOUT.as_millis() as u64,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            long_request_timeout_secs: DEFAULT_LONG_REQUEST_TIMEOUT.as_secs(),
         }
     }
 
@@ -1546,5 +1619,44 @@ mod tests {
         partial.google_document_ai_project_id = Some("proj-1".into());
         let (_, partial_summary) = parse_receipt_ocr(&partial, |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert_eq!(partial_summary, "unconfigured");
+    }
+
+    #[test]
+    fn pool_config_and_http_timeouts_parse_defaults_overrides_and_zero_disable() {
+        let defaults = parse_pool_config(&base_args()).unwrap();
+        assert_eq!(defaults, PoolConfig::default());
+
+        let default_http = parse_http_timeouts(&base_args());
+        assert_eq!(default_http, HttpTimeouts::default());
+
+        let mut custom = base_args();
+        custom.db_max_connections = 50;
+        custom.db_acquire_timeout_secs = 25;
+        custom.db_statement_timeout_ms = 0;
+        custom.request_timeout_secs = 0;
+        custom.long_request_timeout_secs = 600;
+        assert_eq!(
+            parse_pool_config(&custom).unwrap(),
+            PoolConfig {
+                max_connections: 50,
+                acquire_timeout: Duration::from_secs(25),
+                statement_timeout: None,
+            }
+        );
+        assert_eq!(
+            parse_http_timeouts(&custom),
+            HttpTimeouts {
+                default: None,
+                long_running: Some(Duration::from_secs(600)),
+            }
+        );
+
+        let mut bad_max = base_args();
+        bad_max.db_max_connections = 0;
+        assert!(parse_pool_config(&bad_max).is_err());
+
+        let mut bad_acquire = base_args();
+        bad_acquire.db_acquire_timeout_secs = 0;
+        assert!(parse_pool_config(&bad_acquire).is_err());
     }
 }

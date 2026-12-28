@@ -5,8 +5,9 @@
 //! ledger must satisfy these invariants (enforced here and again in Postgres).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -1439,6 +1440,61 @@ pub fn ledger_fingerprint(lines: &[FingerprintLine]) -> String {
         digest.update(record.as_bytes());
     }
     hex::encode(digest.finalize())
+}
+
+/// Default and maximum page sizes for `journal.list`.
+pub const JOURNAL_LIST_DEFAULT_LIMIT: usize = 100;
+pub const JOURNAL_LIST_MAX_LIMIT: usize = 500;
+
+/// Keyset pagination cursor for `journal.list`, matching its deterministic
+/// ordering: `(entry_date DESC, created_at DESC, id DESC)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalListCursor {
+    pub entry_date: NaiveDate,
+    pub created_at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalListCursorError;
+
+impl fmt::Display for JournalListCursorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid journal list cursor")
+    }
+}
+
+impl std::error::Error for JournalListCursorError {}
+
+impl JournalListCursor {
+    pub fn encode(self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.entry_date,
+            self.created_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            self.id
+        )
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, JournalListCursorError> {
+        let mut parts = raw.trim().split('|');
+        let date_str = parts.next().ok_or(JournalListCursorError)?;
+        let ts_str = parts.next().ok_or(JournalListCursorError)?;
+        let id_str = parts.next().ok_or(JournalListCursorError)?;
+        if parts.next().is_some() {
+            return Err(JournalListCursorError);
+        }
+        let entry_date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").map_err(|_| JournalListCursorError)?;
+        let created_at = DateTime::parse_from_rfc3339(ts_str)
+            .map_err(|_| JournalListCursorError)?
+            .with_timezone(&Utc);
+        let id = Uuid::parse_str(id_str).map_err(|_| JournalListCursorError)?;
+        Ok(Self {
+            entry_date,
+            created_at,
+            id,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -3456,5 +3512,39 @@ mod tests {
             prop_assert_eq!(fp1.len(), 64);
             prop_assert!(fp1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
         }
+
+        #[test]
+        fn journal_list_cursor_round_trips(
+            day in 1u32..=28,
+            secs in 1_700_000_000i64..1_800_000_000i64,
+            micros in 0u32..1_000_000u32,
+            id in any::<u128>(),
+        ) {
+            let created_at = DateTime::from_timestamp(secs, micros * 1_000).unwrap();
+            let cursor = JournalListCursor {
+                entry_date: d(2026, 2, day),
+                created_at,
+                id: Uuid::from_u128(id),
+            };
+            let encoded = cursor.encode();
+            let decoded = JournalListCursor::decode(&encoded).unwrap();
+            prop_assert_eq!(decoded, cursor);
+        }
+    }
+
+    #[test]
+    fn journal_list_cursor_rejects_malformed_inputs() {
+        assert!(JournalListCursor::decode("").is_err());
+        assert!(JournalListCursor::decode("2026-02-15").is_err());
+        assert!(JournalListCursor::decode("2026-02-15|2026-02-15T12:00:00.000000Z").is_err());
+        assert!(JournalListCursor::decode("2026-02-15|2026-02-15T12:00:00Z|not-a-uuid").is_err());
+        assert!(
+            JournalListCursor::decode("not-a-date|2026-02-15T12:00:00Z|00000000-0000-0000-0000-000000000001").is_err()
+        );
+        assert!(JournalListCursor::decode("2026-02-15|not-a-ts|00000000-0000-0000-0000-000000000001").is_err());
+        assert!(
+            JournalListCursor::decode("2026-02-15|2026-02-15T12:00:00Z|00000000-0000-0000-0000-000000000001|extra")
+                .is_err()
+        );
     }
 }

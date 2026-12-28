@@ -63,3 +63,58 @@ pub fn email_body_document(
 pub fn image_pdf(bytes: &[u8], content_type: &str) -> Option<Vec<u8>> {
     render::image_pdf(bytes, content_type).ok()
 }
+
+/// Async counterpart to [`docx_document`] that runs ZIP extraction, XML
+/// parsing, and PDF generation on Tokio's blocking thread pool.
+pub async fn docx_document_async(
+    bytes: Vec<u8>,
+    filename: Option<String>,
+    subject: Option<String>,
+    sender: Option<String>,
+    received_at: Option<DateTime<Utc>>,
+) -> Option<RenderedDocument> {
+    tokio::task::spawn_blocking(move || {
+        docx_document(
+            &bytes,
+            filename.as_deref(),
+            subject.as_deref(),
+            sender.as_deref(),
+            received_at,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Async counterpart to [`email_body_document`] that runs HTML stripping and
+/// PDF generation on Tokio's blocking thread pool.
+pub async fn email_body_document_async(
+    html: Option<String>,
+    text: Option<String>,
+    subject: Option<String>,
+    sender: Option<String>,
+    received_at: Option<DateTime<Utc>>,
+) -> Option<RenderedDocument> {
+    tokio::task::spawn_blocking(move || {
+        email_body_document(
+            html.as_deref(),
+            text.as_deref(),
+            subject.as_deref(),
+            sender.as_deref(),
+            received_at,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Async counterpart to [`image_pdf`] that runs image decoding, re-encoding,
+/// and PDF wrapping on Tokio's blocking thread pool.
+pub async fn image_pdf_async(bytes: Vec<u8>, content_type: String) -> Option<Vec<u8>> {
+    tokio::task::spawn_blocking(move || image_pdf(&bytes, &content_type))
+        .await
+        .ok()
+        .flatten()
+}

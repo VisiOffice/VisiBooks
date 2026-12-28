@@ -68,8 +68,22 @@ pub(crate) async fn compute_statement_for_contact(
     })
 }
 
+/// Renders a contact statement PDF off the Tokio worker thread via `spawn_blocking`.
+async fn render_contact_statement_pdf_async(
+    statement: &ContactStatement,
+    company_name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let statement_owned = statement.clone();
+    let company_name_owned = company_name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        contact_statement_pdf::render_contact_statement_pdf(&statement_owned, &company_name_owned)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("contact statement PDF rendering task failed: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_outbound_statement_email(
+async fn build_outbound_statement_email(
     cx: &Cx<'_>,
     company_name: &str,
     statement: &ContactStatement,
@@ -80,7 +94,8 @@ fn build_outbound_statement_email(
     event_id: Option<i64>,
     schedule_id: Option<Uuid>,
     schedule_run_key: Option<&str>,
-) -> (OutboundEmail, String) {
+    attach_pdf: bool,
+) -> Result<(OutboundEmail, String), CommandError> {
     let cfg = cx.mailer.config();
     let rendered = contact_statement::build_contact_statement_email(StatementEmailInput {
         statement,
@@ -98,7 +113,17 @@ fn build_outbound_statement_email(
         },
     });
 
-    let pdf_bytes = contact_statement_pdf::render_contact_statement_pdf(statement, company_name);
+    let mut attachments = Vec::new();
+    if attach_pdf {
+        let pdf_bytes = render_contact_statement_pdf_async(statement, company_name)
+            .await
+            .map_err(CommandError::Internal)?;
+        attachments.push(MailAttachment {
+            filename: rendered.attachment_filename,
+            content_type: PDF_CONTENT_TYPE.to_owned(),
+            content: pdf_bytes,
+        });
+    }
     let rendered_message = rendered.rendered_message.clone();
 
     let outbound = OutboundEmail {
@@ -112,13 +137,9 @@ fn build_outbound_statement_email(
         text_body: rendered.text_body,
         html_body: Some(rendered.html_body),
         headers: rendered.headers,
-        attachments: vec![MailAttachment {
-            filename: rendered.attachment_filename,
-            content_type: PDF_CONTENT_TYPE.to_owned(),
-            content: pdf_bytes,
-        }],
+        attachments,
     };
-    (outbound, rendered_message)
+    Ok((outbound, rendered_message))
 }
 
 // ── contact_statement.pdf ─────────────────────────────────────────────────────
@@ -147,7 +168,9 @@ async fn pdf(cx: &mut Cx<'_>, input: PdfInput) -> Result<Value, CommandError> {
         invoice::normalize_currency(input.currency.as_deref()).map_err(|e| CommandError::Invalid(e.to_string()))?;
 
     let statement = compute_statement_for_contact(cx, &contact, input.from, to, &currency, input.include_ap).await?;
-    let pdf_bytes = contact_statement_pdf::render_contact_statement_pdf(&statement, &company.name);
+    let pdf_bytes = render_contact_statement_pdf_async(&statement, &company.name)
+        .await
+        .map_err(CommandError::Internal)?;
     let sha256 = hex::encode(Sha256::digest(&pdf_bytes));
     let byte_size = i64::try_from(pdf_bytes.len()).map_err(|_| CommandError::Invalid("pdf size overflow".into()))?;
     let filename = contact_statement::statement_pdf_filename(&contact.name, statement.from, statement.to);
@@ -313,7 +336,9 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         None,
         None,
         None,
-    );
+        false,
+    )
+    .await?;
 
     let mut event_payload = json!({
         "contact_id": contact.id,
@@ -348,7 +373,9 @@ async fn send(cx: &mut Cx<'_>, input: SendInput) -> Result<Value, CommandError> 
         Some(event_id),
         None,
         None,
-    );
+        true,
+    )
+    .await?;
 
     let (outbox_row, provider_message_id) = if cx.preview {
         // Preview never dispatches an external email; transaction rolls back.
@@ -622,7 +649,9 @@ pub(crate) async fn send_statement_batch(
             None,
             req.schedule_id,
             req.schedule_run_key,
-        );
+            false,
+        )
+        .await?;
 
         let contact_for_sp = contact.clone();
         let company_name_owned = company.name.clone();
@@ -676,7 +705,9 @@ pub(crate) async fn send_statement_batch(
                         Some(event_id),
                         schedule_id,
                         schedule_run_key_opt.as_deref(),
-                    );
+                        true,
+                    )
+                    .await?;
 
                     if cx.preview {
                         let row = mail_store::record_outbox(
