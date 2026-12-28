@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod agent_runs;
 pub mod agent_sessions;
 pub mod ar_aging;
 pub mod attachments;

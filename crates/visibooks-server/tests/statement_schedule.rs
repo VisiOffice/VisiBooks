@@ -758,6 +758,7 @@ async fn run_due_sends_statements_honors_exclusions_cc_suppressions_bad_addresse
                     actor_id: None,
                     command: None,
                     mutation_decision_id: None,
+                    run_id: None,
                     payload: &json!({
                         "schedule_id": sched_id,
                         "schedule_run_key": expected_run_key,

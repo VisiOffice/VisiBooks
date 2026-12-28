@@ -151,6 +151,7 @@ pub async fn mint_oauth_read_only_key(
                 actor_id: Some(owner_person_id),
                 command: None,
                 mutation_decision_id: None,
+                run_id: None,
                 payload: &json!({
                     "name": key.name,
                     "scopes": ["read"],

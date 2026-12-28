@@ -2,7 +2,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::agent_session::{self, AgentSessionError, SessionStatus};
+use visibooks_store::agent_runs;
 use visibooks_store::agent_sessions::{self, AgentSessionFilter, AgentSessionRow, NewAgentSession, UpdateAgentSession};
+use visibooks_store::events::ActorKind;
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -89,6 +91,21 @@ async fn open(cx: &mut Cx<'_>, input: OpenInput) -> Result<Value, CommandError> 
         },
     )
     .await?;
+
+    if let Actor::Agent { key_id, .. } = cx.actor {
+        agent_runs::ensure_session_run(
+            &mut cx.tx,
+            cx.company_id,
+            created.id,
+            ActorKind::Agent,
+            Some(*key_id),
+            cx.now,
+        )
+        .await?;
+        if cx.run_id.is_none() {
+            cx.run_id = Some(created.id);
+        }
+    }
 
     cx.emit(
         "agent_session.opened",

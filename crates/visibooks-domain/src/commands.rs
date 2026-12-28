@@ -11,6 +11,7 @@ use serde::Serialize;
 mod access;
 mod account;
 pub mod agent;
+mod agent_run;
 mod agent_session;
 mod attachment;
 mod automation;
@@ -135,6 +136,7 @@ pub const AREAS: &[&[CommandSpec]] = &[
     access::COMMANDS,
     account::COMMANDS,
     agent::COMMANDS,
+    agent_run::COMMANDS,
     agent_session::COMMANDS,
     attachment::COMMANDS,
     automation::COMMANDS,

@@ -2,6 +2,7 @@
 //! deterministic and tested without a database.
 
 pub mod account;
+pub mod agent_run;
 pub mod agent_session;
 pub mod ap_aging;
 pub mod ap_ownership;

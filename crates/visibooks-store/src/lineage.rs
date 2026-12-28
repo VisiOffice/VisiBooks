@@ -167,7 +167,7 @@ pub async fn events_for_journal_entry(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
                 COALESCE(NULLIF(btrim(p.name), ''), NULLIF(btrim(p.email), ''), ak.name) AS actor_name,
                 p.email AS actor_email,
-                e.command, e.mutation_decision_id, e.payload, e.created_at
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at
          FROM events e
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
          LEFT JOIN agent_keys ak ON e.actor_kind = 'agent' AND ak.id = e.actor_id
@@ -218,7 +218,7 @@ pub async fn events_for_bank_transaction(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
                 COALESCE(NULLIF(btrim(p.name), ''), NULLIF(btrim(p.email), ''), ak.name) AS actor_name,
                 p.email AS actor_email,
-                e.command, e.mutation_decision_id, e.payload, e.created_at
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at
          FROM events e
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
          LEFT JOIN agent_keys ak ON e.actor_kind = 'agent' AND ak.id = e.actor_id
@@ -436,7 +436,7 @@ pub async fn mutation_decisions_for(
     let rows = sqlx::query(
         "SELECT md.id, md.company_id, md.policy_name, md.policy_version, md.action, md.outcome,
                 md.reason, md.source, md.evidence, md.initiator_kind, md.initiator_id, md.subject_id,
-                md.created_at,
+                md.run_id, md.created_at,
                 COALESCE(NULLIF(btrim(p.name), ''), NULLIF(btrim(p.email), ''), ak.name) AS initiator_name
          FROM mutation_decisions md
          LEFT JOIN people p ON md.initiator_kind = 'person' AND p.id = md.initiator_id
@@ -465,6 +465,7 @@ pub async fn mutation_decisions_for(
                 initiator_kind: r.get("initiator_kind"),
                 initiator_id: r.get("initiator_id"),
                 subject_id: r.get("subject_id"),
+                run_id: r.get("run_id"),
                 created_at: r.get("created_at"),
             },
             initiator_name: r.get("initiator_name"),

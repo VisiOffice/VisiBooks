@@ -23,7 +23,7 @@ use visibooks_domain::merchant_mapping as domain_mm;
 use visibooks_domain::transfer::{MatchStatus, MatchType};
 use visibooks_store::events::ActorKind;
 use visibooks_store::{
-    automation as store_auto, bank_transactions, merchant_mappings, new_id, rules, settings, transfers,
+    agent_runs, automation as store_auto, bank_transactions, merchant_mappings, new_id, rules, settings, transfers,
 };
 
 use super::{CommandError, Cx, bank_transaction as bank_txn_cmd, clearing, loan, parse, rule, stripe_payout, transfer};
@@ -161,6 +161,7 @@ pub async fn run_post_import_in_tx(
     let prev_actor = cx.actor;
     let prev_role = cx.role;
     let prev_decision = cx.mutation_decision_id;
+    let prev_run_id = cx.run_id;
 
     cx.actor = &SYSTEM_ACTOR;
     cx.role = None;
@@ -171,6 +172,7 @@ pub async fn run_post_import_in_tx(
     cx.actor = prev_actor;
     cx.role = prev_role;
     cx.mutation_decision_id = prev_decision;
+    cx.run_id = prev_run_id;
 
     res
 }
@@ -181,7 +183,15 @@ async fn run_post_import_as_system(
     triggered_by_kind: ActorKind,
     triggered_by_id: Option<Uuid>,
 ) -> Result<PostImportReport, CommandError> {
-    let run_id = new_id();
+    let run_id = match cx.run_id {
+        Some(existing) => existing,
+        None => {
+            let id = new_id();
+            agent_runs::ensure_system_run(&mut cx.tx, cx.company_id, id, Some(opts.trigger), cx.now).await?;
+            cx.run_id = Some(id);
+            id
+        }
+    };
     let only_ids_deduped: Option<Vec<Uuid>> = opts.only_ids.map(dedupe_ids);
     let only_ids_set: Option<HashSet<Uuid>> = only_ids_deduped.as_ref().map(|v| v.iter().copied().collect());
 
@@ -598,6 +608,7 @@ async fn autopilot(cx: &mut Cx<'_>, _input: EmptyInput) -> Result<Value, Command
     let prev_actor = cx.actor;
     let prev_role = cx.role;
     let prev_decision = cx.mutation_decision_id;
+    let prev_run_id = cx.run_id;
 
     cx.actor = &SYSTEM_ACTOR;
     cx.role = None;
@@ -608,6 +619,7 @@ async fn autopilot(cx: &mut Cx<'_>, _input: EmptyInput) -> Result<Value, Command
     cx.actor = prev_actor;
     cx.role = prev_role;
     cx.mutation_decision_id = prev_decision;
+    cx.run_id = prev_run_id;
 
     res
 }
@@ -617,7 +629,15 @@ async fn autopilot_as_system(
     triggered_by_kind: ActorKind,
     triggered_by_id: Option<Uuid>,
 ) -> Result<Value, CommandError> {
-    let run_id = new_id();
+    let run_id = match cx.run_id {
+        Some(existing) => existing,
+        None => {
+            let id = new_id();
+            agent_runs::ensure_system_run(&mut cx.tx, cx.company_id, id, Some("automation.autopilot"), cx.now).await?;
+            cx.run_id = Some(id);
+            id
+        }
+    };
     let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
 
     let skip_reason = if company_settings.books_kept_elsewhere {

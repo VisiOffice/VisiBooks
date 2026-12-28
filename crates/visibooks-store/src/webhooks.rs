@@ -460,7 +460,7 @@ pub async fn list_events_after_cursor(
     let rows = sqlx::query(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id, \
                 p.name AS actor_name, p.email AS actor_email, \
-                e.command, e.mutation_decision_id, e.payload, e.created_at \
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at \
          FROM events e \
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id \
          WHERE e.id > $1 AND e.id <= $3 \

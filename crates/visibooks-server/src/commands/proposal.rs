@@ -728,6 +728,7 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
             initiator_kind: ActorKind::Person,
             initiator_id: Some(reviewer_id),
             subject_id: Some(row.id),
+            run_id: cx.run_id,
             at: cx.now,
         },
     )

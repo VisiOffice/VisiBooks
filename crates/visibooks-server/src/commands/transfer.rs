@@ -877,8 +877,15 @@ async fn bulk_reject(cx: &mut Cx<'_>, input: BulkIdsInput) -> Result<Value, Comm
 
 // ── transfer.unlink ───────────────────────────────────────────────────────────
 
-async fn unlink(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
-    let before = transfers::get_for_update(&mut cx.tx, input.id)
+pub(crate) struct UnlinkTransferOutcome {
+    pub(crate) transaction_match: TransactionMatch,
+    pub(crate) journal_entry_id: Option<Uuid>,
+    pub(crate) journal_entry_action: &'static str,
+    pub(crate) reversal_entry_id: Option<Uuid>,
+}
+
+pub(crate) async fn unlink_by_id_in_tx(cx: &mut Cx<'_>, id: Uuid) -> Result<UnlinkTransferOutcome, CommandError> {
+    let before = transfers::get_for_update(&mut cx.tx, id)
         .await?
         .ok_or(CommandError::NotFound("transaction_match"))?;
 
@@ -1076,10 +1083,20 @@ async fn unlink(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> 
 
     cx.emit("transfer.unlinked", Some(hydrated.id), payload).await?;
 
+    Ok(UnlinkTransferOutcome {
+        transaction_match: hydrated,
+        journal_entry_id: je_id,
+        journal_entry_action,
+        reversal_entry_id,
+    })
+}
+
+async fn unlink(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
+    let outcome = unlink_by_id_in_tx(cx, input.id).await?;
     Ok(json!({
-        "match": hydrated,
-        "journal_entry_id": je_id,
-        "journal_entry_action": journal_entry_action,
-        "reversal_entry_id": reversal_entry_id,
+        "match": outcome.transaction_match,
+        "journal_entry_id": outcome.journal_entry_id,
+        "journal_entry_action": outcome.journal_entry_action,
+        "reversal_entry_id": outcome.reversal_entry_id,
     }))
 }

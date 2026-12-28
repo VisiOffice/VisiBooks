@@ -1048,6 +1048,7 @@ pub async fn handle_webhook(State(state): State<AppState>, headers: HeaderMap, b
                             actor_id: None,
                             command: None,
                             mutation_decision_id: None,
+                            run_id: None,
                             payload: &json!({
                                 "event_id": event.id,
                                 "previous_account_id": account_id,

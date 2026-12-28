@@ -9,6 +9,7 @@
 pub(crate) mod access_control;
 mod account;
 mod agent;
+pub(crate) mod agent_run;
 mod agent_session;
 pub(crate) mod ap_ownership;
 mod attachment;
@@ -308,6 +309,9 @@ pub struct Cx<'a> {
     pub receipt_ocr: &'a Arc<dyn Ocr>,
     pub receipt_image_preprocessor: &'a Arc<dyn ImagePreprocessor>,
     pub narrative_selector: &'a Arc<dyn NarrativeSelector>,
+    /// Active run id (agent session, system run, or revert run), attached to
+    /// every event emitted by [`Cx::emit`]. `None` for ordinary person commands.
+    pub run_id: Option<Uuid>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -368,6 +372,7 @@ impl<'a> Cx<'a> {
                 actor_id,
                 command: Some(self.spec.name),
                 mutation_decision_id: self.mutation_decision_id,
+                run_id: self.run_id,
                 payload: &payload,
                 at: self.now,
             },
@@ -547,10 +552,48 @@ pub async fn run(
     input: Value,
     mode: Mode,
 ) -> Result<Value, CommandError> {
+    run_with_options(state, actor, company_id, name, input, mode, None, None).await
+}
+
+/// Like [`run`], binding an explicit `run_id` (an `agent_session` id for an
+/// agent run, or a caller-chosen id for a multi-command system run).
+pub async fn run_with_run_id(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    name: &str,
+    input: Value,
+    mode: Mode,
+    requested_run_id: Option<Uuid>,
+) -> Result<Value, CommandError> {
+    run_with_options(state, actor, company_id, name, input, mode, requested_run_id, None).await
+}
+
+/// [`run`] with both optional envelope fields: a `run_id` (#275) and an
+/// `idempotency_key` (#276). REST and MCP call this.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_options(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    name: &str,
+    input: Value,
+    mode: Mode,
+    requested_run_id: Option<Uuid>,
+    idempotency_key: Option<&str>,
+) -> Result<Value, CommandError> {
     let spec = commands::find(name).ok_or_else(|| CommandError::Unknown(name.to_owned()))?;
-    run_spec(state, actor, company_id, spec, input, mode, |cx, input| {
-        Box::pin(execute(cx, spec.name, input))
-    })
+    Box::pin(run_spec_inner(
+        state,
+        actor,
+        company_id,
+        spec,
+        input,
+        mode,
+        requested_run_id,
+        idempotency_key,
+        |cx, input| Box::pin(execute(cx, spec.name, input)),
+    ))
     .await
 }
 
@@ -569,9 +612,42 @@ pub async fn run_spec<F>(
 where
     F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
 {
-    run_spec_with_idempotency(state, actor, company_id, spec, input, mode, None, handler).await
+    Box::pin(run_spec_inner(
+        state, actor, company_id, spec, input, mode, None, None, handler,
+    ))
+    .await
 }
 
+/// Like [`run_spec`], binding an optional caller-supplied `run_id`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_spec_with_run_id<F>(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    spec: &'static CommandSpec,
+    input: Value,
+    mode: Mode,
+    requested_run_id: Option<Uuid>,
+    handler: F,
+) -> Result<Value, CommandError>
+where
+    F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
+{
+    Box::pin(run_spec_inner(
+        state,
+        actor,
+        company_id,
+        spec,
+        input,
+        mode,
+        requested_run_id,
+        None,
+        handler,
+    ))
+    .await
+}
+
+/// Like [`run_spec`], binding an optional idempotency key.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_spec_with_idempotency<F>(
     state: &AppState,
@@ -580,6 +656,38 @@ pub async fn run_spec_with_idempotency<F>(
     spec: &'static CommandSpec,
     input: Value,
     mode: Mode,
+    idempotency_key: Option<&str>,
+    handler: F,
+) -> Result<Value, CommandError>
+where
+    F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
+{
+    Box::pin(run_spec_inner(
+        state,
+        actor,
+        company_id,
+        spec,
+        input,
+        mode,
+        None,
+        idempotency_key,
+        handler,
+    ))
+    .await
+}
+
+/// The one dispatcher pipeline every entry point above calls. Callers box
+/// its future (`Box::pin`): it is large in debug builds, and awaiting it
+/// inline from nested command paths has overflowed test thread stacks.
+#[allow(clippy::too_many_arguments)]
+async fn run_spec_inner<F>(
+    state: &AppState,
+    actor: &Actor,
+    company_id: Uuid,
+    spec: &'static CommandSpec,
+    input: Value,
+    mode: Mode,
+    requested_run_id: Option<Uuid>,
     idempotency_key: Option<&str>,
     handler: F,
 ) -> Result<Value, CommandError>
@@ -651,6 +759,8 @@ where
         return Err(CommandError::refused("read_only_key", "this agent key is read-only"));
     }
 
+    let run_id = agent_run::resolve_run_for_dispatch(&mut tx, company_id, actor, spec, requested_run_id, now).await?;
+
     let pending_agent_decision = match actor {
         Actor::Agent { key_id, scopes, .. } if spec.tier != RiskTier::Read => {
             let decision = mutation_policy::evaluate_agent_command_spec(spec.name, Some(spec), scopes, preview);
@@ -672,6 +782,7 @@ where
                             initiator_kind: ActorKind::Agent,
                             initiator_id: Some(*key_id),
                             subject_id: Some(company_id),
+                            run_id,
                             at: now,
                         },
                     )
@@ -751,6 +862,7 @@ where
                 initiator_kind: ActorKind::Agent,
                 initiator_id: Some(key_id),
                 subject_id: Some(company_id),
+                run_id,
                 at: now,
             },
         )
@@ -796,6 +908,7 @@ where
         receipt_ocr: &state.receipt_ocr,
         receipt_image_preprocessor: &state.receipt_image_preprocessor,
         narrative_selector: &state.narrative_selector,
+        run_id,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
@@ -805,6 +918,7 @@ where
     let result = handler(&mut cx, input).await;
     let Cx {
         mut tx,
+        run_id,
         mut events,
         commit_blob_deletes,
         rollback_blob_deletes,
@@ -837,6 +951,11 @@ where
         tx.rollback().await?;
         cleanup_blobs(&state.blobs, &rollback_blob_deletes).await;
     } else {
+        // Attach the run id before the idempotency receipt stores the result,
+        // so a replay returns it too.
+        if let Value::Object(map) = &mut value {
+            agent_run::attach_run_id(map, run_id, preview);
+        }
         if let Err(e) = idempotency::finish_in_tx(
             &mut tx,
             idempotency_claim.as_ref(),
@@ -857,7 +976,8 @@ where
         }
         cleanup_blobs(&state.blobs, &commit_blob_deletes).await;
         if !post_commit_outbox.is_empty() {
-            let delivery_actor = crate::outbox::DeliveryActor::from_actor(actor, spec.name, mutation_decision_id);
+            let delivery_actor =
+                crate::outbox::DeliveryActor::from_actor(actor, spec.name, mutation_decision_id, run_id);
             crate::outbox::dispatch_post_commit_outbox(
                 state,
                 company_id,
@@ -901,6 +1021,7 @@ where
         if preview {
             map.insert("preview".into(), json!(true));
         }
+        agent_run::attach_run_id(map, run_id, preview);
     }
     Ok(value)
 }
@@ -929,6 +1050,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
     match area {
         "account" => account::run(cx, name, input).await,
         "agent" => agent::run(cx, name, input).await,
+        "agent_run" => agent_run::run(cx, name, input).await,
         "agent_session" => agent_session::run(cx, name, input).await,
         "attachment" => attachment::run(cx, name, input).await,
         "automation" => automation::run(cx, name, input).await,
@@ -1018,16 +1140,5 @@ pub async fn run_with_idempotency(
     mode: Mode,
     idempotency_key: Option<&str>,
 ) -> Result<Value, CommandError> {
-    let spec = commands::find(name).ok_or_else(|| CommandError::Unknown(name.to_owned()))?;
-    run_spec_with_idempotency(
-        state,
-        actor,
-        company_id,
-        spec,
-        input,
-        mode,
-        idempotency_key,
-        |cx, input| Box::pin(execute(cx, spec.name, input)),
-    )
-    .await
+    run_with_options(state, actor, company_id, name, input, mode, None, idempotency_key).await
 }

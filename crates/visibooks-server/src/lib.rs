@@ -601,6 +601,7 @@ async fn create_company(
             actor_id: Some(person_id),
             command: None,
             mutation_decision_id: None,
+            run_id: None,
             payload: &payload,
             at: now,
         },
@@ -633,7 +634,24 @@ pub struct CommandRequest {
     pub preview: bool,
     pub confirm_token: Option<String>,
     #[serde(default)]
+    pub run_id: Option<Uuid>,
+    #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+pub(crate) fn extract_run_id_header(headers: &axum::http::HeaderMap) -> Result<Option<Uuid>, CommandError> {
+    let Some(raw) = headers.get("x-visibooks-run-id") else {
+        return Ok(None);
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| CommandError::Invalid("X-VisiBooks-Run-Id header must be valid UTF-8".into()))?
+        .trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let id = Uuid::parse_str(s).map_err(|_| CommandError::Invalid("X-VisiBooks-Run-Id must be a valid UUID".into()))?;
+    Ok(Some(id))
 }
 
 async fn run_command(
@@ -643,6 +661,19 @@ async fn run_command(
     headers: axum::http::HeaderMap,
     Json(req): Json<CommandRequest>,
 ) -> Response {
+    let header_run_id = match extract_run_id_header(&headers) {
+        Ok(id) => id,
+        Err(e) => return error_response(&e),
+    };
+    let run_id = match (req.run_id, header_run_id) {
+        (Some(a), Some(b)) if a != b => {
+            return error_response(&CommandError::Invalid(
+                "run_id in request body and X-VisiBooks-Run-Id header disagree".into(),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
     let header_key = match headers.get("idempotency-key") {
         None => None,
         Some(raw) => match raw.to_str() {
@@ -674,13 +705,14 @@ async fn run_command(
             confirm_token: req.confirm_token,
         }
     };
-    match commands::run_with_idempotency(
+    match commands::run_with_options(
         &state,
         &actor.0,
         company_id,
         &name,
         input,
         mode,
+        run_id,
         idempotency_key.as_deref(),
     )
     .await

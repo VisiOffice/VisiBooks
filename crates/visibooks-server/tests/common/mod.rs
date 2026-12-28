@@ -210,6 +210,26 @@ impl TestApp {
     pub fn ok(v: Result<Value, CommandError>) -> Value {
         v.unwrap_or_else(|e| panic!("command failed: {} ({})", e, e.code()))
     }
+
+    pub async fn run_in_run(
+        &self,
+        actor: &Actor,
+        company: Uuid,
+        name: &str,
+        input: Value,
+        run_id: Uuid,
+    ) -> Result<Value, CommandError> {
+        commands::run_with_run_id(
+            &self.state,
+            actor,
+            company,
+            name,
+            input,
+            Mode::Commit { confirm_token: None },
+            Some(run_id),
+        )
+        .await
+    }
 }
 
 pub fn code(r: Result<Value, CommandError>) -> &'static str {

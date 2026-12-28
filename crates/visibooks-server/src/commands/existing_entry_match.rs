@@ -206,6 +206,15 @@ async fn match_transaction(cx: &mut Cx<'_>, input: MatchInput) -> Result<Value, 
         // `cx.tx` (which rolls back on error) when committing, never in preview.
         if !cx.preview {
             let mut audit_tx = cx.store.begin(cx.company_id).await?;
+            let audit_run_id = super::agent_run::ensure_run_for_audit_tx(
+                &mut audit_tx,
+                cx.company_id,
+                cx.actor,
+                cx.run_id,
+                source,
+                cx.now,
+            )
+            .await?;
             mutation_decisions::record(
                 &mut audit_tx,
                 NewMutationDecision {
@@ -220,6 +229,7 @@ async fn match_transaction(cx: &mut Cx<'_>, input: MatchInput) -> Result<Value, 
                     initiator_kind,
                     initiator_id,
                     subject_id: Some(before.id),
+                    run_id: audit_run_id,
                     at: cx.now,
                 },
             )
@@ -243,6 +253,7 @@ async fn match_transaction(cx: &mut Cx<'_>, input: MatchInput) -> Result<Value, 
             initiator_kind,
             initiator_id,
             subject_id: Some(before.id),
+            run_id: cx.run_id,
             at: cx.now,
         },
     )

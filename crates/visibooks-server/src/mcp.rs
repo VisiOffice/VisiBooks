@@ -935,6 +935,11 @@ fn finalize_tool(
     if spec.tier != RiskTier::Read {
         schema["properties"]["preview"] =
             json!({ "type": "boolean", "description": "Run it, report the effect, and change nothing." });
+        schema["properties"]["run_id"] = json!({
+            "type": "string",
+            "format": "uuid",
+            "description": "Optional agent session (run) id to attribute this write and its audit events to."
+        });
         if schema["properties"].get("idempotency_key").is_none() {
             schema["properties"]["idempotency_key"] = json!({
                 "type": "string",
@@ -2892,7 +2897,43 @@ fn tool_error(e: &CommandError) -> Value {
     json!({ "isError": true, "content": [{ "type": "text", "text": err.to_string() }] })
 }
 
-pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(req): Json<Value>) -> Response {
+fn extract_mcp_run_id(args: &mut Value) -> Result<Option<Uuid>, CommandError> {
+    let Some(obj) = args.as_object_mut() else {
+        return Ok(None);
+    };
+    let parse_opt = |obj: &mut Map<String, Value>, key: &str| -> Result<Option<Uuid>, CommandError> {
+        match obj.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Uuid::parse_str(trimmed)
+                        .map(Some)
+                        .map_err(|_| CommandError::Invalid(format!("{key} must be a valid UUID")))
+                }
+            }
+            Some(_) => Err(CommandError::Invalid(format!("{key} must be a UUID string"))),
+        }
+    };
+    let run_id = parse_opt(obj, "run_id")?;
+    let session_id = parse_opt(obj, "session_id")?;
+    match (run_id, session_id) {
+        (Some(a), Some(b)) if a != b => Err(CommandError::Invalid(
+            "run_id and session_id cannot specify different values".into(),
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, b) => Ok(b),
+    }
+}
+
+pub async fn handle(
+    State(state): State<AppState>,
+    actor: Authenticated,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let Actor::Agent { company_id, .. } = &actor.0 else {
         return rpc_error(id, -32001, "MCP needs an agent key");
@@ -2919,6 +2960,22 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
             if args.is_null() {
                 args = json!({});
             }
+            let header_run_id = match crate::extract_run_id_header(&headers) {
+                Ok(id) => id,
+                Err(e) => return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response(),
+            };
+            let arg_run_id = match extract_mcp_run_id(&mut args) {
+                Ok(id) => id,
+                Err(e) => return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response(),
+            };
+            let run_id = match (arg_run_id, header_run_id) {
+                (Some(a), Some(b)) if a != b => {
+                    let e = CommandError::Invalid("run_id in arguments and X-VisiBooks-Run-Id header disagree".into());
+                    return Json(json!({ "jsonrpc": "2.0", "id": id, "result": tool_error(&e) })).into_response();
+                }
+                (Some(a), _) => Some(a),
+                (None, b) => b,
+            };
             let (mode, idempotency_key) = match extract_call_control(
                 &mut args,
                 spec.tier,
@@ -2964,13 +3021,14 @@ pub async fn handle(State(state): State<AppState>, actor: Authenticated, Json(re
                     }
                 };
             }
-            match crate::commands::run_with_idempotency(
+            match crate::commands::run_with_options(
                 &state,
                 &actor.0,
                 company_id,
                 spec.name,
                 args,
                 mode,
+                run_id,
                 idempotency_key.as_deref(),
             )
             .await
