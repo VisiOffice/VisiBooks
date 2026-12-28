@@ -615,7 +615,19 @@ async fn list_filters_30_day_stats_unknown_and_possible_duplicate_serialization(
     assert_eq!(stats["error"], 1);
     assert_eq!(stats["attached"], 0);
     assert_eq!(stats["unknown"], 1);
-    assert!(stats["coverage"].is_null());
+    assert_eq!(
+        stats["coverage"],
+        json!({
+            "window_days": 30,
+            "candidate_transaction_count": 0,
+            "covered_transaction_count": 0,
+            "missing_transaction_count": 0,
+            "covered_spend_cents": 0,
+            "missing_spend_cents": 0,
+            "high_risk_missing_count": 0,
+            "coverage_pct": 100.0,
+        })
+    );
 
     // Filtering by document_type narrows the returned list but keeps 30-day stats company-wide.
     let unknown_only = TestApp::ok(

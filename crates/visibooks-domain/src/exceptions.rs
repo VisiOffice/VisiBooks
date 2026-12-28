@@ -8,9 +8,9 @@
 //! - Feed health from [`crate::feed_health`] (`BalanceDriftItem`,
 //!   `BalanceCheckUnavailableItem`, `DisconnectedFeedItem`)
 //! - Out-of-sync fixed assets from [`crate::fixed_asset::AssetEconomics`]
+//! - Missing receipt backup from [`crate::receipt_coverage::MissingReceiptException`]
 //!
-//! Unbuilt categories left as explicit seams:
-//! - `SEAM(#107)`: `missing_receipt_backup` waits for receipt coverage (#107).
+//! Unbuilt categories / consumers:
 //! - Weekly health digest payload is consumed by `digest.send_weekly_health`
 //!   and `WeeklyHealthDigestWorker` (#111/#126).
 
@@ -31,6 +31,7 @@ use crate::feed_health::{
     WHY_DISCONNECTED_FEED,
 };
 use crate::invariants::Severity as InvariantSeverity;
+use crate::receipt_coverage::MissingReceiptException;
 
 /// Schema version returned in `meta.schema_version` for exception reports.
 pub const EXCEPTIONS_SCHEMA_VERSION: u32 = 2;
@@ -111,8 +112,6 @@ impl fmt::Display for ExceptionSeverity {
 /// Canonical exception categories supported by VisiBooks.
 ///
 /// Retired Rails categories (payroll and Payvy vendor anomalies) are excluded.
-/// `MissingReceiptBackup` is defined as `SEAM(#107)` so guidance, dismissals,
-/// and imported history share one typed catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExceptionCategory {
@@ -128,7 +127,6 @@ pub enum ExceptionCategory {
     OverdueScheduledEntries,
     InvalidatedReconciliations,
     OutOfSyncAssets,
-    /// SEAM(#107): populated once receipt coverage engine (#107) lands.
     MissingReceiptBackup,
 }
 
@@ -865,6 +863,8 @@ pub struct ExceptionsInputs<'a> {
     pub active_dismissals: &'a HashSet<ExceptionKey>,
     /// Existing sighting timestamps keyed by `(category, resource_type, resource_id)`.
     pub sightings: &'a HashMap<ExceptionKey, SightingTimestamps>,
+    /// High-risk uncovered bank/card transactions from `domain::receipt_coverage`.
+    pub missing_receipt_backup: &'a [MissingReceiptException],
 }
 
 // ── Output models for `report.exceptions` ────────────────────────────────────
@@ -1150,8 +1150,24 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
         ));
     }
 
-    // SEAM(#107): Missing receipt backup (`missing_receipt_backup`) will be
-    // appended here once the receipt coverage engine (#107) lands.
+    // 13. Missing receipt backup (reuses domain::receipt_coverage; never critical)
+    for missing in inputs.missing_receipt_backup {
+        let severity = match missing.severity {
+            ExceptionSeverity::Critical | ExceptionSeverity::Warning => ExceptionSeverity::Warning,
+            ExceptionSeverity::Info => ExceptionSeverity::Info,
+        };
+        items.push(make_item(
+            ExceptionCategory::MissingReceiptBackup,
+            severity,
+            missing.title.clone(),
+            Some(missing.amount_cents),
+            Some(missing.posted_on),
+            Some(missing.age_days),
+            None,
+            ExceptionResourceType::ImportedTransaction,
+            missing.transaction_id,
+        ));
+    }
 
     // Filter out actively dismissed / snoozed items (either resource-specific or category-wide).
     items.retain(|item| {
@@ -2594,6 +2610,7 @@ mod tests {
             out_of_sync_assets: &[],
             active_dismissals: &dismissals,
             sightings: &sightings,
+            missing_receipt_backup: &[],
         });
 
         // Pending Stripe contact excluded; Harbor Supply grouped to 1 item ($300)
@@ -2650,6 +2667,7 @@ mod tests {
             out_of_sync_assets: &[],
             active_dismissals: &active_dismissals,
             sightings: &sightings,
+            missing_receipt_backup: &[],
         });
         assert_eq!(filtered.summary.total_count, 6);
         assert!(filtered.items.iter().all(|i| i.resource_id != bill_overdue));
@@ -2725,10 +2743,113 @@ mod tests {
             out_of_sync_assets: &[],
             active_dismissals: &empty_keys,
             sightings: &empty_map,
+            missing_receipt_backup: &[],
         });
         let trends = compute_exception_trends(&[], &[], 7, today, now);
         let payload = build_weekly_health_digest("Northwind LLC", &empty_exceptions, &trends, now);
         assert_eq!(payload.health_score, 100);
         assert_eq!(payload.subject_line, "Books Health Weekly: 100, all clear");
+    }
+
+    #[test]
+    fn missing_receipt_backup_integrates_with_ranking_dismissals_sightings_and_health_score() {
+        let today = d(2026, 7, 20);
+        let now = ts(2026, 7, 20);
+        let ar = empty_ar_report(today);
+        let empty_uuids = HashSet::new();
+        let txn_info = Uuid::new_v4();
+        let txn_warn = Uuid::new_v4();
+        let conn_broken = Uuid::new_v4();
+
+        let missing = vec![
+            MissingReceiptException {
+                transaction_id: txn_info,
+                severity: ExceptionSeverity::Info,
+                title: "Receipt missing for Northwind Depot".into(),
+                amount_cents: Cents(14_200),
+                posted_on: d(2026, 7, 15),
+                age_days: 5,
+            },
+            MissingReceiptException {
+                transaction_id: txn_warn,
+                // Even if a caller passed Critical, build_exceptions_report caps at Warning.
+                severity: ExceptionSeverity::Critical,
+                title: "Receipt missing for Harbor Supply".into(),
+                amount_cents: Cents(85_000),
+                posted_on: d(2026, 7, 1),
+                age_days: 19,
+            },
+        ];
+        let disconnected = vec![DisconnectedFeedItem {
+            connection_id: conn_broken,
+            name: "Primary Settlement Feed".into(),
+            provider: crate::connection::Provider::StripeBalance,
+            status: crate::connection::ConnectionStatus::Error,
+            severity: InvariantSeverity::Critical,
+            broken: true,
+            stalled: false,
+            last_synced_at: Some(ts(2026, 7, 10)),
+            last_error: Some("token expired".into()),
+            age_days: Some(10),
+            title: "Stripe connection needs reconnecting".into(),
+        }];
+
+        let mut sightings = HashMap::new();
+        sightings.insert(
+            ExceptionKey::for_resource(
+                ExceptionCategory::MissingReceiptBackup,
+                ExceptionResourceType::ImportedTransaction,
+                txn_warn,
+            ),
+            SightingTimestamps {
+                first_seen_at: ts(2026, 7, 16),
+                last_seen_at: now,
+            },
+        );
+        let dismissals = HashSet::new();
+
+        let report = build_exceptions_report(&ExceptionsInputs {
+            as_of: today,
+            now,
+            functional_currency: "USD",
+            ar_aging: &ar,
+            pending_stripe_contact_ids: &empty_uuids,
+            open_bills: &[],
+            bank_balance_drift: &[],
+            balance_check_unavailable: &[],
+            disconnected_feeds: &disconnected,
+            pending_bank_txns: &[],
+            stale_draft_entries: &[],
+            overdue_scheduled_invoices: &[],
+            overdue_scheduled_entries: &[],
+            invalidated_reconciliations: &[],
+            out_of_sync_assets: &[],
+            active_dismissals: &dismissals,
+            sightings: &sightings,
+            missing_receipt_backup: &missing,
+        });
+
+        assert_eq!(report.summary.critical_count, 1);
+        assert_eq!(report.summary.warning_count, 1);
+        assert_eq!(report.summary.info_count, 1);
+        // Critical broken feed ranks first, warning receipt second, info receipt third.
+        assert_eq!(report.items[0].category, ExceptionCategory::DisconnectedFeed);
+        assert_eq!(report.items[1].category, ExceptionCategory::MissingReceiptBackup);
+        assert_eq!(report.items[1].severity, ExceptionSeverity::Warning);
+        assert_eq!(report.items[1].resource_type, ExceptionResourceType::ImportedTransaction);
+        assert_eq!(report.items[1].resource_id, txn_warn);
+        assert_eq!(report.items[1].exception_age_days, Some(4));
+        assert_eq!(report.items[2].category, ExceptionCategory::MissingReceiptBackup);
+        assert_eq!(report.items[2].severity, ExceptionSeverity::Info);
+        assert_eq!(report.items[2].resource_id, txn_info);
+
+        // Health score: 100 - 15 (critical feed) - 5 (warning receipt) - 1 (info receipt) = 79.
+        let snap = build_snapshot_data(&report, today);
+        assert_eq!(snap.health_score, 79);
+        assert_eq!(snap.category_counts.get("missing_receipt_backup"), Some(&2));
+
+        // Info-only gap lowers score by 1, never like a 15-point critical ledger error.
+        let info_only_score = compute_health_score(0, 0, 1);
+        assert_eq!(info_only_score, 99);
     }
 }

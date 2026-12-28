@@ -67,6 +67,7 @@ async fn settings_get_returns_defaults_without_creating_a_row() {
                 "online_payments_enabled": false,
                 "accepted_payment_methods": ["card"],
                 "payvy_inbound_address": null,
+                "receipt_coverage_exclusion_patterns": null,
             })
         );
     }

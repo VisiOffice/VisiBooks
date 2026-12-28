@@ -21,6 +21,7 @@ pdf-writer.workspace = true
 zip.workspace = true
 html-escape.workspace = true
 image.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

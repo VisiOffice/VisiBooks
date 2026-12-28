@@ -47,6 +47,7 @@ pub struct CompanySettings {
     pub online_payments_enabled: bool,
     pub accepted_payment_methods: Vec<AcceptedPaymentMethod>,
     pub payvy_inbound_address: Option<String>,
+    pub receipt_coverage_exclusion_patterns: Option<Vec<String>>,
 }
 
 impl Default for CompanySettings {
@@ -79,6 +80,7 @@ impl Default for CompanySettings {
             online_payments_enabled: false,
             accepted_payment_methods: default_accepted_payment_methods(),
             payvy_inbound_address: None,
+            receipt_coverage_exclusion_patterns: None,
         }
     }
 }
@@ -103,6 +105,7 @@ pub struct SettingsValues {
     pub payment_clearing_account_id: Option<Uuid>,
     pub auto_send_on_post: bool,
     pub processing_fee_account_id: Option<Uuid>,
+    pub receipt_coverage_exclusion_patterns: Option<Vec<String>>,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -125,6 +128,7 @@ impl From<&CompanySettings> for SettingsValues {
             payment_clearing_account_id: s.payment_clearing_account_id,
             auto_send_on_post: s.auto_send_on_post,
             processing_fee_account_id: s.processing_fee_account_id,
+            receipt_coverage_exclusion_patterns: s.receipt_coverage_exclusion_patterns.clone(),
         }
     }
 }
@@ -196,6 +200,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         online_payments_enabled: r.get("online_payments_enabled"),
         accepted_payment_methods,
         payvy_inbound_address: r.get("payvy_inbound_address"),
+        receipt_coverage_exclusion_patterns: r.get("receipt_coverage_exclusion_patterns"),
     })
 }
 
@@ -227,7 +232,8 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.stripe_connect_onboarded_at,
            cs.online_payments_enabled,
            cs.accepted_payment_methods,
-           cs.payvy_inbound_address
+           cs.payvy_inbound_address,
+           cs.receipt_coverage_exclusion_patterns
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -284,10 +290,11 @@ pub async fn upsert_settings(
              payment_clearing_account_id,
              auto_send_on_post,
              processing_fee_account_id,
+             receipt_coverage_exclusion_patterns,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -306,6 +313,7 @@ pub async fn upsert_settings(
              payment_clearing_account_id = EXCLUDED.payment_clearing_account_id,
              auto_send_on_post = EXCLUDED.auto_send_on_post,
              processing_fee_account_id = EXCLUDED.processing_fee_account_id,
+             receipt_coverage_exclusion_patterns = EXCLUDED.receipt_coverage_exclusion_patterns,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -326,6 +334,7 @@ pub async fn upsert_settings(
     .bind(values.payment_clearing_account_id)
     .bind(values.auto_send_on_post)
     .bind(values.processing_fee_account_id)
+    .bind(&values.receipt_coverage_exclusion_patterns)
     .bind(now)
     .execute(&mut **tx)
     .await?;

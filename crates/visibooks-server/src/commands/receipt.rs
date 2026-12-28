@@ -13,8 +13,10 @@ use visibooks_domain::receipt::{
     self, DOWNLOAD_URL_TTL_SECS, HandoffDestination, HandoffStatus, MAX_RECEIPT_BASE64_LEN, ReceiptDocumentType,
     ReceiptError, ReceiptSource, ReceiptStatus, STATS_WINDOW_DAYS, StatusInput,
 };
+use visibooks_domain::receipt_coverage::DEFAULT_WINDOW_DAYS;
 use visibooks_store::attachments::{self as store_attachments, NewAttachment};
 use visibooks_store::events::ActorKind;
+use visibooks_store::receipt_coverage as store_receipt_coverage;
 use visibooks_store::receipts::{
     self, NewBillReviewHandoff, NewReceiptDocument, ReceiptBillReviewHandoffRow, ReceiptDocumentRow, ReceiptListFilter,
     UpdateReceiptDocument,
@@ -264,10 +266,13 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
 
     let cutoff = cx.now - chrono::Duration::days(STATS_WINDOW_DAYS);
     let stats = receipts::stats_since(&mut cx.tx, cutoff).await?;
+    let coverage =
+        store_receipt_coverage::evaluate_for_company(&mut cx.tx, cx.company_id, cx.now.date_naive(), DEFAULT_WINDOW_DAYS)
+            .await?
+            .summary;
 
     let serialized: Vec<SerializedReceipt> = docs.iter().map(serialize_document).collect();
 
-    // SEAM(#107): populate `stats.coverage` with 30-day receipt coverage once #107 lands.
     Ok(json!({
         "receipt_documents": serialized,
         "stats": {
@@ -277,7 +282,7 @@ async fn list(cx: &mut Cx<'_>, input: ListInput) -> Result<Value, CommandError> 
             "error": stats.error,
             "attached": stats.attached,
             "unknown": stats.unknown,
-            "coverage": Value::Null,
+            "coverage": coverage,
         }
     }))
 }
