@@ -72,41 +72,44 @@ async fn lineage(cx: &mut Cx<'_>, input: LineageInput) -> Result<Value, CommandE
                 .ok_or(CommandError::NotFound("journal_entry"))?;
             resolve_journal_entry(cx, &entry, None).await?
         }
-        LineageSubject::JournalLine(line_id) => {
-            let line = store_lineage::get_journal_line(&mut cx.tx, line_id)
-                .await?
-                .ok_or(CommandError::NotFound("journal_line"))?;
-            let entry = journal::get(&mut cx.tx, line.journal_entry_id)
-                .await?
-                .ok_or(CommandError::NotFound("journal_entry"))?;
-
-            let mut line_ref = RecordRef::typed("journal_line", line.id);
-            if let Some(m) = store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_LINES, line.id).await?
-            {
-                line_ref = line_ref.with_rails_origin(m.rails_table, m.rails_id);
-            }
-
-            let mut entry_ref = RecordRef::typed("journal_entry", entry.id);
-            if let Some(m) =
-                store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_ENTRIES, entry.id).await?
-            {
-                entry_ref = entry_ref.with_rails_origin(m.rails_table, m.rails_id);
-            }
-
-            let mut account_ref = RecordRef::named("account", line.account_id, Some(line.account_name.clone()));
-            if let Some(m) =
-                store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_ACCOUNTS, line.account_id).await?
-            {
-                account_ref = account_ref.with_rails_origin(m.rails_table, m.rails_id);
-            }
-
-            let accounting = LineAccounting::from_line(entry_ref, account_ref, line.side, line.amount, line.memo);
-            resolve_journal_entry(cx, &entry, Some((line_ref, accounting))).await?
-        }
+        LineageSubject::JournalLine(line_id) => resolve_journal_line_lineage(cx, line_id).await?,
         LineageSubject::BankTransaction(txn_id) => resolve_bank_transaction(cx, txn_id).await?,
     };
 
     serde_json::to_value(resolution).map_err(|e| CommandError::Internal(e.into()))
+}
+
+/// Resolves full persisted accounting lineage for one journal line within the
+/// current company scope. Shared by `ledger.lineage` and
+/// `report.profit_loss_explanation` so both use the exact same resolver.
+pub(crate) async fn resolve_journal_line_lineage(
+    cx: &mut Cx<'_>,
+    line_id: Uuid,
+) -> Result<LineageResolution, CommandError> {
+    let line = store_lineage::get_journal_line(&mut cx.tx, line_id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_line"))?;
+    let entry = journal::get(&mut cx.tx, line.journal_entry_id)
+        .await?
+        .ok_or(CommandError::NotFound("journal_entry"))?;
+
+    let mut line_ref = RecordRef::typed("journal_line", line.id);
+    if let Some(m) = store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_LINES, line.id).await? {
+        line_ref = line_ref.with_rails_origin(m.rails_table, m.rails_id);
+    }
+
+    let mut entry_ref = RecordRef::typed("journal_entry", entry.id);
+    if let Some(m) = store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_JOURNAL_ENTRIES, entry.id).await? {
+        entry_ref = entry_ref.with_rails_origin(m.rails_table, m.rails_id);
+    }
+
+    let mut account_ref = RecordRef::named("account", line.account_id, Some(line.account_name.clone()));
+    if let Some(m) = store_lineage::lookup_import_origin(&mut cx.tx, RAILS_TABLE_ACCOUNTS, line.account_id).await? {
+        account_ref = account_ref.with_rails_origin(m.rails_table, m.rails_id);
+    }
+
+    let accounting = LineAccounting::from_line(entry_ref, account_ref, line.side, line.amount, line.memo);
+    resolve_journal_entry(cx, &entry, Some((line_ref, accounting))).await
 }
 
 async fn attach_rails_origin(

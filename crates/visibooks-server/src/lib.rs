@@ -18,6 +18,7 @@ pub mod inbox_render;
 pub mod invariants;
 pub mod mailer;
 pub mod mcp;
+pub mod narrative_selector;
 pub mod notifications;
 pub mod organisations;
 pub mod outbox;
@@ -127,6 +128,8 @@ pub struct AppState {
     pub receipt_ocr: Arc<dyn receipt_extractor::Ocr>,
     /// Image preprocessor run before fallback OCR (defaults to [`receipt_extractor::RustImagePreprocessor`]).
     pub receipt_image_preprocessor: Arc<dyn receipt_extractor::ImagePreprocessor>,
+    /// Optional model selector for grounded P&L report narratives (unconfigured by default, #110).
+    pub narrative_selector: Arc<dyn narrative_selector::NarrativeSelector>,
 }
 
 impl AppState {
@@ -170,6 +173,7 @@ impl AppState {
             receipt_pdf_text: Arc::new(receipt_extractor::LopdfPdfText),
             receipt_ocr: Arc::new(receipt_extractor::UnconfiguredOcr),
             receipt_image_preprocessor: Arc::new(receipt_extractor::RustImagePreprocessor),
+            narrative_selector: Arc::new(narrative_selector::UnconfiguredNarrativeSelector),
         }
     }
 

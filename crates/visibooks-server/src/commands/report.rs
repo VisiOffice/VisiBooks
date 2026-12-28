@@ -55,6 +55,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "report.exception_trends" => super::exceptions::report_exception_trends(cx, input).await,
         "report.process_insights" => super::exceptions::report_process_insights(cx, input).await,
         "report.consolidation" => consolidation_report(cx, parse(input)?).await,
+        "report.profit_loss_explanation" => super::pl_explanation::profit_loss_explanation_command(cx, input).await,
+        "report.profit_loss_narrative" => super::pl_explanation::profit_loss_narrative_command(cx, input).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -106,14 +108,17 @@ struct CloseReadinessInput {
     period_id: Uuid,
 }
 
-async fn resolve_basis(cx: &mut Cx<'_>, explicit: Option<AccountingBasis>) -> Result<AccountingBasis, CommandError> {
+pub(super) async fn resolve_basis(
+    cx: &mut Cx<'_>,
+    explicit: Option<AccountingBasis>,
+) -> Result<AccountingBasis, CommandError> {
     match explicit {
         Some(b) => Ok(b),
         None => Ok(settings::get_or_default(&mut cx.tx, cx.company_id).await?.default_basis),
     }
 }
 
-async fn load_cash_basis_ledger(
+pub(super) async fn load_cash_basis_ledger(
     cx: &mut Cx<'_>,
     cutoff: NaiveDate,
     filter: ReportLineFilter,
@@ -132,7 +137,7 @@ async fn load_cash_basis_ledger(
         .map_err(|e| CommandError::Internal(anyhow::anyhow!("cash-basis transformation failed: {e}")))
 }
 
-async fn resolve_segment_filter(
+pub(super) async fn resolve_segment_filter(
     cx: &mut Cx<'_>,
     segment_type_id: Option<Uuid>,
     segment_id: Option<Uuid>,
@@ -167,7 +172,10 @@ async fn resolve_segment_filter(
     }))
 }
 
-async fn resolve_contact_filter(cx: &mut Cx<'_>, contact_id: Option<Uuid>) -> Result<Option<Uuid>, CommandError> {
+pub(super) async fn resolve_contact_filter(
+    cx: &mut Cx<'_>,
+    contact_id: Option<Uuid>,
+) -> Result<Option<Uuid>, CommandError> {
     let Some(id) = contact_id else {
         return Ok(None);
     };
@@ -196,7 +204,7 @@ async fn load_report_accounts(cx: &mut Cx<'_>) -> Result<Vec<TrialBalanceAccount
         .collect())
 }
 
-async fn load_profit_loss_accounts(cx: &mut Cx<'_>) -> Result<Vec<ProfitLossAccount>, CommandError> {
+pub(super) async fn load_profit_loss_accounts(cx: &mut Cx<'_>) -> Result<Vec<ProfitLossAccount>, CommandError> {
     // Load all accounts (active and inactive) so inactive accounts with
     // activity in the period are included rather than silently dropped.
     let all_accounts = accounts::list(&mut cx.tx, None, None).await?;

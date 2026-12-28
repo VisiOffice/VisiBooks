@@ -48,6 +48,7 @@ pub mod opening_balances;
 pub mod payments;
 pub mod payvy;
 pub mod periods;
+pub mod pl_explanation;
 pub mod proposals;
 pub mod receipt_coverage;
 pub mod receipts;
