@@ -60,7 +60,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "journal.set_contact",
-        summary: "Set or clear the contact_id on any journal entry, posted or not.",
+        summary: "Set or clear the contact_id on a journal entry in an open period (refused in closed periods).",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Post,

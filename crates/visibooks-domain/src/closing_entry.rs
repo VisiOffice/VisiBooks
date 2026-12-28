@@ -8,11 +8,13 @@
 //! yields [`ClosingError::NothingToClose`]. Split percentages are exact
 //! thousandths of a percent (`100.000% = 100_000`), never floating point.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::Cents;
@@ -117,6 +119,19 @@ pub struct ClosingSplit {
     pub percent: SplitPercent,
 }
 
+/// Snapshot of per-account P&L net balances through `close_date`, used to
+/// detect whether anything posted on or before `close_date` between
+/// `proposal.create` and `proposal.approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosingSnapshot {
+    pub close_date: NaiveDate,
+    /// Total net income (`revenue - expenses`) across all P&L accounts through `close_date`.
+    pub net_income: Cents,
+    /// Lowercase hex SHA-256 digest of the canonical per-account non-zero P&L
+    /// net balances through `close_date`.
+    pub pl_nets_sha256: String,
+}
+
 /// Generated closing entry ready to store as a `journal_entry` proposal with
 /// `entry_type: closing`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +142,8 @@ pub struct ClosingEntryPlan {
     /// Total net income (`revenue - expenses`) being closed into equity.
     /// Negative when expenses exceed revenue (net loss).
     pub net_income: Cents,
+    /// Digest of per-account non-zero P&L net balances through `close_date`.
+    pub pl_nets_sha256: String,
     /// Zeroing lines for every non-zero P&L account (in trial-balance order)
     /// followed by non-zero equity allocation lines (in split order).
     pub lines: Vec<JournalLine>,
@@ -223,6 +240,81 @@ pub fn allocate_net_income(net_income: Cents, percents: &[SplitPercent]) -> Resu
     Ok(out)
 }
 
+/// Returns the inclusive `(start, end)` bounds of the fiscal year containing
+/// `date` for a company whose fiscal year begins on day 1 of
+/// `fiscal_year_start_month` (`1..=12`).
+pub fn fiscal_year_bounds(date: NaiveDate, fiscal_year_start_month: u32) -> (NaiveDate, NaiveDate) {
+    let start_month = fiscal_year_start_month.clamp(1, 12);
+    let start_year = if date.month() >= start_month {
+        date.year()
+    } else {
+        date.year() - 1
+    };
+    let start = NaiveDate::from_ymd_opt(start_year, start_month, 1).expect("valid fiscal year start date");
+    let next_start =
+        NaiveDate::from_ymd_opt(start_year + 1, start_month, 1).expect("valid next fiscal year start date");
+    let end = next_start.pred_opt().expect("valid fiscal year end date");
+    (start, end)
+}
+
+/// Returns the `(after, through)` date window `(fy_start, next_fy_start]` for
+/// live closing entries belonging to the fiscal year of `close_date`.
+///
+/// Closing entries for a fiscal year are dated either within the fiscal year
+/// (e.g. on `fy_end`) or on `next_fy_start` (`fy_end + 1`, the default closing
+/// entry date). The half-open interval `(fy_start, next_fy_start]` groups both
+/// into the same fiscal year while keeping the prior fiscal year's closing
+/// entry on `fy_start` disjoint.
+pub fn fiscal_year_closing_window(close_date: NaiveDate, fiscal_year_start_month: u32) -> (NaiveDate, NaiveDate) {
+    let (fy_start, fy_end) = fiscal_year_bounds(close_date, fiscal_year_start_month);
+    let next_fy_start = fy_end.succ_opt().expect("valid next fiscal year start date");
+    (fy_start, next_fy_start)
+}
+
+/// Computes the canonical P&L closing snapshot through `tb.as_of`
+/// (`close_date`), hashing every non-zero Revenue/Expense account's net debit
+/// balance keyed by `account_id` in ascending order alongside `close_date` and
+/// `net_income`.
+pub fn compute_closing_snapshot(tb: &TrialBalance) -> Result<ClosingSnapshot, ClosingError> {
+    let mut non_zero_nets: BTreeMap<Uuid, i64> = BTreeMap::new();
+    let mut sum_net_debit: i128 = 0;
+
+    for row in &tb.accounts {
+        if !matches!(row.account_type, AccountType::Revenue | AccountType::Expense) {
+            continue;
+        }
+        let net_debit = row
+            .debit_total
+            .checked_sub(row.credit_total)
+            .ok_or(ClosingError::AmountOverflow)?;
+        if net_debit.is_zero() {
+            continue;
+        }
+        sum_net_debit += i128::from(net_debit.0);
+        non_zero_nets.insert(row.account_id, net_debit.0);
+    }
+
+    let net_income = Cents(i64::try_from(-sum_net_debit).map_err(|_| ClosingError::AmountOverflow)?);
+
+    let mut hasher = Sha256::new();
+    hasher.update(tb.as_of.to_string().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(net_income.0.to_string().as_bytes());
+    hasher.update(b"\n");
+    for (account_id, net_debit) in &non_zero_nets {
+        hasher.update(account_id.to_string().as_bytes());
+        hasher.update(b":");
+        hasher.update(net_debit.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+
+    Ok(ClosingSnapshot {
+        close_date: tb.as_of,
+        net_income,
+        pl_nets_sha256: hex::encode(hasher.finalize()),
+    })
+}
+
 /// Formats the default closing entry memo:
 /// `<year> year-end close: income to equity (<acct> <pct>%, ...)`.
 pub fn default_closing_memo(close_date: NaiveDate, splits: &[ClosingSplit]) -> String {
@@ -276,7 +368,6 @@ pub fn build_closing_entry(
     }
 
     let mut lines = Vec::new();
-    let mut sum_net_debit: i128 = 0;
 
     for row in &tb.accounts {
         if !matches!(row.account_type, AccountType::Revenue | AccountType::Expense) {
@@ -289,7 +380,6 @@ pub fn build_closing_entry(
         if net_debit.is_zero() {
             continue;
         }
-        sum_net_debit += i128::from(net_debit.0);
 
         if net_debit.is_positive() {
             lines.push(JournalLine::credit(row.account_id, net_debit, None));
@@ -303,7 +393,8 @@ pub fn build_closing_entry(
         return Err(ClosingError::NothingToClose { close_date: tb.as_of });
     }
 
-    let net_income = Cents(i64::try_from(-sum_net_debit).map_err(|_| ClosingError::AmountOverflow)?);
+    let snapshot = compute_closing_snapshot(tb)?;
+    let net_income = snapshot.net_income;
 
     let percents: Vec<SplitPercent> = splits.iter().map(|s| s.percent).collect();
     let allocations = allocate_net_income(net_income, &percents)?;
@@ -335,6 +426,7 @@ pub fn build_closing_entry(
         entry_date,
         memo,
         net_income,
+        pl_nets_sha256: snapshot.pl_nets_sha256,
         lines,
     })
 }
@@ -942,5 +1034,143 @@ mod tests {
                 "nothing_to_close"
             );
         }
+    }
+
+    #[test]
+    fn fiscal_year_bounds_and_closing_window_handle_calendar_non_calendar_and_leap_years() {
+        // Calendar year (start month 1): 2025-01-01..=2025-12-31, closing window (2025-01-01, 2026-01-01].
+        assert_eq!(fiscal_year_bounds(d(2025, 1, 1), 1), (d(2025, 1, 1), d(2025, 12, 31)));
+        assert_eq!(fiscal_year_bounds(d(2025, 12, 31), 1), (d(2025, 1, 1), d(2025, 12, 31)));
+        assert_eq!(
+            fiscal_year_closing_window(d(2025, 12, 31), 1),
+            (d(2025, 1, 1), d(2026, 1, 1))
+        );
+        // Prior year's default closing date (2025-01-01) falls in FY 2024's window, disjoint from FY 2025.
+        assert_eq!(
+            fiscal_year_closing_window(d(2024, 12, 31), 1),
+            (d(2024, 1, 1), d(2025, 1, 1))
+        );
+
+        // Non-calendar year starting July 1 (month 7): 2025-07-01..=2026-06-30.
+        assert_eq!(fiscal_year_bounds(d(2025, 7, 1), 7), (d(2025, 7, 1), d(2026, 6, 30)));
+        assert_eq!(fiscal_year_bounds(d(2026, 6, 30), 7), (d(2025, 7, 1), d(2026, 6, 30)));
+        assert_eq!(fiscal_year_bounds(d(2026, 7, 1), 7), (d(2026, 7, 1), d(2027, 6, 30)));
+        assert_eq!(
+            fiscal_year_closing_window(d(2026, 6, 30), 7),
+            (d(2025, 7, 1), d(2026, 7, 1))
+        );
+
+        // Leap year ending Feb 29 (start month 3): 2023-03-01..=2024-02-29.
+        assert_eq!(fiscal_year_bounds(d(2024, 2, 29), 3), (d(2023, 3, 1), d(2024, 2, 29)));
+        assert_eq!(
+            fiscal_year_closing_window(d(2024, 2, 29), 3),
+            (d(2023, 3, 1), d(2024, 3, 1))
+        );
+    }
+
+    #[test]
+    fn closing_snapshot_detects_per_account_reclassifications_and_ignores_balance_sheet() {
+        let cash = Uuid::now_v7();
+        let loan = Uuid::now_v7();
+        let rev = Uuid::now_v7();
+        let exp_a = Uuid::now_v7();
+        let exp_b = Uuid::now_v7();
+        let accounts = vec![
+            acct(cash, "1010", "Cash", AccountType::Asset),
+            acct(loan, "2010", "Loan", AccountType::Liability),
+            acct(rev, "4010", "Revenue", AccountType::Revenue),
+            acct(exp_a, "5010", "Repairs", AccountType::Expense),
+            acct(exp_b, "5020", "Supplies", AccountType::Expense),
+        ];
+        let base_lines = vec![
+            PostedLine {
+                account_id: cash,
+                side: Side::Debit,
+                amount: Cents(10_000),
+                date: d(2025, 12, 10),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Standard,
+            },
+            PostedLine {
+                account_id: rev,
+                side: Side::Credit,
+                amount: Cents(10_000),
+                date: d(2025, 12, 10),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Standard,
+            },
+            PostedLine {
+                account_id: exp_a,
+                side: Side::Debit,
+                amount: Cents(4_000),
+                date: d(2025, 12, 15),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Standard,
+            },
+            PostedLine {
+                account_id: cash,
+                side: Side::Credit,
+                amount: Cents(4_000),
+                date: d(2025, 12, 15),
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Standard,
+            },
+        ];
+
+        let tb1 = ledger::trial_balance(&base_lines, &accounts, d(2025, 12, 31)).unwrap();
+        let snap1 = compute_closing_snapshot(&tb1).unwrap();
+        assert_eq!(snap1.net_income, Cents(6_000));
+        assert_eq!(snap1.pl_nets_sha256.len(), 64);
+
+        // Reordering accounts or renaming account numbers keeps the digest identical.
+        let mut reordered = accounts.clone();
+        reordered.reverse();
+        reordered[0].number = "9999".into();
+        let tb_reordered = ledger::trial_balance(&base_lines, &reordered, d(2025, 12, 31)).unwrap();
+        assert_eq!(compute_closing_snapshot(&tb_reordered).unwrap(), snap1);
+
+        // Balance-sheet-only entry on or before close_date leaves snapshot unchanged.
+        let mut bs_lines = base_lines.clone();
+        bs_lines.push(PostedLine {
+            account_id: cash,
+            side: Side::Debit,
+            amount: Cents(5_000),
+            date: d(2025, 12, 20),
+            status: EntryStatus::Posted,
+            entry_type: EntryType::Standard,
+        });
+        bs_lines.push(PostedLine {
+            account_id: loan,
+            side: Side::Credit,
+            amount: Cents(5_000),
+            date: d(2025, 12, 20),
+            status: EntryStatus::Posted,
+            entry_type: EntryType::Standard,
+        });
+        let tb_bs = ledger::trial_balance(&bs_lines, &accounts, d(2025, 12, 31)).unwrap();
+        assert_eq!(compute_closing_snapshot(&tb_bs).unwrap(), snap1);
+
+        // Net-income-neutral reclassification between exp_a and exp_b changes the digest.
+        let mut reclass_lines = base_lines.clone();
+        reclass_lines.push(PostedLine {
+            account_id: exp_b,
+            side: Side::Debit,
+            amount: Cents(1_500),
+            date: d(2025, 12, 28),
+            status: EntryStatus::Posted,
+            entry_type: EntryType::Standard,
+        });
+        reclass_lines.push(PostedLine {
+            account_id: exp_a,
+            side: Side::Credit,
+            amount: Cents(1_500),
+            date: d(2025, 12, 28),
+            status: EntryStatus::Posted,
+            entry_type: EntryType::Standard,
+        });
+        let tb_reclass = ledger::trial_balance(&reclass_lines, &accounts, d(2025, 12, 31)).unwrap();
+        let snap_reclass = compute_closing_snapshot(&tb_reclass).unwrap();
+        assert_eq!(snap_reclass.net_income, snap1.net_income);
+        assert_ne!(snap_reclass.pl_nets_sha256, snap1.pl_nets_sha256);
     }
 }
