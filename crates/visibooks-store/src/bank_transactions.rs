@@ -1333,3 +1333,51 @@ pub async fn list_pending_in_date_range(
         })
         .collect())
 }
+
+// ── Receipt match candidate queries (issue #106) ──────────────────────────────
+
+/// Upper bound on rows loaded for one `receipt.match_candidates` call. A
+/// receipt with neither a date nor a total has no window at all (Rails loads
+/// every pending money-out row); this keeps that case bounded by taking the
+/// newest rows. Ranking is done afterwards in the domain, so the order here only
+/// decides which rows survive the cap.
+pub const RECEIPT_MATCH_MAX_ROWS: i64 = 2_000;
+
+/// Lists company-scoped `pending` and `categorized` negative (money-out)
+/// imported transactions bounded by optional inclusive `posted_on` and
+/// `amount_cents` windows for receipt matching (`receipt.match_candidates`).
+pub async fn list_receipt_match_candidates(
+    tx: &mut Tx,
+    posted_on_range: Option<(NaiveDate, NaiveDate)>,
+    amount_range: Option<(i64, i64)>,
+) -> anyhow::Result<Vec<ImportedTransaction>> {
+    let (from_date, to_date) = match posted_on_range {
+        Some((from, to)) => (Some(from), Some(to)),
+        None => (None, None),
+    };
+    let (min_amount, max_amount) = match amount_range {
+        Some((min, max)) => (Some(min), Some(max)),
+        None => (None, None),
+    };
+
+    let sql = format!(
+        "{TXN_SELECT}
+         WHERE t.status IN ('pending', 'categorized')
+           AND t.amount_cents < 0
+           AND ($1::date IS NULL OR t.posted_on >= $1)
+           AND ($2::date IS NULL OR t.posted_on <= $2)
+           AND ($3::bigint IS NULL OR t.amount_cents >= $3)
+           AND ($4::bigint IS NULL OR t.amount_cents <= $4)
+         ORDER BY t.posted_on DESC, t.id DESC
+         LIMIT $5"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(from_date)
+        .bind(to_date)
+        .bind(min_amount)
+        .bind(max_amount)
+        .bind(RECEIPT_MATCH_MAX_ROWS)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(txn_from_row).collect()
+}

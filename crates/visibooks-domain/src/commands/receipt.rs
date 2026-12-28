@@ -82,4 +82,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Prepare,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum extraction jobs to process in one pass (default 50)."}}}"#,
     },
+    CommandSpec {
+        name: "receipt.match_candidates",
+        summary: "Score and return up to 5 imported bank/card transaction match candidates for a receipt document with confidence and reasons.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
 ];
