@@ -23,6 +23,7 @@ use visibooks_store::{bank_transactions, contacts, new_id};
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
+use crate::receipt_extraction_worker::{self, DEFAULT_EXTRACTION_BATCH_LIMIT};
 use crate::storage::SignedDownloadRequest;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
@@ -35,6 +36,8 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "receipt.attach" => attach(cx, parse(input)?).await,
         "receipt.route_to_bill_review" => route_to_bill_review(cx, parse(input)?).await,
         "receipt.list_handoffs" => list_handoffs(cx, parse(input)?).await,
+        "receipt.reextract" => reextract(cx, parse(input)?).await,
+        "receipt.process_extractions" => process_extractions(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
 }
@@ -397,6 +400,8 @@ async fn upload(cx: &mut Cx<'_>, input: UploadInput) -> Result<Value, CommandErr
     )
     .await?;
 
+    let job = receipts::enqueue_extraction_job(&mut cx.tx, cx.company_id, row.id, None, cx.now).await?;
+
     cx.emit(
         "receipt.uploaded",
         Some(row.id),
@@ -408,6 +413,7 @@ async fn upload(cx: &mut Cx<'_>, input: UploadInput) -> Result<Value, CommandErr
             "content_type": row.content_type,
             "file_size_bytes": row.file_size_bytes,
             "sha256": row.sha256,
+            "extraction_job_id": job.id,
         }),
     )
     .await?;
@@ -420,7 +426,6 @@ async fn upload(cx: &mut Cx<'_>, input: UploadInput) -> Result<Value, CommandErr
         if !had_handoff_blob {
             cx.defer_blob_delete_on_rollback(row.blob_key.clone());
         }
-        // SEAM(#105): enqueue receipt extraction/OCR job for `row.id` once #105 lands.
     }
 
     let (document_url, expires_at) = signed_download_url(cx, &row).await?;
@@ -799,5 +804,101 @@ async fn list_handoffs(cx: &mut Cx<'_>, _input: ListHandoffsInput) -> Result<Val
     Ok(json!({ "handoffs": serialized }))
 }
 
-// SEAM(#105): `receipt.reextract` will enqueue the receipt extraction/OCR job once #105 lands.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReextractInput {
+    id: Uuid,
+}
+
+async fn reextract(cx: &mut Cx<'_>, input: ReextractInput) -> Result<Value, CommandError> {
+    let doc = receipts::get_for_update(&mut cx.tx, input.id)
+        .await?
+        .ok_or(CommandError::NotFound("receipt_document"))?;
+
+    let job = receipts::enqueue_extraction_job(&mut cx.tx, cx.company_id, doc.id, None, cx.now).await?;
+
+    cx.emit(
+        "receipt.reextract_queued",
+        Some(doc.id),
+        json!({
+            "receipt_document_id": doc.id,
+            "job_id": job.id,
+            "status": doc.status,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "ok": true,
+        "receipt_document_id": doc.id,
+        "job_id": job.id,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcessExtractionsInput {
+    limit: Option<i64>,
+}
+
+async fn process_extractions(cx: &mut Cx<'_>, input: ProcessExtractionsInput) -> Result<Value, CommandError> {
+    let limit = input.limit.unwrap_or(DEFAULT_EXTRACTION_BATCH_LIMIT);
+    if !(1..=200).contains(&limit) {
+        return Err(CommandError::Invalid("limit must be between 1 and 200".into()));
+    }
+
+    if cx.preview {
+        let due = receipts::list_due_extraction_job_ids_for_company(&mut cx.tx, cx.now, limit).await?;
+        cx.emit(
+            "receipt.extractions_processed",
+            None,
+            json!({
+                "examined": due.len(),
+                "completed": 0,
+                "retried": 0,
+                "skipped": 0,
+                "failed": 0,
+                "already_handled": 0,
+            }),
+        )
+        .await?;
+        return Ok(json!({
+            "examined": due.len(),
+            "completed": 0,
+            "retried": 0,
+            "skipped": 0,
+            "failed": 0,
+            "already_handled": 0,
+        }));
+    }
+
+    let report = receipt_extraction_worker::process_due_extractions_for_company(
+        cx.store,
+        cx.blobs,
+        cx.receipt_pdf_text,
+        cx.receipt_ocr,
+        cx.receipt_image_preprocessor,
+        cx.company_id,
+        cx.now,
+        limit,
+    )
+    .await?;
+
+    cx.emit(
+        "receipt.extractions_processed",
+        None,
+        json!({
+            "examined": report.examined,
+            "completed": report.completed,
+            "retried": report.retried,
+            "skipped": report.skipped,
+            "failed": report.failed,
+            "already_handled": report.already_handled,
+        }),
+    )
+    .await?;
+
+    serde_json::to_value(report).map_err(|e| CommandError::Internal(e.into()))
+}
+
 // SEAM(#106): `receipt.match_candidates` will score imported transaction candidates once #106 lands.

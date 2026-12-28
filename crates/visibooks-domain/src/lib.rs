@@ -66,6 +66,7 @@ pub mod profit_loss;
 pub mod proposal;
 pub mod public_invoice;
 pub mod receipt;
+pub mod receipt_extract;
 pub mod reconciliation;
 pub mod recurring;
 pub mod reminder;

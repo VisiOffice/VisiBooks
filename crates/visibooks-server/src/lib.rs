@@ -25,6 +25,8 @@ pub mod payvy_api;
 pub mod provider;
 pub mod public_invoice;
 pub mod push_outbox;
+pub mod receipt_extraction_worker;
+pub mod receipt_extractor;
 pub mod reminder_worker;
 pub mod ses_webhook;
 pub mod statement_scheduler;
@@ -119,6 +121,12 @@ pub struct AppState {
     pub digest_settings_key: digest_settings::DigestSettingsKey,
     /// Optional model reader for ambiguous daily digest email replies (disabled by default, #126).
     pub digest_reply_reader: Arc<dyn digest_reply::DigestReplyReader>,
+    /// PDF text-layer extractor for receipt documents (defaults to pure-Rust [`receipt_extractor::LopdfPdfText`]).
+    pub receipt_pdf_text: Arc<dyn receipt_extractor::PdfText>,
+    /// Cloud document OCR adapter for receipt documents (defaults to [`receipt_extractor::UnconfiguredOcr`]).
+    pub receipt_ocr: Arc<dyn receipt_extractor::Ocr>,
+    /// Image preprocessor run before fallback OCR (defaults to [`receipt_extractor::RustImagePreprocessor`]).
+    pub receipt_image_preprocessor: Arc<dyn receipt_extractor::ImagePreprocessor>,
 }
 
 impl AppState {
@@ -159,6 +167,9 @@ impl AppState {
             email_ingest: None,
             digest_settings_key,
             digest_reply_reader: Arc::new(digest_reply::DisabledDigestReplyReader),
+            receipt_pdf_text: Arc::new(receipt_extractor::LopdfPdfText),
+            receipt_ocr: Arc::new(receipt_extractor::UnconfiguredOcr),
+            receipt_image_preprocessor: Arc::new(receipt_extractor::RustImagePreprocessor),
         }
     }
 
