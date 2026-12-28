@@ -48,6 +48,8 @@ pub struct CompanySettings {
     pub accepted_payment_methods: Vec<AcceptedPaymentMethod>,
     pub payvy_inbound_address: Option<String>,
     pub receipt_coverage_exclusion_patterns: Option<Vec<String>>,
+    pub recurring_auto_post_enabled: bool,
+    pub autopilot_enabled: bool,
 }
 
 impl Default for CompanySettings {
@@ -81,6 +83,8 @@ impl Default for CompanySettings {
             accepted_payment_methods: default_accepted_payment_methods(),
             payvy_inbound_address: None,
             receipt_coverage_exclusion_patterns: None,
+            recurring_auto_post_enabled: true,
+            autopilot_enabled: true,
         }
     }
 }
@@ -106,6 +110,8 @@ pub struct SettingsValues {
     pub auto_send_on_post: bool,
     pub processing_fee_account_id: Option<Uuid>,
     pub receipt_coverage_exclusion_patterns: Option<Vec<String>>,
+    pub recurring_auto_post_enabled: bool,
+    pub autopilot_enabled: bool,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -129,6 +135,8 @@ impl From<&CompanySettings> for SettingsValues {
             auto_send_on_post: s.auto_send_on_post,
             processing_fee_account_id: s.processing_fee_account_id,
             receipt_coverage_exclusion_patterns: s.receipt_coverage_exclusion_patterns.clone(),
+            recurring_auto_post_enabled: s.recurring_auto_post_enabled,
+            autopilot_enabled: s.autopilot_enabled,
         }
     }
 }
@@ -201,6 +209,8 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         accepted_payment_methods,
         payvy_inbound_address: r.get("payvy_inbound_address"),
         receipt_coverage_exclusion_patterns: r.get("receipt_coverage_exclusion_patterns"),
+        recurring_auto_post_enabled: r.get("recurring_auto_post_enabled"),
+        autopilot_enabled: r.get("autopilot_enabled"),
     })
 }
 
@@ -233,7 +243,9 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.online_payments_enabled,
            cs.accepted_payment_methods,
            cs.payvy_inbound_address,
-           cs.receipt_coverage_exclusion_patterns
+           cs.receipt_coverage_exclusion_patterns,
+           cs.recurring_auto_post_enabled,
+           cs.autopilot_enabled
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -291,10 +303,12 @@ pub async fn upsert_settings(
              auto_send_on_post,
              processing_fee_account_id,
              receipt_coverage_exclusion_patterns,
+             recurring_auto_post_enabled,
+             autopilot_enabled,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -314,6 +328,8 @@ pub async fn upsert_settings(
              auto_send_on_post = EXCLUDED.auto_send_on_post,
              processing_fee_account_id = EXCLUDED.processing_fee_account_id,
              receipt_coverage_exclusion_patterns = EXCLUDED.receipt_coverage_exclusion_patterns,
+             recurring_auto_post_enabled = EXCLUDED.recurring_auto_post_enabled,
+             autopilot_enabled = EXCLUDED.autopilot_enabled,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -335,6 +351,8 @@ pub async fn upsert_settings(
     .bind(values.auto_send_on_post)
     .bind(values.processing_fee_account_id)
     .bind(&values.receipt_coverage_exclusion_patterns)
+    .bind(values.recurring_auto_post_enabled)
+    .bind(values.autopilot_enabled)
     .bind(now)
     .execute(&mut **tx)
     .await?;

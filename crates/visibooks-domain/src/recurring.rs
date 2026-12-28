@@ -247,6 +247,7 @@ pub struct RecurringDefinition {
     pub entry_type: ManualEntryType,
     pub schedule_horizon_months: u16,
     pub source: RecurringSource,
+    pub auto_post: bool,
     pub lines: Vec<RecurringLine>,
 }
 
@@ -559,6 +560,7 @@ pub fn build_rule_snapshot(def: &RecurringDefinition, status: RecurringStatus) -
         .collect();
 
     let raw = json!({
+        "auto_post": def.auto_post,
         "end_date": def.end_date.map(|d| d.format("%Y-%m-%d").to_string()),
         "entry_type": ledger::EntryType::from(def.entry_type).as_str(),
         "frequency": def.frequency.as_str(),
@@ -604,6 +606,7 @@ mod tests {
             entry_type: ManualEntryType::Standard,
             schedule_horizon_months: 12,
             source: RecurringSource::Manual,
+            auto_post: false,
             lines: vec![
                 RecurringLine {
                     account_id: a1,
@@ -853,9 +856,14 @@ mod tests {
         let snap_reordered = build_rule_snapshot(&reordered, RecurringStatus::Active);
         assert_eq!(snap1.definition_sha256, snap_reordered.definition_sha256);
 
-        // Changing status or line contact_id changes the digest.
+        // Changing status, auto_post, or line contact_id changes the digest.
         let snap_paused = build_rule_snapshot(&def, RecurringStatus::Paused);
         assert_ne!(snap1.definition_sha256, snap_paused.definition_sha256);
+
+        let mut auto_post_on = def.clone();
+        auto_post_on.auto_post = true;
+        let snap_auto_post = build_rule_snapshot(&auto_post_on, RecurringStatus::Active);
+        assert_ne!(snap1.definition_sha256, snap_auto_post.definition_sha256);
 
         def.lines[0].contact_id = Some(Uuid::from_u128(99));
         let snap_contact = build_rule_snapshot(&def, RecurringStatus::Active);

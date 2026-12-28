@@ -75,6 +75,7 @@ pub mod reconciliation;
 pub mod recurring;
 pub mod reminder;
 pub mod rule;
+pub mod scheduler;
 pub mod search;
 pub mod segment;
 pub mod sender_resolution;

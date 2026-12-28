@@ -40,7 +40,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Post,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["name","frequency","start_date","lines"],"properties":{"name":{"type":"string","minLength":1,"maxLength":200},"memo":{"type":["string","null"]},"frequency":{"type":"string","enum":["monthly","quarterly","annually"]},"posting_day":{"type":"integer","minimum":1,"maximum":28},"start_date":{"type":"string","format":"date"},"end_date":{"type":["string","null"],"format":"date"},"entry_type":{"type":"string","enum":["standard","adjusting"]},"schedule_horizon_months":{"type":"integer","minimum":1,"maximum":60},"source":{"type":"string","enum":["manual","fixed_asset"]},"lines":{"type":"array","minItems":2,"items":{"type":"object","additionalProperties":false,"required":["account_id","side","amount"],"properties":{"account_id":{"type":"string","format":"uuid"},"side":{"type":"string","enum":["debit","credit"]},"amount":{"type":"integer","minimum":1,"description":"Positive amount in integer cents."},"memo":{"type":["string","null"]},"contact_id":{"type":["string","null"],"format":"uuid"},"position":{"type":"integer"}}}}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["name","frequency","start_date","lines"],"properties":{"name":{"type":"string","minLength":1,"maxLength":200},"memo":{"type":["string","null"]},"frequency":{"type":"string","enum":["monthly","quarterly","annually"]},"posting_day":{"type":"integer","minimum":1,"maximum":28},"start_date":{"type":"string","format":"date"},"end_date":{"type":["string","null"],"format":"date"},"entry_type":{"type":"string","enum":["standard","adjusting"]},"schedule_horizon_months":{"type":"integer","minimum":1,"maximum":60},"source":{"type":"string","enum":["manual","fixed_asset"]},"auto_post":{"type":"boolean","default":false,"description":"When true, the background scheduler and recurring.post_due_auto automatically post scheduled occurrences on or after their scheduled date (subject to company_settings.recurring_auto_post_enabled). Defaults to false."},"lines":{"type":"array","minItems":2,"items":{"type":"object","additionalProperties":false,"required":["account_id","side","amount"],"properties":{"account_id":{"type":"string","format":"uuid"},"side":{"type":"string","enum":["debit","credit"]},"amount":{"type":"integer","minimum":1,"description":"Positive amount in integer cents."},"memo":{"type":["string","null"]},"contact_id":{"type":["string","null"],"format":"uuid"},"position":{"type":"integer"}}}}}}"#,
     },
     CommandSpec {
         name: "recurring.update",
@@ -48,7 +48,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Post,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string","minLength":1,"maxLength":200},"memo":{"type":["string","null"]},"frequency":{"type":"string","enum":["monthly","quarterly","annually"]},"posting_day":{"type":"integer","minimum":1,"maximum":28},"start_date":{"type":"string","format":"date"},"end_date":{"type":["string","null"],"format":"date"},"entry_type":{"type":"string","enum":["standard","adjusting"]},"schedule_horizon_months":{"type":"integer","minimum":1,"maximum":60},"source":{"type":"string","enum":["manual","fixed_asset"]},"lines":{"type":"array","minItems":2,"items":{"type":"object","additionalProperties":false,"required":["account_id","side","amount"],"properties":{"account_id":{"type":"string","format":"uuid"},"side":{"type":"string","enum":["debit","credit"]},"amount":{"type":"integer","minimum":1,"description":"Positive amount in integer cents."},"memo":{"type":["string","null"]},"contact_id":{"type":["string","null"],"format":"uuid"},"position":{"type":"integer"}}}}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string","minLength":1,"maxLength":200},"memo":{"type":["string","null"]},"frequency":{"type":"string","enum":["monthly","quarterly","annually"]},"posting_day":{"type":"integer","minimum":1,"maximum":28},"start_date":{"type":"string","format":"date"},"end_date":{"type":["string","null"],"format":"date"},"entry_type":{"type":"string","enum":["standard","adjusting"]},"schedule_horizon_months":{"type":"integer","minimum":1,"maximum":60},"source":{"type":"string","enum":["manual","fixed_asset"]},"auto_post":{"type":"boolean","description":"Whether the background scheduler and recurring.post_due_auto should automatically post scheduled occurrences on or after their scheduled date."},"lines":{"type":"array","minItems":2,"items":{"type":"object","additionalProperties":false,"required":["account_id","side","amount"],"properties":{"account_id":{"type":"string","format":"uuid"},"side":{"type":"string","enum":["debit","credit"]},"amount":{"type":"integer","minimum":1,"description":"Positive amount in integer cents."},"memo":{"type":["string","null"]},"contact_id":{"type":["string","null"],"format":"uuid"},"position":{"type":"integer"}}}}}}"#,
     },
     CommandSpec {
         name: "recurring.generate_schedule",
@@ -105,5 +105,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: true,
         permission: Permission::Post,
         input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "recurring.post_due_auto",
+        summary: "Run the scheduled recurring auto-post pass for one company as the system actor: posts pending scheduled entries dated today or earlier for active recurring journal entries whose own auto_post setting is true (when company_settings.recurring_auto_post_enabled is true), recording per-entry errors (such as closed periods) without rolling back other entries.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Control,
+        input_schema: NO_INPUT,
     },
 ];

@@ -57,6 +57,7 @@ pub mod recurring;
 pub mod reminders;
 pub mod reports;
 pub mod rules;
+pub mod scheduler;
 pub mod search;
 pub mod segments;
 pub mod sender_resolution;

@@ -11,17 +11,21 @@ use visibooks_domain::recurring::{
     RecurringLine, RecurringSource, RecurringStatus, RuleVersionSnapshot, ScheduledStatus,
 };
 use visibooks_store::accounts::{self, Account};
+use visibooks_store::events::ActorKind;
 use visibooks_store::journal::{self, JournalEntryRow, NewJournalEntry, NewJournalLine};
 use visibooks_store::periods::{self, Period, PeriodError};
 use visibooks_store::recurring::{
     self as store, NewRecurringEntry, NewRecurringLine, NewRuleVersion, RecurringEntryRow, RecurringLineRow,
     RecurringListItem, RuleVersionRow, RuleVersionSummary, ScheduledEntryRow, ScheduledFilter, UpdateRecurringEntry,
 };
+use visibooks_store::settings;
 
 use super::contact;
 use super::journal as journal_cmd;
 use super::{CommandError, Cx, parse};
 use crate::Actor;
+
+static SYSTEM_ACTOR: Actor = Actor::System;
 
 pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, CommandError> {
     match name {
@@ -37,6 +41,7 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
         "recurring.terminate" => terminate(cx, parse(input)?).await,
         "recurring.post_scheduled" => post_scheduled(cx, parse(input)?).await,
         "recurring.post_due" => post_due(cx, parse(input)?).await,
+        "recurring.post_due_auto" => post_due_auto(cx, parse(input)?).await,
         "recurring.skip" => skip(cx, parse(input)?).await,
         _ => Err(CommandError::Unknown(name.to_owned())),
     }
@@ -129,6 +134,7 @@ fn definition_from_rows(entry: &RecurringEntryRow, lines: &[RecurringLineRow]) -
         entry_type: entry.entry_type,
         schedule_horizon_months: entry.schedule_horizon_months,
         source: entry.source,
+        auto_post: entry.auto_post,
         lines: lines
             .iter()
             .map(|l| RecurringLine {
@@ -182,6 +188,7 @@ fn serialize_list_item(item: RecurringListItem) -> Value {
         "entry_type": e.entry_type,
         "schedule_horizon_months": e.schedule_horizon_months,
         "source": e.source,
+        "auto_post": e.auto_post,
         "rule_version": item.current_version.as_ref().map(|v| v.version_number),
         "rule_version_id": item.current_version.as_ref().map(|v| v.id),
         "definition_sha256": item.current_version.as_ref().map(|v| v.definition_sha256.as_str()),
@@ -241,6 +248,7 @@ async fn serialize_detail(cx: &mut Cx<'_>, e: RecurringEntryRow) -> Result<Value
         "entry_type": e.entry_type,
         "schedule_horizon_months": e.schedule_horizon_months,
         "source": e.source,
+        "auto_post": e.auto_post,
         "rule_version": current_version.map(|v| v.version_number),
         "rule_version_id": current_version.map(|v| v.id),
         "definition_sha256": current_version.map(|v| v.definition_sha256.as_str()),
@@ -370,6 +378,8 @@ struct CreateInput {
     entry_type: Option<ManualEntryType>,
     schedule_horizon_months: Option<i32>,
     source: Option<RecurringSource>,
+    #[serde(default)]
+    auto_post: bool,
     lines: Vec<LineInput>,
 }
 
@@ -392,6 +402,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         entry_type,
         schedule_horizon_months,
         source,
+        auto_post: input.auto_post,
         lines,
     };
 
@@ -425,6 +436,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             entry_type: def.entry_type,
             schedule_horizon_months: def.schedule_horizon_months,
             source: def.source,
+            auto_post: def.auto_post,
             created_by: actor_person_id(cx.actor),
         },
         &store_lines,
@@ -454,6 +466,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
             "end_date": refreshed.end_date,
             "entry_type": refreshed.entry_type,
             "source": refreshed.source,
+            "auto_post": refreshed.auto_post,
             "total_debits": totals.debits,
             "total_credits": totals.credits,
             "line_count": saved_lines.len(),
@@ -487,6 +500,7 @@ struct UpdateInput {
     entry_type: Option<ManualEntryType>,
     schedule_horizon_months: Option<i32>,
     source: Option<RecurringSource>,
+    auto_post: Option<bool>,
     lines: Option<Vec<LineInput>>,
 }
 
@@ -522,6 +536,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         None => before.schedule_horizon_months,
     };
     let source = input.source.unwrap_or(before.source);
+    let auto_post = input.auto_post.unwrap_or(before.auto_post);
 
     let (next_lines, lines_changed) = match &input.lines {
         Some(raw_lines) => {
@@ -563,6 +578,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         entry_type,
         schedule_horizon_months,
         source,
+        auto_post,
         lines: next_lines,
     };
 
@@ -587,6 +603,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         &schedule_horizon_months,
     );
     record_change(&mut changes, "source", &before.source, &source);
+    record_change(&mut changes, "auto_post", &before.auto_post, &auto_post);
     if lines_changed {
         changes.insert(
             "lines".into(),
@@ -640,6 +657,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             entry_type: def.entry_type,
             schedule_horizon_months: def.schedule_horizon_months,
             source: def.source,
+            auto_post: def.auto_post,
         },
         replace_lines.as_deref(),
         cx.now,
@@ -1103,4 +1121,145 @@ async fn skip(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError> {
     .await?;
 
     Ok(json!({ "scheduled_entry": updated }))
+}
+
+fn caller_identity(actor: &Actor) -> (ActorKind, Option<Uuid>) {
+    match actor {
+        Actor::Person { person_id } => (ActorKind::Person, Some(*person_id)),
+        Actor::Agent { key_id, .. } => (ActorKind::Agent, Some(*key_id)),
+        Actor::System => (ActorKind::System, None),
+    }
+}
+
+async fn post_due_auto(cx: &mut Cx<'_>, _input: PostDueInput) -> Result<Value, CommandError> {
+    let (triggered_by_kind, triggered_by_id) = caller_identity(cx.actor);
+    let prev_actor = cx.actor;
+    let prev_role = cx.role;
+    let prev_decision = cx.mutation_decision_id;
+
+    cx.actor = &SYSTEM_ACTOR;
+    cx.role = None;
+    cx.mutation_decision_id = None;
+
+    let res = post_due_auto_as_system(cx, triggered_by_kind, triggered_by_id).await;
+
+    cx.actor = prev_actor;
+    cx.role = prev_role;
+    cx.mutation_decision_id = prev_decision;
+
+    res
+}
+
+async fn post_due_auto_as_system(
+    cx: &mut Cx<'_>,
+    triggered_by_kind: ActorKind,
+    triggered_by_id: Option<Uuid>,
+) -> Result<Value, CommandError> {
+    let today = cx.now.date_naive();
+    let company_settings = settings::get_or_default(&mut cx.tx, cx.company_id).await?;
+
+    if !company_settings.recurring_auto_post_enabled {
+        cx.emit(
+            "recurring.auto_post_completed",
+            Some(cx.company_id),
+            json!({
+                "as_of": today,
+                "skipped": true,
+                "skip_reason": "recurring_auto_post_disabled",
+                "triggered_by_kind": triggered_by_kind,
+                "triggered_by_id": triggered_by_id,
+                "posted_count": 0,
+                "error_count": 0,
+                "posted": [],
+                "journal_entry_ids": [],
+                "errors": [],
+            }),
+        )
+        .await?;
+
+        return Ok(json!({
+            "as_of": today,
+            "skipped": true,
+            "skip_reason": "recurring_auto_post_disabled",
+            "posted": [],
+            "journal_entry_ids": [],
+            "posted_count": 0,
+            "errors": [],
+            "error_count": 0,
+        }));
+    }
+
+    let due_ids = store::list_due_pending_auto_post_ids(&mut cx.tx, today).await?;
+
+    let mut posted: Vec<Uuid> = Vec::new();
+    let mut journal_entry_ids: Vec<Uuid> = Vec::new();
+    let mut errors: Vec<PostDueError> = Vec::new();
+
+    for se_id in due_ids {
+        sqlx::query("SAVEPOINT recurring_auto_post_item")
+            .execute(&mut *cx.tx)
+            .await?;
+
+        match post_scheduled_db(cx, se_id).await {
+            Ok(outcome) => {
+                sqlx::query("RELEASE SAVEPOINT recurring_auto_post_item")
+                    .execute(&mut *cx.tx)
+                    .await?;
+                emit_posted_events(cx, &outcome).await?;
+                posted.push(outcome.scheduled_entry.id);
+                journal_entry_ids.push(outcome.journal_entry.id);
+            }
+            Err(CommandError::Internal(err)) => {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT recurring_auto_post_item")
+                    .execute(&mut *cx.tx)
+                    .await;
+                let _ = sqlx::query("RELEASE SAVEPOINT recurring_auto_post_item")
+                    .execute(&mut *cx.tx)
+                    .await;
+                return Err(CommandError::Internal(err));
+            }
+            Err(rule_err) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT recurring_auto_post_item")
+                    .execute(&mut *cx.tx)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT recurring_auto_post_item")
+                    .execute(&mut *cx.tx)
+                    .await?;
+                errors.push(PostDueError {
+                    scheduled_entry_id: se_id,
+                    code: rule_err.code(),
+                    message: rule_err.to_string(),
+                });
+            }
+        }
+    }
+
+    cx.emit(
+        "recurring.auto_post_completed",
+        Some(cx.company_id),
+        json!({
+            "as_of": today,
+            "skipped": false,
+            "skip_reason": Value::Null,
+            "triggered_by_kind": triggered_by_kind,
+            "triggered_by_id": triggered_by_id,
+            "posted_count": posted.len(),
+            "error_count": errors.len(),
+            "posted": posted,
+            "journal_entry_ids": journal_entry_ids,
+            "errors": errors,
+        }),
+    )
+    .await?;
+
+    Ok(json!({
+        "as_of": today,
+        "skipped": false,
+        "skip_reason": Value::Null,
+        "posted": posted,
+        "journal_entry_ids": journal_entry_ids,
+        "posted_count": posted.len(),
+        "errors": errors,
+        "error_count": errors.len(),
+    }))
 }

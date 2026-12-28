@@ -12,7 +12,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "automation.autopilot",
-        summary: "Run the nightly autopilot pass for one company: confirm unambiguous transfer pairs (seam), settle unique clearing matches (seam), then sweep the entire pending bank backlog through the post-import automation pipeline. Skips companies whose books are kept elsewhere or that have no ledger start date. Attributes automated work to the system actor.",
+        summary: "Run the nightly autopilot pass for one company: confirm unambiguous transfer pairs, settle unique clearing matches, then sweep the entire pending bank backlog through the post-import automation pipeline. Skips companies whose books are kept elsewhere, that have no ledger start date, or that have autopilot_enabled set to false. Attributes automated work to the system actor.",
         tier: RiskTier::Routine,
         person_only: false,
         permission: Permission::Control,

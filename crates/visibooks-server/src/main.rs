@@ -632,6 +632,7 @@ async fn main() -> anyhow::Result<()> {
         visibooks_server::weekly_health_digest_worker::WeeklyHealthDigestWorker::start(state.clone());
     let daily_digest_worker = visibooks_server::daily_digest_worker::DailyDigestWorker::start(state.clone());
     let receipt_extraction_worker = ReceiptExtractionWorker::start(state.clone());
+    let scheduler_worker = visibooks_server::scheduler_worker::SchedulerWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -639,6 +640,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::signal::ctrl_c().await.ok();
         })
         .await?;
+    scheduler_worker.close().await;
     daily_digest_worker.close().await;
     weekly_health_digest_worker.close().await;
     receipt_extraction_worker.close().await;

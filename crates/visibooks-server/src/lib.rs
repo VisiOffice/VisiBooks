@@ -29,6 +29,7 @@ pub mod push_outbox;
 pub mod receipt_extraction_worker;
 pub mod receipt_extractor;
 pub mod reminder_worker;
+pub mod scheduler_worker;
 pub mod ses_webhook;
 pub mod statement_scheduler;
 pub mod storage;
