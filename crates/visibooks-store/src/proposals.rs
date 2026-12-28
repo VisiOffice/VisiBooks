@@ -276,3 +276,28 @@ pub async fn mark_rejected(
     }
     get(tx, id).await
 }
+
+/// Lists pending proposals of one `kind`, oldest-first (used by
+/// `business_context.playbook` to surface pending proposed rulings awaiting
+/// person sign-off).
+pub async fn list_pending_by_kind(tx: &mut Tx, kind: &str, limit: i64) -> anyhow::Result<Vec<AgentProposalRow>> {
+    let capped = limit.clamp(1, MAX_LIST_LIMIT);
+    let rows = sqlx::query(
+        "SELECT ap.id, ap.company_id, ap.kind, ap.title, ap.rationale,
+                ap.payload, ap.preview, ap.status, ap.result,
+                ap.proposed_by, ak.name AS proposed_by_name,
+                ap.reviewed_by, p.name AS reviewed_by_name,
+                ap.reviewed_at, ap.executed_at, ap.created_at, ap.updated_at
+         FROM agent_proposals ap
+         LEFT JOIN agent_keys ak ON ak.id = ap.proposed_by
+         LEFT JOIN people p ON p.id = ap.reviewed_by
+         WHERE ap.status = 'pending' AND ap.kind = $1
+         ORDER BY ap.created_at ASC, ap.id ASC
+         LIMIT $2",
+    )
+    .bind(kind)
+    .bind(capped)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter().map(from_row_with_names).collect()
+}

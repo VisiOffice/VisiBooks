@@ -106,6 +106,7 @@ pub enum ProposalKind {
     Automation,
     TransferLink,
     InvoicePost,
+    PlaybookRuling,
 }
 
 impl ProposalKind {
@@ -118,6 +119,7 @@ impl ProposalKind {
             ProposalKind::Automation => "automation",
             ProposalKind::TransferLink => "transfer_link",
             ProposalKind::InvoicePost => "invoice_post",
+            ProposalKind::PlaybookRuling => "playbook_ruling",
         }
     }
 
@@ -130,6 +132,7 @@ impl ProposalKind {
             "automation" => ProposalKind::Automation,
             "transfer_link" => ProposalKind::TransferLink,
             "invoice_post" => ProposalKind::InvoicePost,
+            "playbook_ruling" => ProposalKind::PlaybookRuling,
             _ => return None,
         })
     }
@@ -353,6 +356,7 @@ mod tests {
             ProposalKind::Automation,
             ProposalKind::TransferLink,
             ProposalKind::InvoicePost,
+            ProposalKind::PlaybookRuling,
         ] {
             assert_eq!(ProposalKind::from_str(k.as_str()).unwrap(), k);
         }

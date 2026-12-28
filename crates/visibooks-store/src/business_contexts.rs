@@ -530,3 +530,17 @@ pub async fn get_context(tx: &mut Tx, filter: GetContextFilter<'_>) -> anyhow::R
 
     rows.iter().map(from_row_hydrated).collect()
 }
+
+/// Lists every entity-scope owner ruling (`answered` and `superseded`) ordered
+/// oldest-first (`created_at ASC, id ASC`), used by `business_context.playbook`
+/// to compute per-key versions and full owner ruling history.
+pub async fn list_entity_rulings_history(tx: &mut Tx) -> anyhow::Result<Vec<BusinessContextRow>> {
+    let sql = format!(
+        "{HYDRATED_SELECT}
+         WHERE bc.memory_scope = 'entity'
+           AND bc.status IN ('answered', 'superseded')
+         ORDER BY bc.created_at ASC, bc.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
+    rows.iter().map(from_row_hydrated).collect()
+}

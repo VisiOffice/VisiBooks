@@ -306,3 +306,25 @@ pub async fn has_recent_invoice_view(
     .await?;
     Ok(exists)
 }
+
+/// Lists company events matching any of `kinds`, ordered oldest-first by event
+/// id (used by `business_context.playbook` to derive automation policy history
+/// from `settings.updated`, `agent.all_paused`, and `agent.all_resumed`).
+pub async fn list_by_kinds_oldest_first(tx: &mut Tx, kinds: &[&str]) -> anyhow::Result<Vec<Event>> {
+    if kinds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
+                p.name AS actor_name, p.email AS actor_email,
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at
+         FROM events e
+         LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
+         WHERE e.kind = ANY($1)
+         ORDER BY e.id ASC",
+    )
+    .bind(kinds)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(event_from_row).collect())
+}
