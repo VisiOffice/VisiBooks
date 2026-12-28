@@ -1402,3 +1402,78 @@ async fn reverts_agent_session_run_including_inventory_and_existing_entry_match(
         "posted"
     );
 }
+
+// ── Review: run ownership and idempotent replays ──
+
+#[tokio::test]
+async fn another_agent_key_cannot_write_into_a_run_it_does_not_own() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let f = setup_fixture(&app).await;
+    let (agent_a, _) = app
+        .agent(f.company, &f.owner, &[Permission::Read, Permission::Prepare])
+        .await;
+    let (agent_b, _) = app
+        .agent(f.company, &f.owner, &[Permission::Read, Permission::Prepare])
+        .await;
+    let opened = TestApp::ok(
+        app.run(&agent_a, f.company, "agent_session.open", json!({ "agent": "claude" }))
+            .await,
+    );
+    let session_id: Uuid = opened["session"]["id"].as_str().unwrap().parse().unwrap();
+
+    assert_eq!(
+        code(
+            app.run_in_run(
+                &agent_b,
+                f.company,
+                "contact.create",
+                json!({ "name": "Juniper Hauling", "contact_type": "vendor" }),
+                session_id,
+            )
+            .await
+        ),
+        "run_not_owned"
+    );
+    TestApp::ok(
+        app.run_in_run(
+            &agent_a,
+            f.company,
+            "contact.create",
+            json!({ "name": "Juniper Hauling", "contact_type": "vendor" }),
+            session_id,
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn idempotent_replay_keeps_the_run_id() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let f = setup_fixture(&app).await;
+    let (agent, raw_key) = app
+        .agent(f.company, &f.owner, &[Permission::Read, Permission::Prepare])
+        .await;
+    let opened = TestApp::ok(
+        app.run(&agent, f.company, "agent_session.open", json!({ "agent": "claude" }))
+            .await,
+    );
+    let session_id: Uuid = opened["session"]["id"].as_str().unwrap().parse().unwrap();
+    let body = json!({
+        "input": { "name": "Bramble Freight", "contact_type": "vendor" },
+        "run_id": session_id,
+        "idempotency_key": "review-285-replay"
+    });
+
+    let (st1, first) = rest_command(&app, &raw_key, f.company, "contact.create", body.clone(), None).await;
+    assert_eq!(st1, StatusCode::OK, "{first}");
+    assert_eq!(first["run_id"], json!(session_id));
+
+    let (st2, replay) = rest_command(&app, &raw_key, f.company, "contact.create", body, None).await;
+    assert_eq!(st2, StatusCode::OK, "{replay}");
+    assert_eq!(replay["run_id"], json!(session_id), "{replay}");
+    assert_eq!(replay["contact"]["id"], first["contact"]["id"], "{replay}");
+}
