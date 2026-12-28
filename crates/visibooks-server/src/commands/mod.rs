@@ -187,6 +187,7 @@ impl CommandError {
             CommandError::NotEntitled(_) => "not_entitled",
             CommandError::EntitlementUnavailable => "entitlement_unavailable",
             CommandError::OrganisationsUnavailable => "organisations_unavailable",
+            CommandError::Internal(err) if visibooks_store::is_statement_timeout_anyhow(err) => "statement_timeout",
             CommandError::Internal(_) => "internal",
         }
     }
@@ -208,6 +209,9 @@ impl CommandError {
             | CommandError::NotEntitled(_) => StatusCode::FORBIDDEN,
             CommandError::EntitlementUnavailable | CommandError::OrganisationsUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
+            }
+            CommandError::Internal(err) if visibooks_store::is_statement_timeout_anyhow(err) => {
+                StatusCode::GATEWAY_TIMEOUT
             }
             CommandError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }

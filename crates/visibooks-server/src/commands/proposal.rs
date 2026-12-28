@@ -428,7 +428,7 @@ async fn prepare_closing_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Prepar
             active: a.active,
         })
         .collect();
-    let posted_lines = reports::posted_lines_as_of(&mut cx.tx, input.close_date, None).await?;
+    let posted_lines = reports::posted_totals_as_of(&mut cx.tx, input.close_date, None).await?;
     let tb = ledger::trial_balance(&posted_lines, &tb_accounts, input.close_date)
         .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))?;
 

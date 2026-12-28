@@ -107,8 +107,13 @@ async fn create(cx: &mut Cx<'_>, _input: CreateInput) -> Result<Value, CommandEr
     let limits = ExportLimits::DEFAULT;
 
     // Capture the entire ledger snapshot and live report outputs inside ONE
-    // REPEATABLE READ, READ ONLY transaction scoped to this company.
-    let mut snap_tx = cx.store.begin_repeatable_read_only(cx.company_id).await?;
+    // REPEATABLE READ, READ ONLY transaction scoped to this company, using the
+    // long-running timeout budget so large exports are not cut short by the
+    // ordinary request statement timeout.
+    let mut snap_tx = cx
+        .store
+        .begin_repeatable_read_only_with_timeout(cx.company_id, cx.state.http_timeouts.long_running)
+        .await?;
     let loaded = match store::load_snapshot(&mut snap_tx, cx.company_id, limits).await {
         Ok(loaded) => loaded,
         Err(SnapshotLoadError::TooLarge(msg)) => {
@@ -132,25 +137,41 @@ async fn create(cx: &mut Cx<'_>, _input: CreateInput) -> Result<Value, CommandEr
     let (live_tb, live_gl) = live_reports?;
 
     let export_id = new_id();
-    let built = ledger_export::build_export_files(
-        export_id,
-        &loaded.snapshot,
-        &live_tb,
-        &live_gl,
-        cx.now,
-        &loaded.database_snapshot,
-        limits,
-    )
-    .map_err(|e| match e {
-        LedgerExportError::TooLarge(msg) => CommandError::refused("export_too_large", msg),
-        LedgerExportError::IntegrityMismatch(msg) => CommandError::refused("export_integrity_mismatch", msg),
-    })?;
+    let now = cx.now;
+    let database_snapshot = loaded.database_snapshot.clone();
+    let snapshot = loaded.snapshot;
+    let (as_of_built, filename, row_counts, uncompressed_bytes_usize, zip_bytes, sha256) =
+        tokio::task::spawn_blocking(move || -> Result<_, CommandError> {
+            let built = ledger_export::build_export_files(
+                export_id,
+                &snapshot,
+                &live_tb,
+                &live_gl,
+                now,
+                &database_snapshot,
+                limits,
+            )
+            .map_err(|e| match e {
+                LedgerExportError::TooLarge(msg) => CommandError::refused("export_too_large", msg),
+                LedgerExportError::IntegrityMismatch(msg) => CommandError::refused("export_integrity_mismatch", msg),
+            })?;
+            let zip_bytes = pack_zip(&built.files).map_err(CommandError::Internal)?;
+            let sha256 = hex::encode(Sha256::digest(&zip_bytes));
+            Ok((
+                built.as_of,
+                built.filename,
+                built.row_counts,
+                built.uncompressed_bytes,
+                zip_bytes,
+                sha256,
+            ))
+        })
+        .await
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("ledger export worker panicked: {e}")))??;
 
-    let zip_bytes = pack_zip(&built.files).map_err(CommandError::Internal)?;
-    let sha256 = hex::encode(Sha256::digest(&zip_bytes));
     let byte_size =
         i64::try_from(zip_bytes.len()).map_err(|_| CommandError::Invalid("archive size overflow".into()))?;
-    let uncompressed_bytes = i64::try_from(built.uncompressed_bytes)
+    let uncompressed_bytes = i64::try_from(uncompressed_bytes_usize)
         .map_err(|_| CommandError::Invalid("uncompressed size overflow".into()))?;
 
     // Recheck authorization on cx.tx (READ COMMITTED) after snapshot
@@ -177,14 +198,14 @@ async fn create(cx: &mut Cx<'_>, _input: CreateInput) -> Result<Value, CommandEr
             id: export_id,
             format_version: FORMAT_VERSION as i32,
             snapshot_at: cx.now,
-            as_of: built.as_of,
+            as_of: as_of_built,
             database_snapshot: &loaded.database_snapshot,
-            filename: &built.filename,
+            filename: &filename,
             blob_key: &blob_key,
             sha256: &sha256,
             byte_size,
             uncompressed_bytes,
-            row_counts: &built.row_counts,
+            row_counts: &row_counts,
             created_by,
         },
         cx.now,

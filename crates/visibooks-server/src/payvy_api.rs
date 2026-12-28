@@ -188,23 +188,15 @@ impl FromRequestParts<AppState> for PayvyAuth {
         }
 
         let now = (state.clock)();
-        let mut tx = state
-            .store
-            .begin_unscoped()
-            .await
-            .map_err(|e| map_command_error(&CommandError::Internal(e)))?;
-
-        let found = access::agent_key_by_hash(&mut tx, &auth::hash_key(raw_key))
+        let found = access::agent_key_by_hash_pool(state.store.pool(), &auth::hash_key(raw_key))
             .await
             .map_err(|e| map_command_error(&CommandError::Internal(e)))?;
 
         let Some(key) = found else {
-            tx.rollback().await.ok();
             return Err(unauthorized());
         };
 
         if let Err(auth_err) = check_agent_key_active(key.revoked_at, key.paused_at, key.expires_at, now) {
-            tx.rollback().await.ok();
             return Err(match auth_err {
                 AgentKeyAuthError::Revoked | AgentKeyAuthError::Expired => {
                     payvy_code_error(PayvyErrorCode::Unauthorized, "Invalid or expired API key")
@@ -216,7 +208,6 @@ impl FromRequestParts<AppState> for PayvyAuth {
         if let Some(entity_hint) = extract_entity_hint(&parts.headers, parts.uri.query()) {
             let matches_bound = Uuid::parse_str(&entity_hint).is_ok_and(|id| id == key.company_id);
             if !matches_bound {
-                tx.rollback().await.ok();
                 return Err(payvy_code_error(
                     PayvyErrorCode::EntityNotGranted,
                     "API key has no access to this entity",
@@ -224,12 +215,11 @@ impl FromRequestParts<AppState> for PayvyAuth {
             }
         }
 
-        access::touch_agent_key_last_used(&mut tx, key.id, now)
-            .await
-            .map_err(|e| map_command_error(&CommandError::Internal(e)))?;
-        tx.commit()
-            .await
-            .map_err(|e| map_command_error(&CommandError::from(e)))?;
+        if access::agent_key_needs_last_used_touch(key.last_used_at, now) {
+            access::touch_agent_key_last_used_pool(state.store.pool(), key.id, now)
+                .await
+                .map_err(|e| map_command_error(&CommandError::Internal(e)))?;
+        }
 
         Ok(PayvyAuth {
             company_id: key.company_id,

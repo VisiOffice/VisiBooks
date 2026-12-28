@@ -988,3 +988,80 @@ pub async fn create_multi_company_agent_key(
     grant_agent_key_companies(tx, key.id, granted_company_ids, now).await?;
     Ok(key)
 }
+
+/// Minimum interval between writes to `agent_keys.last_used_at`.
+pub const AGENT_KEY_TOUCH_INTERVAL: chrono::Duration = chrono::Duration::minutes(1);
+
+/// Returns `true` when `last_used_at` is unset or older than
+/// [`AGENT_KEY_TOUCH_INTERVAL`] relative to `now`, matching the SQL guard in
+/// [`touch_agent_key_last_used`].
+pub fn agent_key_needs_last_used_touch(last_used_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_used_at.is_none_or(|prev| prev < now - AGENT_KEY_TOUCH_INTERVAL)
+}
+
+/// Looks up an agent key by its SHA-256 hash directly on the pool without
+/// opening an explicit transaction.
+pub async fn agent_key_by_hash_pool(pool: &sqlx::PgPool, key_hash: &[u8]) -> anyhow::Result<Option<AgentKey>> {
+    let sql = format!("SELECT {AGENT_KEY_COLS} FROM agent_keys WHERE key_hash = $1");
+    let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_hash)
+        .fetch_optional(pool)
+        .await?;
+    Ok(r.as_ref().map(agent_key))
+}
+
+/// Updates `agent_keys.last_used_at` directly on the pool without an explicit
+/// transaction, guarded so at most one write occurs per key per minute.
+pub async fn touch_agent_key_last_used_pool(
+    pool: &sqlx::PgPool,
+    key_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE agent_keys SET last_used_at = $2
+         WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < $2 - interval '1 minute')",
+    )
+    .bind(key_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Looks up an existing person by `(issuer, subject)` directly on the pool
+/// without opening a transaction (fast path for authenticated requests whose
+/// profile fields have not changed).
+pub async fn find_person_by_subject_pool(
+    pool: &sqlx::PgPool,
+    issuer: &str,
+    subject: &str,
+) -> anyhow::Result<Option<Person>> {
+    let r = sqlx::query(
+        "SELECT id, issuer, subject, email, name
+         FROM people
+         WHERE issuer = $1 AND subject = $2",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_optional(pool)
+    .await?;
+    Ok(r.as_ref().map(person))
+}
+
+/// Returns the company IDs explicitly granted to `agent_key_id` directly on
+/// the pool without opening an explicit transaction.
+pub async fn list_agent_key_granted_company_ids_pool(
+    pool: &sqlx::PgPool,
+    agent_key_id: Uuid,
+) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query_scalar::<_, Uuid>(
+        "SELECT granted_company_id
+         FROM agent_key_entity_grants
+         WHERE agent_key_id = $1
+         ORDER BY granted_company_id ASC",
+    )
+    .bind(agent_key_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

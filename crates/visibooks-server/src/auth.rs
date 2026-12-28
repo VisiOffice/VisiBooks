@@ -135,6 +135,27 @@ pub async fn resolve_identity(
     identity: &webauth::Identity,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ResolvedPerson> {
+    let trimmed_email = identity.email.trim();
+    let trimmed_name = identity.name.trim();
+    // Fast read-only path: avoids opening and committing a transaction on
+    // every authenticated request when the person already exists with matching
+    // profile fields.
+    if let Some(existing) =
+        access::find_person_by_subject_pool(store.pool(), &identity.issuer, &identity.subject).await?
+    {
+        let next_name = if trimmed_name.is_empty() {
+            existing.name.as_str()
+        } else {
+            trimmed_name
+        };
+        if existing.email == trimmed_email && existing.name == next_name {
+            return Ok(ResolvedPerson {
+                person: existing,
+                outcome: access::PersonResolution::Existing,
+            });
+        }
+    }
+
     let mut tx = store.begin_unscoped().await?;
     match access::resolve_suite_person(
         &mut tx,
@@ -266,22 +287,15 @@ impl FromRequestParts<AppState> for Authenticated {
                 return Err(unauthorized());
             }
             let now = (state.clock)();
-            let mut tx = state
-                .store
-                .begin_unscoped()
-                .await
-                .map_err(|e| error_response(&e.into()))?;
-            let found = access::agent_key_by_hash(&mut tx, &hash_key(key))
+            let found = access::agent_key_by_hash_pool(state.store.pool(), &hash_key(key))
                 .await
                 .map_err(|e| error_response(&e.into()))?;
             let Some(k) = found else {
-                tx.rollback().await.ok();
                 return Err(unauthorized());
             };
             if let Err(auth_err) =
                 visibooks_domain::permissions::check_agent_key_active(k.revoked_at, k.paused_at, k.expires_at, now)
             {
-                tx.rollback().await.ok();
                 return Err((
                     StatusCode::FORBIDDEN,
                     Json(json!({
@@ -293,10 +307,11 @@ impl FromRequestParts<AppState> for Authenticated {
                 )
                     .into_response());
             }
-            access::touch_agent_key_last_used(&mut tx, k.id, now)
-                .await
-                .map_err(|e| error_response(&e.into()))?;
-            tx.commit().await.map_err(|e| error_response(&CommandError::from(e)))?;
+            if access::agent_key_needs_last_used_touch(k.last_used_at, now) {
+                access::touch_agent_key_last_used_pool(state.store.pool(), k.id, now)
+                    .await
+                    .map_err(|e| error_response(&e.into()))?;
+            }
             return Ok(Authenticated(Actor::Agent {
                 key_id: k.id,
                 company_id: k.company_id,

@@ -49,6 +49,38 @@ fn segment_filter_sql(type_param: u32, seg_param: u32) -> String {
     segment_filter_sql_for("jl", type_param, seg_param)
 }
 
+/// Shared WHERE clause for VisiBooks' single ledger-wide report inclusion rule
+/// (`status IN ('posted', 'reversed')` of every entry type, excluding drafts),
+/// parameterized by static bind positions (never user input).
+///
+/// Both line-level (`posted_lines_with_dimensions` / `posted_lines_as_of`) and
+/// aggregated (`posted_totals_in_range` / `posted_totals_as_of` /
+/// `posted_totals_as_of_by_entry_type` / `ledger_fingerprint_as_of`) queries
+/// call this builder so there is literally ONE inclusion predicate.
+fn posted_lines_where_sql(
+    to_param: u32,
+    from_param: u32,
+    seg_type_param: u32,
+    seg_param: u32,
+    contact_param: Option<u32>,
+    exclude_closing_param: Option<u32>,
+) -> String {
+    let seg_sql = segment_filter_sql(seg_type_param, seg_param);
+    let mut clauses = vec![
+        POSTED_LINES_INCLUSION_WHERE.to_owned(),
+        format!("je.entry_date <= ${to_param}"),
+        format!("(${from_param}::date IS NULL OR je.entry_date >= ${from_param})"),
+        seg_sql,
+    ];
+    if let Some(c) = contact_param {
+        clauses.push(format!("(${c}::uuid IS NULL OR je.contact_id = ${c})"));
+    }
+    if let Some(ec) = exclude_closing_param {
+        clauses.push(format!("(NOT ${ec}::boolean OR je.entry_type <> 'closing')"));
+    }
+    clauses.join("\n           AND ")
+}
+
 /// Optional segment filter for report line queries.
 ///
 /// Matches journal lines that have a `line_segments` assignment satisfying every
@@ -131,7 +163,7 @@ pub async fn posted_lines_with_dimensions(
     filter: ReportLineFilter,
     group_by_segment_type_id: Option<Uuid>,
 ) -> anyhow::Result<Vec<PostedLineWithDimensions>> {
-    let seg_sql = segment_filter_sql(2, 3);
+    let where_sql = posted_lines_where_sql(1, 6, 2, 3, Some(4), None);
     let sql = format!(
         "SELECT
              jl.id AS line_id,
@@ -147,11 +179,7 @@ pub async fn posted_lines_with_dimensions(
          LEFT JOIN line_segments gls
              ON gls.journal_line_id = jl.id
             AND gls.segment_type_id = $5
-         WHERE {POSTED_LINES_INCLUSION_WHERE}
-           AND je.entry_date <= $1
-           AND ($6::date IS NULL OR je.entry_date >= $6)
-           AND {seg_sql}
-           AND ($4::uuid IS NULL OR je.contact_id = $4)
+         WHERE {where_sql}
          ORDER BY je.entry_date ASC, je.id ASC, jl.position ASC, jl.id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -190,6 +218,179 @@ pub async fn posted_lines_with_dimensions(
             })
         })
         .collect()
+}
+
+/// Aggregated counterpart to [`posted_lines_as_of`]: sums posted and reversed
+/// journal lines per `(account_id, side)` inside Postgres using the exact same
+/// shared [`posted_lines_where_sql`] inclusion rule.
+///
+/// Returns synthetic [`PostedLine`] rows (at most two rows per active account —
+/// one for debit, one for credit — with `date = as_of`, `status = Posted`,
+/// `entry_type = Standard`) ready to pass directly into existing pure domain
+/// summary functions such as [`visibooks_domain::ledger::trial_balance`],
+/// [`visibooks_domain::ledger::balance_sheet`], and
+/// [`visibooks_domain::invariants::check_trial_balance_ties`].
+pub async fn posted_totals_as_of(
+    tx: &mut Tx,
+    as_of: NaiveDate,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<Vec<PostedLine>> {
+    posted_totals_in_range(tx, None, as_of, false, segment).await
+}
+
+/// Sums posted and reversed journal lines per `(account_id, side)` inside
+/// Postgres for `entry_date <= to` (and `entry_date >= from` when `from` is
+/// `Some`), optionally excluding `closing` entries, sharing the exact same
+/// [`posted_lines_where_sql`] inclusion rule as [`posted_lines_as_of`].
+///
+/// Ready to pass directly into [`visibooks_domain::ledger::trial_balance`],
+/// [`visibooks_domain::ledger::balance_sheet`], and
+/// [`visibooks_domain::ledger::profit_loss_totals`].
+pub async fn posted_totals_in_range(
+    tx: &mut Tx,
+    from: Option<NaiveDate>,
+    to: NaiveDate,
+    exclude_closing: bool,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<Vec<PostedLine>> {
+    let seg = segment.unwrap_or_default();
+    let where_sql = posted_lines_where_sql(1, 2, 3, 4, None, Some(5));
+    let sql = format!(
+        "SELECT
+             jl.account_id,
+             jl.side,
+             SUM(jl.amount_cents)::bigint AS amount_cents
+         {POSTED_LINES_FROM}
+         WHERE {where_sql}
+         GROUP BY jl.account_id, jl.side
+         ORDER BY jl.account_id ASC, jl.side ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(to)
+        .bind(from)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .bind(exclude_closing)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side =
+                Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+            Ok(PostedLine {
+                account_id: r.get("account_id"),
+                side,
+                amount: Cents(r.get("amount_cents")),
+                date: to,
+                status: EntryStatus::Posted,
+                entry_type: EntryType::Standard,
+            })
+        })
+        .collect()
+}
+
+/// Aggregated read grouped by `(account_id, side, entry_type)` using the exact
+/// same [`posted_lines_where_sql`] inclusion rule as [`posted_lines_as_of`].
+///
+/// Used by summary callers (such as `intercompany_balances_agree`) that need
+/// per-account totals while distinguishing `EntryType::Closing` lines on income
+/// accounts from balance-sheet lines.
+pub async fn posted_totals_as_of_by_entry_type(
+    tx: &mut Tx,
+    as_of: NaiveDate,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<Vec<PostedLine>> {
+    let seg = segment.unwrap_or_default();
+    let where_sql = posted_lines_where_sql(1, 2, 3, 4, None, None);
+    let sql = format!(
+        "SELECT
+             jl.account_id,
+             jl.side,
+             je.entry_type,
+             SUM(jl.amount_cents)::bigint AS amount_cents
+         {POSTED_LINES_FROM}
+         WHERE {where_sql}
+         GROUP BY jl.account_id, jl.side, je.entry_type
+         ORDER BY jl.account_id ASC, jl.side ASC, je.entry_type ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(as_of)
+        .bind(None::<NaiveDate>)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side =
+                Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+            let raw_type: &str = r.get("entry_type");
+            let entry_type = EntryType::parse(raw_type)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+            Ok(PostedLine {
+                account_id: r.get("account_id"),
+                side,
+                amount: Cents(r.get("amount_cents")),
+                date: as_of,
+                status: EntryStatus::Posted,
+                entry_type,
+            })
+        })
+        .collect()
+}
+
+/// Computes the deterministic SHA-256 `ledger_fingerprint` in Postgres over
+/// every eligible posted/reversed line on or before `as_of` (sharing
+/// [`posted_lines_where_sql`]), matching [`visibooks_domain::ledger::ledger_fingerprint`]
+/// bit-for-bit without streaming every line row to the server.
+pub async fn ledger_fingerprint_as_of(
+    tx: &mut Tx,
+    as_of: NaiveDate,
+    segment: Option<SegmentFilter>,
+) -> anyhow::Result<String> {
+    let seg = segment.unwrap_or_default();
+    let where_sql = posted_lines_where_sql(1, 2, 3, 4, None, None);
+    let sql = format!(
+        "SELECT encode(
+             sha256(
+                 convert_to(
+                     COALESCE(
+                         string_agg(
+                             jl.id::text
+                             || ':' || to_char(je.entry_date, 'YYYY-MM-DD')
+                             || ':' || jl.account_id::text
+                             || ':' || (CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END)::text
+                             || ':' || (CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END)::text
+                             || ':' || je.status
+                             || E'\\n',
+                             ''
+                             ORDER BY jl.id ASC, je.entry_date ASC, jl.account_id ASC,
+                                      (CASE WHEN jl.side = 'debit' THEN jl.amount_cents ELSE 0 END) ASC,
+                                      (CASE WHEN jl.side = 'credit' THEN jl.amount_cents ELSE 0 END) ASC,
+                                      je.status ASC
+                         ),
+                         ''
+                     ),
+                     'UTF8'
+                 )
+             ),
+             'hex'
+         ) AS fingerprint
+         {POSTED_LINES_FROM}
+         WHERE {where_sql}"
+    );
+    let fingerprint: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(as_of)
+        .bind(None::<NaiveDate>)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(fingerprint)
 }
 
 /// Filter parameters for range-bounded general ledger and account activity

@@ -12,7 +12,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::account::AccountSubType;
 use visibooks_domain::attachment::RecordType;
 use visibooks_domain::ledger::{
-    AccountTotals, AdjustmentLineAccount, EntryKind, EntrySource, EntryStatus, EntryType, Side, format_edit_version,
+    AccountTotals, AdjustmentLineAccount, EntryKind, EntrySource, EntryStatus, EntryType, JOURNAL_LIST_DEFAULT_LIMIT,
+    JOURNAL_LIST_MAX_LIMIT, JournalListCursor, Side, format_edit_version,
 };
 
 use crate::events::Event;
@@ -102,6 +103,16 @@ pub struct ListFilter {
     pub from: Option<NaiveDate>,
     pub to: Option<NaiveDate>,
     pub account_id: Option<Uuid>,
+    pub cursor: Option<JournalListCursor>,
+    pub limit: Option<usize>,
+}
+
+/// One page of journal entries returned by [`list_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalEntryPage {
+    pub entries: Vec<JournalEntryListItem>,
+    pub has_more: bool,
+    pub next_cursor: Option<JournalListCursor>,
 }
 
 pub struct NewJournalEntry<'a> {
@@ -215,8 +226,16 @@ fn line_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalLineRow> {
     })
 }
 
-/// Lists journal entries newest first, with per-entry totals and unique account summaries.
-pub async fn list(tx: &mut Tx, filter: ListFilter) -> anyhow::Result<Vec<JournalEntryListItem>> {
+/// Lists one keyset-paginated page of journal entries newest first
+/// (`ORDER BY entry_date DESC, created_at DESC, id DESC`), with per-entry
+/// totals, unique account summaries, and attachment counts hydrated only for
+/// the returned page.
+pub async fn list_page(tx: &mut Tx, filter: ListFilter) -> anyhow::Result<JournalEntryPage> {
+    let limit = filter
+        .limit
+        .unwrap_or(JOURNAL_LIST_DEFAULT_LIMIT)
+        .clamp(1, JOURNAL_LIST_MAX_LIMIT);
+    let fetch_limit = (limit as i64).saturating_add(1);
     let sql = format!(
         "SELECT {ENTRY_COLS}
          FROM journal_entries je
@@ -227,18 +246,53 @@ pub async fn list(tx: &mut Tx, filter: ListFilter) -> anyhow::Result<Vec<Journal
                SELECT 1 FROM journal_lines jl
                WHERE jl.journal_entry_id = je.id AND jl.account_id = $4
            ))
-         ORDER BY je.entry_date DESC, je.created_at DESC, je.id DESC"
+           AND (
+               $5::date IS NULL
+               OR (je.entry_date, je.created_at, je.id) < ($5, $6, $7)
+           )
+         ORDER BY je.entry_date DESC, je.created_at DESC, je.id DESC
+         LIMIT $8"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(filter.status.map(EntryStatus::as_str))
         .bind(filter.from)
         .bind(filter.to)
         .bind(filter.account_id)
+        .bind(filter.cursor.map(|c| c.entry_date))
+        .bind(filter.cursor.map(|c| c.created_at))
+        .bind(filter.cursor.map(|c| c.id))
+        .bind(fetch_limit)
         .fetch_all(&mut **tx)
         .await?;
 
-    let entries: Vec<JournalEntryRow> = rows.iter().map(entry_from_row).collect::<anyhow::Result<_>>()?;
-    hydrate_list_items(tx, entries).await
+    let mut entries: Vec<JournalEntryRow> = rows.iter().map(entry_from_row).collect::<anyhow::Result<_>>()?;
+    let has_more = entries.len() > limit;
+    if has_more {
+        entries.truncate(limit);
+    }
+    let next_cursor = has_more
+        .then(|| {
+            entries.last().map(|last| JournalListCursor {
+                entry_date: last.entry_date,
+                created_at: last.created_at,
+                id: last.id,
+            })
+        })
+        .flatten();
+
+    let hydrated = hydrate_list_items(tx, entries).await?;
+    Ok(JournalEntryPage {
+        entries: hydrated,
+        has_more,
+        next_cursor,
+    })
+}
+
+/// Lists journal entries newest first (bounded by [`ListFilter::limit`],
+/// defaulting to [`JOURNAL_LIST_DEFAULT_LIMIT`]), with per-entry totals and
+/// unique account summaries.
+pub async fn list(tx: &mut Tx, filter: ListFilter) -> anyhow::Result<Vec<JournalEntryListItem>> {
+    Ok(list_page(tx, filter).await?.entries)
 }
 
 /// Lists all journal entries originating from a given CSV upload in creation order.
