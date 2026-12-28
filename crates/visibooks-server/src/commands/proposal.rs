@@ -6,14 +6,19 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::AccountType;
+use visibooks_domain::business_context::{self as domain_bc, AnswerSource, BusinessContextStatus, MemoryScope};
 use visibooks_domain::categorization;
 use visibooks_domain::closing_entry::{self, ClosingError, ClosingSplit, FULL_PERCENT_THOUSANDTHS, SplitPercent};
 use visibooks_domain::ledger::{self, EntrySource, EntryType, TrialBalance, TrialBalanceAccount};
 use visibooks_domain::mutation_policy;
+use visibooks_domain::playbook as domain_playbook;
 use visibooks_domain::proposal::{self, ProposalError, ProposalKind, ProposalStatus};
 use visibooks_domain::rule::{
-    self as domain_rule, AmountMatch, PROPOSAL_PREVIEW_SAMPLE_LIMIT, RuleAction, RuleDefinition, SOURCE_AGENT_APPROVAL,
+    self as domain_rule, AmountMatch, ApprovedRowForRule, PROPOSAL_PREVIEW_SAMPLE_LIMIT, RuleAction, RuleDefinition,
+    SOURCE_AGENT_APPROVAL, SOURCE_APPROVAL_ALWAYS,
 };
+use visibooks_domain::segment::LineSegmentAssignment;
+use visibooks_store::business_contexts::{self, NewAnsweredContext};
 use visibooks_store::events::ActorKind;
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::proposals::{self, AgentProposalRow, NewProposal};
@@ -129,6 +134,9 @@ async fn prepare_for_kind(
         ProposalKind::Automation => prepare_automation(cx, payload).await.map(PreparedOutcome::Ready),
         ProposalKind::TransferLink => prepare_transfer_link(cx, payload).await.map(PreparedOutcome::Ready),
         ProposalKind::InvoicePost => prepare_invoice_post(cx, payload).await.map(PreparedOutcome::Ready),
+        ProposalKind::PlaybookRuling => Box::pin(prepare_playbook_ruling(cx, payload))
+            .await
+            .map(PreparedOutcome::Ready),
     }
 }
 
@@ -137,6 +145,7 @@ async fn prepare_for_kind(
 async fn execute_for_kind(
     cx: &mut Cx<'_>,
     proposal_id: Uuid,
+    proposed_by: Option<Uuid>,
     kind: ProposalKind,
     payload: Value,
     preview: Value,
@@ -148,6 +157,7 @@ async fn execute_for_kind(
         ProposalKind::Automation => execute_automation(cx, proposal_id, payload, &preview).await,
         ProposalKind::TransferLink => execute_transfer_link(cx, proposal_id, payload).await,
         ProposalKind::InvoicePost => execute_invoice_post(cx, payload).await,
+        ProposalKind::PlaybookRuling => Box::pin(execute_playbook_ruling(cx, proposal_id, proposed_by, payload)).await,
     }
 }
 
@@ -684,6 +694,10 @@ async fn get(cx: &mut Cx<'_>, input: GetInput) -> Result<Value, CommandError> {
 #[serde(deny_unknown_fields)]
 struct ApproveInput {
     id: Uuid,
+    #[serde(default)]
+    always_do_this: bool,
+    #[serde(default)]
+    rule: Option<rule_cmd::AlwaysRuleOverride>,
 }
 
 async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandError> {
@@ -696,6 +710,26 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
 
     let kind = ProposalKind::parse(&row.kind)
         .ok_or_else(|| proposal_err(ProposalError::UnsupportedKind { kind: row.kind.clone() }))?;
+
+    let wants_rule = input.always_do_this || input.rule.is_some();
+    let prepared_always_rule = if wants_rule {
+        if kind != ProposalKind::Categorization {
+            return Err(CommandError::refused(
+                "always_do_this_unsupported",
+                "always_do_this is only supported when approving a categorization proposal",
+            ));
+        }
+        Some(
+            Box::pin(prepare_always_rule_for_categorization(
+                cx,
+                &row.payload,
+                input.rule.as_ref(),
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let payload_sha256 = proposal::payload_sha256(&row.payload);
     let decision = match kind {
@@ -739,14 +773,59 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
     let stored_payload = row.payload.clone();
     let stored_preview = row.preview.clone();
     let proposal_id = row.id;
+    let proposed_by = row.proposed_by;
     let exec_res = cx
         .in_savepoint("proposal_execute", move |cx| {
-            Box::pin(execute_for_kind(cx, proposal_id, kind, stored_payload, stored_preview))
+            Box::pin(execute_for_kind(
+                cx,
+                proposal_id,
+                proposed_by,
+                kind,
+                stored_payload,
+                stored_preview,
+            ))
         })
         .await;
 
     let response = match exec_res {
-        Ok(output) => {
+        Ok(mut output) => {
+            let always_rule_outcome = if let Some(prep) = prepared_always_rule {
+                let reviewer_name = access::get_person(&mut cx.tx, reviewer_id).await?.map(|p| {
+                    let n = p.name.trim();
+                    if n.is_empty() { p.email } else { n.to_owned() }
+                });
+                let rule_evidence = json!({
+                    "origin": "proposal_approval",
+                    "proposal_id": row.id,
+                    "proposal_kind": row.kind,
+                    "approved_by": reviewer_id,
+                    "approved_by_name": reviewer_name,
+                    "mutation_decision_id": recorded_decision.id,
+                    "transaction_ids": output.result_fields.get("transaction_ids").cloned().unwrap_or_else(|| json!([])),
+                });
+                let outcome = Box::pin(rule_cmd::commit_always_rule_in_tx(
+                    cx,
+                    prep,
+                    SOURCE_APPROVAL_ALWAYS,
+                    reviewer_id,
+                    &rule_evidence,
+                ))
+                .await?;
+                output.result_fields.insert("rule_id".into(), json!(outcome.rule.id));
+                output
+                    .result_fields
+                    .insert("rule_version_id".into(), json!(outcome.version.id));
+                output
+                    .result_fields
+                    .insert("rule_version".into(), json!(outcome.version.version_number));
+                output
+                    .result_fields
+                    .insert("rule_action_taken".into(), json!(outcome.action_taken));
+                Some(outcome)
+            } else {
+                None
+            };
+
             let mut result_map = output.result_fields.clone();
             result_map.insert("payload_sha256".into(), json!(payload_sha256));
             result_map.insert("mutation_decision_id".into(), json!(recorded_decision.id));
@@ -773,7 +852,14 @@ async fn approve(cx: &mut Cx<'_>, input: ApproveInput) -> Result<Value, CommandE
             cx.emit("proposal.approved", Some(updated.id), Value::Object(event_map))
                 .await?;
 
-            Ok(json!({ "proposal": serialize_proposal(&updated) }))
+            let mut resp = Map::new();
+            resp.insert("proposal".into(), serialize_proposal(&updated));
+            if let Some(ar) = always_rule_outcome {
+                resp.insert("rule".into(), json!(ar.rule));
+                resp.insert("rule_version".into(), json!(ar.version));
+                resp.insert("rule_action_taken".into(), json!(ar.action_taken));
+            }
+            Ok(Value::Object(resp))
         }
         Err(CommandError::Internal(err)) => Err(CommandError::Internal(err)),
         Err(exec_err) => {
@@ -872,6 +958,8 @@ struct CategorizationItemInput {
     account_number: Option<String>,
     memo: Option<String>,
     contact_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<LineSegmentAssignment>,
 }
 
 #[derive(Deserialize)]
@@ -887,12 +975,44 @@ struct StoredCategorizationItem {
     account_id: Uuid,
     memo: Option<String>,
     contact_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<LineSegmentAssignment>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredCategorizationPayload {
     items: Vec<StoredCategorizationItem>,
+}
+
+async fn prepare_always_rule_for_categorization(
+    cx: &mut Cx<'_>,
+    payload: &Value,
+    override_opt: Option<&rule_cmd::AlwaysRuleOverride>,
+) -> Result<rule_cmd::PreparedAlwaysRule, CommandError> {
+    let parsed: StoredCategorizationPayload = parse(payload.clone())?;
+    let mut loaded_rows = Vec::with_capacity(parsed.items.len());
+    for item in &parsed.items {
+        if let Some(txn) = bank_transactions::get(&mut cx.tx, item.transaction_id).await? {
+            loaded_rows.push((txn, item));
+        }
+    }
+    let approved_rows: Vec<ApprovedRowForRule<'_>> = loaded_rows
+        .iter()
+        .map(|(txn, item)| ApprovedRowForRule {
+            description: txn.description.as_deref(),
+            amount_cents: txn.amount_cents,
+            feed_account_id: txn.feed_account_id,
+            account_id: Some(item.account_id),
+            contact_id: item.contact_id,
+            segments: &item.segments,
+        })
+        .collect();
+
+    let derived = domain_rule::derive_rule_from_approved_rows(&approved_rows)
+        .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    rule_cmd::prepare_always_rule_in_tx(cx, &derived, override_opt).await
 }
 
 async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedOutcome, CommandError> {
@@ -982,6 +1102,7 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
         let preview_acct_id = acct.id;
         let preview_memo = item.memo.clone();
         let preview_contact_id = item.contact_id;
+        let preview_segments = item.segments.clone();
 
         let preview_res = cx
             .in_preview_savepoint("proposal_cat_preview", move |cx| {
@@ -996,7 +1117,7 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
                             period_id: None,
                             memo: preview_memo,
                             contact_id: preview_contact_id,
-                            segments: Vec::new(),
+                            segments: preview_segments,
                             source: EntrySource::Import,
                             learn_merchant_memory: false,
                         },
@@ -1053,6 +1174,12 @@ async fn prepare_categorization(cx: &mut Cx<'_>, payload: Value) -> Result<Prepa
                 }
                 if let Some(cid) = item.contact_id {
                     stored_item.insert("contact_id".into(), json!(cid));
+                }
+                if !item.segments.is_empty() {
+                    stored_item.insert(
+                        "segments".into(),
+                        json!(domain_rule::canonical_segments(&item.segments)),
+                    );
                 }
                 stored_items.push(Value::Object(stored_item));
             }
@@ -1177,7 +1304,7 @@ async fn execute_categorization(
                 period_id: None,
                 memo: item.memo,
                 contact_id: item.contact_id,
-                segments: Vec::new(),
+                segments: item.segments,
                 source: EntrySource::Import,
                 learn_merchant_memory: true,
             },
@@ -1322,6 +1449,7 @@ async fn prepare_automation(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedP
         category_account_id: category_account.as_ref().map(|a| a.id),
         feed_account_id: feed_account.as_ref().map(|f| f.id),
         contact_id: input.contact_id,
+        segments: Vec::new(),
         active: true,
         auto_apply: true,
     };
@@ -1414,6 +1542,7 @@ async fn execute_automation(
         category_account_id: parsed.category_account_id,
         feed_account_id: parsed.feed_account_id,
         contact_id: parsed.contact_id,
+        segments: Vec::new(),
         active: true,
         auto_apply: true,
     };
@@ -1606,6 +1735,184 @@ async fn execute_invoice_post(cx: &mut Cx<'_>, payload: Value) -> Result<Executi
     result_fields.insert("invoice_number".into(), json!(outcome.invoice.invoice_number));
     result_fields.insert("journal_entry_id".into(), json!(outcome.journal_entry_id));
     result_fields.insert("total_cents".into(), json!(outcome.invoice.total_cents));
+
+    Ok(ExecutionOutput { result_fields })
+}
+
+// ── playbook_ruling (#277) ────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaybookRulingPayloadInput {
+    business_context_id: Uuid,
+    ruling: String,
+    #[serde(default)]
+    context_key: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPlaybookRulingPayload {
+    business_context_id: Uuid,
+    context_key: String,
+    #[serde(default)]
+    title: Option<String>,
+    ruling: String,
+}
+
+async fn prepare_playbook_ruling(cx: &mut Cx<'_>, payload: Value) -> Result<PreparedProposal, CommandError> {
+    let input: PlaybookRulingPayloadInput = parse(payload)?;
+    let bc = business_contexts::get(&mut cx.tx, input.business_context_id)
+        .await?
+        .ok_or(CommandError::NotFound("business_context"))?;
+
+    if bc.status != BusinessContextStatus::Answered || bc.answer_source != Some(AnswerSource::OwnerReview) {
+        return Err(CommandError::refused(
+            "business_context_not_answered",
+            "a playbook ruling can only be proposed after a person has answered the question",
+        ));
+    }
+
+    let ruling = domain_playbook::validate_playbook_ruling(&input.ruling)
+        .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+
+    let context_key = match input.context_key.as_deref() {
+        Some(raw) => {
+            domain_bc::validate_context_key(raw).map_err(|e| CommandError::refused(e.code(), e.to_string()))?
+        }
+        None => bc.context_key.clone(),
+    };
+    let title = match input.title.as_deref() {
+        Some(raw) => {
+            domain_bc::validate_title(Some(raw)).map_err(|e| CommandError::refused(e.code(), e.to_string()))?
+        }
+        None => bc.title.clone(),
+    };
+
+    let (topic_slug, topic_title) = domain_playbook::topic_for_context_key(&context_key);
+    let existing = business_contexts::find_answered_entity_by_key(&mut cx.tx, &context_key).await?;
+
+    let stored_payload = json!({
+        "business_context_id": bc.id,
+        "context_key": context_key,
+        "title": title,
+        "ruling": ruling,
+    });
+
+    let preview = json!({
+        "business_context_id": bc.id,
+        "context_key": context_key,
+        "topic": topic_slug,
+        "topic_title": topic_title,
+        "title": title,
+        "ruling": ruling,
+        "source_question": bc.question,
+        "source_answer": bc.answer,
+        "will_supersede_id": existing.as_ref().map(|r| r.id),
+        "will_supersede_answer": existing.as_ref().and_then(|r| r.answer.clone()),
+    });
+
+    let mut extra_event_fields = Map::new();
+    extra_event_fields.insert("business_context_id".into(), json!(bc.id));
+    extra_event_fields.insert("context_key".into(), json!(context_key));
+
+    Ok(PreparedProposal {
+        stored_kind: ProposalKind::PlaybookRuling,
+        stored_payload,
+        preview,
+        extra_response_fields: Map::new(),
+        extra_event_fields,
+    })
+}
+
+async fn execute_playbook_ruling(
+    cx: &mut Cx<'_>,
+    proposal_id: Uuid,
+    proposed_by: Option<Uuid>,
+    payload: Value,
+) -> Result<ExecutionOutput, CommandError> {
+    let reviewer_id = require_person_id(cx.actor, "proposal.approve")?;
+    let parsed: StoredPlaybookRulingPayload = parse(payload)?;
+
+    let source_bc = business_contexts::get(&mut cx.tx, parsed.business_context_id)
+        .await?
+        .ok_or(CommandError::NotFound("business_context"))?;
+
+    let reviewer_name = access::get_person(&mut cx.tx, reviewer_id)
+        .await?
+        .map(|p| {
+            let n = p.name.trim();
+            if n.is_empty() { p.email } else { n.to_owned() }
+        })
+        .unwrap_or_else(|| "owner".to_owned());
+
+    let source_note: String = format!(
+        "Accepted proposed playbook ruling (proposal {proposal_id}, question {}) by {reviewer_name}",
+        source_bc.id
+    )
+    .chars()
+    .take(domain_bc::SOURCE_NOTE_MAX)
+    .collect();
+
+    let resources_json = json!([
+        {
+            "type": "business_context",
+            "id": source_bc.id.to_string(),
+            "label": source_bc.context_key,
+        },
+        {
+            "type": "proposal",
+            "id": proposal_id.to_string(),
+            "label": "playbook_ruling",
+        },
+    ]);
+    let options_json = json!([]);
+
+    let (created, superseded_count) = business_contexts::create_answered(
+        &mut cx.tx,
+        NewAnsweredContext {
+            company_id: cx.company_id,
+            agent_key_id: proposed_by,
+            asked_by_person_id: source_bc.asked_by_person_id,
+            context_key: &parsed.context_key,
+            title: parsed.title.as_deref(),
+            question: &source_bc.question,
+            why_it_matters: source_bc.why_it_matters.as_deref(),
+            options: &options_json,
+            resources: &resources_json,
+            answer: &parsed.ruling,
+            memory_scope: MemoryScope::Entity,
+            answer_source: AnswerSource::OwnerReview,
+            source_note: Some(&source_note),
+            answered_by: Some(reviewer_id),
+            at: cx.now,
+        },
+    )
+    .await?;
+
+    cx.emit(
+        "business_context.ruling_accepted",
+        Some(created.id),
+        json!({
+            "business_context_id": created.id,
+            "source_business_context_id": source_bc.id,
+            "proposal_id": proposal_id,
+            "context_key": created.context_key,
+            "ruling": parsed.ruling,
+            "superseded_count": superseded_count,
+            "accepted_by": reviewer_id,
+        }),
+    )
+    .await?;
+
+    let mut result_fields = Map::new();
+    result_fields.insert("business_context_id".into(), json!(created.id));
+    result_fields.insert("source_business_context_id".into(), json!(source_bc.id));
+    result_fields.insert("context_key".into(), json!(created.context_key));
+    result_fields.insert("ruling".into(), json!(parsed.ruling));
+    result_fields.insert("superseded_count".into(), json!(superseded_count));
 
     Ok(ExecutionOutput { result_fields })
 }

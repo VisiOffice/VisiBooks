@@ -1611,6 +1611,8 @@ struct CategorizeTransactionItemInput {
     memo: Option<String>,
     #[serde(default)]
     contact_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<visibooks_domain::segment::LineSegmentAssignment>,
 }
 
 #[derive(Deserialize)]
@@ -1659,6 +1661,9 @@ fn adapt_categorize_transactions(args: Value, preview: bool) -> Result<Value, Co
             }
             if let Some(contact_id) = item.contact_id {
                 obj.insert("contact_id".into(), json!(contact_id));
+            }
+            if !item.segments.is_empty() {
+                obj.insert("segments".into(), json!(item.segments));
             }
             Value::Object(obj)
         })

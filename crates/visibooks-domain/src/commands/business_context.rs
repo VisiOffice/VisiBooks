@@ -20,11 +20,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "business_context.answer",
-        summary: "Answer a pending business context question as a person (default memory_scope once, answer_source owner_review). Entity-scope answers supersede earlier answered entity memory for the same key.",
+        summary: "Answer a pending business context question as a person (default memory_scope once, answer_source owner_review). Entity-scope answers supersede earlier answered entity memory for the same key. Pass always_do_this=true with rule details (or transaction resources) to also create or update a versioned categorization rule unless an active rule conflicts.",
         tier: RiskTier::Routine,
         person_only: true,
         permission: Permission::Post,
-        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","answer"],"properties":{"id":{"type":"string","format":"uuid"},"answer":{"type":"string","minLength":1},"memory_scope":{"type":["string","null"],"enum":["once","entity",null],"description":"Defaults to once."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id","answer"],"properties":{"id":{"type":"string","format":"uuid"},"answer":{"type":"string","minLength":1},"memory_scope":{"type":["string","null"],"enum":["once","entity",null],"description":"Defaults to once."},"always_do_this":{"type":"boolean","default":false,"description":"When answering a categorization question, also create or update a versioned categorization rule (refuses on conflict with an active rule)."},"rule":{"type":["object","null"],"additionalProperties":false,"description":"Rule parameters/overrides when always_do_this is true.","properties":{"name":{"type":"string","minLength":1,"maxLength":120},"description_pattern":{"type":"string","minLength":1,"maxLength":120},"rule_action":{"type":"string","enum":["categorize","ignore"]},"category_account_id":{"type":"string","format":"uuid"},"category_account_number":{"type":"string"},"amount_match":{"type":"string","enum":["any","equals","between"]},"amount_value_cents":{"type":["integer","null"],"minimum":0},"amount_max_cents":{"type":["integer","null"],"minimum":0},"feed_account_id":{"type":["string","null"],"format":"uuid"},"contact_id":{"type":["string","null"],"format":"uuid"},"segments":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["segment_type_id","segment_id"],"properties":{"segment_type_id":{"type":"string","format":"uuid"},"segment_id":{"type":"string","format":"uuid"}}}},"auto_apply":{"type":"boolean","default":true},"update_rule_id":{"type":"string","format":"uuid"}}}}}"#,
     },
     CommandSpec {
         name: "business_context.dismiss",
@@ -57,5 +57,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         person_only: false,
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"context_key":{"type":["string","null"]},"status":{"type":["string","null"],"enum":["pending","answered","dismissed","superseded",null]},"q":{"type":["string","null"],"description":"Case-insensitive search across question, answer, and context_key."},"limit":{"type":["integer","null"],"minimum":1,"maximum":200}}}"#,
+    },
+    CommandSpec {
+        name: "business_context.playbook",
+        summary: "Read the company's versioned playbook: a plain-sentence view over active owner rulings, active categorization rules, and automation policies grouped by topic, with source record and version links and readable revision history.",
+        tier: RiskTier::Read,
+        person_only: false,
+        permission: Permission::Read,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"topic":{"type":["string","null"],"description":"Optional topic filter (e.g. automation_policies, categorization, merchants, tax, general)."},"include_history":{"type":"boolean","default":true,"description":"Include chronological revision history across all playbook sources (default true)."},"history_limit":{"type":["integer","null"],"minimum":1,"maximum":200,"description":"Maximum number of history revisions to return (default 50, max 200)."}}}"#,
     },
 ];

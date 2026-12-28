@@ -710,6 +710,7 @@ async fn remember_reply_rule(
             category_account_id: Some(account_id),
             feed_account_id: prev.feed_account_id,
             contact_id: prev.contact_id,
+            segments: prev.segment_assignments(),
             active: true,
             auto_apply: true,
         };
@@ -759,6 +760,7 @@ async fn remember_reply_rule(
             category_account_id: Some(account_id),
             feed_account_id: None,
             contact_id: None,
+            segments: Vec::new(),
             active: true,
             auto_apply: true,
         };

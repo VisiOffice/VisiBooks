@@ -1,17 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::bank_transaction as domain_bt;
 use visibooks_domain::ledger::EntrySource;
 use visibooks_domain::rule::{
-    self as domain, AmountMatch, PREVIEW_LIMIT, RULE_TYPE_CATEGORIZATION, RuleAction, RuleDefinition, RuleError,
-    SOURCE_BOOKS_API,
+    self as domain, AmountMatch, DerivedRuleFromRows, PREVIEW_LIMIT, RULE_TYPE_CATEGORIZATION, RuleAction,
+    RuleDefinition, RuleError, SOURCE_BOOKS_API,
 };
+use visibooks_domain::segment::{self as domain_seg, LineSegmentAssignment, SegmentCheckLine, SegmentInfo};
 use visibooks_store::rules::{self, CategorizationRuleRow, ListRulesFilter, NewRuleVersion, RuleVersionRow};
-use visibooks_store::{accounts, bank_transactions, connections, contacts};
+use visibooks_store::{accounts, bank_transactions, connections, contacts, segments};
 
 use super::bank_transaction as bank_txn_cmd;
 use super::{CommandError, Cx, parse};
@@ -108,7 +109,48 @@ pub(crate) async fn validate_references(
     Ok(())
 }
 
-/// Shared creation path used by `rule.create` and `proposal.approve` (`automation`).
+/// Validates segment assignments attached to a categorization rule: every
+/// segment must exist, match its declared segment type, be unique per segment
+/// type, and not be closed.
+pub(crate) async fn validate_segments_for_rule(
+    cx: &mut Cx<'_>,
+    category_account_id: Option<Uuid>,
+    assignments: &[LineSegmentAssignment],
+) -> Result<(), CommandError> {
+    if assignments.is_empty() {
+        return Ok(());
+    }
+    let mut seg_infos: BTreeMap<Uuid, SegmentInfo> = BTreeMap::new();
+    let mut type_names: BTreeMap<Uuid, String> = BTreeMap::new();
+    for a in assignments {
+        if let Some(seg) = segments::get_segment_by_id(&mut cx.tx, a.segment_id).await? {
+            if !type_names.contains_key(&seg.segment_type_id)
+                && let Some(st) = segments::get_type_by_id(&mut cx.tx, seg.segment_type_id).await?
+            {
+                type_names.insert(st.id, st.name);
+            }
+            seg_infos.insert(
+                seg.id,
+                SegmentInfo {
+                    segment_type_id: seg.segment_type_id,
+                    segment_type_name: type_names.get(&seg.segment_type_id).cloned(),
+                    status: seg.status,
+                    name: Some(seg.name),
+                },
+            );
+        }
+    }
+    let check_lines = [SegmentCheckLine {
+        account_id: category_account_id.unwrap_or_else(Uuid::nil),
+        account_name: Some("rule".to_owned()),
+        segments: assignments.to_vec(),
+    }];
+    domain_seg::check_line_segments(&check_lines, &BTreeMap::new(), &seg_infos)
+        .map_err(|e| CommandError::refused(e.code(), e.to_string()))
+}
+
+/// Shared creation path used by `rule.create`, `proposal.approve` (`automation`
+/// and `always_do_this`), and `business_context.answer` (`always_do_this`).
 pub(crate) async fn create_rule_in_tx(
     cx: &mut Cx<'_>,
     def: &RuleDefinition,
@@ -118,6 +160,7 @@ pub(crate) async fn create_rule_in_tx(
 ) -> Result<(CategorizationRuleRow, RuleVersionRow), CommandError> {
     domain::validate_definition(def).map_err(rule_err)?;
     validate_references(cx, def.category_account_id, def.feed_account_id, def.contact_id).await?;
+    validate_segments_for_rule(cx, def.category_account_id, &def.segments).await?;
 
     let created = rules::create(&mut cx.tx, cx.company_id, def, cx.now).await?;
     let snap = domain::build_rule_snapshot(def);
@@ -220,6 +263,8 @@ struct CreateInput {
     category_account_id: Option<Uuid>,
     feed_account_id: Option<Uuid>,
     contact_id: Option<Uuid>,
+    #[serde(default)]
+    segments: Vec<LineSegmentAssignment>,
     active: Option<bool>,
     auto_apply: Option<bool>,
 }
@@ -239,6 +284,7 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
         category_account_id: input.category_account_id,
         feed_account_id: input.feed_account_id,
         contact_id: input.contact_id,
+        segments: domain::canonical_segments(&input.segments),
         active: input.active.unwrap_or(true),
         auto_apply: input.auto_apply.unwrap_or(false),
     };
@@ -271,6 +317,7 @@ struct UpdateInput {
     feed_account_id: Option<Option<Uuid>>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     contact_id: Option<Option<Uuid>>,
+    segments: Option<Vec<LineSegmentAssignment>>,
     active: Option<bool>,
     auto_apply: Option<bool>,
 }
@@ -316,6 +363,10 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
 
     let feed_account_id = input.feed_account_id.unwrap_or(before.feed_account_id);
     let contact_id = input.contact_id.unwrap_or(before.contact_id);
+    let rule_segments = match input.segments {
+        Some(segs) => domain::canonical_segments(&segs),
+        None => before_def.segments.clone(),
+    };
     let active = input.active.unwrap_or(before.active);
     let auto_apply = input.auto_apply.unwrap_or(before.auto_apply);
 
@@ -329,6 +380,7 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
         category_account_id,
         feed_account_id,
         contact_id,
+        segments: rule_segments,
         active,
         auto_apply,
     };
@@ -354,6 +406,9 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             .flatten(),
     )
     .await?;
+    if after_def.segments != before_def.segments {
+        validate_segments_for_rule(cx, after_def.category_account_id, &after_def.segments).await?;
+    }
 
     rules::update(&mut cx.tx, before.id, &after_def, cx.now)
         .await?
@@ -522,7 +577,7 @@ async fn apply_categorize_row(
             period_id: None,
             memo,
             contact_id: rule.contact_id,
-            segments: Vec::new(),
+            segments: rule.segment_assignments(),
             source: EntrySource::Import,
             learn_merchant_memory: true,
         },
@@ -699,4 +754,427 @@ async fn apply(cx: &mut Cx<'_>, input: ApplyInput) -> Result<Value, CommandError
         "successes": outcome.successes,
         "failures": outcome.failures,
     }))
+}
+
+// ── "Approve and always do this" shared rule upsert & conflict check (#277) ───
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AlwaysRuleOverride {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description_pattern: Option<String>,
+    #[serde(default)]
+    pub rule_action: Option<RuleAction>,
+    #[serde(default)]
+    pub category_account_id: Option<Uuid>,
+    #[serde(default)]
+    pub category_account_number: Option<String>,
+    #[serde(default)]
+    pub amount_match: Option<AmountMatch>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    pub amount_value_cents: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    pub amount_max_cents: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    pub feed_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    pub contact_id: Option<Option<Uuid>>,
+    #[serde(default)]
+    pub segments: Option<Vec<LineSegmentAssignment>>,
+    #[serde(default)]
+    pub auto_apply: Option<bool>,
+    #[serde(default)]
+    pub update_rule_id: Option<Uuid>,
+}
+
+/// Validated, conflict-checked categorization rule ready to create or update
+/// atomically once the approval/answer succeeds.
+pub(crate) struct PreparedAlwaysRule {
+    pub definition: RuleDefinition,
+    pub target_rule_id: Option<Uuid>,
+}
+
+/// Outcome of committing a [`PreparedAlwaysRule`].
+pub(crate) struct AlwaysRuleOutcome {
+    pub rule: CategorizationRuleRow,
+    pub version: RuleVersionRow,
+    pub action_taken: &'static str,
+}
+
+fn serialize_conflict_item(rule: &CategorizationRuleRow, reason: domain::RuleConflictReason) -> Value {
+    json!({
+        "rule_id": rule.id,
+        "rule_name": rule.name,
+        "rule_version": rule.rule_version,
+        "description_pattern": rule.description_pattern,
+        "rule_action": rule.rule_action,
+        "category_account_id": rule.category_account_id,
+        "category_account_number": rule.category_account_number,
+        "category_account_name": rule.category_account_name,
+        "amount_match": rule.amount_match,
+        "amount_value_cents": rule.amount_value_cents,
+        "amount_max_cents": rule.amount_max_cents,
+        "feed_account_id": rule.feed_account_id,
+        "feed_account_name": rule.feed_account_name,
+        "contact_id": rule.contact_id,
+        "contact_name": rule.contact_name,
+        "segments": rule.segments,
+        "reason": reason.as_str(),
+        "message": reason.description(),
+    })
+}
+
+/// Resolves, validates, and conflict-checks a categorization rule derived from
+/// approved rows (or an `ask_owner` categorization answer) before committing.
+///
+/// Refuses with HTTP 409 `rule_conflict` (carrying `conflicts: [...]`) whenever
+/// the candidate rule would conflict with any existing active rule.
+pub(crate) async fn prepare_always_rule_in_tx(
+    cx: &mut Cx<'_>,
+    derived: &DerivedRuleFromRows,
+    override_opt: Option<&AlwaysRuleOverride>,
+) -> Result<PreparedAlwaysRule, CommandError> {
+    let ov = override_opt;
+    let rule_action = ov.and_then(|o| o.rule_action).unwrap_or(RuleAction::Categorize);
+
+    // Resolve category account (supports override by ID or account number).
+    let (category_account_id, category_account_name) = match rule_action {
+        RuleAction::Ignore => {
+            if ov.is_some_and(|o| o.category_account_id.is_some() || o.category_account_number.is_some()) {
+                return Err(rule_err(RuleError::CategoryAccountNotAllowed));
+            }
+            (None, None)
+        }
+        RuleAction::Categorize => {
+            let explicit_id = ov.and_then(|o| o.category_account_id);
+            let explicit_num = ov.and_then(|o| o.category_account_number.as_deref());
+            match (explicit_id, explicit_num) {
+                (Some(_), Some(_)) => {
+                    return Err(CommandError::Invalid(
+                        "provide either rule.category_account_id or rule.category_account_number, not both".into(),
+                    ));
+                }
+                (Some(id), None) => {
+                    let acct = accounts::get_by_id(&mut cx.tx, id).await?.ok_or_else(|| {
+                        CommandError::refused("account_not_found", format!("category account {id} not found"))
+                    })?;
+                    (Some(acct.id), Some(acct.name))
+                }
+                (None, Some(raw_num)) => {
+                    let num = raw_num.trim();
+                    if num.is_empty() {
+                        return Err(CommandError::Invalid(
+                            "rule.category_account_number cannot be blank".into(),
+                        ));
+                    }
+                    let acct = accounts::get_by_number(&mut cx.tx, num).await?.ok_or_else(|| {
+                        CommandError::refused("account_not_found", format!("category account {num} not found"))
+                    })?;
+                    (Some(acct.id), Some(acct.name))
+                }
+                (None, None) => match derived.category_account_id {
+                    Some(id) => {
+                        let acct = accounts::get_by_id(&mut cx.tx, id).await?.ok_or_else(|| {
+                            CommandError::refused("account_not_found", format!("category account {id} not found"))
+                        })?;
+                        (Some(acct.id), Some(acct.name))
+                    }
+                    None => return Err(rule_err(RuleError::CategoryAccountRequired)),
+                },
+            }
+        }
+    };
+
+    // Resolve description pattern.
+    let description_pattern = match ov.and_then(|o| o.description_pattern.as_deref()) {
+        Some(raw) => domain::validate_pattern(raw).map_err(rule_err)?,
+        None => match derived.description_pattern.as_deref() {
+            Some(pat) => domain::validate_pattern(pat).map_err(rule_err)?,
+            None => {
+                return Err(CommandError::refused(
+                    domain::RuleDerivationError::CannotDerivePattern.code(),
+                    domain::RuleDerivationError::CannotDerivePattern.to_string(),
+                ));
+            }
+        },
+    };
+
+    // Resolve amount match + bounds.
+    let explicit_amount =
+        ov.is_some_and(|o| o.amount_match.is_some() || o.amount_value_cents.is_some() || o.amount_max_cents.is_some());
+    let (amount_match, amount_value_cents, amount_max_cents) = if explicit_amount {
+        let am = ov.and_then(|o| o.amount_match).unwrap_or(derived.amount_match);
+        let val = match ov.and_then(|o| o.amount_value_cents) {
+            Some(v) => v.map(Cents),
+            None if am == AmountMatch::Any => None,
+            None => derived.amount_value_cents,
+        };
+        let max = match ov.and_then(|o| o.amount_max_cents) {
+            Some(v) => v.map(Cents),
+            None if am != AmountMatch::Between => None,
+            None => derived.amount_max_cents,
+        };
+        (am, val, max)
+    } else {
+        (
+            derived.amount_match,
+            derived.amount_value_cents,
+            derived.amount_max_cents,
+        )
+    };
+
+    let feed_account_id = ov.and_then(|o| o.feed_account_id).flatten();
+    let contact_id = match ov.and_then(|o| o.contact_id) {
+        Some(explicit) => explicit,
+        None => derived.contact_id,
+    };
+    let rule_segments = match ov.and_then(|o| o.segments.as_ref()) {
+        Some(segs) => domain::canonical_segments(segs),
+        None => domain::canonical_segments(&derived.segments),
+    };
+    let auto_apply = ov.and_then(|o| o.auto_apply).unwrap_or(true);
+    let name = match ov.and_then(|o| o.name.as_deref()) {
+        Some(raw) => domain::validate_name(raw).map_err(rule_err)?,
+        None => domain::default_rule_name(rule_action, &description_pattern, category_account_name.as_deref()),
+    };
+
+    let mut candidate = RuleDefinition {
+        name,
+        description_pattern,
+        rule_action,
+        amount_match,
+        amount_value_cents,
+        amount_max_cents,
+        category_account_id,
+        feed_account_id,
+        contact_id,
+        segments: rule_segments,
+        active: true,
+        auto_apply,
+    };
+
+    domain::validate_definition(&candidate).map_err(rule_err)?;
+    validate_references(
+        cx,
+        candidate.category_account_id,
+        candidate.feed_account_id,
+        candidate.contact_id,
+    )
+    .await?;
+    validate_segments_for_rule(cx, candidate.category_account_id, &candidate.segments).await?;
+
+    let explicit_update_id = ov.and_then(|o| o.update_rule_id);
+    let explicit_target = match explicit_update_id {
+        Some(id) => Some(
+            rules::get(&mut cx.tx, id)
+                .await?
+                .ok_or(CommandError::NotFound("rule"))?,
+        ),
+        None => None,
+    };
+
+    let active_rules = rules::list_active_oldest_first(&mut cx.tx).await?;
+    let mut conflicts: Vec<Value> = Vec::new();
+    for existing in &active_rules {
+        if explicit_update_id == Some(existing.id) {
+            continue;
+        }
+        let existing_def = existing.to_definition();
+        if let Some(reason) = domain::detect_rule_conflict(&existing_def, &candidate) {
+            conflicts.push(serialize_conflict_item(existing, reason));
+        }
+    }
+
+    if !conflicts.is_empty() {
+        let summary = if conflicts.len() == 1 {
+            let name = conflicts[0]["rule_name"].as_str().unwrap_or("existing rule");
+            let msg = conflicts[0]["message"]
+                .as_str()
+                .unwrap_or("conflicts with existing rule");
+            format!("cannot save rule: conflicts with active rule '{name}' ({msg})")
+        } else {
+            format!(
+                "cannot save rule: conflicts with {} existing active rules",
+                conflicts.len()
+            )
+        };
+        let mut extra = Map::new();
+        extra.insert("conflicts".into(), Value::Array(conflicts));
+        return Err(CommandError::ConflictWith {
+            code: "rule_conflict",
+            detail: summary,
+            extra,
+        });
+    }
+
+    // If an explicit update target was specified, update it; otherwise, if an
+    // existing active rule has the same pattern & feed scope (and did not
+    // conflict, so its target agrees), update that existing rule in place and
+    // widen its amount range if needed.
+    if let Some(target) = explicit_target {
+        return Ok(PreparedAlwaysRule {
+            definition: candidate,
+            target_rule_id: Some(target.id),
+        });
+    }
+
+    if let Some(compatible) = active_rules.iter().find(|r| {
+        r.description_pattern
+            .eq_ignore_ascii_case(&candidate.description_pattern)
+            && r.feed_account_id == candidate.feed_account_id
+            && r.rule_action == candidate.rule_action
+            && r.category_account_id == candidate.category_account_id
+            && domain::canonical_segments(&r.segment_assignments()) == domain::canonical_segments(&candidate.segments)
+            && !matches!((r.contact_id, candidate.contact_id), (Some(a), Some(b)) if a != b)
+    }) {
+        if !explicit_amount {
+            // A single approved row derives `Any` (one row doesn't establish a
+            // range), but widening an existing amount-limited rule to `Any`
+            // would match far more than was approved. Widen only to cover the
+            // approved rows' actual amounts.
+            let incoming = match (candidate.amount_match, derived.observed_amount_range) {
+                (AmountMatch::Any, Some((lo, hi))) if compatible.amount_match != AmountMatch::Any => {
+                    if lo == hi {
+                        (AmountMatch::Equals, Some(lo), None)
+                    } else {
+                        (AmountMatch::Between, Some(lo), Some(hi))
+                    }
+                }
+                _ => (
+                    candidate.amount_match,
+                    candidate.amount_value_cents,
+                    candidate.amount_max_cents,
+                ),
+            };
+            let (am, lo, hi) = domain::merge_amount_match(
+                (
+                    compatible.amount_match,
+                    compatible.amount_value_cents,
+                    compatible.amount_max_cents,
+                ),
+                incoming,
+            );
+            candidate.amount_match = am;
+            candidate.amount_value_cents = lo;
+            candidate.amount_max_cents = hi;
+        }
+        if candidate.contact_id.is_none() {
+            candidate.contact_id = compatible.contact_id;
+        }
+        if ov.and_then(|o| o.name.as_deref()).is_none() {
+            candidate.name = compatible.name.clone();
+        }
+        return Ok(PreparedAlwaysRule {
+            definition: candidate,
+            target_rule_id: Some(compatible.id),
+        });
+    }
+
+    Ok(PreparedAlwaysRule {
+        definition: candidate,
+        target_rule_id: None,
+    })
+}
+
+/// Persists a [`PreparedAlwaysRule`] (creating a new versioned rule or updating
+/// the resolved existing rule with a new immutable version carrying provenance).
+pub(crate) async fn commit_always_rule_in_tx(
+    cx: &mut Cx<'_>,
+    prepared: PreparedAlwaysRule,
+    source: &str,
+    person_id: Uuid,
+    evidence: &Value,
+) -> Result<AlwaysRuleOutcome, CommandError> {
+    if let Some(target_id) = prepared.target_rule_id {
+        let before = rules::get_for_update(&mut cx.tx, target_id)
+            .await?
+            .ok_or(CommandError::NotFound("rule"))?;
+        let before_def = before.to_definition();
+        if prepared.definition == before_def {
+            let version = match before.current_rule_version_id {
+                Some(vid) => rules::get_version(&mut cx.tx, vid)
+                    .await?
+                    .ok_or(CommandError::NotFound("rule_version"))?,
+                None => {
+                    let snap = domain::build_rule_snapshot(&prepared.definition);
+                    rules::capture_rule_version(
+                        &mut cx.tx,
+                        cx.company_id,
+                        NewRuleVersion {
+                            rule_id: before.id,
+                            definition_sha256: &snap.definition_sha256,
+                            snapshot: &snap.snapshot,
+                            evidence,
+                            source,
+                            created_by: Some(person_id),
+                        },
+                        cx.now,
+                    )
+                    .await?
+                    .version
+                }
+            };
+            return Ok(AlwaysRuleOutcome {
+                rule: before,
+                version,
+                action_taken: "unchanged",
+            });
+        }
+
+        rules::update(&mut cx.tx, before.id, &prepared.definition, cx.now)
+            .await?
+            .ok_or(CommandError::NotFound("rule"))?;
+
+        let snap = domain::build_rule_snapshot(&prepared.definition);
+        let captured = rules::capture_rule_version(
+            &mut cx.tx,
+            cx.company_id,
+            NewRuleVersion {
+                rule_id: before.id,
+                definition_sha256: &snap.definition_sha256,
+                snapshot: &snap.snapshot,
+                evidence,
+                source,
+                created_by: Some(person_id),
+            },
+            cx.now,
+        )
+        .await?;
+
+        let hydrated = rules::get(&mut cx.tx, before.id)
+            .await?
+            .ok_or(CommandError::NotFound("rule"))?;
+
+        cx.emit(
+            "rule.updated",
+            Some(hydrated.id),
+            json!({
+                "rule_id": hydrated.id,
+                "rule_version_id": captured.version.id,
+                "rule_version": captured.version.version_number,
+                "version_created": captured.created,
+                "definition_sha256": captured.version.definition_sha256,
+                "source": source,
+                "evidence": evidence,
+                "active": hydrated.active,
+                "auto_apply": hydrated.auto_apply,
+            }),
+        )
+        .await?;
+
+        return Ok(AlwaysRuleOutcome {
+            rule: hydrated,
+            version: captured.version,
+            action_taken: "updated",
+        });
+    }
+
+    let (rule, version) = create_rule_in_tx(cx, &prepared.definition, source, Some(person_id), evidence).await?;
+    Ok(AlwaysRuleOutcome {
+        rule,
+        version,
+        action_taken: "created",
+    })
 }

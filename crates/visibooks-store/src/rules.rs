@@ -4,20 +4,34 @@
 //! row-level security. Rule versions are append-only and row-locked on the
 //! parent rule row during capture.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
-use visibooks_domain::rule::{AmountMatch, RuleAction, RuleDefinition};
+use visibooks_domain::rule::{AmountMatch, RuleAction, RuleDefinition, canonical_segments, is_equivalent_definition};
 use visibooks_domain::search::like_substring_pattern;
+use visibooks_domain::segment::LineSegmentAssignment;
 
 use crate::import::UpsertOutcome;
 use crate::{Tx, new_id};
 
+/// Hydrated segment assignment attached to a categorization rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleSegmentRow {
+    pub segment_type_id: Uuid,
+    pub segment_type_name: String,
+    pub segment_type_code: String,
+    pub segment_id: Uuid,
+    pub segment_name: String,
+    pub segment_code: String,
+}
+
 /// Hydrated categorization rule row joined with its category account, feed
-/// account, optional contact, and latest rule version number.
+/// account, optional contact, segments, and current rule version + provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CategorizationRuleRow {
     pub id: Uuid,
@@ -34,16 +48,32 @@ pub struct CategorizationRuleRow {
     pub feed_account_name: Option<String>,
     pub contact_id: Option<Uuid>,
     pub contact_name: Option<String>,
+    pub segments: Vec<RuleSegmentRow>,
     pub active: bool,
     pub auto_apply: bool,
     pub applied_count: i32,
     pub current_rule_version_id: Option<Uuid>,
     pub rule_version: Option<i32>,
+    pub definition_sha256: Option<String>,
+    pub source: Option<String>,
+    pub created_by: Option<Uuid>,
+    pub created_by_name: Option<String>,
+    pub provenance: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl CategorizationRuleRow {
+    pub fn segment_assignments(&self) -> Vec<LineSegmentAssignment> {
+        self.segments
+            .iter()
+            .map(|s| LineSegmentAssignment {
+                segment_type_id: s.segment_type_id,
+                segment_id: s.segment_id,
+            })
+            .collect()
+    }
+
     pub fn to_definition(&self) -> RuleDefinition {
         RuleDefinition {
             name: self.name.clone(),
@@ -55,10 +85,28 @@ impl CategorizationRuleRow {
             category_account_id: self.category_account_id,
             feed_account_id: self.feed_account_id,
             contact_id: self.contact_id,
+            segments: self.segment_assignments(),
             active: self.active,
             auto_apply: self.auto_apply,
         }
     }
+}
+
+/// One historical rule version across the company, joined with its parent rule
+/// name and creator name (for playbook history).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleVersionHistoryRow {
+    pub id: Uuid,
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub version_number: i32,
+    pub definition_sha256: String,
+    pub snapshot: Value,
+    pub evidence: Value,
+    pub source: String,
+    pub created_by: Option<Uuid>,
+    pub created_by_name: Option<String>,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Immutable content-addressed rule version row.
@@ -145,13 +193,19 @@ const RULE_SELECT: &str = "SELECT r.id,
          r.applied_count,
          r.current_rule_version_id,
          rv.version_number AS rule_version,
+         rv.definition_sha256 AS definition_sha256,
+         rv.source AS version_source,
+         rv.created_by AS version_created_by,
+         COALESCE(NULLIF(btrim(rvp.name), ''), NULLIF(btrim(rvp.email), '')) AS version_created_by_name,
+         COALESCE(rv.evidence, '{}'::jsonb) AS version_evidence,
          r.created_at,
          r.updated_at
      FROM categorization_rules r
      LEFT JOIN accounts a ON a.id = r.category_account_id
      LEFT JOIN feed_accounts fa ON fa.id = r.feed_account_id
      LEFT JOIN contacts ct ON ct.id = r.contact_id
-     LEFT JOIN rule_versions rv ON rv.id = r.current_rule_version_id";
+     LEFT JOIN rule_versions rv ON rv.id = r.current_rule_version_id
+     LEFT JOIN people rvp ON rvp.id = rv.created_by";
 
 const VERSION_SELECT: &str = "SELECT v.id,
          v.rule_id,
@@ -190,14 +244,103 @@ fn rule_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<CategorizationRule
         feed_account_name: r.get("feed_account_name"),
         contact_id: r.get("contact_id"),
         contact_name: r.get("contact_name"),
+        segments: Vec::new(),
         active: r.get("active"),
         auto_apply: r.get("auto_apply"),
         applied_count: r.get("applied_count"),
         current_rule_version_id: r.get("current_rule_version_id"),
         rule_version: r.get("rule_version"),
+        definition_sha256: r.get("definition_sha256"),
+        source: r.get("version_source"),
+        created_by: r.get("version_created_by"),
+        created_by_name: r.get("version_created_by_name"),
+        provenance: r.get("version_evidence"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
+}
+
+async fn list_segments_for_rules(
+    tx: &mut Tx,
+    rule_ids: &[Uuid],
+) -> anyhow::Result<BTreeMap<Uuid, Vec<RuleSegmentRow>>> {
+    if rule_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT rs.rule_id,
+                rs.segment_type_id,
+                st.name AS segment_type_name,
+                st.code AS segment_type_code,
+                rs.segment_id,
+                s.name AS segment_name,
+                s.code AS segment_code
+         FROM categorization_rule_segments rs
+         JOIN segment_types st ON st.id = rs.segment_type_id
+         JOIN segments s ON s.id = rs.segment_id
+         WHERE rs.rule_id = ANY($1)
+         ORDER BY st.position ASC, st.name ASC, rs.id ASC",
+    )
+    .bind(rule_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut by_rule: BTreeMap<Uuid, Vec<RuleSegmentRow>> = BTreeMap::new();
+    for r in rows {
+        let rule_id: Uuid = r.get("rule_id");
+        by_rule.entry(rule_id).or_default().push(RuleSegmentRow {
+            segment_type_id: r.get("segment_type_id"),
+            segment_type_name: r.get("segment_type_name"),
+            segment_type_code: r.get("segment_type_code"),
+            segment_id: r.get("segment_id"),
+            segment_name: r.get("segment_name"),
+            segment_code: r.get("segment_code"),
+        });
+    }
+    Ok(by_rule)
+}
+
+async fn attach_segments(tx: &mut Tx, rules: &mut [CategorizationRuleRow]) -> anyhow::Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = rules.iter().map(|r| r.id).collect();
+    let mut by_rule = list_segments_for_rules(tx, &ids).await?;
+    for r in rules.iter_mut() {
+        if let Some(segs) = by_rule.remove(&r.id) {
+            r.segments = segs;
+        }
+    }
+    Ok(())
+}
+
+async fn replace_rule_segments(
+    tx: &mut Tx,
+    company_id: Uuid,
+    rule_id: Uuid,
+    segments: &[LineSegmentAssignment],
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM categorization_rule_segments WHERE rule_id = $1")
+        .bind(rule_id)
+        .execute(&mut **tx)
+        .await?;
+    for seg in canonical_segments(segments) {
+        sqlx::query(
+            "INSERT INTO categorization_rule_segments (
+                 id, company_id, rule_id, segment_type_id, segment_id, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(new_id())
+        .bind(company_id)
+        .bind(rule_id)
+        .bind(seg.segment_type_id)
+        .bind(seg.segment_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 fn version_from_row(r: &sqlx::postgres::PgRow) -> RuleVersionRow {
@@ -221,7 +364,11 @@ pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<CategorizationR
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?;
-    row.as_ref().map(rule_from_row).transpose()
+    let Some(mut rule) = row.as_ref().map(rule_from_row).transpose()? else {
+        return Ok(None);
+    };
+    attach_segments(tx, std::slice::from_mut(&mut rule)).await?;
+    Ok(Some(rule))
 }
 
 /// Locks the rule row (`FOR UPDATE`) and returns the hydrated rule.
@@ -252,7 +399,9 @@ pub async fn list(tx: &mut Tx, filter: &ListRulesFilter) -> anyhow::Result<Vec<C
         .bind(filter.feed_account_id)
         .fetch_all(&mut **tx)
         .await?;
-    rows.iter().map(rule_from_row).collect()
+    let mut out: Vec<CategorizationRuleRow> = rows.iter().map(rule_from_row).collect::<anyhow::Result<_>>()?;
+    attach_segments(tx, &mut out).await?;
+    Ok(out)
 }
 
 /// Lists active `auto_apply` rules oldest-first, matching post-import automation order.
@@ -263,7 +412,23 @@ pub async fn list_auto_apply(tx: &mut Tx) -> anyhow::Result<Vec<CategorizationRu
          ORDER BY r.created_at ASC, r.id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
-    rows.iter().map(rule_from_row).collect()
+    let mut out: Vec<CategorizationRuleRow> = rows.iter().map(rule_from_row).collect::<anyhow::Result<_>>()?;
+    attach_segments(tx, &mut out).await?;
+    Ok(out)
+}
+
+/// Lists active categorization rules oldest-first (used by conflict checks and
+/// `business_context.playbook`).
+pub async fn list_active_oldest_first(tx: &mut Tx) -> anyhow::Result<Vec<CategorizationRuleRow>> {
+    let sql = format!(
+        "{RULE_SELECT}
+         WHERE r.active = true
+         ORDER BY r.created_at ASC, r.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
+    let mut out: Vec<CategorizationRuleRow> = rows.iter().map(rule_from_row).collect::<anyhow::Result<_>>()?;
+    attach_segments(tx, &mut out).await?;
+    Ok(out)
 }
 
 pub async fn create(
@@ -298,6 +463,10 @@ pub async fn create(
     .execute(&mut **tx)
     .await?;
 
+    if !def.segments.is_empty() {
+        replace_rule_segments(tx, company_id, id, &def.segments, now).await?;
+    }
+
     get(tx, id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("inserted categorization_rule {id} disappeared"))
@@ -309,7 +478,7 @@ pub async fn update(
     def: &RuleDefinition,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Option<CategorizationRuleRow>> {
-    let updated: Option<Uuid> = sqlx::query_scalar(
+    let updated: Option<(Uuid, Uuid)> = sqlx::query_as(
         "UPDATE categorization_rules
          SET name = $2,
              description_pattern = $3,
@@ -324,7 +493,7 @@ pub async fn update(
              auto_apply = $12,
              updated_at = $13
          WHERE id = $1
-         RETURNING id",
+         RETURNING id, company_id",
     )
     .bind(id)
     .bind(&def.name)
@@ -343,7 +512,10 @@ pub async fn update(
     .await?;
 
     match updated {
-        Some(rid) => get(tx, rid).await,
+        Some((rid, company_id)) => {
+            replace_rule_segments(tx, company_id, rid, &def.segments, now).await?;
+            get(tx, rid).await
+        }
         None => Ok(None),
     }
 }
@@ -532,33 +704,78 @@ pub async fn get_version_with_rule(tx: &mut Tx, version_id: Uuid) -> anyhow::Res
     }))
 }
 
+/// Lists every immutable rule version across the company oldest-first, joined
+/// with its rule name and creator name (used by `business_context.playbook` history).
+pub async fn list_all_versions_oldest_first(tx: &mut Tx) -> anyhow::Result<Vec<RuleVersionHistoryRow>> {
+    let rows = sqlx::query(
+        "SELECT v.id,
+                v.rule_id,
+                r.name AS rule_name,
+                v.version_number,
+                v.definition_sha256,
+                v.snapshot,
+                v.evidence,
+                v.source,
+                v.created_by,
+                COALESCE(NULLIF(btrim(p.name), ''), NULLIF(btrim(p.email), '')) AS created_by_name,
+                v.created_at
+         FROM rule_versions v
+         JOIN categorization_rules r ON r.id = v.rule_id
+         LEFT JOIN people p ON p.id = v.created_by
+         ORDER BY v.created_at ASC, v.id ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| RuleVersionHistoryRow {
+            id: r.get("id"),
+            rule_id: r.get("rule_id"),
+            rule_name: r.get("rule_name"),
+            version_number: r.get("version_number"),
+            definition_sha256: r.get("definition_sha256"),
+            snapshot: r.get("snapshot"),
+            evidence: r.get("evidence"),
+            source: r.get("source"),
+            created_by: r.get("created_by"),
+            created_by_name: r.get("created_by_name"),
+            created_at: r.get("created_at"),
+        })
+        .collect())
+}
+
 /// Returns the ID of an existing equivalent rule in the same company, if any.
 pub async fn find_equivalent(tx: &mut Tx, def: &RuleDefinition) -> anyhow::Result<Option<Uuid>> {
-    let row: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id
-         FROM categorization_rules
-         WHERE LOWER(description_pattern) = LOWER($1)
-           AND rule_action = $2
-           AND category_account_id IS NOT DISTINCT FROM $3
-           AND feed_account_id IS NOT DISTINCT FROM $4
-           AND contact_id IS NOT DISTINCT FROM $5
-           AND amount_match = $6
-           AND amount_value_cents IS NOT DISTINCT FROM $7
-           AND amount_max_cents IS NOT DISTINCT FROM $8
-         ORDER BY created_at ASC, id ASC
-         LIMIT 1",
-    )
-    .bind(&def.description_pattern)
-    .bind(def.rule_action.as_str())
-    .bind(def.category_account_id)
-    .bind(def.feed_account_id)
-    .bind(def.contact_id)
-    .bind(def.amount_match.as_str())
-    .bind(def.amount_value_cents.map(|c| c.0))
-    .bind(def.amount_max_cents.map(|c| c.0))
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(row)
+    let sql = format!(
+        "{RULE_SELECT}
+         WHERE LOWER(r.description_pattern) = LOWER($1)
+           AND r.rule_action = $2
+           AND r.category_account_id IS NOT DISTINCT FROM $3
+           AND r.feed_account_id IS NOT DISTINCT FROM $4
+           AND r.contact_id IS NOT DISTINCT FROM $5
+           AND r.amount_match = $6
+           AND r.amount_value_cents IS NOT DISTINCT FROM $7
+           AND r.amount_max_cents IS NOT DISTINCT FROM $8
+         ORDER BY r.created_at ASC, r.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&def.description_pattern)
+        .bind(def.rule_action.as_str())
+        .bind(def.category_account_id)
+        .bind(def.feed_account_id)
+        .bind(def.contact_id)
+        .bind(def.amount_match.as_str())
+        .bind(def.amount_value_cents.map(|c| c.0))
+        .bind(def.amount_max_cents.map(|c| c.0))
+        .fetch_all(&mut **tx)
+        .await?;
+    let mut candidates: Vec<CategorizationRuleRow> = rows.iter().map(rule_from_row).collect::<anyhow::Result<_>>()?;
+    attach_segments(tx, &mut candidates).await?;
+    Ok(candidates
+        .into_iter()
+        .find(|c| is_equivalent_definition(&c.to_definition(), def))
+        .map(|c| c.id))
 }
 
 /// Counts all pending imported transactions matching `def` and returns up to
@@ -834,5 +1051,7 @@ pub async fn list_active_with_contact(tx: &mut Tx) -> anyhow::Result<Vec<Categor
          ORDER BY r.applied_count DESC, r.created_at ASC, r.id ASC"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(&mut **tx).await?;
-    rows.iter().map(rule_from_row).collect()
+    let mut out: Vec<CategorizationRuleRow> = rows.iter().map(rule_from_row).collect::<anyhow::Result<_>>()?;
+    attach_segments(tx, &mut out).await?;
+    Ok(out)
 }
