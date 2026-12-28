@@ -138,6 +138,7 @@ pub async fn apply_member_left_in_tx(
                         actor_id: None,
                         command: None,
                         mutation_decision_id: None,
+                        run_id: None,
                         payload: &json!({
                             "person_id": person.id,
                             "subject": subject,
@@ -165,6 +166,7 @@ pub async fn apply_member_left_in_tx(
                         actor_id: None,
                         command: None,
                         mutation_decision_id: None,
+                        run_id: None,
                         payload: &json!({
                             "name": key.name,
                             "owner_person_id": person.id,
@@ -193,6 +195,7 @@ pub async fn apply_member_left_in_tx(
                     actor_id: None,
                     command: None,
                     mutation_decision_id: None,
+                    run_id: None,
                     payload: &json!({
                         "name": key.name,
                         "reason": "member_left",
@@ -248,6 +251,7 @@ pub async fn apply_app_disabled_in_tx(
                     actor_id: None,
                     command: None,
                     mutation_decision_id: None,
+                    run_id: None,
                     payload: &json!({
                         "name": key.name,
                         "reason": "app_disabled",
@@ -1123,6 +1127,7 @@ pub async fn claim_invitation(
                 actor_id: Some(person_id),
                 command: None,
                 mutation_decision_id: None,
+                run_id: None,
                 payload: &json!({
                     "person_id": person_id,
                     "invitation_id": invitation_id,
@@ -1163,6 +1168,7 @@ pub async fn claim_invitation(
                     actor_id: None,
                     command: None,
                     mutation_decision_id: None,
+                    run_id: None,
                     payload: &json!({
                         "person_id": person_id,
                         "subject": person.subject,

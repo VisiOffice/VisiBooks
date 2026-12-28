@@ -25,6 +25,7 @@ pub struct NewMutationDecision<'a> {
     pub initiator_kind: ActorKind,
     pub initiator_id: Option<Uuid>,
     pub subject_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
     pub at: DateTime<Utc>,
 }
 
@@ -42,6 +43,7 @@ pub struct MutationDecisionRecord {
     pub initiator_kind: String,
     pub initiator_id: Option<Uuid>,
     pub subject_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -59,6 +61,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> MutationDecisionRecord {
         initiator_kind: r.get("initiator_kind"),
         initiator_id: r.get("initiator_id"),
         subject_id: r.get("subject_id"),
+        run_id: r.get("run_id"),
         created_at: r.get("created_at"),
     }
 }
@@ -70,11 +73,11 @@ pub async fn record(tx: &mut Tx, d: NewMutationDecision<'_>) -> anyhow::Result<M
     let row = sqlx::query(
         "INSERT INTO mutation_decisions (
              id, company_id, policy_name, policy_version, action, outcome,
-             reason, source, evidence, initiator_kind, initiator_id, subject_id, created_at
+             reason, source, evidence, initiator_kind, initiator_id, subject_id, run_id, created_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING id, company_id, policy_name, policy_version, action, outcome,
-                   reason, source, evidence, initiator_kind, initiator_id, subject_id, created_at",
+                   reason, source, evidence, initiator_kind, initiator_id, subject_id, run_id, created_at",
     )
     .bind(id)
     .bind(d.company_id)
@@ -88,6 +91,7 @@ pub async fn record(tx: &mut Tx, d: NewMutationDecision<'_>) -> anyhow::Result<M
     .bind(d.initiator_kind.as_str())
     .bind(d.initiator_id)
     .bind(d.subject_id)
+    .bind(d.run_id)
     .bind(d.at)
     .fetch_one(&mut **tx)
     .await?;
@@ -97,7 +101,7 @@ pub async fn record(tx: &mut Tx, d: NewMutationDecision<'_>) -> anyhow::Result<M
 pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<MutationDecisionRecord>> {
     let row = sqlx::query(
         "SELECT id, company_id, policy_name, policy_version, action, outcome,
-                reason, source, evidence, initiator_kind, initiator_id, subject_id, created_at
+                reason, source, evidence, initiator_kind, initiator_id, subject_id, run_id, created_at
          FROM mutation_decisions
          WHERE id = $1",
     )
@@ -111,7 +115,7 @@ pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<MutationDecisio
 pub async fn list(tx: &mut Tx, subject_id: Option<Uuid>, limit: i64) -> anyhow::Result<Vec<MutationDecisionRecord>> {
     let rows = sqlx::query(
         "SELECT id, company_id, policy_name, policy_version, action, outcome,
-                reason, source, evidence, initiator_kind, initiator_id, subject_id, created_at
+                reason, source, evidence, initiator_kind, initiator_id, subject_id, run_id, created_at
          FROM mutation_decisions
          WHERE ($1::uuid IS NULL OR subject_id = $1)
          ORDER BY created_at DESC, id DESC
@@ -119,6 +123,21 @@ pub async fn list(tx: &mut Tx, subject_id: Option<Uuid>, limit: i64) -> anyhow::
     )
     .bind(subject_id)
     .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.iter().map(from_row).collect())
+}
+
+/// All mutation decisions recorded under one run, oldest first.
+pub async fn list_for_run(tx: &mut Tx, run_id: Uuid) -> anyhow::Result<Vec<MutationDecisionRecord>> {
+    let rows = sqlx::query(
+        "SELECT id, company_id, policy_name, policy_version, action, outcome,
+                reason, source, evidence, initiator_kind, initiator_id, subject_id, run_id, created_at
+         FROM mutation_decisions
+         WHERE run_id = $1
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(run_id)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows.iter().map(from_row).collect())

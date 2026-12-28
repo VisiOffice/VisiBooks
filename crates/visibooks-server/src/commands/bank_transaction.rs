@@ -510,15 +510,15 @@ async fn restore(cx: &mut Cx<'_>, input: IdInput) -> Result<Value, CommandError>
 
 // ── bank_transaction.unlink & bulk_unlink ─────────────────────────────────────
 
-struct UnlinkOutcome {
-    transaction: ImportedTransaction,
-    journal_entry_id: Uuid,
-    journal_entry_action: &'static str,
-    reversal_entry_id: Option<Uuid>,
-    closed_posting: Option<TransactionPosting>,
+pub(crate) struct UnlinkOutcome {
+    pub(crate) transaction: ImportedTransaction,
+    pub(crate) journal_entry_id: Uuid,
+    pub(crate) journal_entry_action: &'static str,
+    pub(crate) reversal_entry_id: Option<Uuid>,
+    pub(crate) closed_posting: Option<TransactionPosting>,
 }
 
-async fn unlink_one(cx: &mut Cx<'_>, id: Uuid) -> Result<UnlinkOutcome, CommandError> {
+pub(crate) async fn unlink_one(cx: &mut Cx<'_>, id: Uuid) -> Result<UnlinkOutcome, CommandError> {
     let before = bank_transactions::get_for_update(&mut cx.tx, id)
         .await?
         .ok_or(CommandError::NotFound("bank_transaction"))?;

@@ -597,6 +597,7 @@ async fn create_company(
             actor_id: Some(person_id),
             command: None,
             mutation_decision_id: None,
+            run_id: None,
             payload: &payload,
             at: now,
         },
@@ -628,14 +629,45 @@ pub struct CommandRequest {
     #[serde(default)]
     pub preview: bool,
     pub confirm_token: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+}
+
+pub(crate) fn extract_run_id_header(headers: &axum::http::HeaderMap) -> Result<Option<Uuid>, CommandError> {
+    let Some(raw) = headers.get("x-visibooks-run-id") else {
+        return Ok(None);
+    };
+    let s = raw
+        .to_str()
+        .map_err(|_| CommandError::Invalid("X-VisiBooks-Run-Id header must be valid UTF-8".into()))?
+        .trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let id = Uuid::parse_str(s).map_err(|_| CommandError::Invalid("X-VisiBooks-Run-Id must be a valid UUID".into()))?;
+    Ok(Some(id))
 }
 
 async fn run_command(
     State(state): State<AppState>,
     actor: auth::Authenticated,
+    headers: axum::http::HeaderMap,
     Path((company_id, name)): Path<(Uuid, String)>,
     Json(req): Json<CommandRequest>,
 ) -> Response {
+    let header_run_id = match extract_run_id_header(&headers) {
+        Ok(id) => id,
+        Err(e) => return error_response(&e),
+    };
+    let run_id = match (req.run_id, header_run_id) {
+        (Some(a), Some(b)) if a != b => {
+            return error_response(&CommandError::Invalid(
+                "run_id in request body and X-VisiBooks-Run-Id header disagree".into(),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
     let input = if req.input.is_null() { json!({}) } else { req.input };
     let mode = if req.preview {
         Mode::Preview
@@ -644,7 +676,7 @@ async fn run_command(
             confirm_token: req.confirm_token,
         }
     };
-    match commands::run(&state, &actor.0, company_id, &name, input, mode).await {
+    match commands::run_with_run_id(&state, &actor.0, company_id, &name, input, mode, run_id).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error_response(&e),
     }

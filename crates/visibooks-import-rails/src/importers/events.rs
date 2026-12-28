@@ -107,6 +107,7 @@ impl TableImporter for EventsImporter {
                         actor_id,
                         command: None,
                         mutation_decision_id: None,
+                        run_id: None,
                         payload: &payload,
                         at: created_at,
                     },

@@ -121,6 +121,7 @@ pub async fn process_extraction_job(
                     actor_id: None,
                     command: None,
                     mutation_decision_id: None,
+                    run_id: None,
                     payload: &json!({
                         "job_id": job_id,
                         "attempts": claimed.attempts,
@@ -289,6 +290,7 @@ pub async fn process_extraction_job(
                     actor_id: None,
                     command: None,
                     mutation_decision_id: None,
+                    run_id: None,
                     payload: &json!({
                         "job_id": job_id,
                         "status": next_status,
@@ -343,6 +345,7 @@ pub async fn process_extraction_job(
                         actor_id: None,
                         command: None,
                         mutation_decision_id: None,
+                        run_id: None,
                         payload: &json!({
                             "job_id": job_id,
                             "attempts": claimed.attempts,

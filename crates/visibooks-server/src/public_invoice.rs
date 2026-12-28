@@ -318,6 +318,7 @@ pub async fn view(State(state): State<AppState>, Path(token): Path<String>, head
                 actor_id: None,
                 command: None,
                 mutation_decision_id: None,
+                run_id: None,
                 payload: &json!({
                     "invoice_id": loaded.invoice.id,
                     "invoice_number": loaded.invoice.invoice_number,
@@ -565,6 +566,7 @@ pub async fn create_checkout(State(state): State<AppState>, Path(token): Path<St
                 actor_id: None,
                 command: None,
                 mutation_decision_id: None,
+                run_id: None,
                 payload: &json!({
                     "invoice_id": loaded.invoice.id,
                     "invoice_number": loaded.invoice.invoice_number,
@@ -890,6 +892,7 @@ pub async fn pause_reminders(
                 actor_id: None,
                 command: None,
                 mutation_decision_id: None,
+                run_id: None,
                 payload: &json!({
                     "invoice_id": inv.id,
                     "invoice_number": inv.invoice_number,

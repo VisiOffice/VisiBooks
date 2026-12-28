@@ -662,6 +662,7 @@ async fn agent_authored_entry_requires_authorization_and_distinguishes_missing_f
             actor_id: Some(actor_id(&agent)),
             command: None,
             mutation_decision_id: None,
+            run_id: None,
             payload: &json!({ "journal_entry_id": unauth_id }),
             at: app.now(),
         },
@@ -705,6 +706,7 @@ async fn agent_authored_entry_requires_authorization_and_distinguishes_missing_f
             initiator_kind: ActorKind::Person,
             initiator_id: Some(actor_id(&owner)),
             subject_id: Some(direct_sub_id),
+            run_id: None,
             at: app.now(),
         },
     )

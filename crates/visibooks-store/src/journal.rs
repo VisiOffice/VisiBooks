@@ -566,7 +566,7 @@ pub async fn list_related_events(tx: &mut Tx, entry_id: Uuid, limit: i64) -> any
     let rows = sqlx::query(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
                 p.name AS actor_name, p.email AS actor_email,
-                e.command, e.mutation_decision_id, e.payload, e.created_at
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at
          FROM events e
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
          WHERE e.entity_id = $1

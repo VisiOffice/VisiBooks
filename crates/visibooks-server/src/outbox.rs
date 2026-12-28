@@ -133,10 +133,16 @@ pub struct DeliveryActor {
     pub actor_id: Option<Uuid>,
     pub command: Option<&'static str>,
     pub mutation_decision_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
 }
 
 impl DeliveryActor {
-    pub fn from_actor(actor: &Actor, command: &'static str, mutation_decision_id: Option<Uuid>) -> Self {
+    pub fn from_actor(
+        actor: &Actor,
+        command: &'static str,
+        mutation_decision_id: Option<Uuid>,
+        run_id: Option<Uuid>,
+    ) -> Self {
         let (actor_kind, actor_id) = match actor {
             Actor::Person { person_id } => (ActorKind::Person, Some(*person_id)),
             Actor::Agent { key_id, .. } => (ActorKind::Agent, Some(*key_id)),
@@ -147,6 +153,7 @@ impl DeliveryActor {
             actor_id,
             command: Some(command),
             mutation_decision_id,
+            run_id,
         }
     }
 
@@ -156,6 +163,7 @@ impl DeliveryActor {
             actor_id: None,
             command: None,
             mutation_decision_id: None,
+            run_id: None,
         }
     }
 }
@@ -322,6 +330,7 @@ pub async fn deliver_outbox_row(
                         actor_id: actor.actor_id,
                         command: actor.command,
                         mutation_decision_id: actor.mutation_decision_id,
+                        run_id: actor.run_id,
                         payload: &json!({
                             "invoice_id": inv_id,
                             "invoice_number": inv_number,
@@ -429,6 +438,7 @@ async fn finalize_permanent_failure(
                 actor_id: actor.actor_id,
                 command: actor.command,
                 mutation_decision_id: actor.mutation_decision_id,
+                run_id: actor.run_id,
                 payload: &json!({
                     "invoice_id": inv_id,
                     "invoice_number": inv_number,

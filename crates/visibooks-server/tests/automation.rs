@@ -1167,6 +1167,7 @@ async fn automation_stats_aggregates_windows_inbox_zero_rails_events_and_rls() {
                 actor_id: None,
                 command: None,
                 mutation_decision_id: None,
+                run_id: None,
                 payload: &json!({
                     "imported_count": 10,
                     "auto_applied": 6,

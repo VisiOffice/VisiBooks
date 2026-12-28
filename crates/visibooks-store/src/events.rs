@@ -33,14 +33,15 @@ pub struct NewEvent<'a> {
     pub actor_id: Option<Uuid>,
     pub command: Option<&'a str>,
     pub mutation_decision_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
     pub payload: &'a serde_json::Value,
     pub at: DateTime<Utc>,
 }
 
 pub async fn append(tx: &mut Tx, e: NewEvent<'_>) -> anyhow::Result<i64> {
     let row = sqlx::query(
-        "INSERT INTO events (company_id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, payload, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+        "INSERT INTO events (company_id, kind, entity_id, actor_kind, actor_id, command, mutation_decision_id, run_id, payload, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
     )
     .bind(e.company_id)
     .bind(e.kind)
@@ -49,6 +50,7 @@ pub async fn append(tx: &mut Tx, e: NewEvent<'_>) -> anyhow::Result<i64> {
     .bind(e.actor_id)
     .bind(e.command)
     .bind(e.mutation_decision_id)
+    .bind(e.run_id)
     .bind(e.payload)
     .bind(e.at)
     .fetch_one(&mut **tx)
@@ -70,6 +72,7 @@ pub struct Event {
     pub actor_email: Option<String>,
     pub command: Option<String>,
     pub mutation_decision_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
     pub payload: serde_json::Value,
     pub at: DateTime<Utc>,
 }
@@ -85,6 +88,7 @@ pub(crate) fn event_from_row(r: &sqlx::postgres::PgRow) -> Event {
         actor_email: r.get("actor_email"),
         command: r.get("command"),
         mutation_decision_id: r.get("mutation_decision_id"),
+        run_id: r.get("run_id"),
         payload: r.get("payload"),
         at: r.get("created_at"),
     }
@@ -117,7 +121,7 @@ pub async fn list(tx: &mut Tx, filter: ListEventsFilter<'_>) -> anyhow::Result<E
     let rows = sqlx::query(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
                 p.name AS actor_name, p.email AS actor_email,
-                e.command, e.mutation_decision_id, e.payload, e.created_at
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at
          FROM events e
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
          WHERE ($1::bigint IS NULL OR e.id < $1)
@@ -158,6 +162,7 @@ pub struct AgentActivityEvent {
     pub agent_key_id: Option<Uuid>,
     pub agent_key_name: Option<String>,
     pub mutation_decision_id: Option<Uuid>,
+    pub run_id: Option<Uuid>,
     pub payload: serde_json::Value,
 }
 
@@ -171,6 +176,7 @@ fn agent_activity_from_row(r: &sqlx::postgres::PgRow) -> AgentActivityEvent {
         agent_key_id: r.get("agent_key_id"),
         agent_key_name: r.get("agent_key_name"),
         mutation_decision_id: r.get("mutation_decision_id"),
+        run_id: r.get("run_id"),
         payload: r.get("payload"),
     }
 }
@@ -202,7 +208,7 @@ pub async fn list_agent_activity(tx: &mut Tx, filter: AgentActivityFilter) -> an
     let rows = sqlx::query(
         "SELECT e.id, e.kind, e.entity_id, e.created_at,
                 e.command, e.actor_id AS agent_key_id, ak.name AS agent_key_name,
-                e.mutation_decision_id, e.payload
+                e.mutation_decision_id, e.run_id, e.payload
          FROM events e
          LEFT JOIN agent_keys ak
                 ON ak.id = e.actor_id AND ak.company_id = e.company_id
@@ -238,7 +244,7 @@ pub async fn events_for_entity(tx: &mut Tx, entity_id: Uuid, limit: i64) -> anyh
     let rows = sqlx::query(
         "SELECT e.id, e.kind, e.entity_id, e.actor_kind, e.actor_id,
                 p.name AS actor_name, p.email AS actor_email,
-                e.command, e.mutation_decision_id, e.payload, e.created_at
+                e.command, e.mutation_decision_id, e.run_id, e.payload, e.created_at
          FROM events e
          LEFT JOIN people p ON e.actor_kind = 'person' AND p.id = e.actor_id
          WHERE e.entity_id = $1
