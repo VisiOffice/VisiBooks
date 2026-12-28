@@ -48,8 +48,8 @@ pub async fn purge_expired_all_companies_older_than(
     state: &AppState,
     retention_days: i64,
 ) -> anyhow::Result<IdempotencyPurgePassReport> {
-    let retention_days = validate_command_idempotency_retention_days(retention_days)
-        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let retention_days =
+        validate_command_idempotency_retention_days(retention_days).map_err(|msg| anyhow::anyhow!("{msg}"))?;
     let now = (state.clock)();
     let cutoff = now - chrono::Duration::days(retention_days);
 

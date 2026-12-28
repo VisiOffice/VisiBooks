@@ -698,14 +698,24 @@ where
         }
     };
 
-    let idempotency_claim =
-        match idempotency::begin_in_tx(&mut tx, company_id, actor, spec, &input, preview, idempotency_key, now).await? {
-            idempotency::BeginOutcome::Proceed(claim) => claim,
-            idempotency::BeginOutcome::Replay(stored) => {
-                tx.rollback().await?;
-                return Ok(stored);
-            }
-        };
+    let idempotency_claim = match idempotency::begin_in_tx(
+        &mut tx,
+        company_id,
+        actor,
+        spec,
+        &input,
+        preview,
+        idempotency_key,
+        now,
+    )
+    .await?
+    {
+        idempotency::BeginOutcome::Proceed(claim) => claim,
+        idempotency::BeginOutcome::Replay(stored) => {
+            tx.rollback().await?;
+            return Ok(stored);
+        }
+    };
 
     if spec.tier == RiskTier::Confirmed
         && let Mode::Commit { confirm_token } = &mode

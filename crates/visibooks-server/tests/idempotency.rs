@@ -29,9 +29,7 @@ use uuid::Uuid;
 use visibooks_domain::payvy::PayvyReceiptKind;
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::{self, Mode};
-use visibooks_server::idempotency_purge_worker::{
-    purge_expired_all_companies, purge_expired_all_companies_older_than,
-};
+use visibooks_server::idempotency_purge_worker::{purge_expired_all_companies, purge_expired_all_companies_older_than};
 use visibooks_server::{Actor, router};
 use visibooks_store::payvy as payvy_store;
 
@@ -464,15 +462,13 @@ async fn keys_are_scoped_per_company_actor_and_command_with_rls_isolation() {
         .execute(&mut *unscoped)
         .await
         .unwrap();
-    let n_worker: i64 = sqlx::query(
-        "SELECT count(*) AS n FROM payvy_receipts WHERE company_id IN ($1, $2)",
-    )
-    .bind(c1)
-    .bind(c2)
-    .fetch_one(&mut *unscoped)
-    .await
-    .unwrap()
-    .get("n");
+    let n_worker: i64 = sqlx::query("SELECT count(*) AS n FROM payvy_receipts WHERE company_id IN ($1, $2)")
+        .bind(c1)
+        .bind(c2)
+        .fetch_one(&mut *unscoped)
+        .await
+        .unwrap()
+        .get("n");
     assert_eq!(
         n_worker, 6,
         "worker lookup must see only the 6 command_idempotency rows and hide the bill row"
@@ -591,9 +587,8 @@ async fn preview_never_stores_failed_writes_rollback_and_confirmed_retries_repla
 
     // 3. Confirmed command: preview -> commit -> retry commit with the ALREADY-CONSUMED confirm_token.
     let ob_input = json!({ "ledger_start_date": "2026-01-01", "lines": [] });
-    let ob_preview = TestApp::ok(
-        preview_idem(&app, &owner, c, "opening_balance.save", ob_input.clone(), "conf-ob-1").await,
-    );
+    let ob_preview =
+        TestApp::ok(preview_idem(&app, &owner, c, "opening_balance.save", ob_input.clone(), "conf-ob-1").await);
     let token = ob_preview["confirm_token"].as_str().unwrap().to_owned();
     assert_eq!(count_command_receipts(&app, c).await, 2);
 
@@ -763,14 +758,17 @@ async fn rest_and_mcp_envelopes_support_idempotency_key_and_preserve_adjustment_
     .await;
     let tools = tools_res["result"]["tools"].as_array().unwrap();
     let propose_tool = tools.iter().find(|t| t["name"] == "propose_journal_entry").unwrap();
-    assert_eq!(propose_tool["inputSchema"]["properties"]["idempotency_key"]["type"], "string");
+    assert_eq!(
+        propose_tool["inputSchema"]["properties"]["idempotency_key"]["type"],
+        "string"
+    );
     let read_tool = tools.iter().find(|t| t["name"] == "get_snapshot").unwrap();
     assert!(read_tool["inputSchema"]["properties"].get("idempotency_key").is_none());
-    let adj_tool = tools
-        .iter()
-        .find(|t| t["name"] == "journal_create_adjustment")
-        .unwrap();
-    assert_eq!(adj_tool["inputSchema"]["properties"]["idempotency_key"]["maxLength"], 128);
+    let adj_tool = tools.iter().find(|t| t["name"] == "journal_create_adjustment").unwrap();
+    assert_eq!(
+        adj_tool["inputSchema"]["properties"]["idempotency_key"]["maxLength"],
+        128
+    );
 
     // MCP write call via native tool with `idempotency_key`: replays exact result and records only 1 mutation_decision.
     let decisions_before = count_mutation_decisions(&app, c).await;
@@ -811,7 +809,10 @@ async fn rest_and_mcp_envelopes_support_idempotency_key_and_preserve_adjustment_
         }),
     )
     .await;
-    assert_eq!(mcp_1["result"]["structuredContent"], mcp_2["result"]["structuredContent"]);
+    assert_eq!(
+        mcp_1["result"]["structuredContent"],
+        mcp_2["result"]["structuredContent"]
+    );
     assert_eq!(count_mutation_decisions(&app, c).await, decisions_before + 1);
 
     // MCP reuse with different input -> tool error with `idempotency_key_reused`.
@@ -1035,9 +1036,7 @@ async fn retention_purge_command_and_worker_delete_only_expired_command_receipts
     // Permanent Payvy bill + http_idempotency receipts in c1 are completely untouched.
     {
         let mut tx = app.store.begin(c1).await.unwrap();
-        let bills = payvy_store::list(&mut tx, Some(PayvyReceiptKind::Bill))
-            .await
-            .unwrap();
+        let bills = payvy_store::list(&mut tx, Some(PayvyReceiptKind::Bill)).await.unwrap();
         let http = payvy_store::list(&mut tx, Some(PayvyReceiptKind::HttpIdempotency))
             .await
             .unwrap();
