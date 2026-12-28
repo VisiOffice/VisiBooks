@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use clap::Parser;
+use clap::{ArgAction, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use visibooks_server::auth::{self, SuiteAuthConfig};
 use visibooks_server::email_ingest::EmailIngestConfig;
@@ -13,6 +13,7 @@ use visibooks_server::expo_push::{
 use visibooks_server::http_resilience::{DEFAULT_LONG_REQUEST_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, HttpTimeouts};
 use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMailer, SesConfig, SesMailer};
 use visibooks_server::organisations::OrganisationsClient;
+use visibooks_server::outbound::{LogFormat, OutboundMode, WorkerSpawnPlan};
 use visibooks_server::outbox::OutboxRetryWorker;
 use visibooks_server::push_outbox::PushOutboxWorker;
 use visibooks_server::receipt_extraction_worker::ReceiptExtractionWorker;
@@ -20,6 +21,7 @@ use visibooks_server::receipt_extractor::{
     DEFAULT_DOCUMENT_AI_LOCATION, DocumentAiConfig, DocumentAiOcr, LopdfPdfText, Ocr, PdfText, PdftotextCliPdfText,
     UnconfiguredOcr,
 };
+use visibooks_server::ses_webhook::{DisabledSnsHttpClient, ReqwestSnsHttpClient, SnsHttpClient};
 use visibooks_server::statement_scheduler::StatementScheduleWorker;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::stripe_connect::{
@@ -30,6 +32,7 @@ use visibooks_server::stripe_payouts::{
     DEFAULT_STRIPE_API_BASE_URL, HttpStripePayouts, StripeHttpConfig, StripePayouts, UnconfiguredStripePayouts,
 };
 use visibooks_server::suite_membership::{MembershipReconciler, WebhookConfig};
+use visibooks_server::webhook_client::{DisabledWebhookHttpClient, ReqwestWebhookHttpClient, WebhookHttpClient};
 use visibooks_server::{AppState, confirm::ConfirmKey, router};
 use visibooks_store::{DEFAULT_ACQUIRE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_STATEMENT_TIMEOUT, PoolConfig, Store};
 
@@ -42,11 +45,19 @@ const DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_STRIPE_CONNEC
 const DEFAULT_EMAIL_INGEST_SECRET_ENV: &str = "VISIBOOKS_EMAIL_INGEST_SECRET";
 const DEFAULT_GOOGLE_CLOUD_CREDENTIALS_ENV: &str = "GOOGLE_CLOUD_CREDENTIALS";
 
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+enum Command {
+    /// Run pending database migrations (VisiBooks + webauth) and exit.
+    Migrate,
+}
+
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
 struct Args {
-    #[arg(long, env = "DATABASE_URL")]
-    database_url: String,
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[arg(long, env = "DATABASE_URL", global = true)]
+    database_url: Option<String>,
     #[arg(long, env = "BIND", default_value = "127.0.0.1:8090")]
     bind: String,
     /// Hex, at least 32 bytes. Random if unset (tokens then don't survive a restart).
@@ -277,6 +288,30 @@ struct Args {
     /// for PDF receipt text extraction (falls back to pure-Rust `lopdf`).
     #[arg(long, env = "VISIBOOKS_RECEIPT_PDFTOTEXT_ENABLED", default_value_t = false)]
     receipt_pdftotext_enabled: bool,
+    /// Run pending database migrations on startup. Enabled by default for local
+    /// development; set `VISIBOOKS_MIGRATE_ON_BOOT=false` in deployed
+    /// environments and run `visibooks-server migrate` as an explicit step.
+    #[arg(
+        long,
+        env = "VISIBOOKS_MIGRATE_ON_BOOT",
+        default_value_t = true,
+        action = ArgAction::Set
+    )]
+    migrate_on_boot: bool,
+    /// Master switch for outbound network delivery (`off` or `on`).
+    /// When `off`, mail, push, webhooks, Stripe, SNS cert fetches, and cloud OCR
+    /// use non-network disabled stubs and outbound-delivering workers do not spawn.
+    #[arg(long, env = "VISIBOOKS_OUTBOUND", value_enum, default_value_t = OutboundMode::On)]
+    outbound: OutboundMode,
+    /// Log output format written to stdout (`text` or `json`).
+    #[arg(
+        long,
+        env = "VISIBOOKS_LOG_FORMAT",
+        value_enum,
+        default_value_t = LogFormat::Text,
+        global = true
+    )]
+    log_format: LogFormat,
     /// Maximum Postgres connections in the pool.
     #[arg(long, env = "VISIBOOKS_DB_MAX_CONNECTIONS", default_value_t = DEFAULT_MAX_CONNECTIONS)]
     db_max_connections: u32,
@@ -442,11 +477,7 @@ fn parse_blob_store(
     }
 }
 
-fn parse_mailer(
-    args: &Args,
-    production: bool,
-    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
-) -> anyhow::Result<(Arc<dyn Mailer>, String)> {
+fn build_mail_config(args: &Args) -> anyhow::Result<MailConfig> {
     let from_email = args.mail_from.trim();
     if from_email.is_empty() {
         bail!("--mail-from (VISIBOOKS_MAIL_FROM) must not be empty");
@@ -456,12 +487,20 @@ fn parse_mailer(
         .unwrap_or_else(|| format!("http://{}", args.bind));
     let app_origin = args.mail_app_origin.trim().to_owned();
     let ses_configuration_set = non_empty(Some(&args.ses_configuration_set));
-    let mail_config = MailConfig {
+    Ok(MailConfig {
         from_email: from_email.to_owned(),
         public_origin,
         app_origin,
         ses_configuration_set,
-    };
+    })
+}
+
+fn parse_mailer(
+    args: &Args,
+    production: bool,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn Mailer>, String)> {
+    let mail_config = build_mail_config(args)?;
 
     match args.mail_backend.trim().to_ascii_lowercase().as_str() {
         "recording" if production => {
@@ -554,12 +593,138 @@ fn parse_ses_sns_topic_arns(args: &Args) -> Vec<String> {
         .unwrap_or_default()
 }
 
+struct ResolvedOutbound {
+    mailer: Arc<dyn Mailer>,
+    mail_summary: String,
+    expo_push: Arc<dyn ExpoPush>,
+    expo_push_summary: String,
+    webhook_http: Arc<dyn WebhookHttpClient>,
+    webhook_summary: String,
+    stripe_payouts: Arc<dyn StripePayouts>,
+    stripe_payouts_summary: String,
+    stripe_connect: Arc<dyn StripeConnect>,
+    stripe_connect_summary: String,
+    sns_client: Arc<dyn SnsHttpClient>,
+    sns_summary: String,
+    receipt_ocr: Arc<dyn Ocr>,
+    receipt_ocr_summary: String,
+}
+
+fn resolve_outbound_transports(
+    args: &Args,
+    production: bool,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError> + Copy,
+) -> anyhow::Result<ResolvedOutbound> {
+    if args.outbound.is_off() {
+        let mail_config = build_mail_config(args)?;
+        let from = mail_config.from_email.clone();
+        return Ok(ResolvedOutbound {
+            mailer: Arc::new(DisabledMailer::new(mail_config)),
+            mail_summary: format!("disabled (VISIBOOKS_OUTBOUND=off, from={from})"),
+            expo_push: Arc::new(DisabledExpoPush),
+            expo_push_summary: "disabled (VISIBOOKS_OUTBOUND=off)".to_owned(),
+            webhook_http: Arc::new(DisabledWebhookHttpClient),
+            webhook_summary: "disabled (VISIBOOKS_OUTBOUND=off)".to_owned(),
+            stripe_payouts: Arc::new(UnconfiguredStripePayouts),
+            stripe_payouts_summary: "disabled (VISIBOOKS_OUTBOUND=off)".to_owned(),
+            stripe_connect: Arc::new(UnconfiguredStripeConnect),
+            stripe_connect_summary: "disabled (VISIBOOKS_OUTBOUND=off)".to_owned(),
+            sns_client: Arc::new(DisabledSnsHttpClient),
+            sns_summary: "disabled (VISIBOOKS_OUTBOUND=off)".to_owned(),
+            receipt_ocr: Arc::new(UnconfiguredOcr),
+            receipt_ocr_summary: "disabled (VISIBOOKS_OUTBOUND=off)".to_owned(),
+        });
+    }
+
+    let (mailer, mail_summary) = parse_mailer(args, production, read_env)?;
+    let (expo_push, expo_push_summary) = parse_expo_push(args, read_env)?;
+    let (stripe_payouts, stripe_payouts_summary) = parse_stripe_payouts(args, read_env)?;
+    let (stripe_connect, stripe_connect_summary) = parse_stripe_connect(args, read_env)?;
+    let (receipt_ocr, receipt_ocr_summary) = parse_receipt_ocr(args, read_env)?;
+    Ok(ResolvedOutbound {
+        mailer,
+        mail_summary,
+        expo_push,
+        expo_push_summary,
+        webhook_http: Arc::new(ReqwestWebhookHttpClient::new()),
+        webhook_summary: "http (SSRF-checked)".to_owned(),
+        stripe_payouts,
+        stripe_payouts_summary,
+        stripe_connect,
+        stripe_connect_summary,
+        sns_client: Arc::new(ReqwestSnsHttpClient::new()),
+        sns_summary: "http".to_owned(),
+        receipt_ocr,
+        receipt_ocr_summary,
+    })
+}
+
+fn init_tracing(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    match format {
+        LogFormat::Text => {
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
+        LogFormat::Json => {
+            tracing_subscriber::fmt()
+                .json()
+                .with_current_span(true)
+                .with_span_list(false)
+                .with_env_filter(filter)
+                .init();
+        }
+    }
+}
+
+async fn run_migrations(database_url: &str) -> anyhow::Result<()> {
+    let store = Store::connect_without_migrations(database_url).await?;
+    tracing::info!("running VisiBooks database migrations");
+    store.migrate().await?;
+    tracing::info!("running webauth database migrations");
+    webauth::migrate(store.pool()).await?;
+    tracing::info!("database migrations completed");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn require_database_url(args: &Args) -> anyhow::Result<&str> {
+    args.database_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("--database-url (DATABASE_URL) is required")
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
     let args = Args::parse();
+    init_tracing(args.log_format);
+    let database_url = require_database_url(&args)?;
+
+    if let Some(Command::Migrate) = args.command {
+        return run_migrations(database_url).await;
+    }
+
     let suite_cfg = parse_suite_auth_config(&args, |name| std::env::var(name))?;
     if args.dev_auth && suite_cfg.as_ref().is_some_and(|c| c.production) {
         bail!("refusing to start with --dev-auth enabled in production (HTTPS) mode");
@@ -570,7 +735,15 @@ async fn main() -> anyhow::Result<()> {
 
     let pool_config = parse_pool_config(&args)?;
     let http_timeouts = parse_http_timeouts(&args);
-    let store = Store::connect_with_config(&args.database_url, pool_config).await?;
+    let store = if args.migrate_on_boot {
+        Store::connect_with_config(database_url, pool_config).await?
+    } else {
+        tracing::info!(
+            migrate_on_boot = false,
+            "startup migrations disabled (VISIBOOKS_MIGRATE_ON_BOOT=false); run `visibooks-server migrate` explicitly"
+        );
+        Store::connect_with_config_without_migrations(database_url, pool_config).await?
+    };
     tracing::info!(
         max_connections = pool_config.max_connections,
         acquire_timeout_secs = pool_config.acquire_timeout.as_secs(),
@@ -585,42 +758,57 @@ async fn main() -> anyhow::Result<()> {
     };
     let (blob_store, blob_summary) = parse_blob_store(&args, &confirm, |name| std::env::var(name))?;
     let production = args.auth_production || suite_cfg.as_ref().is_some_and(|c| c.production);
-    let (mailer, mail_summary) = parse_mailer(&args, production, |name| std::env::var(name))?;
-    let (stripe_payouts, stripe_summary) = parse_stripe_payouts(&args, |name| std::env::var(name))?;
-    let (stripe_connect, stripe_connect_summary) = parse_stripe_connect(&args, |name| std::env::var(name))?;
+    let outbound = resolve_outbound_transports(&args, production, |name| std::env::var(name))?;
     let stripe_connect_return_url = parse_stripe_connect_return_url(&args)?;
     let stripe_connect_webhook = parse_stripe_connect_webhook(&args, |name| std::env::var(name))?;
     let payvy_inbound_domain = parse_payvy_inbound_domain(&args)?;
-    let (expo_push, expo_push_summary) = parse_expo_push(&args, |name| std::env::var(name))?;
     let email_ingest = parse_email_ingest(&args, |name| std::env::var(name))?;
-    let (receipt_ocr, receipt_ocr_summary) = parse_receipt_ocr(&args, |name| std::env::var(name))?;
     let (receipt_pdf_text, receipt_pdf_text_summary) = parse_receipt_pdf_text(&args);
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
-    state.mailer = mailer;
-    state.expo_push = expo_push;
+    state.mailer = outbound.mailer;
+    state.expo_push = outbound.expo_push;
     state.email_ingest = email_ingest.map(Arc::new);
-    state.receipt_ocr = receipt_ocr;
+    state.receipt_ocr = outbound.receipt_ocr;
     state.receipt_pdf_text = receipt_pdf_text;
-    state.stripe_payouts = stripe_payouts;
-    state.stripe_connect = stripe_connect;
+    state.stripe_payouts = outbound.stripe_payouts;
+    state.stripe_connect = outbound.stripe_connect;
     state.stripe_connect_return_url = stripe_connect_return_url;
     state.stripe_connect_webhook = stripe_connect_webhook.map(Arc::new);
+    state.ses_webhook.sns_client = outbound.sns_client;
     state.ses_webhook.allowed_topic_arns = parse_ses_sns_topic_arns(&args);
-    state.webhook_http = Arc::new(visibooks_server::webhook_client::ReqwestWebhookHttpClient::new());
+    state.webhook_http = outbound.webhook_http;
     state.payvy_inbound_domain = payvy_inbound_domain;
     state.http_timeouts = http_timeouts;
+    state.outbound = args.outbound;
+    if args.outbound.is_off() {
+        let skipped =
+            WorkerSpawnPlan::for_mode(args.outbound, suite_organisations.is_some()).skipped_outbound_workers();
+        tracing::warn!(
+            outbound = %args.outbound,
+            skipped_workers = ?skipped,
+            "outbound network delivery is disabled (VISIBOOKS_OUTBOUND=off); mail, push, webhooks, Stripe, SNS cert fetches, and cloud OCR will not contact external services"
+        );
+    } else {
+        tracing::info!(outbound = %args.outbound, "outbound network delivery is enabled (VISIBOOKS_OUTBOUND=on)");
+    }
     tracing::info!(storage = %blob_summary, "blob storage configured");
-    tracing::info!(mailer = %mail_summary, "mailer configured");
-    tracing::info!(expo_push = %expo_push_summary, "mobile push configured");
+    tracing::info!(mailer = %outbound.mail_summary, "mailer configured");
+    tracing::info!(expo_push = %outbound.expo_push_summary, "mobile push configured");
+    tracing::info!(webhook_http = %outbound.webhook_summary, "outbound webhooks configured");
+    tracing::info!(sns_client = %outbound.sns_summary, "SES SNS webhook client configured");
     tracing::info!(
         email_ingest_configured = state.email_ingest.is_some(),
         "email ingest webhook configured"
     );
-    tracing::info!(ocr = %receipt_ocr_summary, pdf_text = %receipt_pdf_text_summary, "receipt extraction configured");
-    tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
     tracing::info!(
-        stripe_connect = %stripe_connect_summary,
+        ocr = %outbound.receipt_ocr_summary,
+        pdf_text = %receipt_pdf_text_summary,
+        "receipt extraction configured"
+    );
+    tracing::info!(stripe_payouts = %outbound.stripe_payouts_summary, "stripe payout settlement configured");
+    tracing::info!(
+        stripe_connect = %outbound.stripe_connect_summary,
         return_url_configured = state.stripe_connect_return_url.is_some(),
         webhook_configured = state.stripe_connect_webhook.is_some(),
         "stripe connect configured"
@@ -641,7 +829,7 @@ async fn main() -> anyhow::Result<()> {
             "suite OIDC browser sign-in enabled"
         );
         state.public_origin = Some(cfg.public_origin.clone());
-        let auth = auth::init_suite_auth(cfg, store, state.clock.clone()).await?;
+        let auth = auth::init_suite_auth_with_options(cfg, store, state.clock.clone(), args.migrate_on_boot).await?;
         state.webauth = Some(auth);
     } else {
         tracing::info!("suite browser sign-in is not configured");
@@ -662,41 +850,76 @@ async fn main() -> anyhow::Result<()> {
         state.membership_webhook = Some(Arc::new(wh));
     }
 
+    let worker_plan = WorkerSpawnPlan::for_mode(args.outbound, state.organisations.is_some());
     let auth_for_shutdown = state.webauth.clone();
-    let reconciler = state
-        .organisations
-        .is_some()
+    let reconciler = worker_plan
+        .membership_reconciler
         .then(|| MembershipReconciler::start(state.clone()));
-    let outbox_worker = OutboxRetryWorker::start(state.clone());
-    let push_outbox_worker = PushOutboxWorker::start(state.clone());
-    let statement_schedule_worker = StatementScheduleWorker::start(state.clone());
-    let reminder_worker = visibooks_server::reminder_worker::ReminderWorker::start(state.clone());
-    let billing_plan_worker = visibooks_server::billing_plan_worker::BillingPlanWorker::start(state.clone());
-    let webhook_worker = visibooks_server::webhook_worker::WebhookWorker::start(state.clone());
-    let health_snapshot_worker = visibooks_server::health_snapshot_worker::HealthSnapshotWorker::start(state.clone());
-    let weekly_health_digest_worker =
-        visibooks_server::weekly_health_digest_worker::WeeklyHealthDigestWorker::start(state.clone());
-    let daily_digest_worker = visibooks_server::daily_digest_worker::DailyDigestWorker::start(state.clone());
-    let receipt_extraction_worker = ReceiptExtractionWorker::start(state.clone());
+    let outbox_worker = worker_plan
+        .email_outbox_retry
+        .then(|| OutboxRetryWorker::start(state.clone()));
+    let push_outbox_worker = worker_plan.push_outbox.then(|| PushOutboxWorker::start(state.clone()));
+    let statement_schedule_worker = worker_plan
+        .statement_schedule
+        .then(|| StatementScheduleWorker::start(state.clone()));
+    let reminder_worker = worker_plan
+        .invoice_reminders
+        .then(|| visibooks_server::reminder_worker::ReminderWorker::start(state.clone()));
+    let billing_plan_worker = worker_plan
+        .billing_plans
+        .then(|| visibooks_server::billing_plan_worker::BillingPlanWorker::start(state.clone()));
+    let webhook_worker = worker_plan
+        .webhook_delivery
+        .then(|| visibooks_server::webhook_worker::WebhookWorker::start(state.clone()));
+    let health_snapshot_worker = worker_plan
+        .health_snapshots
+        .then(|| visibooks_server::health_snapshot_worker::HealthSnapshotWorker::start(state.clone()));
+    let weekly_health_digest_worker = worker_plan
+        .weekly_health_digest
+        .then(|| visibooks_server::weekly_health_digest_worker::WeeklyHealthDigestWorker::start(state.clone()));
+    let daily_digest_worker = worker_plan
+        .daily_digest
+        .then(|| visibooks_server::daily_digest_worker::DailyDigestWorker::start(state.clone()));
+    let receipt_extraction_worker = worker_plan
+        .receipt_extraction
+        .then(|| ReceiptExtractionWorker::start(state.clone()));
     let scheduler_worker = visibooks_server::scheduler_worker::SchedulerWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
-    tracing::info!(bind = %args.bind, "listening");
+    tracing::info!(bind = %args.bind, log_format = %args.log_format, "listening");
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            tokio::signal::ctrl_c().await.ok();
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     scheduler_worker.close().await;
-    daily_digest_worker.close().await;
-    weekly_health_digest_worker.close().await;
-    receipt_extraction_worker.close().await;
-    health_snapshot_worker.close().await;
-    webhook_worker.close().await;
-    statement_schedule_worker.close().await;
-    reminder_worker.close().await;
-    billing_plan_worker.close().await;
-    push_outbox_worker.close().await;
-    outbox_worker.close().await;
+    if let Some(w) = daily_digest_worker {
+        w.close().await;
+    }
+    if let Some(w) = weekly_health_digest_worker {
+        w.close().await;
+    }
+    if let Some(w) = receipt_extraction_worker {
+        w.close().await;
+    }
+    if let Some(w) = health_snapshot_worker {
+        w.close().await;
+    }
+    if let Some(w) = webhook_worker {
+        w.close().await;
+    }
+    if let Some(w) = statement_schedule_worker {
+        w.close().await;
+    }
+    if let Some(w) = reminder_worker {
+        w.close().await;
+    }
+    if let Some(w) = billing_plan_worker {
+        w.close().await;
+    }
+    if let Some(w) = push_outbox_worker {
+        w.close().await;
+    }
+    if let Some(w) = outbox_worker {
+        w.close().await;
+    }
     if let Some(rec) = reconciler {
         rec.close().await;
     }
@@ -1086,7 +1309,8 @@ mod tests {
 
     fn base_args() -> Args {
         Args {
-            database_url: "postgres://localhost/test".into(),
+            command: None,
+            database_url: Some("postgres://localhost/test".into()),
             bind: "127.0.0.1:8090".into(),
             confirm_key: None,
             dev_auth: false,
@@ -1145,6 +1369,9 @@ mod tests {
             google_document_ai_location: DEFAULT_DOCUMENT_AI_LOCATION.into(),
             google_cloud_credentials_env: None,
             receipt_pdftotext_enabled: false,
+            migrate_on_boot: true,
+            outbound: OutboundMode::On,
+            log_format: LogFormat::Text,
             db_max_connections: DEFAULT_MAX_CONNECTIONS,
             db_acquire_timeout_secs: DEFAULT_ACQUIRE_TIMEOUT.as_secs(),
             db_statement_timeout_ms: DEFAULT_STATEMENT_TIMEOUT.as_millis() as u64,
@@ -1619,6 +1846,201 @@ mod tests {
         partial.google_document_ai_project_id = Some("proj-1".into());
         let (_, partial_summary) = parse_receipt_ocr(&partial, |_| Err(std::env::VarError::NotPresent)).unwrap();
         assert_eq!(partial_summary, "unconfigured");
+    }
+
+    #[test]
+    fn cli_parses_migrate_subcommand_and_deploy_flags() {
+        let dev = Args::try_parse_from(["visibooks", "--database-url", "postgres://localhost/test"]).unwrap();
+        assert_eq!(dev.command, None);
+        assert!(dev.migrate_on_boot);
+        assert_eq!(dev.outbound, OutboundMode::On);
+        assert_eq!(dev.log_format, LogFormat::Text);
+
+        let deployed = Args::try_parse_from([
+            "visibooks",
+            "--database-url",
+            "postgres://localhost/test",
+            "--migrate-on-boot=false",
+            "--outbound=off",
+            "--log-format=json",
+        ])
+        .unwrap();
+        assert_eq!(deployed.command, None);
+        assert!(!deployed.migrate_on_boot);
+        assert_eq!(deployed.outbound, OutboundMode::Off);
+        assert_eq!(deployed.log_format, LogFormat::Json);
+
+        let migrate_after =
+            Args::try_parse_from(["visibooks", "--database-url", "postgres://localhost/test", "migrate"]).unwrap();
+        assert_eq!(migrate_after.command, Some(Command::Migrate));
+        assert_eq!(
+            require_database_url(&migrate_after).unwrap(),
+            "postgres://localhost/test"
+        );
+
+        let migrate_with_trailing_flag = Args::try_parse_from([
+            "visibooks",
+            "migrate",
+            "--database-url",
+            "postgres://localhost/test",
+            "--log-format=json",
+        ])
+        .unwrap();
+        assert_eq!(migrate_with_trailing_flag.command, Some(Command::Migrate));
+        assert_eq!(
+            require_database_url(&migrate_with_trailing_flag).unwrap(),
+            "postgres://localhost/test"
+        );
+        assert_eq!(migrate_with_trailing_flag.log_format, LogFormat::Json);
+
+        let mut missing_db = base_args();
+        missing_db.database_url = None;
+        assert!(require_database_url(&missing_db).is_err());
+        missing_db.database_url = Some("   ".into());
+        assert!(require_database_url(&missing_db).is_err());
+
+        assert!(
+            Args::try_parse_from([
+                "visibooks",
+                "--database-url",
+                "postgres://localhost/test",
+                "--outbound=bogus"
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_off_constructs_no_network_clients_even_when_live_config_is_set() {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        use uuid::Uuid;
+        use visibooks_domain::mail::EmailKind;
+        use visibooks_domain::notification::ExpoPushMessage;
+        use visibooks_server::expo_push::ExpoPushError;
+        use visibooks_server::mailer::{MailError, OutboundEmail};
+        use visibooks_server::receipt_extractor::OcrRequest;
+        use visibooks_server::ses_webhook::SnsHttpError;
+        use visibooks_server::stripe_connect::StripeConnectError;
+        use visibooks_server::webhook_client::{WebhookHttpError, WebhookHttpRequest};
+
+        let mut args = base_args();
+        args.outbound = OutboundMode::Off;
+        // Populate live settings for EVERY outbound service. None of them may
+        // be constructed or even read from env when VISIBOOKS_OUTBOUND=off.
+        args.mail_backend = "ses".into();
+        args.ses_region = Some("us-east-1".into());
+        args.ses_access_key_id = Some("AKIA_FAKE_TEST".into());
+        args.ses_secret_access_key_env = Some("SHOULD_NOT_BE_READ_SES".into());
+        args.expo_push_enabled = true;
+        args.expo_push_endpoint = Some("https://exp.host/--/api/v2/push/send".into());
+        args.expo_push_access_token_env = Some("SHOULD_NOT_BE_READ_EXPO".into());
+        args.stripe_secret_key_env = Some("SHOULD_NOT_BE_READ_STRIPE".into());
+        args.stripe_connect_client_id_env = Some("SHOULD_NOT_BE_READ_STRIPE_CID".into());
+        args.google_document_ai_project_id = Some("proj-test".into());
+        args.google_document_ai_processor_id = Some("proc-test".into());
+        args.google_cloud_credentials_env = Some("SHOULD_NOT_BE_READ_GCP".into());
+
+        let resolved = resolve_outbound_transports(&args, true, |name| {
+            panic!("VISIBOOKS_OUTBOUND=off must not read outbound secret env var {name:?}")
+        })
+        .expect("outbound=off resolves without reading outbound secrets or constructing HTTP clients");
+
+        assert!(resolved.mail_summary.contains("VISIBOOKS_OUTBOUND=off"));
+        assert!(resolved.expo_push_summary.contains("VISIBOOKS_OUTBOUND=off"));
+        assert!(resolved.webhook_summary.contains("VISIBOOKS_OUTBOUND=off"));
+        assert!(resolved.stripe_payouts_summary.contains("VISIBOOKS_OUTBOUND=off"));
+        assert!(resolved.stripe_connect_summary.contains("VISIBOOKS_OUTBOUND=off"));
+        assert!(resolved.sns_summary.contains("VISIBOOKS_OUTBOUND=off"));
+        assert!(resolved.receipt_ocr_summary.contains("VISIBOOKS_OUTBOUND=off"));
+
+        assert!(!resolved.stripe_payouts.is_configured());
+        assert!(matches!(
+            resolved.stripe_connect.create_account().await,
+            Err(StripeConnectError::NotConfigured)
+        ));
+
+        // Email send refuses cleanly without touching SES.
+        let email = OutboundEmail {
+            kind: EmailKind::InvoicePosted,
+            from: "hello@visibooks.example".into(),
+            to: vec!["customer@northwind.example".into()],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: None,
+            subject: "Invoice #1".into(),
+            text_body: "Test".into(),
+            html_body: None,
+            headers: BTreeMap::new(),
+            attachments: vec![],
+        };
+        assert!(matches!(
+            resolved.mailer.send(&email).await,
+            Err(MailError::NotImplemented(_))
+        ));
+
+        // Expo push refuses cleanly without touching Expo.
+        let push_msg = ExpoPushMessage {
+            to: "ExponentPushToken[test]".into(),
+            title: "Test".into(),
+            body: "Test".into(),
+            sound: "default".into(),
+            channel_id: "default".into(),
+            data: serde_json::json!({}),
+        };
+        assert!(matches!(
+            resolved.expo_push.deliver(&[push_msg]).await,
+            Err(ExpoPushError::Disabled)
+        ));
+
+        // Outbound webhook refuses both DNS lookup and HTTP POST without touching network.
+        assert!(
+            resolved
+                .webhook_http
+                .resolve_host("hooks.example.test", 443)
+                .await
+                .is_err()
+        );
+        let wh_req = WebhookHttpRequest {
+            url: "https://hooks.example.test/receive".into(),
+            event_type: "invoice.posted".into(),
+            delivery_id: Uuid::now_v7(),
+            timestamp: 1_700_000_000,
+            signature: "sha256=deadbeef".into(),
+            body: "{}".into(),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            resolved.webhook_http.send(wh_req).await,
+            Err(WebhookHttpError::RequestFailed(_))
+        ));
+
+        // SNS cert fetch and subscription confirmation refuse without touching network.
+        assert!(matches!(
+            resolved
+                .sns_client
+                .fetch_signing_cert("https://sns.us-east-1.amazonaws.com/cert.pem")
+                .await,
+            Err(SnsHttpError::Request(_))
+        ));
+        assert!(matches!(
+            resolved
+                .sns_client
+                .confirm_subscription("https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription")
+                .await,
+            Err(SnsHttpError::Request(_))
+        ));
+
+        // Cloud OCR returns empty output without touching Google Cloud.
+        let ocr_out = resolved
+            .receipt_ocr
+            .recognize(&OcrRequest {
+                bytes: b"%PDF-1.4".to_vec(),
+                content_type: "application/pdf".into(),
+            })
+            .await;
+        assert!(!ocr_out.success);
+        assert!(ocr_out.text.is_none());
     }
 
     #[test]

@@ -836,3 +836,18 @@ async fn run_phase_error_isolation_permissions_and_worker(app: &TestApp) {
     let worker = SchedulerWorker::start_with_interval(app.state.clone(), Duration::from_secs(60));
     worker.close().await;
 }
+
+#[tokio::test]
+async fn outbound_off_skips_scheduled_passes_without_touching_books() {
+    let Some(app) = TestApp::new().await else { return };
+    let mut state = app.state.clone();
+    state.outbound = visibooks_server::outbound::OutboundMode::Off;
+
+    let recurring = run_recurring_pass(&state).await.unwrap();
+    assert!(recurring.skipped_outbound_off);
+    assert_eq!(recurring.companies_processed, 0);
+    assert_eq!(recurring.entries_posted, 0);
+
+    let autopilot = run_autopilot_pass(&state).await.unwrap();
+    assert!(autopilot.skipped_outbound_off);
+}

@@ -166,12 +166,37 @@ impl Store {
 
     /// Connects with explicit [`PoolConfig`] and runs pending migrations.
     pub async fn connect_with_config(database_url: &str, config: PoolConfig) -> anyhow::Result<Self> {
+        let store = Self::connect_with_config_without_migrations(database_url, config).await?;
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Connects to Postgres with [`PoolConfig::default`] pool sizing and no
+    /// `statement_timeout`, without running database migrations.
+    ///
+    /// Used when migrations are executed as an explicit deploy step
+    /// (`visibooks-server migrate`) with `VISIBOOKS_MIGRATE_ON_BOOT=false`.
+    pub async fn connect_without_migrations(database_url: &str) -> anyhow::Result<Self> {
+        Self::connect_with_config_without_migrations(
+            database_url,
+            PoolConfig {
+                statement_timeout: None,
+                ..PoolConfig::default()
+            },
+        )
+        .await
+    }
+
+    /// Connects with explicit [`PoolConfig`] without running migrations.
+    pub async fn connect_with_config_without_migrations(
+        database_url: &str,
+        config: PoolConfig,
+    ) -> anyhow::Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(config.max_connections.max(1))
             .acquire_timeout(config.acquire_timeout)
             .connect(database_url)
             .await?;
-        MIGRATOR.run(&pool).await?;
         Ok(Self {
             pool,
             statement_timeout: config.statement_timeout.filter(|d| !d.is_zero()),
@@ -189,6 +214,12 @@ impl Store {
 
     pub fn statement_timeout(&self) -> Option<Duration> {
         self.statement_timeout
+    }
+
+    /// Runs pending VisiBooks database migrations against the connected pool.
+    pub async fn migrate(&self) -> anyhow::Result<()> {
+        MIGRATOR.run(&self.pool).await?;
+        Ok(())
     }
 
     pub fn pool(&self) -> &PgPool {

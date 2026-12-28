@@ -1,0 +1,214 @@
+<%
+  require_env = lambda do |name|
+    val = ENV[name].to_s.strip
+    raise "Missing required environment variable #{name} for config/deploy.yml (see deploy/env.example)" if val.empty?
+    val
+  end
+
+  present_env = lambda do |name|
+    val = ENV[name].to_s.strip
+    val.empty? ? nil : val
+  end
+
+  proxy_ssl = ENV.fetch("VISIBOOKS_PROXY_SSL", "true").strip.downcase == "true"
+  proxy_forward_headers = ENV.fetch("VISIBOOKS_PROXY_FORWARD_HEADERS", proxy_ssl ? "false" : "true").strip.downcase == "true"
+  storage_backend = ENV.fetch("VISIBOOKS_STORAGE_BACKEND", "local").strip.downcase
+  mail_backend = ENV.fetch("VISIBOOKS_MAIL_BACKEND", "recording").strip.downcase
+
+  optional_clear_vars = %w[
+    VISIBOOKS_DB_MAX_CONNECTIONS
+    VISIBOOKS_DB_ACQUIRE_TIMEOUT_SECS
+    VISIBOOKS_DB_STATEMENT_TIMEOUT_MS
+    VISIBOOKS_REQUEST_TIMEOUT_SECS
+    VISIBOOKS_LONG_REQUEST_TIMEOUT_SECS
+    VISIBOOKS_DEV_AUTH
+    VISIBOOKS_AUTH_ISSUER
+    VISIBOOKS_AUTH_CLIENT_ID
+    VISIBOOKS_AUTH_CLIENT_SECRET_ENV
+    VISIBOOKS_AUTH_PUBLIC_ORIGIN
+    VISIBOOKS_AUTH_PRODUCTION
+    VISIBOOKS_AUTH_SUITE_SIGN_OUT
+    VISIBOOKS_AUTH_APP_ACCESS_CLAIM
+    VISIBOOKS_AUTH_APP_KEY
+    VISIBOOKS_AUTH_ADMIN_CONSOLE_URL
+    VISIBOOKS_ENTITLEMENT_URL
+    VISIBOOKS_ORGANISATIONS_URL
+    VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET_ENV
+    VISIBOOKS_MEMBERSHIP_WEBHOOK_PREVIOUS_SECRET_ENV
+    VISIBOOKS_INBOX_DOMAIN
+    VISIBOOKS_STORAGE_PUBLIC_ORIGIN
+    VISIBOOKS_DOWNLOAD_SIGNING_KEY_ENV
+    VISIBOOKS_S3_ENDPOINT
+    VISIBOOKS_S3_BUCKET
+    VISIBOOKS_S3_REGION
+    VISIBOOKS_S3_ACCESS_KEY_ID
+    VISIBOOKS_S3_SECRET_ACCESS_KEY_ENV
+    VISIBOOKS_S3_PATH_STYLE
+    VISIBOOKS_MAIL_PUBLIC_ORIGIN
+    VISIBOOKS_MAIL_APP_ORIGIN
+    VISIBOOKS_SES_REGION
+    VISIBOOKS_SES_ACCESS_KEY_ID
+    VISIBOOKS_SES_SECRET_ACCESS_KEY_ENV
+    VISIBOOKS_SES_CONFIGURATION_SET
+    VISIBOOKS_SES_ENDPOINT
+    VISIBOOKS_SES_SNS_TOPIC_ARN
+    VISIBOOKS_STRIPE_API_BASE_URL
+    VISIBOOKS_STRIPE_SECRET_KEY_ENV
+    VISIBOOKS_STRIPE_CONNECT_BASE_URL
+    VISIBOOKS_STRIPE_CONNECT_CLIENT_ID_ENV
+    VISIBOOKS_STRIPE_CONNECT_RETURN_URL
+    VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET_ENV
+    VISIBOOKS_STRIPE_CONNECT_WEBHOOK_PREVIOUS_SECRET_ENV
+    VISIBOOKS_PAYVY_INBOUND_DOMAIN
+    VISIBOOKS_EXPO_PUSH_ENABLED
+    VISIBOOKS_EXPO_PUSH_ENDPOINT
+    VISIBOOKS_EXPO_PUSH_ACCESS_TOKEN_ENV
+    VISIBOOKS_EMAIL_INGEST_SECRET_ENV
+    VISIBOOKS_EMAIL_INGEST_OWN_DOMAINS
+    GOOGLE_DOCUMENT_AI_PROJECT_ID
+    GOOGLE_DOCUMENT_AI_RECEIPT_OCR_PROCESSOR_ID
+    GOOGLE_DOCUMENT_AI_LOCATION
+    VISIBOOKS_GOOGLE_CLOUD_CREDENTIALS_ENV
+  ]
+
+  optional_secret_vars = []
+  optional_secret_vars << (present_env.call("VISIBOOKS_AUTH_CLIENT_SECRET_ENV") || "VISIBOOKS_AUTH_CLIENT_SECRET") if present_env.call("VISIBOOKS_AUTH_ISSUER")
+  optional_secret_vars << (present_env.call("VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET_ENV") || "VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET") if present_env.call("VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET") || present_env.call("VISIBOOKS_MEMBERSHIP_WEBHOOK_SECRET_ENV")
+  optional_secret_vars << present_env.call("VISIBOOKS_MEMBERSHIP_WEBHOOK_PREVIOUS_SECRET_ENV") if present_env.call("VISIBOOKS_MEMBERSHIP_WEBHOOK_PREVIOUS_SECRET_ENV")
+  optional_secret_vars << present_env.call("VISIBOOKS_DOWNLOAD_SIGNING_KEY_ENV") if present_env.call("VISIBOOKS_DOWNLOAD_SIGNING_KEY_ENV")
+  optional_secret_vars << (present_env.call("VISIBOOKS_S3_SECRET_ACCESS_KEY_ENV") || "VISIBOOKS_S3_SECRET_ACCESS_KEY") if storage_backend == "s3"
+  optional_secret_vars << (present_env.call("VISIBOOKS_SES_SECRET_ACCESS_KEY_ENV") || "VISIBOOKS_SES_SECRET_ACCESS_KEY") if mail_backend == "ses"
+  optional_secret_vars << (present_env.call("VISIBOOKS_STRIPE_SECRET_KEY_ENV") || "VISIBOOKS_STRIPE_SECRET_KEY") if present_env.call("VISIBOOKS_STRIPE_SECRET_KEY") || present_env.call("VISIBOOKS_STRIPE_SECRET_KEY_ENV")
+  optional_secret_vars << present_env.call("VISIBOOKS_STRIPE_CONNECT_CLIENT_ID_ENV") if present_env.call("VISIBOOKS_STRIPE_CONNECT_CLIENT_ID_ENV")
+  optional_secret_vars << (present_env.call("VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET_ENV") || "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET") if present_env.call("VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET") || present_env.call("VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET_ENV")
+  optional_secret_vars << present_env.call("VISIBOOKS_STRIPE_CONNECT_WEBHOOK_PREVIOUS_SECRET_ENV") if present_env.call("VISIBOOKS_STRIPE_CONNECT_WEBHOOK_PREVIOUS_SECRET_ENV")
+  optional_secret_vars << present_env.call("VISIBOOKS_EXPO_PUSH_ACCESS_TOKEN_ENV") if present_env.call("VISIBOOKS_EXPO_PUSH_ACCESS_TOKEN_ENV")
+  optional_secret_vars << (present_env.call("VISIBOOKS_EMAIL_INGEST_SECRET_ENV") || "VISIBOOKS_EMAIL_INGEST_SECRET") if present_env.call("VISIBOOKS_EMAIL_INGEST_SECRET") || present_env.call("VISIBOOKS_EMAIL_INGEST_SECRET_ENV")
+  optional_secret_vars << (present_env.call("VISIBOOKS_GOOGLE_CLOUD_CREDENTIALS_ENV") || "GOOGLE_CLOUD_CREDENTIALS") if present_env.call("GOOGLE_DOCUMENT_AI_PROJECT_ID")
+  optional_secret_vars.uniq!
+%>
+# Kamal 2 deployment configuration for VisiBooks (API/MCP server; no web UI yet).
+#
+# Images are built off the target server (locally on the deploying machine or on
+# a dedicated remote builder) and pushed to ghcr.io; the target server never
+# runs cargo or builds images.
+#
+# Copy `.kamal/secrets.example` to `.kamal/secrets` (gitignored) and review
+# `deploy/env.example` and `docs/deploy.md` before running `kamal setup`.
+
+service: visibooks
+
+# Combined with `registry.server: ghcr.io` below, Kamal builds and pushes
+# `ghcr.io/visioffice/visibooks`.
+image: visioffice/visibooks
+
+servers:
+  web:
+    - <%= require_env.call("VISIBOOKS_DEPLOY_HOST") %>
+
+ssh:
+  user: <%= ENV.fetch("VISIBOOKS_DEPLOY_SSH_USER", "root") %>
+
+# kamal-proxy provides zero-downtime swaps against GET /health on port 8090.
+#
+# Two TLS topologies are supported via environment variables (see docs/deploy.md):
+# 1. Direct TLS (default): kamal-proxy owns ports 80/443 and manages Let's Encrypt
+#    certificates (`VISIBOOKS_PROXY_SSL=true`).
+# 2. Behind an existing TLS-terminating proxy (Caddy/Nginx/Traefik on 80/443):
+#    set `VISIBOOKS_PROXY_SSL=false`, `VISIBOOKS_PROXY_HTTP_PORT=8080`,
+#    `VISIBOOKS_PROXY_HTTPS_PORT=8443`, and `VISIBOOKS_PROXY_BIND_IP=127.0.0.1`.
+proxy:
+  ssl: <%= proxy_ssl %>
+  host: <%= require_env.call("VISIBOOKS_DEPLOY_DOMAIN") %>
+  app_port: 8090
+  forward_headers: <%= proxy_forward_headers %>
+  healthcheck:
+    path: /health
+    interval: 3
+    timeout: 5
+  run:
+    http_port: <%= Integer(ENV.fetch("VISIBOOKS_PROXY_HTTP_PORT", "80")) %>
+    https_port: <%= Integer(ENV.fetch("VISIBOOKS_PROXY_HTTPS_PORT", "443")) %>
+<% if (bind_ip = present_env.call("VISIBOOKS_PROXY_BIND_IP")) %>
+    bind_ips:
+      - <%= bind_ip %>
+<% end %>
+
+registry:
+  server: ghcr.io
+  username: <%= require_env.call("VISIBOOKS_REGISTRY_USERNAME") %>
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+# Build locally for linux/amd64 and push to ghcr.io.
+# To offload compilation to a dedicated remote Docker host instead (for example
+# from an Apple Silicon workstation), set:
+#   VISIBOOKS_BUILDER_REMOTE=ssh://docker@builder.example.com
+builder:
+  arch: amd64
+<% if (remote_builder = present_env.call("VISIBOOKS_BUILDER_REMOTE")) %>
+  local: false
+  remote: <%= remote_builder %>
+<% else %>
+  local: true
+<% end %>
+
+# Persistent volume for local blob storage (`VISIBOOKS_STORAGE_DIR`).
+volumes:
+  - "visibooks_blobs:/var/lib/visibooks/blobs"
+
+env:
+  clear:
+    BIND: "0.0.0.0:8090"
+    RUST_LOG: "<%= ENV.fetch('RUST_LOG', 'info') %>"
+    VISIBOOKS_LOG_FORMAT: "<%= ENV.fetch('VISIBOOKS_LOG_FORMAT', 'json') %>"
+    # Migrations run as an explicit step (`kamal app exec --primary --reuse "visibooks-server migrate"`),
+    # never automatically at container boot.
+    VISIBOOKS_MIGRATE_ON_BOOT: "false"
+    # Master outbound safety switch: defaults to `off` so a test server never
+    # emails, pushes, calls Stripe, dispatches webhooks, or calls cloud OCR.
+    VISIBOOKS_OUTBOUND: "<%= ENV.fetch('VISIBOOKS_OUTBOUND', 'off') %>"
+    VISIBOOKS_STORAGE_BACKEND: "<%= storage_backend %>"
+    VISIBOOKS_STORAGE_DIR: "/var/lib/visibooks/blobs"
+    VISIBOOKS_MAIL_BACKEND: "<%= mail_backend %>"
+    VISIBOOKS_MAIL_FROM: "<%= ENV.fetch('VISIBOOKS_MAIL_FROM', 'hello@visibooks.app') %>"
+    VISIBOOKS_RECEIPT_PDFTOTEXT_ENABLED: "<%= ENV.fetch('VISIBOOKS_RECEIPT_PDFTOTEXT_ENABLED', 'true') %>"
+<% optional_clear_vars.each do |var| %>
+<% if (val = present_env.call(var)) %>
+    <%= var %>: <%= val.to_json %>
+<% end %>
+<% end %>
+  secret:
+    - DATABASE_URL
+    - VISIBOOKS_CONFIRM_KEY
+<% optional_secret_vars.each do |var| %>
+    - <%= var %>
+<% end %>
+
+# Postgres 17 running on the same host on Kamal's private Docker network
+# (`visibooks-db:5432`), never published publicly.
+#
+# First-boot init script creates the non-superuser `visibooks` role WITHOUT
+# BYPASSRLS so Postgres genuinely enforces FORCE ROW LEVEL SECURITY.
+accessories:
+  db:
+    image: docker.io/library/postgres:17
+    host: <%= require_env.call("VISIBOOKS_DEPLOY_HOST") %>
+    options:
+      shm-size: 1g
+    env:
+      clear:
+        POSTGRES_USER: postgres
+        POSTGRES_DB: postgres
+        VISIBOOKS_DB_USER: visibooks
+        VISIBOOKS_DB_NAME: visibooks
+      secret:
+        - POSTGRES_PASSWORD
+        - VISIBOOKS_DB_PASSWORD
+    files:
+      - local: deploy/postgres-init.sh
+        remote: /docker-entrypoint-initdb.d/01-visibooks-init.sh
+        mode: "0755"
+        options: "ro"
+    volumes:
+      - "visibooks_pgdata:/var/lib/postgresql/data"

@@ -444,6 +444,34 @@ impl WebhookHttpClient for RecordingWebhookHttpClient {
     }
 }
 
+/// Outbound webhook transport used when `VISIBOOKS_OUTBOUND=off`.
+///
+/// Never constructs a `reqwest::Client`, never resolves DNS, and refuses every
+/// outbound webhook delivery cleanly.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DisabledWebhookHttpClient;
+
+impl WebhookHttpClient for DisabledWebhookHttpClient {
+    fn resolve_host<'a>(
+        &'a self,
+        _host: &'a str,
+        _port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, String>> + Send + 'a>> {
+        Box::pin(async { Err("outbound network delivery is disabled (VISIBOOKS_OUTBOUND=off)".into()) })
+    }
+
+    fn send<'a>(
+        &'a self,
+        _req: WebhookHttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<WebhookHttpResponse, WebhookHttpError>> + Send + 'a>> {
+        Box::pin(async {
+            Err(WebhookHttpError::RequestFailed(
+                "outbound network delivery is disabled (VISIBOOKS_OUTBOUND=off)".into(),
+            ))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

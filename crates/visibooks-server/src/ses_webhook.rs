@@ -235,6 +235,31 @@ impl SnsHttpClient for FakeSnsHttpClient {
     }
 }
 
+/// [`SnsHttpClient`] used when `VISIBOOKS_OUTBOUND=off`.
+///
+/// Never constructs a `reqwest::Client` and refuses certificate fetches and
+/// SNS subscription confirmations without making any network calls.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DisabledSnsHttpClient;
+
+impl SnsHttpClient for DisabledSnsHttpClient {
+    fn fetch_signing_cert<'a>(&'a self, _cert_url: &'a str) -> BoxFuture<'a, Result<String, SnsHttpError>> {
+        Box::pin(async {
+            Err(SnsHttpError::Request(
+                "outbound network delivery is disabled (VISIBOOKS_OUTBOUND=off)".into(),
+            ))
+        })
+    }
+
+    fn confirm_subscription<'a>(&'a self, _subscribe_url: &'a str) -> BoxFuture<'a, Result<(), SnsHttpError>> {
+        Box::pin(async {
+            Err(SnsHttpError::Request(
+                "outbound network delivery is disabled (VISIBOOKS_OUTBOUND=off)".into(),
+            ))
+        })
+    }
+}
+
 /// Configuration for the inbound SES SNS webhook endpoint.
 #[derive(Clone)]
 pub struct SesWebhookConfig {
@@ -243,12 +268,19 @@ pub struct SesWebhookConfig {
     pub allowed_topic_arns: Vec<String>,
 }
 
-impl Default for SesWebhookConfig {
-    fn default() -> Self {
+impl SesWebhookConfig {
+    /// Returns a configuration whose SNS HTTP client never touches the network.
+    pub fn disabled() -> Self {
         Self {
-            sns_client: Arc::new(ReqwestSnsHttpClient::new()),
+            sns_client: Arc::new(DisabledSnsHttpClient),
             allowed_topic_arns: Vec::new(),
         }
+    }
+}
+
+impl Default for SesWebhookConfig {
+    fn default() -> Self {
+        Self::disabled()
     }
 }
 
