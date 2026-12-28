@@ -52,6 +52,7 @@ mod opening_balance;
 pub(crate) mod payment;
 mod payvy;
 pub mod period;
+mod pl_explanation;
 mod proposal;
 mod push_token;
 mod receipt;
@@ -100,6 +101,7 @@ use visibooks_store::{Store, Tx};
 use crate::credentials::CredentialCipher;
 use crate::expo_push::ExpoPush;
 use crate::mailer::Mailer;
+use crate::narrative_selector::NarrativeSelector;
 use crate::organisations::OrganisationsClient;
 use crate::provider::ProviderRegistry;
 use crate::receipt_extractor::{ImagePreprocessor, Ocr, PdfText};
@@ -300,6 +302,7 @@ pub struct Cx<'a> {
     pub receipt_pdf_text: &'a Arc<dyn PdfText>,
     pub receipt_ocr: &'a Arc<dyn Ocr>,
     pub receipt_image_preprocessor: &'a Arc<dyn ImagePreprocessor>,
+    pub narrative_selector: &'a Arc<dyn NarrativeSelector>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -750,6 +753,7 @@ where
         receipt_pdf_text: &state.receipt_pdf_text,
         receipt_ocr: &state.receipt_ocr,
         receipt_image_preprocessor: &state.receipt_image_preprocessor,
+        narrative_selector: &state.narrative_selector,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),

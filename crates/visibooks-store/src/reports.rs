@@ -1097,3 +1097,79 @@ pub async fn load_cash_basis_inputs(
         },
     })
 }
+
+/// Loads all posted and reversed non-closing detail lines for one P&L account
+/// in `from..=to` (inclusive) using the exact same inclusion rule
+/// ([`POSTED_LINES_INCLUSION_WHERE`]), segment filter, and contact filter as
+/// [`posted_lines_with_dimensions`]. Used by `report.profit_loss_explanation`
+/// (issue #110).
+pub async fn posted_account_detail_lines_in_range(
+    tx: &mut Tx,
+    account_id: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    filter: ReportLineFilter,
+) -> anyhow::Result<Vec<PostedDetailLine>> {
+    let seg_sql = segment_filter_sql(4, 5);
+    let sql = format!(
+        "SELECT
+             jl.id,
+             jl.journal_entry_id,
+             jl.account_id,
+             je.entry_date,
+             jl.side,
+             jl.amount_cents,
+             je.status,
+             je.entry_type,
+             jl.memo AS line_memo,
+             je.memo AS entry_memo,
+             je.contact_id AS entry_contact_id,
+             jl.position
+         {POSTED_LINES_FROM}
+         WHERE {POSTED_LINES_INCLUSION_WHERE}
+           AND jl.account_id = $1
+           AND je.entry_date >= $2
+           AND je.entry_date <= $3
+           AND je.entry_type <> 'closing'
+           AND {seg_sql}
+           AND ($6::uuid IS NULL OR je.contact_id = $6)
+         ORDER BY je.entry_date ASC, jl.id ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account_id)
+        .bind(from)
+        .bind(to)
+        .bind(filter.segment_type_id)
+        .bind(filter.segment_id)
+        .bind(filter.contact_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+    rows.iter()
+        .map(|r| {
+            let raw_side: &str = r.get("side");
+            let side =
+                Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+            let raw_status: &str = r.get("status");
+            let status = EntryStatus::parse(raw_status)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry status in db: {raw_status}"))?;
+            let raw_type: &str = r.get("entry_type");
+            let entry_type = EntryType::parse(raw_type)
+                .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+            Ok(PostedDetailLine {
+                id: r.get("id"),
+                journal_entry_id: r.get("journal_entry_id"),
+                account_id: r.get("account_id"),
+                entry_date: r.get("entry_date"),
+                side,
+                amount: Cents(r.get("amount_cents")),
+                status,
+                entry_type,
+                line_memo: r.get("line_memo"),
+                entry_memo: r.get("entry_memo"),
+                entry_contact_id: r.get("entry_contact_id"),
+                position: r.get("position"),
+            })
+        })
+        .collect()
+}
