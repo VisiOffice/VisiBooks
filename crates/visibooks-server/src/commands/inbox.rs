@@ -725,8 +725,9 @@ async fn ingest_receipt(
         if !had_handoff_blob {
             cx.defer_blob_delete_on_rollback(row.blob_key.clone());
         }
-        // SEAM(#105): enqueue receipt extraction/OCR job for `row.id` once #105 lands.
     }
+    // Queue extraction/OCR (#105) inside this transaction, as `receipt.upload` does.
+    receipts::enqueue_extraction_job(&mut cx.tx, cx.company_id, row.id, None, cx.now).await?;
 
     let mut response = json!({
         "status": "accepted",

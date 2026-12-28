@@ -66,4 +66,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         permission: Permission::Read,
         input_schema: r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
     },
+    CommandSpec {
+        name: "receipt.reextract",
+        summary: "Enqueue a receipt document for (re-)extraction and OCR.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string","format":"uuid"}}}"#,
+    },
+    CommandSpec {
+        name: "receipt.process_extractions",
+        summary: "Process due pending receipt extraction and OCR jobs for this company.",
+        tier: RiskTier::Routine,
+        person_only: false,
+        permission: Permission::Prepare,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum extraction jobs to process in one pass (default 50)."}}}"#,
+    },
 ];

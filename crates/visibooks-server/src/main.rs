@@ -13,6 +13,11 @@ use visibooks_server::mailer::{DisabledMailer, MailConfig, Mailer, RecordingMail
 use visibooks_server::organisations::OrganisationsClient;
 use visibooks_server::outbox::OutboxRetryWorker;
 use visibooks_server::push_outbox::PushOutboxWorker;
+use visibooks_server::receipt_extraction_worker::ReceiptExtractionWorker;
+use visibooks_server::receipt_extractor::{
+    DEFAULT_DOCUMENT_AI_LOCATION, DocumentAiConfig, DocumentAiOcr, LopdfPdfText, Ocr, PdfText, PdftotextCliPdfText,
+    UnconfiguredOcr,
+};
 use visibooks_server::statement_scheduler::StatementScheduleWorker;
 use visibooks_server::storage::{BlobStore, DownloadSigningKey, LocalBlobStore, S3BlobStore, S3Config};
 use visibooks_server::stripe_connect::{
@@ -33,6 +38,7 @@ const DEFAULT_MEMBERSHIP_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_MEMBERSHIP_WEBHOO
 const DEFAULT_STRIPE_SECRET_KEY_ENV: &str = "VISIBOOKS_STRIPE_SECRET_KEY";
 const DEFAULT_STRIPE_CONNECT_WEBHOOK_SECRET_ENV: &str = "VISIBOOKS_STRIPE_CONNECT_WEBHOOK_SECRET";
 const DEFAULT_EMAIL_INGEST_SECRET_ENV: &str = "VISIBOOKS_EMAIL_INGEST_SECRET";
+const DEFAULT_GOOGLE_CLOUD_CREDENTIALS_ENV: &str = "GOOGLE_CLOUD_CREDENTIALS";
 
 #[derive(Parser)]
 #[command(name = "visibooks", about = "VisiBooks server")]
@@ -252,6 +258,23 @@ struct Args {
     /// by the email ingest webhook. Defaults to `visibooks.app,e.visibooks.app,inbox.visibooks.app`.
     #[arg(long, env = "VISIBOOKS_EMAIL_INGEST_OWN_DOMAINS")]
     email_ingest_own_domains: Option<String>,
+    /// Optional Google Cloud project ID for receipt Document AI OCR.
+    #[arg(long, env = "GOOGLE_DOCUMENT_AI_PROJECT_ID")]
+    google_document_ai_project_id: Option<String>,
+    /// Optional Google Document AI receipt OCR processor ID.
+    #[arg(long, env = "GOOGLE_DOCUMENT_AI_RECEIPT_OCR_PROCESSOR_ID")]
+    google_document_ai_processor_id: Option<String>,
+    /// Optional Google Document AI location (defaults to `us`).
+    #[arg(long, env = "GOOGLE_DOCUMENT_AI_LOCATION", default_value = DEFAULT_DOCUMENT_AI_LOCATION)]
+    google_document_ai_location: String,
+    /// Optional name of the env var holding the Google Cloud service account
+    /// JSON key (defaults to `GOOGLE_CLOUD_CREDENTIALS`). Never logged.
+    #[arg(long, env = "VISIBOOKS_GOOGLE_CLOUD_CREDENTIALS_ENV")]
+    google_cloud_credentials_env: Option<String>,
+    /// Opt-in to shelling out to `pdftotext -layout` / `pdfinfo` when present
+    /// for PDF receipt text extraction (falls back to pure-Rust `lopdf`).
+    #[arg(long, env = "VISIBOOKS_RECEIPT_PDFTOTEXT_ENABLED", default_value_t = false)]
+    receipt_pdftotext_enabled: bool,
 }
 
 fn non_empty(v: Option<&str>) -> Option<String> {
@@ -525,11 +548,15 @@ async fn main() -> anyhow::Result<()> {
     let payvy_inbound_domain = parse_payvy_inbound_domain(&args)?;
     let (expo_push, expo_push_summary) = parse_expo_push(&args, |name| std::env::var(name))?;
     let email_ingest = parse_email_ingest(&args, |name| std::env::var(name))?;
+    let (receipt_ocr, receipt_ocr_summary) = parse_receipt_ocr(&args, |name| std::env::var(name))?;
+    let (receipt_pdf_text, receipt_pdf_text_summary) = parse_receipt_pdf_text(&args);
     let mut state = AppState::new(store.clone(), confirm);
     state.blobs = blob_store;
     state.mailer = mailer;
     state.expo_push = expo_push;
     state.email_ingest = email_ingest.map(Arc::new);
+    state.receipt_ocr = receipt_ocr;
+    state.receipt_pdf_text = receipt_pdf_text;
     state.stripe_payouts = stripe_payouts;
     state.stripe_connect = stripe_connect;
     state.stripe_connect_return_url = stripe_connect_return_url;
@@ -544,6 +571,7 @@ async fn main() -> anyhow::Result<()> {
         email_ingest_configured = state.email_ingest.is_some(),
         "email ingest webhook configured"
     );
+    tracing::info!(ocr = %receipt_ocr_summary, pdf_text = %receipt_pdf_text_summary, "receipt extraction configured");
     tracing::info!(stripe_payouts = %stripe_summary, "stripe payout settlement configured");
     tracing::info!(
         stripe_connect = %stripe_connect_summary,
@@ -603,6 +631,7 @@ async fn main() -> anyhow::Result<()> {
     let weekly_health_digest_worker =
         visibooks_server::weekly_health_digest_worker::WeeklyHealthDigestWorker::start(state.clone());
     let daily_digest_worker = visibooks_server::daily_digest_worker::DailyDigestWorker::start(state.clone());
+    let receipt_extraction_worker = ReceiptExtractionWorker::start(state.clone());
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     tracing::info!(bind = %args.bind, "listening");
     axum::serve(listener, router(state))
@@ -612,6 +641,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     daily_digest_worker.close().await;
     weekly_health_digest_worker.close().await;
+    receipt_extraction_worker.close().await;
     health_snapshot_worker.close().await;
     webhook_worker.close().await;
     statement_schedule_worker.close().await;
@@ -936,6 +966,50 @@ fn parse_email_ingest(
     Ok(Some(EmailIngestConfig::new(secret.as_bytes(), own_domains)?))
 }
 
+fn parse_receipt_pdf_text(args: &Args) -> (Arc<dyn PdfText>, String) {
+    if args.receipt_pdftotext_enabled {
+        (
+            Arc::new(PdftotextCliPdfText),
+            "pdftotext_cli (with lopdf fallback)".to_owned(),
+        )
+    } else {
+        (Arc::new(LopdfPdfText), "lopdf".to_owned())
+    }
+}
+
+fn parse_receipt_ocr(
+    args: &Args,
+    read_env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> anyhow::Result<(Arc<dyn Ocr>, String)> {
+    let project_id = non_empty(args.google_document_ai_project_id.as_deref());
+    let processor_id = non_empty(args.google_document_ai_processor_id.as_deref()).or_else(|| {
+        read_env("GOOGLE_DOCUMENT_AI_OCR_PROCESSOR_ID")
+            .ok()
+            .and_then(|v| non_empty(Some(&v)))
+    });
+    let creds_env = non_empty(args.google_cloud_credentials_env.as_deref())
+        .unwrap_or_else(|| DEFAULT_GOOGLE_CLOUD_CREDENTIALS_ENV.to_owned());
+    let credentials_json = read_env(&creds_env).ok().and_then(|v| non_empty(Some(&v)));
+
+    let (Some(project_id), Some(processor_id), Some(credentials_json)) = (project_id, processor_id, credentials_json)
+    else {
+        return Ok((Arc::new(UnconfiguredOcr), "unconfigured".to_owned()));
+    };
+
+    let location =
+        non_empty(Some(&args.google_document_ai_location)).unwrap_or_else(|| DEFAULT_DOCUMENT_AI_LOCATION.to_owned());
+    let client = DocumentAiOcr::new(DocumentAiConfig {
+        project_id,
+        processor_id,
+        location,
+        credentials_json: Some(credentials_json),
+        endpoint_override: None,
+        bearer_token_override: None,
+    })?;
+    let summary = format!("google_document_ai (endpoint={})", client.endpoint());
+    Ok((Arc::new(client), summary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,6 +1070,11 @@ mod tests {
             expo_push_access_token_env: None,
             email_ingest_secret_env: None,
             email_ingest_own_domains: None,
+            google_document_ai_project_id: None,
+            google_document_ai_processor_id: None,
+            google_document_ai_location: DEFAULT_DOCUMENT_AI_LOCATION.into(),
+            google_cloud_credentials_env: None,
+            receipt_pdftotext_enabled: false,
         }
     }
 
@@ -1445,5 +1524,25 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains(secret));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn receipt_ocr_and_pdf_text_default_to_unconfigured_and_lopdf() {
+        let (_, pdf_summary) = parse_receipt_pdf_text(&base_args());
+        assert_eq!(pdf_summary, "lopdf");
+
+        let mut args = base_args();
+        args.receipt_pdftotext_enabled = true;
+        let (_, cli_summary) = parse_receipt_pdf_text(&args);
+        assert!(cli_summary.contains("pdftotext_cli"));
+
+        let (_, ocr_summary) = parse_receipt_ocr(&base_args(), |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(ocr_summary, "unconfigured");
+
+        // Partial config stays unconfigured rather than failing startup.
+        let mut partial = base_args();
+        partial.google_document_ai_project_id = Some("proj-1".into());
+        let (_, partial_summary) = parse_receipt_ocr(&partial, |_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(partial_summary, "unconfigured");
     }
 }

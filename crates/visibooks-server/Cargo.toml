@@ -41,6 +41,7 @@ der.workspace = true
 spki.workspace = true
 ring.workspace = true
 lopdf.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 visibooks-import-rails = { path = "../visibooks-import-rails" }

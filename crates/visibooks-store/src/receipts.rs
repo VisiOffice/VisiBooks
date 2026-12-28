@@ -609,3 +609,438 @@ pub async fn count_handoffs_by_blob_key(tx: &mut Tx, blob_key: &str) -> anyhow::
             .await?;
     Ok(count)
 }
+
+// ── Receipt extraction & crash-safe extraction job queue (issue #105) ────────
+
+use visibooks_domain::receipt_extract::{
+    DEFAULT_MAX_EXTRACTION_ATTEMPTS, EXTRACTION_PROCESSING_LEASE_SECS, ExtractionJobStatus,
+};
+
+const EXTRACTION_JOB_COLS: &str = "id, company_id, receipt_document_id, status, attempts, max_attempts, \
+     last_attempt_at, next_attempt_at, error, completed_at, created_at, updated_at";
+
+/// One persisted row in `receipt_extraction_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReceiptExtractionJobRow {
+    pub id: Uuid,
+    pub company_id: Uuid,
+    pub receipt_document_id: Uuid,
+    pub status: ExtractionJobStatus,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub next_attempt_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Minimal identifier for a due extraction job returned to the background worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueExtractionJob {
+    pub id: Uuid,
+    pub company_id: Uuid,
+}
+
+/// Extraction outcome fields written back to `receipt_documents`.
+pub struct ApplyReceiptExtraction<'a> {
+    pub status: ReceiptStatus,
+    pub extracted_merchant_name: Option<&'a str>,
+    pub extracted_transaction_date: Option<NaiveDate>,
+    pub extracted_total_cents: Option<i64>,
+    pub extracted_tax_cents: Option<i64>,
+    pub extracted_card_last4: Option<&'a str>,
+    pub extraction_result: &'a Value,
+    pub extraction_method: &'a str,
+    pub extraction_version: i32,
+    pub extraction_success: bool,
+    pub extraction_error: Option<&'a str>,
+    pub extraction_duration_ms: i32,
+    pub page_count: i32,
+    pub missing_required_fields: &'a Value,
+}
+
+fn from_extraction_job_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ReceiptExtractionJobRow> {
+    let raw_status: &str = r.get("status");
+    let status = ExtractionJobStatus::parse(raw_status)
+        .ok_or_else(|| anyhow::anyhow!("invalid receipt_extraction_jobs.status: {raw_status:?}"))?;
+    Ok(ReceiptExtractionJobRow {
+        id: r.get("id"),
+        company_id: r.get("company_id"),
+        receipt_document_id: r.get("receipt_document_id"),
+        status,
+        attempts: r.get("attempts"),
+        max_attempts: r.get("max_attempts"),
+        last_attempt_at: r.get("last_attempt_at"),
+        next_attempt_at: r.get("next_attempt_at"),
+        error: r.get("error"),
+        completed_at: r.get("completed_at"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    })
+}
+
+fn stale_extraction_processing_cutoff(now: DateTime<Utc>) -> DateTime<Utc> {
+    now - chrono::Duration::seconds(EXTRACTION_PROCESSING_LEASE_SECS)
+}
+
+/// Transitions an unattached receipt document to `extracting`.
+pub async fn mark_extracting(tx: &mut Tx, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<Option<ReceiptDocumentRow>> {
+    let sql = format!(
+        "UPDATE receipt_documents
+         SET status = 'extracting',
+             updated_at = $2
+         WHERE id = $1
+           AND imported_transaction_id IS NULL
+           AND status <> 'attached'
+         RETURNING {RECEIPT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_receipt_row).transpose()
+}
+
+/// Persists extraction results and recomputed status on an unattached receipt document.
+pub async fn apply_extraction(
+    tx: &mut Tx,
+    id: Uuid,
+    upd: ApplyReceiptExtraction<'_>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptDocumentRow>> {
+    let sql = format!(
+        "UPDATE receipt_documents
+         SET status = $2,
+             extracted_merchant_name = $3,
+             extracted_transaction_date = $4,
+             extracted_total_cents = $5,
+             extracted_tax_cents = $6,
+             extracted_card_last4 = $7,
+             extraction_result = $8,
+             extraction_method = $9,
+             extraction_version = $10,
+             extraction_success = $11,
+             extraction_error = $12,
+             extraction_duration_ms = $13,
+             page_count = $14,
+             missing_required_fields = $15,
+             updated_at = $16
+         WHERE id = $1
+           AND imported_transaction_id IS NULL
+           AND status <> 'attached'
+         RETURNING {RECEIPT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(upd.status.as_str())
+        .bind(upd.extracted_merchant_name)
+        .bind(upd.extracted_transaction_date)
+        .bind(upd.extracted_total_cents)
+        .bind(upd.extracted_tax_cents)
+        .bind(upd.extracted_card_last4)
+        .bind(upd.extraction_result)
+        .bind(upd.extraction_method)
+        .bind(upd.extraction_version)
+        .bind(upd.extraction_success)
+        .bind(upd.extraction_error)
+        .bind(upd.extraction_duration_ms)
+        .bind(upd.page_count)
+        .bind(upd.missing_required_fields)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_receipt_row).transpose()
+}
+
+/// Marks an unattached receipt document as `error` after all extraction
+/// attempts have been exhausted.
+pub async fn mark_extraction_error(
+    tx: &mut Tx,
+    id: Uuid,
+    error: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptDocumentRow>> {
+    let sql = format!(
+        "UPDATE receipt_documents
+         SET status = 'error',
+             extraction_success = false,
+             extraction_error = $2,
+             updated_at = $3
+         WHERE id = $1
+           AND imported_transaction_id IS NULL
+           AND status <> 'attached'
+         RETURNING {RECEIPT_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(error)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_receipt_row).transpose()
+}
+
+/// Enqueues a `pending` extraction job inside the caller's transaction.
+/// If a `pending` job already exists for this receipt, makes it due immediately
+/// (at `LEAST(next_attempt_at, now)`) and returns it.
+pub async fn enqueue_extraction_job(
+    tx: &mut Tx,
+    company_id: Uuid,
+    receipt_document_id: Uuid,
+    max_attempts: Option<i32>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<ReceiptExtractionJobRow> {
+    let id = crate::new_id();
+    let max_attempts = max_attempts.unwrap_or(DEFAULT_MAX_EXTRACTION_ATTEMPTS).max(1);
+    let sql = format!(
+        "INSERT INTO receipt_extraction_jobs (
+             id, company_id, receipt_document_id, status, attempts, max_attempts,
+             next_attempt_at, created_at, updated_at
+         ) VALUES (
+             $1, $2, $3, 'pending', 0, $4,
+             $5, $5, $5
+         )
+         ON CONFLICT (company_id, receipt_document_id) WHERE status = 'pending'
+         DO UPDATE SET
+             next_attempt_at = LEAST(COALESCE(receipt_extraction_jobs.next_attempt_at, EXCLUDED.next_attempt_at), EXCLUDED.next_attempt_at),
+             updated_at = EXCLUDED.updated_at
+         RETURNING {EXTRACTION_JOB_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company_id)
+        .bind(receipt_document_id)
+        .bind(max_attempts)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+    from_extraction_job_row(&row)
+}
+
+/// Fetches a single extraction job by ID within the scoped company.
+pub async fn get_extraction_job(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<ReceiptExtractionJobRow>> {
+    let sql = format!("SELECT {EXTRACTION_JOB_COLS} FROM receipt_extraction_jobs WHERE id = $1");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_extraction_job_row).transpose()
+}
+
+/// Lists extraction jobs for one receipt document, newest first.
+pub async fn list_extraction_jobs_for_receipt(
+    tx: &mut Tx,
+    receipt_document_id: Uuid,
+) -> anyhow::Result<Vec<ReceiptExtractionJobRow>> {
+    let sql = format!(
+        "SELECT {EXTRACTION_JOB_COLS}
+         FROM receipt_extraction_jobs
+         WHERE receipt_document_id = $1
+         ORDER BY created_at DESC, id DESC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(receipt_document_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    rows.iter().map(from_extraction_job_row).collect()
+}
+
+/// Atomically claims one due `pending` extraction job, or a `processing` job
+/// whose lease expired (`-> processing`, `attempts += 1`). Caller MUST commit
+/// before downloading the blob or running OCR.
+pub async fn claim_extraction_job(
+    tx: &mut Tx,
+    job_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptExtractionJobRow>> {
+    let sql = format!(
+        "UPDATE receipt_extraction_jobs
+         SET status = 'processing',
+             attempts = attempts + 1,
+             last_attempt_at = $2,
+             updated_at = $2
+         WHERE id = $1
+           AND (
+               (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= $2))
+               OR (status = 'processing' AND last_attempt_at <= $3)
+           )
+         RETURNING {EXTRACTION_JOB_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(now)
+        .bind(stale_extraction_processing_cutoff(now))
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_extraction_job_row).transpose()
+}
+
+/// Marks a claimed `'processing'` job as `'completed'`.
+pub async fn mark_extraction_job_completed(
+    tx: &mut Tx,
+    job_id: Uuid,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptExtractionJobRow>> {
+    let sql = format!(
+        "UPDATE receipt_extraction_jobs
+         SET status = 'completed',
+             completed_at = $2,
+             error = NULL,
+             next_attempt_at = NULL,
+             updated_at = $2
+         WHERE id = $1 AND status = 'processing'
+         RETURNING {EXTRACTION_JOB_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_extraction_job_row).transpose()
+}
+
+/// Marks a claimed `'processing'` job as `'skipped'` (e.g. receipt already attached).
+pub async fn mark_extraction_job_skipped(
+    tx: &mut Tx,
+    job_id: Uuid,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptExtractionJobRow>> {
+    let sql = format!(
+        "UPDATE receipt_extraction_jobs
+         SET status = 'skipped',
+             completed_at = $3,
+             error = $2,
+             next_attempt_at = NULL,
+             updated_at = $3
+         WHERE id = $1 AND status = 'processing'
+         RETURNING {EXTRACTION_JOB_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(reason)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_extraction_job_row).transpose()
+}
+
+/// Returns a claimed `'processing'` job back to `'pending'` with exponential backoff.
+pub async fn reschedule_extraction_job_retry(
+    tx: &mut Tx,
+    job_id: Uuid,
+    error: &str,
+    next_attempt_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptExtractionJobRow>> {
+    let sql = format!(
+        "UPDATE receipt_extraction_jobs
+         SET status = 'pending',
+             error = $2,
+             next_attempt_at = $3,
+             updated_at = $4
+         WHERE id = $1 AND status = 'processing'
+         RETURNING {EXTRACTION_JOB_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(error)
+        .bind(next_attempt_at)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_extraction_job_row).transpose()
+}
+
+/// Marks a claimed `'processing'` job as permanently `'failed'`.
+pub async fn mark_extraction_job_failed(
+    tx: &mut Tx,
+    job_id: Uuid,
+    error: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ReceiptExtractionJobRow>> {
+    let sql = format!(
+        "UPDATE receipt_extraction_jobs
+         SET status = 'failed',
+             error = $2,
+             next_attempt_at = NULL,
+             updated_at = $3
+         WHERE id = $1 AND status = 'processing'
+         RETURNING {EXTRACTION_JOB_COLS}"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(error)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_extraction_job_row).transpose()
+}
+
+/// Lists due `pending` (or lease-expired `processing`) extraction job IDs for
+/// the currently scoped company.
+pub async fn list_due_extraction_job_ids_for_company(
+    tx: &mut Tx,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<Uuid>> {
+    let rows = sqlx::query(
+        "SELECT id
+         FROM receipt_extraction_jobs
+         WHERE (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= $1))
+            OR (status = 'processing' AND last_attempt_at <= $3)
+         ORDER BY COALESCE(next_attempt_at, created_at) ASC, id ASC
+         LIMIT $2",
+    )
+    .bind(now)
+    .bind(limit.clamp(1, 200))
+    .bind(stale_extraction_processing_cutoff(now))
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.get("id")).collect())
+}
+
+/// Lists up to `limit` due extraction jobs across companies for the background
+/// worker via the narrow `receipt_extraction_jobs_due_worker_lookup` SELECT
+/// policy, immediately resetting the GUC before returning.
+pub async fn list_due_extraction_jobs(
+    tx: &mut Tx,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<DueExtractionJob>> {
+    sqlx::query("SELECT set_config('visibooks.receipt_extraction_worker', '1', true)")
+        .execute(&mut **tx)
+        .await?;
+
+    let rows = sqlx::query(
+        "SELECT id, company_id
+         FROM receipt_extraction_jobs
+         WHERE (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= $1))
+            OR (status = 'processing' AND last_attempt_at <= $3)
+         ORDER BY COALESCE(next_attempt_at, created_at) ASC, id ASC
+         LIMIT $2",
+    )
+    .bind(now)
+    .bind(limit.clamp(1, 200))
+    .bind(stale_extraction_processing_cutoff(now))
+    .fetch_all(&mut **tx)
+    .await;
+
+    if rows.is_ok() {
+        sqlx::query("SELECT set_config('visibooks.receipt_extraction_worker', '', true)")
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    let rows = rows?;
+    Ok(rows
+        .into_iter()
+        .map(|r| DueExtractionJob {
+            id: r.get("id"),
+            company_id: r.get("company_id"),
+        })
+        .collect())
+}

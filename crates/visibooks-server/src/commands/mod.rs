@@ -102,6 +102,7 @@ use crate::expo_push::ExpoPush;
 use crate::mailer::Mailer;
 use crate::organisations::OrganisationsClient;
 use crate::provider::ProviderRegistry;
+use crate::receipt_extractor::{ImagePreprocessor, Ocr, PdfText};
 use crate::storage::BlobStore;
 use crate::stripe_connect::StripeConnect;
 use crate::stripe_payouts::StripePayouts;
@@ -296,6 +297,9 @@ pub struct Cx<'a> {
     pub payvy_inbound_domain: Option<&'a str>,
     pub expo_push: &'a Arc<dyn ExpoPush>,
     pub email_ingest_own_domains: &'a [String],
+    pub receipt_pdf_text: &'a Arc<dyn PdfText>,
+    pub receipt_ocr: &'a Arc<dyn Ocr>,
+    pub receipt_image_preprocessor: &'a Arc<dyn ImagePreprocessor>,
     events: Vec<i64>,
     commit_blob_deletes: Vec<String>,
     rollback_blob_deletes: Vec<String>,
@@ -743,6 +747,9 @@ where
             .as_deref()
             .map(|c| c.own_sending_domains.as_slice())
             .unwrap_or(&[]),
+        receipt_pdf_text: &state.receipt_pdf_text,
+        receipt_ocr: &state.receipt_ocr,
+        receipt_image_preprocessor: &state.receipt_image_preprocessor,
         events: Vec::new(),
         commit_blob_deletes: Vec::new(),
         rollback_blob_deletes: Vec::new(),
