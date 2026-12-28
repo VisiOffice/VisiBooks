@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod narrative_selector;
 pub mod notifications;
 pub mod organisations;
+pub mod outbound;
 pub mod outbox;
 pub mod payvy_api;
 pub mod provider;
@@ -135,6 +136,9 @@ pub struct AppState {
     pub narrative_selector: Arc<dyn narrative_selector::NarrativeSelector>,
     /// Per-request HTTP timeouts (default + long-running endpoints, #274).
     pub http_timeouts: http_resilience::HttpTimeouts,
+    /// Master outbound switch (`VISIBOOKS_OUTBOUND`, #6). Defaults to `On` for
+    /// tests and local development; deployed config defaults it to `off`.
+    pub outbound: outbound::OutboundMode,
 }
 
 impl AppState {
@@ -167,7 +171,7 @@ impl AppState {
             stripe_connect: Arc::new(stripe_connect::UnconfiguredStripeConnect),
             stripe_connect_return_url: None,
             stripe_connect_webhook: None,
-            ses_webhook: ses_webhook::SesWebhookConfig::default(),
+            ses_webhook: ses_webhook::SesWebhookConfig::disabled(),
             pause_reminders_key,
             webhook_http: Arc::new(webhook_client::RecordingWebhookHttpClient::new()),
             payvy_inbound_domain: None,
@@ -180,6 +184,7 @@ impl AppState {
             receipt_image_preprocessor: Arc::new(receipt_extractor::RustImagePreprocessor),
             narrative_selector: Arc::new(narrative_selector::UnconfiguredNarrativeSelector),
             http_timeouts: http_resilience::HttpTimeouts::default(),
+            outbound: outbound::OutboundMode::default(),
         }
     }
 

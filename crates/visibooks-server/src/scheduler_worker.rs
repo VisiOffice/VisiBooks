@@ -50,12 +50,11 @@ pub fn default_lease_ttl() -> chrono::Duration {
 /// Checks whether scheduled background automation is permitted on this server
 /// instance.
 ///
-/// SEAM(#6): Once #6 adds the `VISIBOOKS_OUTBOUND` switch to `AppState`
-/// (e.g. `state.outbound_enabled: bool`), return `state.outbound_enabled` here
-/// so outbound-off / staging instances skip scheduled recurring and autopilot
-/// passes cleanly without acquiring leases or modifying company books.
-fn outbound_allowed(_state: &AppState) -> bool {
-    true
+/// Reads the `VISIBOOKS_OUTBOUND` switch (#6): outbound-off / staging instances
+/// skip scheduled recurring and autopilot passes cleanly without acquiring
+/// leases or modifying company books.
+fn outbound_allowed(state: &AppState) -> bool {
+    state.outbound.is_enabled()
 }
 
 /// Summary of one recurring due-entry auto-post pass across all companies.

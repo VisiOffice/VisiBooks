@@ -184,6 +184,20 @@ pub async fn resolve_identity(
 /// Runs `webauth`'s Postgres migrations (`webauth_sessions`,
 /// `webauth_migrations`) idempotently before constructing [`webauth::Auth`].
 pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -> anyhow::Result<webauth::Auth> {
+    init_suite_auth_with_options(cfg, store, clock, true).await
+}
+
+/// Initializes Postgres-backed [`webauth::Auth`], optionally running
+/// `webauth`'s Postgres migrations on startup.
+///
+/// Pass `run_migrations = false` when migrations are run as an explicit deploy
+/// step (`visibooks-server migrate`) and `VISIBOOKS_MIGRATE_ON_BOOT=false`.
+pub async fn init_suite_auth_with_options(
+    cfg: SuiteAuthConfig,
+    store: Store,
+    clock: Clock,
+    run_migrations: bool,
+) -> anyhow::Result<webauth::Auth> {
     let app_access_claim = {
         let trimmed = cfg.app_access_claim.trim();
         if trimmed.is_empty() {
@@ -203,7 +217,9 @@ pub async fn init_suite_auth(cfg: SuiteAuthConfig, store: Store, clock: Clock) -
     let admin_console_url = resolve_admin_console_url(&cfg.issuer, cfg.admin_console_url.as_deref(), cfg.production)?;
 
     let pg_store = Arc::new(webauth::PgStore::new(store.pool().clone()));
-    pg_store.migrate().await?;
+    if run_migrations {
+        pg_store.migrate().await?;
+    }
 
     let sessions_for_hook: Arc<dyn webauth::SessionStore> = pg_store.clone();
     let store_for_hook = store.clone();

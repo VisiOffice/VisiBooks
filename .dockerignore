@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.env
+.env.*
+.kamal
+.worktrees
+target
+data
+docs
+config
+deploy
+docker
+docker-compose.yml
+README.md
+**/*.rs.bk

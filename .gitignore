@@ -26,3 +26,6 @@ rustc-ice-*.txt
 # Local
 .env
 /.worktrees/
+.kamal/secrets
+.kamal/secrets.*
+!.kamal/secrets.example
