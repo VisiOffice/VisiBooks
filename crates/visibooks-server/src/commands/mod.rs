@@ -583,7 +583,7 @@ pub async fn run_with_options(
     idempotency_key: Option<&str>,
 ) -> Result<Value, CommandError> {
     let spec = commands::find(name).ok_or_else(|| CommandError::Unknown(name.to_owned()))?;
-    run_spec_inner(
+    Box::pin(run_spec_inner(
         state,
         actor,
         company_id,
@@ -593,7 +593,7 @@ pub async fn run_with_options(
         requested_run_id,
         idempotency_key,
         |cx, input| Box::pin(execute(cx, spec.name, input)),
-    )
+    ))
     .await
 }
 
@@ -612,7 +612,10 @@ pub async fn run_spec<F>(
 where
     F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
 {
-    run_spec_inner(state, actor, company_id, spec, input, mode, None, None, handler).await
+    Box::pin(run_spec_inner(
+        state, actor, company_id, spec, input, mode, None, None, handler,
+    ))
+    .await
 }
 
 /// Like [`run_spec`], binding an optional caller-supplied `run_id`.
@@ -630,7 +633,7 @@ pub async fn run_spec_with_run_id<F>(
 where
     F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
 {
-    run_spec_inner(
+    Box::pin(run_spec_inner(
         state,
         actor,
         company_id,
@@ -640,7 +643,7 @@ where
         requested_run_id,
         None,
         handler,
-    )
+    ))
     .await
 }
 
@@ -659,7 +662,7 @@ pub async fn run_spec_with_idempotency<F>(
 where
     F: for<'a> FnOnce(&'a mut Cx<'_>, Value) -> Pin<Box<dyn Future<Output = Result<Value, CommandError>> + Send + 'a>>,
 {
-    run_spec_inner(
+    Box::pin(run_spec_inner(
         state,
         actor,
         company_id,
@@ -669,11 +672,13 @@ where
         None,
         idempotency_key,
         handler,
-    )
+    ))
     .await
 }
 
-/// The one dispatcher pipeline every entry point above calls.
+/// The one dispatcher pipeline every entry point above calls. Callers box
+/// its future (`Box::pin`): it is large in debug builds, and awaiting it
+/// inline from nested command paths has overflowed test thread stacks.
 #[allow(clippy::too_many_arguments)]
 async fn run_spec_inner<F>(
     state: &AppState,
