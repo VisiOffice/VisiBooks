@@ -23,11 +23,13 @@ use visibooks_domain::exceptions::{
     ExceptionsReport, HealthSnapshotData, WeeklyHealthDigestPayload,
 };
 use visibooks_domain::feed_health as domain_feed_health;
+use visibooks_domain::receipt_coverage::DEFAULT_WINDOW_DAYS;
 use visibooks_store::Tx;
 use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
 use visibooks_store::events::ActorKind;
 use visibooks_store::exceptions as store_exc;
 use visibooks_store::feed_health as store_feed_health;
+use visibooks_store::receipt_coverage as store_receipt_coverage;
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -90,6 +92,8 @@ pub async fn evaluate_exceptions_for_company(
     let overdue_scheduled_entries = store_exc::load_overdue_scheduled_entries(tx, as_of).await?;
     let invalidated_reconciliations = store_exc::load_invalidated_reconciliations(tx).await?;
     let out_of_sync_assets = store_exc::load_out_of_sync_assets(tx, as_of).await?;
+    let receipt_coverage =
+        store_receipt_coverage::evaluate_for_company(tx, company_id, as_of, DEFAULT_WINDOW_DAYS).await?;
 
     // Totals only ever add amounts in the company's functional currency.
     let functional_currency = visibooks_store::access::get_company(tx, company_id)
@@ -119,6 +123,7 @@ pub async fn evaluate_exceptions_for_company(
         out_of_sync_assets: &out_of_sync_assets,
         active_dismissals: &active_dismissals,
         sightings: &sightings,
+        missing_receipt_backup: &receipt_coverage.exception_items,
     }))
 }
 

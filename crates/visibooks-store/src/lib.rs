@@ -49,6 +49,7 @@ pub mod payments;
 pub mod payvy;
 pub mod periods;
 pub mod proposals;
+pub mod receipt_coverage;
 pub mod receipts;
 pub mod reconciliations;
 pub mod recurring;

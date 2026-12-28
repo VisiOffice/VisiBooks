@@ -120,6 +120,8 @@ struct UpdateSettings {
     auto_send_on_post: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_patch")]
     processing_fee_account_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_patch")]
+    receipt_coverage_exclusion_patterns: Option<Option<Vec<String>>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -356,6 +358,25 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
                 json!({ "from": before.processing_fee_account_id, "to": v }),
             );
             next.processing_fee_account_id = v;
+        }
+    }
+    if let Some(v) = input.receipt_coverage_exclusion_patterns {
+        let normalized = match v {
+            Some(patterns) => Some(
+                visibooks_domain::receipt_coverage::validate_exclusion_patterns(&patterns)
+                    .map_err(|e| CommandError::Invalid(e.to_string()))?,
+            ),
+            None => None,
+        };
+        if normalized != before.receipt_coverage_exclusion_patterns {
+            changes.insert(
+                "receipt_coverage_exclusion_patterns".into(),
+                json!({
+                    "from": before.receipt_coverage_exclusion_patterns,
+                    "to": normalized,
+                }),
+            );
+            next.receipt_coverage_exclusion_patterns = normalized;
         }
     }
 
