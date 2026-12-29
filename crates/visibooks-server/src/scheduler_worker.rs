@@ -18,7 +18,7 @@
 //!      is enabled (default true).
 //!   2. `automation.autopilot` when `books_kept_elsewhere = false`,
 //!      `ledger_start_date IS NOT NULL`, and `company_settings.autopilot_enabled`
-//!      is enabled (default true).
+//!      is enabled (default false).
 //! - Records per-company errors without aborting other companies or killing the
 //!   worker loop.
 

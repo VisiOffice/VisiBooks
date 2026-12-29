@@ -890,6 +890,15 @@ async fn autopilot_settles_unique_net_of_fee_clearing_match_and_skips_ambiguous(
     )
     .await;
 
+    TestApp::ok(
+        app.run(
+            &owner,
+            fx.company_id,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
     let run = TestApp::ok(app.run(&owner, fx.company_id, "automation.autopilot", empty()).await);
     assert_eq!(run["clearing_settled"], 1);
     assert_eq!(account_net_debit(&app, fx.company_id, fx.clearing_id).await, 0);
@@ -1503,6 +1512,10 @@ async fn vendor_clearing_groups_mcp_and_autopilot() {
     let vp_auto = synced_vendor_payment(&app, &owner, &fx, fx.vendor_id, 64_000, 64_000, "2026-10-08", true).await;
     let auto_out = insert_bank_row(&app, &fx.base, "v-auto-1", -64_000, d(2026, 10, 9), "ACH VENDOR", None).await;
 
+    TestApp::ok(
+        app.run(&owner, cid, "settings.update", json!({ "autopilot_enabled": true }))
+            .await,
+    );
     let run = TestApp::ok(app.run(&owner, cid, "automation.autopilot", empty()).await);
     assert_eq!(run["clearing_settled"], 1);
     assert_eq!(account_net_debit(&app, cid, fx.base.clearing_id).await, 0);

@@ -558,6 +558,15 @@ async fn reverts_mixed_run_atomically_through_existing_paths_and_records_revert_
     //   a) automation.autopilot -> confirms transfer match + categorizes 2 rows via auto-apply rule
     //   b) recurring.post_due_auto -> posts 1 standalone journal entry
     //   c) bank_transaction.match -> matches `match_txn` to `pre_je_id`
+    TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
     let mixed_run_id = Uuid::now_v7();
     let auto_res = TestApp::ok(
         app.run_in_run(&Actor::System, f.company, "automation.autopilot", empty(), mixed_run_id)
@@ -1476,4 +1485,329 @@ async fn idempotent_replay_keeps_the_run_id() {
     assert_eq!(st2, StatusCode::OK, "{replay}");
     assert_eq!(replay["run_id"], json!(session_id), "{replay}");
     assert_eq!(replay["contact"]["id"], first["contact"]["id"], "{replay}");
+}
+
+// ── Issue #286 Part 1: Automatic agent run IDs, implicit daily runs, and run_closed ──
+
+#[tokio::test]
+async fn agent_write_with_no_run_id_gets_implicit_daily_run_and_is_revertible() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let day1 = Utc.with_ymd_and_hms(2026, 5, 10, 14, 0, 0).unwrap();
+    app.set_now(day1);
+    let f = setup_fixture(&app).await;
+
+    // Setup inventory + a pre-existing posted entry + pending bank row so the
+    // agent's writes without a run_id produce revertible ledger changes.
+    TestApp::ok(
+        app.run(&f.owner, f.company, "inventory_item.setup_accounts", empty())
+            .await,
+    );
+    let item = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "inventory_item.create",
+            json!({ "name": "Birch Bracket", "sku": "BB-286", "default_cost_cents": 1200 }),
+        )
+        .await,
+    );
+    let item_id: Uuid = item["item"]["id"].as_str().unwrap().parse().unwrap();
+
+    let pre_draft = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "journal.create",
+            json!({
+                "entry_date": "2026-05-09",
+                "memo": "Pre-existing shop supplies",
+                "lines": [
+                    { "account_id": f.expense_gl, "side": "debit", "amount": 3400 },
+                    { "account_id": f.checking_gl, "side": "credit", "amount": 3400 }
+                ]
+            }),
+        )
+        .await,
+    );
+    let pre_je_id: Uuid = pre_draft["journal_entry"]["id"].as_str().unwrap().parse().unwrap();
+    TestApp::ok(
+        app.run(&f.owner, f.company, "journal.post", json!({ "id": pre_je_id }))
+            .await,
+    );
+    let match_txn = seed_bank_txn(
+        &app,
+        &f,
+        f.feed_checking,
+        "ext-implicit-match",
+        "2026-05-09",
+        "BIRCH SHOP",
+        -3400,
+    )
+    .await;
+
+    let (agent_a, raw_key_a) = app
+        .agent(
+            f.company,
+            &f.owner,
+            &[Permission::Read, Permission::Prepare, Permission::Post],
+        )
+        .await;
+    let (agent_b, _) = app
+        .agent(
+            f.company,
+            &f.owner,
+            &[Permission::Read, Permission::Prepare, Permission::Post],
+        )
+        .await;
+    let key_a_id = match agent_a {
+        Actor::Agent { key_id, .. } => key_id,
+        _ => unreachable!(),
+    };
+    let key_b_id = match agent_b {
+        Actor::Agent { key_id, .. } => key_id,
+        _ => unreachable!(),
+    };
+
+    // 1. Agent A writes WITHOUT any run_id and WITHOUT opening a session:
+    //    gets an implicit daily run for key A on 2026-05-10.
+    let adj = TestApp::ok(
+        app.run(
+            &agent_a,
+            f.company,
+            "inventory_item.adjust",
+            json!({
+                "item_id": item_id,
+                "quantity_delta": "3",
+                "unit_cost_cents": 1200,
+                "reason": "Count adjustment without explicit run_id",
+                "occurred_on": "2026-05-10"
+            }),
+        )
+        .await,
+    );
+    let implicit_run_a_day1: Uuid = adj["run_id"]
+        .as_str()
+        .expect("agent write without run_id must receive an implicit run_id")
+        .parse()
+        .unwrap();
+    let adj_je_id: Uuid = adj["journal_entry_id"].as_str().unwrap().parse().unwrap();
+
+    // Second write by Agent A on the same UTC day (also without run_id) joins the SAME implicit run.
+    let matched = TestApp::ok(
+        app.run(
+            &agent_a,
+            f.company,
+            "bank_transaction.match",
+            json!({ "id": match_txn, "journal_entry_id": pre_je_id }),
+        )
+        .await,
+    );
+    assert_eq!(matched["run_id"], json!(implicit_run_a_day1));
+
+    // Verify the implicit run metadata via agent_run.get and agent_run.list.
+    let run_a_detail = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "agent_run.get",
+            json!({ "id": implicit_run_a_day1 }),
+        )
+        .await,
+    );
+    assert_eq!(run_a_detail["run"]["kind"], "agent_implicit");
+    assert_eq!(run_a_detail["run"]["actor_kind"], "agent");
+    assert_eq!(run_a_detail["run"]["actor_id"], json!(key_a_id));
+    assert_eq!(run_a_detail["run"]["implicit_date"], "2026-05-10");
+    assert!(run_a_detail["run"]["session_id"].is_null());
+
+    // 2. Two keys NEVER share an implicit run on the same UTC day.
+    let b_write = TestApp::ok(
+        app.run(
+            &agent_b,
+            f.company,
+            "contact.create",
+            json!({ "name": "Cedar Courier", "contact_type": "vendor" }),
+        )
+        .await,
+    );
+    let implicit_run_b_day1: Uuid = b_write["run_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(implicit_run_b_day1, implicit_run_a_day1);
+
+    let run_b_detail = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "agent_run.get",
+            json!({ "id": implicit_run_b_day1 }),
+        )
+        .await,
+    );
+    assert_eq!(run_b_detail["run"]["kind"], "agent_implicit");
+    assert_eq!(run_b_detail["run"]["actor_id"], json!(key_b_id));
+
+    // Key B cannot explicitly write into Key A's implicit run.
+    assert_eq!(
+        code(
+            app.run_in_run(
+                &agent_b,
+                f.company,
+                "contact.create",
+                json!({ "name": "Hijack Attempt", "contact_type": "vendor" }),
+                implicit_run_a_day1,
+            )
+            .await
+        ),
+        "run_not_owned"
+    );
+
+    // 3. The implicit run from Agent A (made with no run_id) is fully revertible via agent_run.revert.
+    let reverted = TestApp::ok(
+        app.confirm(
+            &f.owner,
+            f.company,
+            "agent_run.revert",
+            json!({ "id": implicit_run_a_day1 }),
+        )
+        .await,
+    );
+    assert_eq!(reverted["already_reverted"], false);
+    assert_eq!(reverted["counts"]["entries_reversed"], 1);
+    assert_eq!(reverted["counts"]["existing_entry_matches_unlinked"], 1);
+    assert_eq!(
+        TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": adj_je_id }))
+                .await
+        )["journal_entry"]["status"],
+        "reversed"
+    );
+    assert_eq!(
+        TestApp::ok(
+            app.run(&f.owner, f.company, "bank_transaction.get", json!({ "id": match_txn }))
+                .await
+        )["transaction"]["status"],
+        "pending"
+    );
+
+    // Supplying the reverted implicit run explicitly is refused with run_reverted.
+    assert_eq!(
+        code(
+            app.run_in_run(
+                &agent_a,
+                f.company,
+                "contact.create",
+                json!({ "name": "After Revert Explicit", "contact_type": "vendor" }),
+                implicit_run_a_day1,
+            )
+            .await
+        ),
+        "run_reverted"
+    );
+
+    // 4. A new UTC day starts a new implicit run for the same key.
+    let day2 = Utc.with_ymd_and_hms(2026, 5, 11, 0, 5, 0).unwrap();
+    app.set_now(day2);
+    let (st_day2, a_day2) = rest_command(
+        &app,
+        &raw_key_a,
+        f.company,
+        "contact.create",
+        json!({ "input": { "name": "Day Two Vendor", "contact_type": "vendor" } }),
+        None,
+    )
+    .await;
+    assert_eq!(st_day2, StatusCode::OK, "{a_day2}");
+    let implicit_run_a_day2: Uuid = a_day2["run_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(implicit_run_a_day2, implicit_run_a_day1);
+
+    let day2_detail = TestApp::ok(
+        app.run(
+            &f.owner,
+            f.company,
+            "agent_run.get",
+            json!({ "id": implicit_run_a_day2 }),
+        )
+        .await,
+    );
+    assert_eq!(day2_detail["run"]["kind"], "agent_implicit");
+    assert_eq!(day2_detail["run"]["implicit_date"], "2026-05-11");
+
+    // 5. When the key HAS an open agent session, writes with no run_id bind to that session's run.
+    let opened = TestApp::ok(
+        app.run(&agent_a, f.company, "agent_session.open", json!({ "agent": "claude" }))
+            .await,
+    );
+    let session_id: Uuid = opened["session"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(opened["run_id"], json!(session_id));
+
+    let in_open_session = TestApp::ok(
+        app.run(
+            &agent_a,
+            f.company,
+            "contact.create",
+            json!({ "name": "Auto-Bound Session Vendor", "contact_type": "vendor" }),
+        )
+        .await,
+    );
+    assert_eq!(in_open_session["run_id"], json!(session_id));
+
+    // Agent B does NOT bind to Agent A's open session; Agent B gets its own day-2 implicit run.
+    let b_day2 = TestApp::ok(
+        app.run(
+            &agent_b,
+            f.company,
+            "contact.create",
+            json!({ "name": "Key B Day Two", "contact_type": "vendor" }),
+        )
+        .await,
+    );
+    let implicit_run_b_day2: Uuid = b_day2["run_id"].as_str().unwrap().parse().unwrap();
+    assert_ne!(implicit_run_b_day2, session_id);
+    assert_ne!(implicit_run_b_day2, implicit_run_a_day2);
+    assert_ne!(implicit_run_b_day2, implicit_run_b_day1);
+
+    // 6. Ending the session:
+    //    - Explicit writes supplying the ended session's run_id are refused with `run_closed`.
+    //    - Writes without a run_id fall back to the key's day-2 implicit run.
+    let ended = TestApp::ok(
+        app.run(
+            &agent_a,
+            f.company,
+            "agent_session.checkpoint",
+            json!({ "id": session_id, "summary": "Finished work", "ended": true }),
+        )
+        .await,
+    );
+    assert_eq!(ended["session"]["status"], "ended");
+    assert_eq!(ended["run_id"], json!(session_id));
+
+    assert_eq!(
+        code(
+            app.run_in_run(
+                &agent_a,
+                f.company,
+                "contact.create",
+                json!({ "name": "Into Closed Session", "contact_type": "vendor" }),
+                session_id,
+            )
+            .await
+        ),
+        "run_closed"
+    );
+
+    let after_end = TestApp::ok(
+        app.run(
+            &agent_a,
+            f.company,
+            "contact.create",
+            json!({ "name": "After Session Ended", "contact_type": "vendor" }),
+        )
+        .await,
+    );
+    assert_eq!(after_end["run_id"], json!(implicit_run_a_day2));
+
+    // Read commands by an agent without a run_id do not attach a run_id.
+    let read_res = TestApp::ok(app.run(&agent_a, f.company, "contact.list", empty()).await);
+    assert!(read_res.get("run_id").is_none());
 }

@@ -8,7 +8,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         tier: RiskTier::Read,
         person_only: false,
         permission: Permission::Read,
-        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["agent_session","system","revert"],"description":"Filter by run kind."},"status":{"type":"string","enum":["active","reverted"],"description":"Filter by run revert status."},"since":{"type":"string","format":"date-time","description":"Only include runs with started_at >= since (RFC 3339 or YYYY-MM-DD)."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum runs to return (default 30, max 200)."}}}"#,
+        input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["agent_session","agent_implicit","system","revert"],"description":"Filter by run kind."},"status":{"type":"string","enum":["active","reverted"],"description":"Filter by run revert status."},"since":{"type":"string","format":"date-time","description":"Only include runs with started_at >= since (RFC 3339 or YYYY-MM-DD)."},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum runs to return (default 30, max 200)."}}}"#,
     },
     CommandSpec {
         name: "agent_run.get",

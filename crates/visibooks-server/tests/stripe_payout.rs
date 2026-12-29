@@ -1363,6 +1363,15 @@ async fn autopilot_populates_stripe_payout_matched_and_handles_two_payments_in_o
     );
     fx.fake.add_payout(&fx.acct, po, txns);
 
+    TestApp::ok(
+        app.run(
+            &owner,
+            fx.company_id,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
     let res = TestApp::ok(app.run(&owner, fx.company_id, "automation.autopilot", empty()).await);
     assert_eq!(res["skipped"], false);
     assert_eq!(res["clearing_settled"], 0);

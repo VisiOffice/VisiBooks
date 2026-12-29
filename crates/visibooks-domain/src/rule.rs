@@ -473,6 +473,12 @@ pub fn preview_action_label(action: RuleAction, category_account: Option<(&str, 
     }
 }
 
+/// Human-readable attribution shown on bank transaction reads and activity
+/// feeds when a categorization rule version categorizes a bank row (#286).
+pub fn format_rule_categorization_attribution(rule_name: &str, rule_version: i32) -> String {
+    format!("categorized by rule {rule_name} v{rule_version}")
+}
+
 /// Recursively sorts every JSON object's keys lexicographically so equivalent
 /// JSON values serialize identically regardless of input key order or
 /// formatting whitespace.
@@ -1690,5 +1696,17 @@ mod tests {
                 prop_assert!(matches_transaction(&def, candidate));
             }
         }
+    }
+
+    #[test]
+    fn formats_rule_categorization_attribution() {
+        assert_eq!(
+            format_rule_categorization_attribution("Northwind Hardware", 1),
+            "categorized by rule Northwind Hardware v1"
+        );
+        assert_eq!(
+            format_rule_categorization_attribution("Cloud Hosting", 4),
+            "categorized by rule Cloud Hosting v4"
+        );
     }
 }

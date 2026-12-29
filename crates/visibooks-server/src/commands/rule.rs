@@ -7,8 +7,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::bank_transaction as domain_bt;
 use visibooks_domain::ledger::EntrySource;
 use visibooks_domain::rule::{
-    self as domain, AmountMatch, DerivedRuleFromRows, PREVIEW_LIMIT, RULE_TYPE_CATEGORIZATION, RuleAction,
-    RuleDefinition, RuleError, SOURCE_BOOKS_API,
+    self as domain, AmountMatch, DerivedRuleFromRows, PREVIEW_LIMIT, PROPOSAL_PREVIEW_SAMPLE_LIMIT,
+    RULE_TYPE_CATEGORIZATION, RuleAction, RuleDefinition, RuleError, SOURCE_BOOKS_API,
 };
 use visibooks_domain::segment::{self as domain_seg, LineSegmentAssignment, SegmentCheckLine, SegmentInfo};
 use visibooks_store::rules::{self, CategorizationRuleRow, ListRulesFilter, NewRuleVersion, RuleVersionRow};
@@ -588,6 +588,8 @@ async fn apply_categorize_row(
             rule_version_id: Some(version.id),
             evidence: json!({
                 "application": "categorization_rule",
+                "rule_name": rule.name,
+                "rule_version": version.version_number,
                 "rule_version_id": version.id,
                 "rule_definition_sha256": version.definition_sha256,
             }),
@@ -709,6 +711,7 @@ pub async fn apply_rule_in_tx(
             Some(updated.id),
             json!({
                 "rule_id": updated.id,
+                "rule_name": updated.name,
                 "rule_action": updated.rule_action,
                 "rule_version_id": version.id,
                 "rule_version": version.version_number,
@@ -1177,4 +1180,21 @@ pub(crate) async fn commit_always_rule_in_tx(
         version,
         action_taken: "created",
     })
+}
+
+/// Computes the past-bank-row match preview for a rule derived by "approve and
+/// always do this" (#286), using the rule's own matcher across all historical
+/// bank rows in the company.
+pub(crate) async fn preview_always_rule_historical_matches(
+    cx: &mut Cx<'_>,
+    def: &RuleDefinition,
+) -> Result<Value, CommandError> {
+    let sample_limit = usize::try_from(PROPOSAL_PREVIEW_SAMPLE_LIMIT).unwrap_or(10);
+    let (matching_count, sample_transactions) =
+        rules::preview_historical_matches(&mut cx.tx, def, sample_limit).await?;
+    Ok(json!({
+        "matching_count": matching_count,
+        "sample_limit": sample_limit,
+        "sample_transactions": sample_transactions,
+    }))
 }

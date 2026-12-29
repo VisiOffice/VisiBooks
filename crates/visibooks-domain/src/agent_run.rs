@@ -25,16 +25,18 @@ pub const MAX_LIST_LIMIT: i64 = 200;
 #[serde(rename_all = "snake_case")]
 pub enum RunKind {
     AgentSession,
+    AgentImplicit,
     System,
     Revert,
 }
 
 impl RunKind {
-    pub const ALL: &[Self] = &[Self::AgentSession, Self::System, Self::Revert];
+    pub const ALL: &[Self] = &[Self::AgentSession, Self::AgentImplicit, Self::System, Self::Revert];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AgentSession => "agent_session",
+            Self::AgentImplicit => "agent_implicit",
             Self::System => "system",
             Self::Revert => "revert",
         }
@@ -43,6 +45,7 @@ impl RunKind {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "agent_session" => Self::AgentSession,
+            "agent_implicit" => Self::AgentImplicit,
             "system" => Self::System,
             "revert" => Self::Revert,
             _ => return None,
@@ -126,7 +129,7 @@ pub enum RunLinkKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentRunError {
-    #[error("kind '{value}' is not supported; allowed: agent_session, system, revert")]
+    #[error("kind '{value}' is not supported; allowed: agent_session, agent_implicit, system, revert")]
     InvalidKind { value: String },
     #[error("status '{value}' is not supported; allowed: active, reverted")]
     InvalidStatus { value: String },
@@ -281,6 +284,14 @@ pub struct RunCategorizationRecord {
     pub amount_cents: Cents,
     pub mode: Option<String>,
     pub contact_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_version: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
     pub event_id: i64,
 }
 
@@ -601,6 +612,21 @@ pub fn analyze_run_events(
                     if let Some(rec) = entries_by_id.get_mut(&je_id) {
                         rec.origin = RunEntryOrigin::Categorization;
                     }
+                    let rule_id = payload_uuid(&ev.payload, "rule_id");
+                    let rule_name = payload_str(&ev.payload, "rule_name");
+                    let rule_version = ev
+                        .payload
+                        .get("rule_version")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok());
+                    let attribution = payload_str(&ev.payload, "attribution")
+                        .or_else(|| payload_str(&ev.payload, "summary"))
+                        .or_else(|| {
+                            rule_name
+                                .as_deref()
+                                .zip(rule_version)
+                                .map(|(n, v)| crate::rule::format_rule_categorization_attribution(n, v))
+                        });
                     categorizations.push(RunCategorizationRecord {
                         bank_transaction_id: txn_id,
                         feed_account_id: payload_uuid(&ev.payload, "feed_account_id"),
@@ -610,6 +636,10 @@ pub fn analyze_run_events(
                         amount_cents: amount,
                         mode: payload_str(&ev.payload, "mode"),
                         contact_id: payload_uuid(&ev.payload, "contact_id"),
+                        rule_id,
+                        rule_name,
+                        rule_version,
+                        attribution,
                         event_id: ev.id,
                     });
                     links.push(RunLinkRecord {

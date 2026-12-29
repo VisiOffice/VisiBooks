@@ -73,14 +73,44 @@ pub struct Event {
     pub command: Option<String>,
     pub mutation_decision_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub payload: serde_json::Value,
     pub at: DateTime<Utc>,
 }
 
+fn derive_event_summary(kind: &str, payload: &serde_json::Value) -> Option<String> {
+    if let Some(s) = payload
+        .get("summary")
+        .or_else(|| payload.get("attribution"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_owned());
+    }
+    if kind == "bank_transaction.categorized"
+        && let (Some(name), Some(version)) = (
+            payload.get("rule_name").and_then(serde_json::Value::as_str),
+            payload
+                .get("rule_version")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+        )
+    {
+        return Some(visibooks_domain::rule::format_rule_categorization_attribution(
+            name, version,
+        ));
+    }
+    None
+}
+
 pub(crate) fn event_from_row(r: &sqlx::postgres::PgRow) -> Event {
+    let kind: String = r.get("kind");
+    let payload: serde_json::Value = r.get("payload");
+    let summary = derive_event_summary(&kind, &payload);
     Event {
         id: r.get("id"),
-        kind: r.get("kind"),
+        kind,
         entity_id: r.get("entity_id"),
         actor_kind: r.get("actor_kind"),
         actor_id: r.get("actor_id"),
@@ -89,7 +119,8 @@ pub(crate) fn event_from_row(r: &sqlx::postgres::PgRow) -> Event {
         command: r.get("command"),
         mutation_decision_id: r.get("mutation_decision_id"),
         run_id: r.get("run_id"),
-        payload: r.get("payload"),
+        summary,
+        payload,
         at: r.get("created_at"),
     }
 }
@@ -163,13 +194,18 @@ pub struct AgentActivityEvent {
     pub agent_key_name: Option<String>,
     pub mutation_decision_id: Option<Uuid>,
     pub run_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub payload: serde_json::Value,
 }
 
 fn agent_activity_from_row(r: &sqlx::postgres::PgRow) -> AgentActivityEvent {
+    let kind: String = r.get("kind");
+    let payload: serde_json::Value = r.get("payload");
+    let summary = derive_event_summary(&kind, &payload);
     AgentActivityEvent {
         id: r.get("id"),
-        kind: r.get("kind"),
+        kind,
         entity_id: r.get("entity_id"),
         at: r.get("created_at"),
         command: r.get("command"),
@@ -177,7 +213,8 @@ fn agent_activity_from_row(r: &sqlx::postgres::PgRow) -> AgentActivityEvent {
         agent_key_name: r.get("agent_key_name"),
         mutation_decision_id: r.get("mutation_decision_id"),
         run_id: r.get("run_id"),
-        payload: r.get("payload"),
+        summary,
+        payload,
     }
 }
 

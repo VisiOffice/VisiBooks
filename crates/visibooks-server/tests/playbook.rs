@@ -1580,3 +1580,238 @@ async fn proposed_playbook_ruling_requires_answered_question_one_line_and_person
             .is_empty()
     );
 }
+
+// ── Issue #286 Part 4a: "Approve and always do this" past bank row match preview ──
+
+#[tokio::test]
+async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matching_rule() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Pat Owner").await;
+    let c = app.company(&owner).await;
+    let other_c = app.company(&owner).await;
+    app.open_books(&owner, c, "2025-01-01").await;
+    app.open_books(&owner, other_c, "2025-01-01").await;
+
+    let bank = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Operating Checking", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let supplies = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5300", "name": "Shop Supplies", "account_type": "expense" }),
+    )
+    .await;
+    let other_bank = create_account(
+        &app,
+        &owner,
+        other_c,
+        json!({ "number": "1000", "name": "Other Checking", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+
+    let (conn_id, feed_id) = setup_csv_feed(&app, &owner, c, bank, "Checking CSV").await;
+    let (other_conn, other_feed) = setup_csv_feed(&app, &owner, other_c, other_bank, "Other CSV").await;
+
+    let t0 = Utc.with_ymd_and_hms(2026, 4, 15, 10, 0, 0).unwrap();
+    app.set_now(t0);
+
+    // Seed 10 historical categorized rows + 1 ignored row matching "HARBOR TOOLS" in $40..$60
+    // (11 past rows already resolved, plus 2 pending rows in the proposal = 13 total matches).
+    let mut expected_newest_ids = Vec::new();
+    for day in 1..=10u32 {
+        let tid = insert_txn(
+            &app,
+            c,
+            conn_id,
+            feed_id,
+            &format!("ht-cat-{day}"),
+            &format!("2026-03-{day:02}"),
+            -(4_000 + i64::from(day) * 100),
+            Some(&format!("HARBOR TOOLS #{day}")),
+            t0,
+        )
+        .await;
+        TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "bank_transaction.categorize",
+                json!({ "id": tid, "account_id": supplies }),
+            )
+            .await,
+        );
+        expected_newest_ids.push(tid);
+    }
+
+    let ignored_match = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "ht-ignored",
+        "2026-03-15",
+        -5_500,
+        Some("HARBOR TOOLS #IGN"),
+        t0,
+    )
+    .await;
+    TestApp::ok(
+        app.run(&owner, c, "bank_transaction.ignore", json!({ "id": ignored_match }))
+            .await,
+    );
+
+    // Non-matching rows that the derived rule's own matcher must exclude:
+    // 1. Out-of-range amount (-$250 vs derived $40..$60)
+    let _out_of_range = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "ht-big",
+        "2026-03-20",
+        -25_000,
+        Some("HARBOR TOOLS #BIG"),
+        t0,
+    )
+    .await;
+    // 2. Different merchant description
+    let _other_merchant = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "other-vendor",
+        "2026-03-21",
+        -5_000,
+        Some("MAPLE LUMBER CO"),
+        t0,
+    )
+    .await;
+    // 3. Matching row in another company (must be isolated by RLS)
+    let _other_company_row = insert_txn(
+        &app,
+        other_c,
+        other_conn,
+        other_feed,
+        "ht-other-co",
+        "2026-03-22",
+        -5_000,
+        Some("HARBOR TOOLS #OTHER"),
+        t0,
+    )
+    .await;
+
+    // Two pending rows in the proposal establish the derived range [$40.00, $60.00].
+    let prop_tx1 = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "ht-prop-1",
+        "2026-04-01",
+        -4_000,
+        Some("HARBOR TOOLS #201"),
+        t0,
+    )
+    .await;
+    let prop_tx2 = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "ht-prop-2",
+        "2026-04-02",
+        -6_000,
+        Some("HARBOR TOOLS #202"),
+        t0,
+    )
+    .await;
+
+    let (agent, _) = app.agent(c, &owner, &[Permission::Read, Permission::Prepare]).await;
+    let proposed = TestApp::ok(
+        app.run(
+            &agent,
+            c,
+            "proposal.create",
+            json!({
+                "kind": "categorization",
+                "title": "Harbor Tools shop supplies",
+                "rationale": "Two Harbor Tools purchases for shop supplies.",
+                "payload": {
+                    "items": [
+                        { "transaction_id": prop_tx1, "account_id": supplies },
+                        { "transaction_id": prop_tx2, "account_id": supplies }
+                    ]
+                }
+            }),
+        )
+        .await,
+    );
+    let proposal_id: Uuid = proposed["proposal"]["id"].as_str().unwrap().parse().unwrap();
+
+    // 1. Approval PREVIEW reports exact historical match count (13) and small newest-first sample (capped at 10)
+    //    without persisting the rule or categorizing the rows.
+    let preview = TestApp::ok(
+        app.preview(
+            &owner,
+            c,
+            "proposal.approve",
+            json!({ "id": proposal_id, "always_do_this": true }),
+        )
+        .await,
+    );
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["rule_match_preview"]["matching_count"], 13);
+    assert_eq!(preview["rule_match_preview"]["sample_limit"], 10);
+    let preview_samples = preview["rule_match_preview"]["sample_transactions"].as_array().unwrap();
+    assert_eq!(preview_samples.len(), 10);
+    // Newest first: 2026-04-02 (prop_tx2), 2026-04-01 (prop_tx1), 2026-03-15 (ignored_match), 2026-03-10..04
+    assert_eq!(preview_samples[0]["id"], prop_tx2.to_string());
+    assert_eq!(preview_samples[1]["id"], prop_tx1.to_string());
+    assert_eq!(preview_samples[2]["id"], ignored_match.to_string());
+    assert_eq!(preview_samples[2]["status"], "ignored");
+    assert_eq!(preview_samples[3]["id"], expected_newest_ids[9].to_string());
+    assert_eq!(preview_samples[3]["status"], "categorized");
+
+    // Preview rolled back: proposal is still pending and no rule was persisted.
+    assert_eq!(
+        TestApp::ok(app.run(&owner, c, "proposal.get", json!({ "id": proposal_id })).await)["proposal"]["status"],
+        "pending"
+    );
+    assert!(
+        TestApp::ok(app.run(&owner, c, "rule.list", empty()).await)["rules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Approval COMMIT returns the exact same past-row match preview count & sample.
+    let approved = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "proposal.approve",
+            json!({ "id": proposal_id, "always_do_this": true }),
+        )
+        .await,
+    );
+    assert_eq!(approved["proposal"]["status"], "approved");
+    assert_eq!(approved["rule_match_preview"]["matching_count"], 13);
+    assert_eq!(approved["rule_match_preview"]["sample_limit"], 10);
+    assert_eq!(
+        approved["rule_match_preview"]["sample_transactions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+    assert_eq!(
+        approved["rule_match_preview"]["sample_transactions"][0]["id"],
+        prop_tx2.to_string()
+    );
+}

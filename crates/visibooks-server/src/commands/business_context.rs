@@ -512,9 +512,11 @@ async fn answer(cx: &mut Cx<'_>, input: AnswerInput) -> Result<Value, CommandErr
     resp.insert("context".into(), serialize_context(&updated));
     resp.insert("superseded_count".into(), json!(superseded_count));
     if let Some(ar) = always_rule_outcome {
+        let match_preview = rule_cmd::preview_always_rule_historical_matches(cx, &ar.rule.to_definition()).await?;
         resp.insert("rule".into(), json!(ar.rule));
         resp.insert("rule_version".into(), json!(ar.version));
         resp.insert("rule_action_taken".into(), json!(ar.action_taken));
+        resp.insert("rule_match_preview".into(), match_preview);
     }
     Ok(Value::Object(resp))
 }

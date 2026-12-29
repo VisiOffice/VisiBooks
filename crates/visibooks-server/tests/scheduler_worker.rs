@@ -481,33 +481,60 @@ async fn run_phase_autopilot_once_per_day(app: &TestApp) -> Vec<(Actor, Uuid)> {
 
     let owner = app.person("Owner Autopilot").await;
 
-    // Company A: eligible (books open, autopilot_enabled default true)
+    // Company A: new company starts with autopilot_enabled = false; owner switches it on.
     let fx_a = setup_company_with_feed_and_rule(app, &owner).await;
     let company_a = fx_a.company;
-    let txn_a1 = seed_bank_txn(app, fx_a, "nw-day1", "2026-02-09", "NORTHWIND SUPPLIES #101", -4_500).await;
-
-    // Company B: books open, autopilot_enabled = false
-    let fx_b = setup_company_with_feed_and_rule(app, &owner).await;
-    let company_b = fx_b.company;
+    let default_settings = TestApp::ok(app.run(&owner, company_a, "settings.get", empty()).await);
+    assert_eq!(
+        default_settings["settings"]["autopilot_enabled"], false,
+        "new company must have autopilot_enabled off by default"
+    );
+    // Switching autopilot_enabled on is a person-only settings change.
+    let (agent_a, _) = app
+        .agent(
+            company_a,
+            &owner,
+            &[Permission::Read, Permission::Prepare, Permission::Post],
+        )
+        .await;
+    assert_eq!(
+        code(
+            app.run(
+                &agent_a,
+                company_a,
+                "settings.update",
+                json!({ "autopilot_enabled": true }),
+            )
+            .await
+        ),
+        "person_only"
+    );
     TestApp::ok(
         app.run(
             &owner,
-            company_b,
+            company_a,
             "settings.update",
-            json!({ "autopilot_enabled": false }),
+            json!({ "autopilot_enabled": true }),
         )
         .await,
     );
+    let txn_a1 = seed_bank_txn(app, fx_a, "nw-day1", "2026-02-09", "NORTHWIND SUPPLIES #101", -4_500).await;
+
+    // Company B: books open, autopilot_enabled left at default false (skipped by scheduler)
+    let fx_b = setup_company_with_feed_and_rule(app, &owner).await;
+    let company_b = fx_b.company;
+    let b_settings = TestApp::ok(app.run(&owner, company_b, "settings.get", empty()).await);
+    assert_eq!(b_settings["settings"]["autopilot_enabled"], false);
     let txn_b1 = seed_bank_txn(app, fx_b, "nw-b1", "2026-02-09", "NORTHWIND SUPPLIES #201", -3_200).await;
 
-    // Company C: books_kept_elsewhere = true
+    // Company C: books_kept_elsewhere = true (even with autopilot_enabled = true)
     let company_c = setup_company_with_feed_and_rule(app, &owner).await.company;
     TestApp::ok(
         app.run(
             &owner,
             company_c,
             "settings.update",
-            json!({ "books_kept_elsewhere": true }),
+            json!({ "books_kept_elsewhere": true, "autopilot_enabled": true }),
         )
         .await,
     );
@@ -592,6 +619,10 @@ async fn run_phase_leases_and_recovery(app: &TestApp) -> (Actor, Uuid) {
     let owner = app.person("Owner Leases").await;
     let fx = setup_company_with_feed_and_rule(app, &owner).await;
     let company = fx.company;
+    TestApp::ok(
+        app.run(&owner, company, "settings.update", json!({ "autopilot_enabled": true }))
+            .await,
+    );
     seed_bank_txn(app, fx, "nw-lease-1", "2026-03-09", "NORTHWIND SUPPLIES LEASE", -2_500).await;
 
     let exp = create_account(app, &owner, company, "6300", "Insurance Expense", "expense", None).await;
@@ -729,6 +760,24 @@ async fn run_phase_error_isolation_permissions_and_worker(app: &TestApp) {
     let company_a = fx_a.company;
     let fx_b = setup_company_with_feed_and_rule(app, &owner_b).await;
     let company_b = fx_b.company;
+    TestApp::ok(
+        app.run(
+            &owner_a,
+            company_a,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner_b,
+            company_b,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
     seed_bank_txn(app, fx_a, "nw-alpha", "2026-04-04", "NORTHWIND SUPPLIES ALPHA", -1_900).await;
     seed_bank_txn(app, fx_b, "nw-beta", "2026-04-04", "NORTHWIND SUPPLIES BETA", -2_100).await;
 

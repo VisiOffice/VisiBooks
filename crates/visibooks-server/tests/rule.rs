@@ -1379,3 +1379,249 @@ async fn automation_proposal_preview_cap_409_conflict_and_approval_event() {
     assert_eq!(dup_body["error"]["code"], "automation_exists");
     assert_eq!(dup_body["error"]["existing_rule_id"], rule_id.to_string());
 }
+
+// ── Issue #286 Part 4b: Rule attribution on bank_transaction reads & activity feed, plus undo ──
+
+#[tokio::test]
+async fn rule_categorization_records_attribution_on_reads_and_activity_feed_and_undoes_cleanly() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Pat Owner").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let bank = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "1000", "name": "Checking", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let software = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5100", "name": "Software", "account_type": "expense" }),
+    )
+    .await;
+    let hosting = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "number": "5200", "name": "Cloud Hosting", "account_type": "expense" }),
+    )
+    .await;
+    let (conn_id, feed_id) = setup_csv_feed(&app, &owner, c, bank, "Checking CSV").await;
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+    app.set_now(t0);
+
+    // Create rule v1 with auto_apply = true.
+    let created = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.create",
+            json!({
+                "name": "River Cloud Software",
+                "description_pattern": "RIVER CLOUD",
+                "rule_action": "categorize",
+                "category_account_id": software,
+                "auto_apply": true
+            }),
+        )
+        .await,
+    );
+    let rule_id: Uuid = created["rule"]["id"].as_str().unwrap().parse().unwrap();
+    let v1_id: Uuid = created["version"]["id"].as_str().unwrap().parse().unwrap();
+
+    // Seed one row for rule v1 (applied via automation.run) and one manual row.
+    let txn_v1 = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "rc-v1",
+        "2026-02-10",
+        -9_900,
+        Some("RIVER CLOUD #1001"),
+        t0,
+    )
+    .await;
+    let txn_manual = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "manual-1",
+        "2026-02-11",
+        -2_500,
+        Some("LOCAL BAKERY"),
+        t0,
+    )
+    .await;
+
+    // Apply via post-import automation (system run) so we also verify agent_run.get!
+    let auto_run = TestApp::ok(app.run(&owner, c, "automation.run", empty()).await);
+    assert_eq!(auto_run["auto_applied"], 1);
+    let auto_run_id: Uuid = auto_run["run_id"].as_str().unwrap().parse().unwrap();
+
+    // Manually categorize the second row (no rule attribution).
+    TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "bank_transaction.categorize",
+            json!({ "id": txn_manual, "account_id": software }),
+        )
+        .await,
+    );
+
+    // Update rule to v2 with a new name & category account, then apply to a second matching row.
+    let updated_rule = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "rule.update",
+            json!({
+                "id": rule_id,
+                "name": "River Cloud Hosting",
+                "category_account_id": hosting
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated_rule["rule"]["rule_version"], 2);
+    let v2_id: Uuid = updated_rule["version"]["id"].as_str().unwrap().parse().unwrap();
+
+    let txn_v2 = insert_txn(
+        &app,
+        c,
+        conn_id,
+        feed_id,
+        "rc-v2",
+        "2026-02-20",
+        -12_500,
+        Some("RIVER CLOUD #1002"),
+        t0,
+    )
+    .await;
+    let applied_v2 = TestApp::ok(app.run(&owner, c, "rule.apply", json!({ "id": rule_id })).await);
+    assert_eq!(applied_v2["successes"], json!([txn_v2]));
+
+    // 1. bank_transaction.get shows rule id, version, and "categorized by rule <name> v<n>"
+    //    (and v1 keeps its v1 snapshot name even after the rule was renamed in v2!).
+    let get_v1 = TestApp::ok(
+        app.run(&owner, c, "bank_transaction.get", json!({ "id": txn_v1 }))
+            .await,
+    );
+    assert_eq!(get_v1["transaction"]["applied_rule_id"], rule_id.to_string());
+    assert_eq!(get_v1["transaction"]["applied_rule_name"], "River Cloud Software");
+    assert_eq!(get_v1["transaction"]["applied_rule_version"], 1);
+    assert_eq!(get_v1["transaction"]["applied_rule_version_id"], v1_id.to_string());
+    assert_eq!(
+        get_v1["transaction"]["categorization_attribution"],
+        "categorized by rule River Cloud Software v1"
+    );
+    assert_eq!(get_v1["postings"][0]["rule_id"], rule_id.to_string());
+    assert_eq!(get_v1["postings"][0]["rule_name"], "River Cloud Software");
+    assert_eq!(get_v1["postings"][0]["rule_version"], 1);
+    assert_eq!(
+        get_v1["postings"][0]["attribution"],
+        "categorized by rule River Cloud Software v1"
+    );
+
+    let get_v2 = TestApp::ok(
+        app.run(&owner, c, "bank_transaction.get", json!({ "id": txn_v2 }))
+            .await,
+    );
+    assert_eq!(get_v2["transaction"]["applied_rule_id"], rule_id.to_string());
+    assert_eq!(get_v2["transaction"]["applied_rule_name"], "River Cloud Hosting");
+    assert_eq!(get_v2["transaction"]["applied_rule_version"], 2);
+    assert_eq!(get_v2["transaction"]["applied_rule_version_id"], v2_id.to_string());
+    assert_eq!(
+        get_v2["transaction"]["categorization_attribution"],
+        "categorized by rule River Cloud Hosting v2"
+    );
+    let je_v2_id: Uuid = get_v2["transaction"]["journal_entry_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 2. bank_transaction.list shows attribution on rule-categorized rows and null on manual rows.
+    let listed = TestApp::ok(app.run(&owner, c, "bank_transaction.list", empty()).await);
+    let rows = listed["transactions"].as_array().unwrap();
+    let row_v1 = rows.iter().find(|r| r["id"] == txn_v1.to_string()).unwrap();
+    let row_v2 = rows.iter().find(|r| r["id"] == txn_v2.to_string()).unwrap();
+    let row_manual = rows.iter().find(|r| r["id"] == txn_manual.to_string()).unwrap();
+    assert_eq!(
+        row_v1["categorization_attribution"],
+        "categorized by rule River Cloud Software v1"
+    );
+    assert_eq!(
+        row_v2["categorization_attribution"],
+        "categorized by rule River Cloud Hosting v2"
+    );
+    assert!(row_manual["categorization_attribution"].is_null());
+    assert!(row_manual["applied_rule_id"].is_null());
+
+    // 3. Activity feed (event.list and agent_run.get) shows "categorized by rule <name> v<n>".
+    let events_res = TestApp::ok(
+        app.run(
+            &owner,
+            c,
+            "event.list",
+            json!({ "kind": "bank_transaction.categorized" }),
+        )
+        .await,
+    );
+    let cat_evs = events_res["events"].as_array().unwrap();
+    let ev_v1 = cat_evs.iter().find(|e| e["entity_id"] == txn_v1.to_string()).unwrap();
+    assert_eq!(ev_v1["summary"], "categorized by rule River Cloud Software v1");
+    assert_eq!(
+        ev_v1["payload"]["attribution"],
+        "categorized by rule River Cloud Software v1"
+    );
+    assert_eq!(ev_v1["payload"]["rule_id"], rule_id.to_string());
+    assert_eq!(ev_v1["payload"]["rule_version"], 1);
+
+    let ev_v2 = cat_evs.iter().find(|e| e["entity_id"] == txn_v2.to_string()).unwrap();
+    assert_eq!(ev_v2["summary"], "categorized by rule River Cloud Hosting v2");
+    assert_eq!(ev_v2["payload"]["rule_id"], rule_id.to_string());
+    assert_eq!(ev_v2["payload"]["rule_version"], 2);
+
+    let run_detail = TestApp::ok(app.run(&owner, c, "agent_run.get", json!({ "id": auto_run_id })).await);
+    assert_eq!(
+        run_detail["run"]["changes"]["categorizations"][0]["attribution"],
+        "categorized by rule River Cloud Software v1"
+    );
+
+    // 4. Undoing a rule-categorized row through the existing undo path (`bank_transaction.unlink`)
+    //    works identically to any other categorization: row returns to pending, journal entry is
+    //    reversed, active attribution clears, and historical posting preserves the rule lineage.
+    let unlinked = TestApp::ok(
+        app.confirm(&owner, c, "bank_transaction.unlink", json!({ "id": txn_v2 }))
+            .await,
+    );
+    assert_eq!(unlinked["transaction"]["status"], "pending");
+    assert!(unlinked["transaction"]["journal_entry_id"].is_null());
+    assert!(unlinked["transaction"]["applied_rule_id"].is_null());
+    assert!(unlinked["transaction"]["categorization_attribution"].is_null());
+    assert_eq!(unlinked["journal_entry_action"], "reversed");
+    assert!(unlinked["reversal_entry_id"].is_string());
+
+    let je_after = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": je_v2_id })).await);
+    assert_eq!(je_after["journal_entry"]["status"], "reversed");
+
+    let after_undo = TestApp::ok(
+        app.run(&owner, c, "bank_transaction.get", json!({ "id": txn_v2 }))
+            .await,
+    );
+    assert_eq!(after_undo["transaction"]["status"], "pending");
+    assert!(after_undo["transaction"]["categorization_attribution"].is_null());
+    assert_eq!(after_undo["postings"][0]["lifecycle_status"], "reversed");
+    assert_eq!(after_undo["postings"][0]["end_reason"], "transaction_unlinked");
+    assert_eq!(
+        after_undo["postings"][0]["attribution"],
+        "categorized by rule River Cloud Hosting v2"
+    );
+}

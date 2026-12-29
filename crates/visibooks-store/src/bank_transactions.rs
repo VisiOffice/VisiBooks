@@ -17,6 +17,7 @@ use visibooks_domain::bank_transaction::{
     BankTransactionCursor, CheckMatchCandidate, PostingLifecycleStatus, SuggestionTransaction, TransactionStatus,
 };
 use visibooks_domain::connection::Provider;
+use visibooks_domain::rule::{RULE_TYPE_CATEGORIZATION, format_rule_categorization_attribution};
 
 use crate::events::ActorKind;
 use crate::import::UpsertOutcome;
@@ -45,6 +46,11 @@ pub struct ImportedTransaction {
     pub batch_ref: Option<String>,
     pub status: TransactionStatus,
     pub resolution_type: Option<String>,
+    pub applied_rule_id: Option<Uuid>,
+    pub applied_rule_name: Option<String>,
+    pub applied_rule_version: Option<i32>,
+    pub applied_rule_version_id: Option<Uuid>,
+    pub categorization_attribution: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -86,8 +92,10 @@ pub struct TransactionPosting {
     pub mutation_decision_id: Option<Uuid>,
     pub rule_type: Option<String>,
     pub rule_id: Option<Uuid>,
+    pub rule_name: Option<String>,
     pub rule_version: Option<i32>,
     pub rule_version_id: Option<Uuid>,
+    pub attribution: Option<String>,
     pub evidence: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -245,12 +253,24 @@ const TXN_SELECT: &str = "SELECT t.id,
          t.batch_ref,
          t.status,
          t.resolution_type,
+         active_tp.rule_id AS applied_rule_id,
+         COALESCE(NULLIF(btrim(active_rv.snapshot->>'name'), ''), active_cr.name) AS applied_rule_name,
+         active_tp.rule_version AS applied_rule_version,
+         active_tp.rule_version_id AS applied_rule_version_id,
          t.created_at,
          t.updated_at
      FROM imported_transactions t
      JOIN feed_accounts fa ON fa.id = t.feed_account_id
      JOIN connections c ON c.id = t.connection_id
-     LEFT JOIN contacts ct ON ct.id = t.contact_id";
+     LEFT JOIN contacts ct ON ct.id = t.contact_id
+     LEFT JOIN transaction_postings active_tp
+       ON active_tp.imported_transaction_id = t.id
+      AND active_tp.lifecycle_status = 'active'
+      AND active_tp.rule_type = 'categorization_rule'
+     LEFT JOIN categorization_rules active_cr
+       ON active_cr.id = active_tp.rule_id
+     LEFT JOIN rule_versions active_rv
+       ON active_rv.id = active_tp.rule_version_id";
 
 const POSTING_SELECT: &str = "SELECT tp.id,
          tp.imported_transaction_id,
@@ -267,6 +287,7 @@ const POSTING_SELECT: &str = "SELECT tp.id,
          tp.mutation_decision_id,
          tp.rule_type,
          tp.rule_id,
+         COALESCE(NULLIF(btrim(rv.snapshot->>'name'), ''), cr.name) AS rule_name,
          tp.rule_version,
          tp.rule_version_id,
          tp.evidence,
@@ -276,7 +297,9 @@ const POSTING_SELECT: &str = "SELECT tp.id,
      LEFT JOIN people cp ON tp.created_by_kind = 'person' AND cp.id = tp.created_by_id
      LEFT JOIN agent_keys cak ON tp.created_by_kind = 'agent' AND cak.id = tp.created_by_id
      LEFT JOIN people ep ON tp.ended_by_kind = 'person' AND ep.id = tp.ended_by_id
-     LEFT JOIN agent_keys eak ON tp.ended_by_kind = 'agent' AND eak.id = tp.ended_by_id";
+     LEFT JOIN agent_keys eak ON tp.ended_by_kind = 'agent' AND eak.id = tp.ended_by_id
+     LEFT JOIN categorization_rules cr ON tp.rule_type = 'categorization_rule' AND cr.id = tp.rule_id
+     LEFT JOIN rule_versions rv ON tp.rule_type = 'categorization_rule' AND rv.id = tp.rule_version_id";
 
 fn parse_actor_kind(raw: Option<&str>) -> anyhow::Result<Option<ActorKind>> {
     match raw {
@@ -295,6 +318,15 @@ fn txn_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ImportedTransaction
     let raw_status: &str = r.get("status");
     let status = TransactionStatus::parse(raw_status)
         .ok_or_else(|| anyhow::anyhow!("invalid imported_transactions.status in db: {raw_status}"))?;
+
+    let applied_rule_id: Option<Uuid> = r.get("applied_rule_id");
+    let applied_rule_name: Option<String> = r.get("applied_rule_name");
+    let applied_rule_version: Option<i32> = r.get("applied_rule_version");
+    let applied_rule_version_id: Option<Uuid> = r.get("applied_rule_version_id");
+    let categorization_attribution = applied_rule_name
+        .as_deref()
+        .zip(applied_rule_version)
+        .map(|(name, ver)| format_rule_categorization_attribution(name, ver));
 
     Ok(ImportedTransaction {
         id: r.get("id"),
@@ -316,6 +348,11 @@ fn txn_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ImportedTransaction
         batch_ref: r.get("batch_ref"),
         status,
         resolution_type: r.get("resolution_type"),
+        applied_rule_id,
+        applied_rule_name,
+        applied_rule_version,
+        applied_rule_version_id,
+        categorization_attribution,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })
@@ -327,6 +364,17 @@ fn posting_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<TransactionPost
         .ok_or_else(|| anyhow::anyhow!("invalid transaction_postings.lifecycle_status in db: {raw_status}"))?;
     let created_by_kind = parse_actor_kind(r.get::<Option<&str>, _>("created_by_kind"))?;
     let ended_by_kind = parse_actor_kind(r.get::<Option<&str>, _>("ended_by_kind"))?;
+    let rule_type: Option<String> = r.get("rule_type");
+    let rule_name: Option<String> = r.get("rule_name");
+    let rule_version: Option<i32> = r.get("rule_version");
+    let attribution = if rule_type.as_deref() == Some(RULE_TYPE_CATEGORIZATION) {
+        rule_name
+            .as_deref()
+            .zip(rule_version)
+            .map(|(name, ver)| format_rule_categorization_attribution(name, ver))
+    } else {
+        None
+    };
 
     Ok(TransactionPosting {
         id: r.get("id"),
@@ -342,10 +390,12 @@ fn posting_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<TransactionPost
         ended_at: r.get("ended_at"),
         end_reason: r.get("end_reason"),
         mutation_decision_id: r.get("mutation_decision_id"),
-        rule_type: r.get("rule_type"),
+        rule_type,
         rule_id: r.get("rule_id"),
-        rule_version: r.get("rule_version"),
+        rule_name,
+        rule_version,
         rule_version_id: r.get("rule_version_id"),
+        attribution,
         evidence: r.get("evidence"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
