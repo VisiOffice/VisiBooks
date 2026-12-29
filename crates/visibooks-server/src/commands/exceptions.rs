@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::ar_aging::{self as domain_ar_aging, AgingDateBasis};
+use visibooks_domain::balance_check as domain_balance_check;
 use visibooks_domain::exceptions::{
     self as domain_exc, DRAFT_JE_STALE_AFTER_DAYS, DismissalAction, ExceptionTrendsReport, ExceptionsInputs,
     ExceptionsReport, HealthSnapshotData, WeeklyHealthDigestPayload,
@@ -26,10 +27,12 @@ use visibooks_domain::feed_health as domain_feed_health;
 use visibooks_domain::receipt_coverage::DEFAULT_WINDOW_DAYS;
 use visibooks_store::Tx;
 use visibooks_store::ar_aging::{self as store_ar_aging, ArAgingQueryFilter};
+use visibooks_store::balance_checks as store_balance_checks;
 use visibooks_store::events::ActorKind;
 use visibooks_store::exceptions as store_exc;
 use visibooks_store::feed_health as store_feed_health;
 use visibooks_store::receipt_coverage as store_receipt_coverage;
+use visibooks_store::reports as store_reports;
 
 use super::{CommandError, Cx, parse};
 use crate::Actor;
@@ -95,6 +98,15 @@ pub async fn evaluate_exceptions_for_company(
     let receipt_coverage =
         store_receipt_coverage::evaluate_for_company(tx, company_id, as_of, DEFAULT_WINDOW_DAYS).await?;
 
+    // Recorded statement / feed-sync balance check mismatches through `as_of`
+    let bc_inputs = store_balance_checks::load_for_evaluation(tx, Some(as_of)).await?;
+    let balance_check_mismatches = if let Some(max_date) = bc_inputs.iter().map(|c| c.check_date).max() {
+        let lines = store_reports::posted_lines_as_of(tx, max_date, None).await?;
+        domain_balance_check::evaluate_balance_check_mismatches(&bc_inputs, &lines)
+    } else {
+        Vec::new()
+    };
+
     // Totals only ever add amounts in the company's functional currency.
     let functional_currency = visibooks_store::access::get_company(tx, company_id)
         .await?
@@ -124,6 +136,7 @@ pub async fn evaluate_exceptions_for_company(
         active_dismissals: &active_dismissals,
         sightings: &sightings,
         missing_receipt_backup: &receipt_coverage.exception_items,
+        balance_check_mismatches: &balance_check_mismatches,
     }))
 }
 

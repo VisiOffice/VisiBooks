@@ -12,18 +12,23 @@ use sqlx::Row;
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType, NormalBalance};
+use visibooks_domain::beancount::{
+    BeancountAccount, BeancountJournalEntry, BeancountJournalLine, BeancountLineSegment, BeancountReconciliation,
+    BeancountSnapshot,
+};
 use visibooks_domain::general_ledger::{self, AccountGeneralLedger, PostedDetailLine};
 use visibooks_domain::ledger::{
     self, AccountTotals, EntryKind, EntrySource, EntryStatus, EntryType, Side, TrialBalance, TrialBalanceAccount,
 };
 use visibooks_domain::ledger_export::{
-    ExportAccount, ExportCompany, ExportJournalEntry, ExportJournalLine, ExportLimits, ExportPeriod, ExportRowCounts,
-    ExportSnapshot,
+    ExportAccount, ExportCompany, ExportFormat, ExportJournalEntry, ExportJournalLine, ExportLimits, ExportPeriod,
+    ExportRowCounts, ExportSnapshot,
 };
 use visibooks_domain::period::PeriodStatus;
+use visibooks_domain::reconciliation::ReconciliationSourceKind;
 
 use crate::reports::RangeLineFilter;
-use crate::{Tx, access, accounts, reports};
+use crate::{Tx, access, accounts, reports, segments, settings};
 
 /// Two-key advisory lock namespace constant (matches Rails' ledger export lock
 /// class ID so single-bigint advisory locks live in a disjoint namespace).
@@ -384,11 +389,254 @@ pub async fn load_live_reports(
     Ok((live_tb, live_gl))
 }
 
+// ── Beancount Snapshot Loader ────────────────────────────────────────────────
+
+/// Beancount snapshot loaded inside one `REPEATABLE READ, READ ONLY` transaction.
+#[derive(Debug, Clone)]
+pub struct LoadedBeancountSnapshot {
+    pub database_snapshot: String,
+    pub snapshot: BeancountSnapshot,
+    pub period_count: usize,
+}
+
+/// Loads all data required to format a deterministic Beancount ledger export
+/// inside an already-opened `REPEATABLE READ, READ ONLY` transaction scoped to
+/// `company_id`.
+pub async fn load_beancount_snapshot(
+    tx: &mut Tx,
+    company_id: Uuid,
+    limits: ExportLimits,
+) -> Result<LoadedBeancountSnapshot, SnapshotLoadError> {
+    let database_snapshot: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+
+    let company = access::get_company(tx, company_id)
+        .await?
+        .ok_or(SnapshotLoadError::CompanyNotFound)?;
+    let company_settings = settings::get_or_default(tx, company_id)
+        .await
+        .map_err(SnapshotLoadError::Db)?;
+
+    let mut source_bytes = 0usize;
+    const ACCOUNT_SELECT: &str = "id, number, name, account_type, normal_balance, active, parent_id";
+    const ACCOUNT_FROM: &str = "FROM accounts";
+    check_table_bounds(tx, "accounts", ACCOUNT_SELECT, ACCOUNT_FROM, limits, &mut source_bytes).await?;
+
+    const ENTRY_SELECT: &str = "id, period_id, entry_date, memo, status, entry_type, kind, contact_id";
+    const ENTRY_FROM: &str = "FROM journal_entries WHERE status IN ('posted', 'reversed')";
+    check_table_bounds(
+        tx,
+        "journal_entries",
+        ENTRY_SELECT,
+        ENTRY_FROM,
+        limits,
+        &mut source_bytes,
+    )
+    .await?;
+
+    const LINE_SELECT: &str =
+        "jl.id, jl.journal_entry_id, jl.account_id, jl.position, jl.memo, jl.side, jl.amount_cents";
+    const LINE_FROM: &str = "FROM journal_lines jl \
+                             JOIN journal_entries je ON je.id = jl.journal_entry_id \
+                             WHERE je.status IN ('posted', 'reversed')";
+    check_table_bounds(tx, "journal_lines", LINE_SELECT, LINE_FROM, limits, &mut source_bytes).await?;
+
+    let period_count_i64: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM periods")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(anyhow::Error::from)?;
+    let period_count = usize::try_from(period_count_i64.max(0)).unwrap_or(0);
+
+    let account_rows = sqlx::query(
+        "SELECT id, number, name, account_type, normal_balance, active, parent_id, created_at, updated_at
+         FROM accounts
+         ORDER BY id ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(anyhow::Error::from)?;
+
+    let mut bc_accounts = Vec::with_capacity(account_rows.len());
+    for r in &account_rows {
+        let raw_type: &str = r.get("account_type");
+        let account_type =
+            AccountType::parse(raw_type).ok_or_else(|| anyhow::anyhow!("invalid account_type in db: {raw_type}"))?;
+        let raw_nb: &str = r.get("normal_balance");
+        let normal_balance =
+            NormalBalance::parse(raw_nb).ok_or_else(|| anyhow::anyhow!("invalid normal_balance in db: {raw_nb}"))?;
+        let created_at: DateTime<Utc> = r.get("created_at");
+        let updated_at: DateTime<Utc> = r.get("updated_at");
+        bc_accounts.push(BeancountAccount {
+            id: r.get("id"),
+            number: r.get("number"),
+            name: r.get("name"),
+            account_type,
+            normal_balance,
+            active: r.get("active"),
+            parent_id: r.get("parent_id"),
+            created_date: created_at.date_naive(),
+            updated_date: updated_at.date_naive(),
+        });
+    }
+
+    let entry_rows = sqlx::query(
+        "SELECT je.id,
+                je.entry_date,
+                je.memo,
+                je.status,
+                je.entry_type,
+                je.kind,
+                je.reversal_of_id,
+                je.reversed_by_id,
+                c.name AS contact_name,
+                COALESCE(
+                    (SELECT i.invoice_number FROM invoices i WHERE i.journal_entry_id = je.id AND i.invoice_number IS NOT NULL LIMIT 1),
+                    (SELECT b.bill_number FROM bills b WHERE b.journal_entry_id = je.id AND b.bill_number IS NOT NULL LIMIT 1),
+                    (SELECT cn.credit_note_number FROM credit_notes cn WHERE cn.journal_entry_id = je.id AND cn.credit_note_number IS NOT NULL LIMIT 1),
+                    (SELECT dn.debit_note_number FROM debit_notes dn WHERE dn.journal_entry_id = je.id AND dn.debit_note_number IS NOT NULL LIMIT 1)
+                ) AS document_number,
+                COALESCE(
+                    (SELECT i.currency FROM invoices i WHERE i.journal_entry_id = je.id LIMIT 1),
+                    (SELECT b.currency FROM bills b WHERE b.journal_entry_id = je.id LIMIT 1),
+                    (SELECT cn.currency FROM credit_notes cn WHERE cn.journal_entry_id = je.id LIMIT 1),
+                    (SELECT dn.currency FROM debit_notes dn WHERE dn.journal_entry_id = je.id LIMIT 1),
+                    (SELECT p.currency FROM payments p WHERE p.journal_entry_id = je.id LIMIT 1),
+                    (SELECT vp.currency FROM vendor_payments vp WHERE vp.journal_entry_id = je.id LIMIT 1),
+                    (SELECT it.currency FROM imported_transactions it WHERE it.journal_entry_id = je.id LIMIT 1),
+                    $1::text
+                ) AS currency
+         FROM journal_entries je
+         LEFT JOIN contacts c ON c.id = je.contact_id
+         WHERE je.status IN ('posted', 'reversed')
+         ORDER BY je.entry_date ASC, je.id ASC",
+    )
+    .bind(&company.base_currency)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(anyhow::Error::from)?;
+
+    let mut bc_entries = Vec::with_capacity(entry_rows.len());
+    for r in &entry_rows {
+        let raw_status: &str = r.get("status");
+        let status = EntryStatus::parse(raw_status)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal entry status in db: {raw_status}"))?;
+        let raw_type: &str = r.get("entry_type");
+        let entry_type = EntryType::parse(raw_type)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal entry_type in db: {raw_type}"))?;
+        let raw_kind: &str = r.get("kind");
+        let kind = EntryKind::parse(raw_kind)
+            .ok_or_else(|| anyhow::anyhow!("invalid journal entry kind in db: {raw_kind}"))?;
+        bc_entries.push(BeancountJournalEntry {
+            id: r.get("id"),
+            entry_date: r.get("entry_date"),
+            memo: r.get("memo"),
+            status,
+            entry_type,
+            kind,
+            contact_name: r.get("contact_name"),
+            document_number: r.get("document_number"),
+            currency: r.get("currency"),
+            reversal_of_id: r.get("reversal_of_id"),
+            reversed_by_id: r.get("reversed_by_id"),
+        });
+    }
+
+    let line_rows = sqlx::query(
+        "SELECT jl.id, jl.journal_entry_id, jl.account_id, jl.position, jl.memo, jl.side, jl.amount_cents
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.journal_entry_id
+         WHERE je.status IN ('posted', 'reversed')
+         ORDER BY jl.journal_entry_id ASC, jl.position ASC, jl.id ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(anyhow::Error::from)?;
+
+    let line_ids: Vec<Uuid> = line_rows.iter().map(|r| r.get("id")).collect();
+    let mut segs_by_line = segments::list_line_segments_for_lines(tx, &line_ids)
+        .await
+        .map_err(SnapshotLoadError::Db)?;
+
+    let mut bc_lines = Vec::with_capacity(line_rows.len());
+    for r in &line_rows {
+        let line_id: Uuid = r.get("id");
+        let raw_side: &str = r.get("side");
+        let side =
+            Side::parse(raw_side).ok_or_else(|| anyhow::anyhow!("invalid journal line side in db: {raw_side}"))?;
+        let line_segments = segs_by_line
+            .remove(&line_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| BeancountLineSegment {
+                segment_type_code: s.segment_type_code,
+                segment_type_name: s.segment_type_name,
+                segment_code: s.segment_code,
+                segment_name: s.segment_name,
+            })
+            .collect();
+        bc_lines.push(BeancountJournalLine {
+            id: line_id,
+            journal_entry_id: r.get("journal_entry_id"),
+            account_id: r.get("account_id"),
+            position: r.get("position"),
+            side,
+            amount: Cents(r.get("amount_cents")),
+            memo: r.get("memo"),
+            segments: line_segments,
+        });
+    }
+
+    let recon_rows = sqlx::query(
+        "SELECT id, account_id, end_date, ending_balance_cents, source_kind
+         FROM reconciliations
+         WHERE status = 'completed'
+         ORDER BY end_date ASC, id ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(anyhow::Error::from)?;
+
+    let mut bc_recons = Vec::with_capacity(recon_rows.len());
+    for r in &recon_rows {
+        let raw_source: &str = r.get("source_kind");
+        let source_kind = ReconciliationSourceKind::parse(raw_source)
+            .ok_or_else(|| anyhow::anyhow!("invalid reconciliation source_kind in db: {raw_source}"))?;
+        bc_recons.push(BeancountReconciliation {
+            id: r.get("id"),
+            account_id: r.get("account_id"),
+            end_date: r.get("end_date"),
+            ending_balance_cents: Cents(r.get("ending_balance_cents")),
+            source_kind,
+        });
+    }
+
+    Ok(LoadedBeancountSnapshot {
+        database_snapshot,
+        snapshot: BeancountSnapshot {
+            company: ExportCompany {
+                id: company.id,
+                name: company.name,
+                base_currency: company.base_currency,
+                fiscal_year_start_month: company.fiscal_year_start_month,
+            },
+            ledger_start_date: company_settings.ledger_start_date,
+            accounts: bc_accounts,
+            journal_entries: bc_entries,
+            journal_lines: bc_lines,
+            completed_reconciliations: bc_recons,
+        },
+        period_count,
+    })
+}
+
 // ── Persisted Export Metadata ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerExportRow {
     pub id: Uuid,
+    pub format: ExportFormat,
     pub format_version: i32,
     pub snapshot_at: DateTime<Utc>,
     pub as_of: NaiveDate,
@@ -405,6 +653,7 @@ pub struct LedgerExportRow {
 
 pub struct NewLedgerExport<'a> {
     pub id: Uuid,
+    pub format: ExportFormat,
     pub format_version: i32,
     pub snapshot_at: DateTime<Utc>,
     pub as_of: NaiveDate,
@@ -421,8 +670,12 @@ pub struct NewLedgerExport<'a> {
 fn row_from_pg(r: &sqlx::postgres::PgRow) -> anyhow::Result<LedgerExportRow> {
     let raw_counts: serde_json::Value = r.get("row_counts");
     let row_counts: ExportRowCounts = serde_json::from_value(raw_counts)?;
+    let raw_format: &str = r.get("format");
+    let format = ExportFormat::parse(raw_format)
+        .ok_or_else(|| anyhow::anyhow!("invalid ledger_exports.format in db: {raw_format}"))?;
     Ok(LedgerExportRow {
         id: r.get("id"),
+        format,
         format_version: r.get("format_version"),
         snapshot_at: r.get("snapshot_at"),
         as_of: r.get("as_of"),
@@ -447,16 +700,17 @@ pub async fn create(
     let row_counts_json = serde_json::to_value(new.row_counts)?;
     let r = sqlx::query(
         "INSERT INTO ledger_exports (
-             id, company_id, format_version, snapshot_at, as_of, database_snapshot,
+             id, company_id, format, format_version, snapshot_at, as_of, database_snapshot,
              filename, blob_key, sha256, byte_size, uncompressed_bytes, row_counts,
              created_by, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-         RETURNING id, format_version, snapshot_at, as_of, database_snapshot,
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         RETURNING id, format, format_version, snapshot_at, as_of, database_snapshot,
                    filename, blob_key, sha256, byte_size, uncompressed_bytes, row_counts,
                    created_by, created_at",
     )
     .bind(new.id)
     .bind(company_id)
+    .bind(new.format.as_str())
     .bind(new.format_version)
     .bind(new.snapshot_at)
     .bind(new.as_of)
@@ -476,7 +730,7 @@ pub async fn create(
 
 pub async fn list(tx: &mut Tx, limit: i64) -> anyhow::Result<Vec<LedgerExportRow>> {
     let rows = sqlx::query(
-        "SELECT id, format_version, snapshot_at, as_of, database_snapshot,
+        "SELECT id, format, format_version, snapshot_at, as_of, database_snapshot,
                 filename, blob_key, sha256, byte_size, uncompressed_bytes, row_counts,
                 created_by, created_at
          FROM ledger_exports
@@ -491,7 +745,7 @@ pub async fn list(tx: &mut Tx, limit: i64) -> anyhow::Result<Vec<LedgerExportRow
 
 pub async fn get(tx: &mut Tx, id: Uuid) -> anyhow::Result<Option<LedgerExportRow>> {
     let row = sqlx::query(
-        "SELECT id, format_version, snapshot_at, as_of, database_snapshot,
+        "SELECT id, format, format_version, snapshot_at, as_of, database_snapshot,
                 filename, blob_key, sha256, byte_size, uncompressed_bytes, row_counts,
                 created_by, created_at
          FROM ledger_exports

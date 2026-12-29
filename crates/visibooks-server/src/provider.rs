@@ -5,6 +5,11 @@
 //! #41-#44 and return [`ProviderError::NotAvailable`] until then. Tests can
 //! register [`FakeProviderAdapter`] to exercise credential verification,
 //! rotation, and account linking without network I/O.
+//!
+//! SEAM(#41, #42, #43, #44): Whenever a live provider sync receives a closing
+//! balance for a feed account, call
+//! `visibooks_store::balance_checks::record_from_feed_sync(tx, company_id, feed_account_id, check_date, provider_balance_net_debit, now)`
+//! so the balance check invariant and `report.exceptions` track it automatically.
 
 use std::collections::HashMap;
 use std::future::Future;

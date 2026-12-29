@@ -23,6 +23,34 @@ use crate::ledger::{
 };
 use crate::period::PeriodStatus;
 
+/// Export format for `ledger_export.create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    /// Verified format-v2 multi-CSV ZIP archive (default).
+    #[default]
+    Archive,
+    /// Single deterministic UTF-8 `.beancount` text file.
+    Beancount,
+}
+
+impl ExportFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ExportFormat::Archive => "archive",
+            ExportFormat::Beancount => "beancount",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "archive" => Some(ExportFormat::Archive),
+            "beancount" => Some(ExportFormat::Beancount),
+            _ => None,
+        }
+    }
+}
+
 /// Archive format identifier recorded in `manifest.json`.
 pub const FORMAT_NAME: &str = "visibooks-ledger";
 

@@ -14,6 +14,7 @@ mod agent_session;
 pub(crate) mod ap_ownership;
 mod attachment;
 pub mod automation;
+mod balance_check;
 mod bank_transaction;
 mod bill;
 mod billing_plan;
@@ -1054,6 +1055,7 @@ async fn execute(cx: &mut Cx<'_>, name: &'static str, input: Value) -> Result<Va
         "agent_session" => agent_session::run(cx, name, input).await,
         "attachment" => attachment::run(cx, name, input).await,
         "automation" => automation::run(cx, name, input).await,
+        "balance_check" => balance_check::run(cx, name, input).await,
         "bank_transaction" if name == "bank_transaction.suggest" => merchant_mapping::run(cx, name, input).await,
         "bank_transaction" => bank_transaction::run(cx, name, input).await,
         "business_context" => business_context::run(cx, name, input).await,
