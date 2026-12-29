@@ -37,13 +37,18 @@ pub async fn run(cx: &mut Cx<'_>, name: &str, input: Value) -> Result<Value, Com
 
 /// Resolves and (for writes) registers the `run_id` for a dispatched command.
 ///
-/// Rules (issue #275):
+/// Rules (issues #275 and #286):
 /// - `Actor::Person`: never carries an ambient `run_id` on ordinary commands;
 ///   passing `run_id` is refused as invalid input. (`agent_run.revert` and
 ///   `automation.*` bind their own run inside their handlers.)
-/// - `Actor::Agent`: when `requested_run_id` is supplied, verifies it refers to
-///   an `agent_sessions` row in this company and (on write commands) ensures
-///   the matching `agent_runs` row exists.
+/// - `Actor::Agent`:
+///   - When `requested_run_id` is supplied on a write command, verifies it
+///     belongs to this key (`run_not_owned`), has not been reverted
+///     (`run_reverted`), and (if a session run) has not ended (`run_closed`).
+///   - When `requested_run_id` is omitted on a write command (other than
+///     `agent_session.open`, which binds its own newly opened session), binds
+///     to this key's open agent session run if one exists; otherwise starts or
+///     reuses this key's implicit daily run (one per key per UTC day).
 /// - `Actor::System`: every write command gets a `system` run id (either the
 ///   caller-supplied system `run_id` or a fresh UUIDv7).
 pub(crate) async fn resolve_run_for_dispatch(
@@ -64,26 +69,56 @@ pub(crate) async fn resolve_run_for_dispatch(
             Ok(None)
         }
         Actor::Agent { key_id, .. } => {
-            let Some(session_id) = requested_run_id else {
-                return Ok(None);
-            };
             if spec.tier == RiskTier::Read {
-                let exists = visibooks_store::agent_sessions::get(tx, session_id).await?.is_some();
+                let Some(rid) = requested_run_id else {
+                    return Ok(None);
+                };
+                let exists = visibooks_store::agent_sessions::get(tx, rid).await?.is_some()
+                    || agent_runs::get(tx, rid).await?.is_some();
                 if !exists {
                     return Err(CommandError::NotFound("agent_session"));
                 }
-                return Ok(Some(session_id));
+                return Ok(Some(rid));
             }
-            let ensured =
-                agent_runs::ensure_session_run(tx, company_id, session_id, ActorKind::Agent, Some(*key_id), now)
-                    .await?;
-            let Some(run) = ensured else {
-                return Err(CommandError::NotFound("agent_session"));
+
+            let Some(rid) = requested_run_id else {
+                // `agent_session.open` creates its own session + run and binds `cx.run_id`.
+                if spec.name == "agent_session.open" {
+                    return Ok(None);
+                }
+                if let Some(open_session_run_id) = agent_runs::find_open_session_run_for_key(tx, *key_id).await? {
+                    return Ok(Some(open_session_run_id));
+                }
+                let implicit = agent_runs::ensure_implicit_run(tx, company_id, *key_id, now).await?;
+                return Ok(Some(implicit.id));
             };
+
+            let run = match agent_runs::get(tx, rid).await? {
+                Some(existing) => existing,
+                None => {
+                    let Some(sess) = visibooks_store::agent_sessions::get(tx, rid).await? else {
+                        return Err(CommandError::NotFound("agent_session"));
+                    };
+                    if sess.status.is_ended() {
+                        return Err(CommandError::refused(
+                            "run_closed",
+                            "this agent session has ended; open a new agent session",
+                        ));
+                    }
+                    let ensured =
+                        agent_runs::ensure_session_run(tx, company_id, rid, ActorKind::Agent, Some(*key_id), now)
+                            .await?;
+                    ensured.ok_or(CommandError::NotFound("agent_session"))?
+                }
+            };
+
             // The run id is client-supplied: only the agent key that owns the
-            // run may attribute writes to it, and a reverted run takes no more
-            // writes (they would escape the revert already recorded).
-            if run.kind != RunKind::AgentSession || run.actor_kind != "agent" || run.actor_id != Some(*key_id) {
+            // run may attribute writes to it, a reverted run takes no more
+            // writes, and an ended session refuses explicit writes.
+            let owned = matches!(run.kind, RunKind::AgentSession | RunKind::AgentImplicit)
+                && run.actor_kind == "agent"
+                && run.actor_id == Some(*key_id);
+            if !owned {
                 return Err(CommandError::refused(
                     "run_not_owned",
                     "this run belongs to a different agent key; open your own agent session",
@@ -95,7 +130,17 @@ pub(crate) async fn resolve_run_for_dispatch(
                     "this run was reverted; open a new agent session",
                 ));
             }
-            Ok(Some(session_id))
+            if run.kind == RunKind::AgentSession
+                && visibooks_store::agent_sessions::get(tx, rid)
+                    .await?
+                    .is_some_and(|s| s.status.is_ended())
+            {
+                return Err(CommandError::refused(
+                    "run_closed",
+                    "this agent session has ended; open a new agent session",
+                ));
+            }
+            Ok(Some(rid))
         }
         Actor::System => {
             if spec.tier == RiskTier::Read {
@@ -131,9 +176,17 @@ pub(crate) async fn ensure_run_for_audit_tx(
     }
     match actor {
         Actor::Agent { key_id, .. } => {
-            let ensured =
-                agent_runs::ensure_session_run(tx, company_id, rid, ActorKind::Agent, Some(*key_id), now).await?;
-            Ok(ensured.map(|r| r.id))
+            if let Some(sess_run) =
+                agent_runs::ensure_session_run(tx, company_id, rid, ActorKind::Agent, Some(*key_id), now).await?
+            {
+                return Ok(Some(sess_run.id));
+            }
+            // If `cx.tx` created an implicit run speculatively and has not yet
+            // rolled back, avoid inserting into the same unique index from this
+            // second transaction; attach to an already-committed implicit run if
+            // present, otherwise leave `run_id` unset on the audit decision.
+            let existing = agent_runs::find_active_implicit_run(tx, *key_id, now.date_naive()).await?;
+            Ok(existing.map(|r| r.id))
         }
         Actor::System => {
             let ensured = agent_runs::ensure_system_run(tx, company_id, rid, Some(source), now).await?;
@@ -184,6 +237,7 @@ fn serialize_run_summary(row: &AgentRunRow, summary: &RunChangesSummary) -> Valu
         "reverts_run_id": row.reverts_run_id,
         "reverted_by_run_id": row.reverted_by_run_id,
         "reverted_at": row.reverted_at,
+        "implicit_date": row.implicit_date,
         "started_at": row.started_at,
         "created_at": row.created_at,
         "updated_at": row.updated_at,

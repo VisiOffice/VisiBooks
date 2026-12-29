@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
@@ -17,7 +17,7 @@ use crate::mutation_decisions::{self, MutationDecisionRecord};
 use crate::{Tx, new_id};
 
 const RUN_COLS: &str = "id, company_id, kind, session_id, actor_kind, actor_id, source, \
-    reverts_run_id, reverted_by_run_id, reverted_at, started_at, created_at, updated_at";
+    reverts_run_id, reverted_by_run_id, reverted_at, implicit_date, started_at, created_at, updated_at";
 
 #[derive(Debug, Clone)]
 pub struct AgentRunRow {
@@ -31,6 +31,7 @@ pub struct AgentRunRow {
     pub reverts_run_id: Option<Uuid>,
     pub reverted_by_run_id: Option<Uuid>,
     pub reverted_at: Option<DateTime<Utc>>,
+    pub implicit_date: Option<NaiveDate>,
     pub started_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -85,6 +86,7 @@ fn from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<AgentRunRow> {
         reverts_run_id: r.get("reverts_run_id"),
         reverted_by_run_id: r.get("reverted_by_run_id"),
         reverted_at: r.get("reverted_at"),
+        implicit_date: r.get("implicit_date"),
         started_at: r.get("started_at"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
@@ -152,6 +154,88 @@ pub async fn ensure_session_run(
     .await?;
 
     get(tx, session_id).await
+}
+
+/// Returns the most recently started open, non-reverted `agent_session` run
+/// owned by `key_id` in this company, if one exists.
+pub async fn find_open_session_run_for_key(tx: &mut Tx, key_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT r.id
+         FROM agent_runs r
+         JOIN agent_sessions s
+           ON s.company_id = r.company_id AND s.id = r.session_id
+         WHERE r.kind = 'agent_session'
+           AND r.actor_kind = 'agent'
+           AND r.actor_id = $1
+           AND r.reverted_by_run_id IS NULL
+           AND s.status = 'open'
+         ORDER BY s.started_at DESC, s.id DESC
+         LIMIT 1",
+    )
+    .bind(key_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(id)
+}
+
+/// Fetches the active (non-reverted) `agent_implicit` run for `key_id` on UTC
+/// date `day`, if one has already been created.
+pub async fn find_active_implicit_run(
+    tx: &mut Tx,
+    key_id: Uuid,
+    day: NaiveDate,
+) -> anyhow::Result<Option<AgentRunRow>> {
+    let sql = format!(
+        "SELECT {RUN_COLS}
+         FROM agent_runs
+         WHERE kind = 'agent_implicit'
+           AND actor_kind = 'agent'
+           AND actor_id = $1
+           AND implicit_date = $2
+           AND reverted_by_run_id IS NULL"
+    );
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(key_id)
+        .bind(day)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(from_row).transpose()
+}
+
+/// Ensures an active (non-reverted) `agent_implicit` run exists for
+/// `(company_id, key_id, at.date_naive())` (one per agent key per UTC day) and
+/// returns it. Concurrent writes from the same key on the same day serialize on
+/// `agent_runs_one_active_implicit_per_key_day`.
+pub async fn ensure_implicit_run(
+    tx: &mut Tx,
+    company_id: Uuid,
+    key_id: Uuid,
+    at: DateTime<Utc>,
+) -> anyhow::Result<AgentRunRow> {
+    let day = at.date_naive();
+    let candidate_id = new_id();
+    sqlx::query(
+        "INSERT INTO agent_runs (
+             id, company_id, kind, session_id, actor_kind, actor_id, source,
+             reverts_run_id, reverted_by_run_id, reverted_at,
+             implicit_date, started_at, created_at, updated_at
+         )
+         VALUES ($1, $2, 'agent_implicit', NULL, 'agent', $3, 'implicit', NULL, NULL, NULL, $4, $5, $5, $5)
+         ON CONFLICT (company_id, actor_id, implicit_date)
+         WHERE kind = 'agent_implicit' AND reverted_by_run_id IS NULL
+         DO NOTHING",
+    )
+    .bind(candidate_id)
+    .bind(company_id)
+    .bind(key_id)
+    .bind(day)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+
+    find_active_implicit_run(tx, key_id, day)
+        .await?
+        .context("ensured active implicit agent_run missing in transaction")
 }
 
 /// Ensures a `system` run row with `run_id` exists in this company.

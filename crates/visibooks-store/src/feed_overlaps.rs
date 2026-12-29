@@ -198,6 +198,11 @@ fn txn_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<ImportedTransaction
         batch_ref: r.get("batch_ref"),
         status,
         resolution_type: r.get("resolution_type"),
+        applied_rule_id: None,
+        applied_rule_name: None,
+        applied_rule_version: None,
+        applied_rule_version_id: None,
+        categorization_attribution: None,
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     })

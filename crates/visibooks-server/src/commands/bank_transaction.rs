@@ -148,6 +148,11 @@ struct BankTransactionView {
     batch_ref: Option<String>,
     contact_id: Option<Uuid>,
     contact_name: Option<String>,
+    applied_rule_id: Option<Uuid>,
+    applied_rule_name: Option<String>,
+    applied_rule_version: Option<i32>,
+    applied_rule_version_id: Option<Uuid>,
+    categorization_attribution: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -173,6 +178,11 @@ impl From<ImportedTransaction> for BankTransactionView {
             batch_ref: t.batch_ref,
             contact_id: t.contact_id,
             contact_name: t.contact_name,
+            applied_rule_id: t.applied_rule_id,
+            applied_rule_name: t.applied_rule_name,
+            applied_rule_version: t.applied_rule_version,
+            applied_rule_version_id: t.applied_rule_version_id,
+            categorization_attribution: t.categorization_attribution,
             created_at: t.created_at,
             updated_at: t.updated_at,
         }
@@ -1320,6 +1330,16 @@ pub(crate) async fn categorize_row_with_policy(
     }
     if let Some(rule_version) = lineage.rule_version {
         event_payload["rule_version"] = json!(rule_version);
+    }
+    if let Some(rule_version_id) = lineage.rule_version_id {
+        event_payload["rule_version_id"] = json!(rule_version_id);
+    }
+    if let Some(ref rule_name) = updated.applied_rule_name {
+        event_payload["rule_name"] = json!(rule_name);
+    }
+    if let Some(ref attribution) = updated.categorization_attribution {
+        event_payload["attribution"] = json!(attribution);
+        event_payload["summary"] = json!(attribution);
     }
     cx.emit("bank_transaction.categorized", Some(updated.id), event_payload)
         .await?;

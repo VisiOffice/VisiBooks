@@ -17,11 +17,25 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use visibooks_domain::commands::{CommandSpec, RiskTier};
 use visibooks_domain::payvy::validate_command_idempotency_retention_days;
+use visibooks_domain::permissions::Permission;
 use visibooks_store::payvy as payvy_store;
 
 use crate::commands::{self, Mode};
 use crate::{Actor, AppState};
+
+/// Internal worker spec allowing the scheduled retention worker (`Actor::System`)
+/// to invoke `idempotency.purge` while the public command stays `person_only: true`
+/// so agent keys are always refused (#286).
+const IDEMPOTENCY_PURGE_WORKER_SPEC: CommandSpec = CommandSpec {
+    name: "idempotency.purge",
+    summary: "Scheduled system retention purge of expired command-dispatcher idempotency receipts.",
+    tier: RiskTier::Routine,
+    person_only: false,
+    permission: Permission::Control,
+    input_schema: r#"{"type":"object","additionalProperties":false,"properties":{"older_than_days":{"type":"integer","minimum":1,"maximum":3650}}}"#,
+};
 
 /// Default polling interval for the background idempotency purge worker (1 hour).
 pub const DEFAULT_IDEMPOTENCY_PURGE_POLL_INTERVAL: Duration = Duration::from_secs(3_600);
@@ -63,13 +77,14 @@ pub async fn purge_expired_all_companies_older_than(
     };
 
     for company_id in company_ids {
-        let res = commands::run(
+        let res = commands::run_spec(
             state,
             &Actor::System,
             company_id,
-            "idempotency.purge",
+            &IDEMPOTENCY_PURGE_WORKER_SPEC,
             json!({ "older_than_days": retention_days }),
             Mode::Commit { confirm_token: None },
+            |cx, input| Box::pin(commands::idempotency::run(cx, "idempotency.purge", input)),
         )
         .await;
 

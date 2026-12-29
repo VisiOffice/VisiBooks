@@ -84,7 +84,7 @@ impl Default for CompanySettings {
             payvy_inbound_address: None,
             receipt_coverage_exclusion_patterns: None,
             recurring_auto_post_enabled: true,
-            autopilot_enabled: true,
+            autopilot_enabled: false,
         }
     }
 }

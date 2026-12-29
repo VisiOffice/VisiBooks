@@ -1023,6 +1023,15 @@ async fn retention_purge_command_and_worker_delete_only_expired_command_receipts
     assert_eq!(preview["deleted_count"], 1);
     assert_eq!(count_command_receipts(&app, c1).await, 2);
 
+    // An agent key cannot run `idempotency.purge`, while the retention worker still purges on schedule.
+    let (agent_c1, _) = app
+        .agent(c1, &owner, &[Permission::Read, Permission::Prepare, Permission::Post])
+        .await;
+    assert_eq!(
+        code(app.run(&agent_c1, c1, "idempotency.purge", empty()).await),
+        "person_only"
+    );
+
     // Background worker purges day-0 command_idempotency rows across both c1 and c2.
     let report = purge_expired_all_companies(&app.state).await.unwrap();
     assert_eq!(report.companies_examined, 2);
@@ -1074,4 +1083,89 @@ async fn retention_purge_command_and_worker_delete_only_expired_command_receipts
         ),
         "invalid_input"
     );
+}
+
+#[tokio::test]
+async fn idempotency_purge_is_person_only_refusing_agents_while_allowing_authorized_people() {
+    let Some(app) = TestApp::new().await else { return };
+    let owner = app.person("Pat Owner").await;
+    let viewer = app.person("Val Viewer").await;
+    let c = app.company(&owner).await;
+    app.grant(c, &viewer, Role::Viewer).await;
+
+    let (agent, raw_key) = app
+        .agent(c, &owner, &[Permission::Read, Permission::Prepare, Permission::Post])
+        .await;
+
+    // Seed a fresh command idempotency receipt (not expired, so concurrent worker tests never touch it).
+    TestApp::ok(
+        run_idem(
+            &app,
+            &owner,
+            c,
+            "contact.create",
+            json!({ "name": "Alder Services", "contact_type": "vendor" }),
+            "fresh-key-286",
+        )
+        .await,
+    );
+
+    // 1. Agent key calling idempotency.purge (commit and preview) is refused as person_only.
+    assert_eq!(
+        code(app.run(&agent, c, "idempotency.purge", empty()).await),
+        "person_only"
+    );
+    assert_eq!(
+        code(
+            app.preview(&agent, c, "idempotency.purge", json!({ "older_than_days": 1 }))
+                .await
+        ),
+        "person_only"
+    );
+
+    // Even a synthetic Actor::Agent holding Permission::Control is refused as person_only.
+    let control_agent = Actor::Agent {
+        key_id: Uuid::now_v7(),
+        company_id: c,
+        scopes: vec![Permission::Read, Permission::Prepare, Permission::Post, Permission::Control],
+        read_only: false,
+    };
+    assert_eq!(
+        code(app.run(&control_agent, c, "idempotency.purge", empty()).await),
+        "person_only"
+    );
+
+    // REST call with agent bearer key returns 403 person_only.
+    let req = Request::post(format!("/api/companies/{c}/commands/idempotency.purge"))
+        .header("authorization", format!("Bearer {raw_key}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "input": { "older_than_days": 1 } }).to_string()))
+        .unwrap();
+    let resp = router(app.state.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "person_only");
+
+    // MCP tools/list does not expose idempotency_purge to agents.
+    let mcp_list = mcp_call(
+        &app,
+        &raw_key,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let tools = mcp_list["result"]["tools"].as_array().unwrap();
+    assert!(
+        !tools.iter().any(|t| t["name"] == "idempotency_purge"),
+        "person-only idempotency.purge must not appear in agent MCP tools/list"
+    );
+
+    // Viewer person is still forbidden (needs Control); Owner can run it.
+    assert_eq!(
+        code(app.run(&viewer, c, "idempotency.purge", empty()).await),
+        "forbidden"
+    );
+    let owner_purge = TestApp::ok(app.run(&owner, c, "idempotency.purge", empty()).await);
+    assert_eq!(owner_purge["deleted_count"], 0);
+    assert_eq!(count_command_receipts(&app, c).await, 1);
 }

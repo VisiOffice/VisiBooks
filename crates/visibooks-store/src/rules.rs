@@ -12,7 +12,11 @@ use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 use visibooks_domain::Cents;
-use visibooks_domain::rule::{AmountMatch, RuleAction, RuleDefinition, canonical_segments, is_equivalent_definition};
+use visibooks_domain::bank_transaction::TransactionStatus;
+use visibooks_domain::rule::{
+    AmountMatch, MatchCandidate, RuleAction, RuleDefinition, canonical_segments, is_equivalent_definition,
+    matches_transaction,
+};
 use visibooks_domain::search::like_substring_pattern;
 use visibooks_domain::segment::LineSegmentAssignment;
 
@@ -159,6 +163,19 @@ pub struct MatchingTransactionPreview {
     pub posted_on: NaiveDate,
     pub description: Option<String>,
     pub amount_cents: Cents,
+    pub feed_account_id: Uuid,
+    pub feed_account_name: String,
+}
+
+/// Historical bank transaction summary returned by [`preview_historical_matches`]
+/// (across all statuses: pending, categorized, matched, ignored).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoricalMatchPreview {
+    pub id: Uuid,
+    pub posted_on: NaiveDate,
+    pub description: Option<String>,
+    pub amount_cents: Cents,
+    pub status: TransactionStatus,
     pub feed_account_id: Uuid,
     pub feed_account_name: String,
 }
@@ -1054,4 +1071,68 @@ pub async fn list_active_with_contact(tx: &mut Tx) -> anyhow::Result<Vec<Categor
     let mut out: Vec<CategorizationRuleRow> = rows.iter().map(rule_from_row).collect::<anyhow::Result<_>>()?;
     attach_segments(tx, &mut out).await?;
     Ok(out)
+}
+
+/// Counts all bank rows in the company (across all statuses: pending,
+/// categorized, matched, ignored) that `def` would have matched using the
+/// rule's own pure matcher [`matches_transaction`], and returns up to
+/// `sample_limit` newest matching rows (`posted_on DESC, created_at DESC, id DESC`).
+pub async fn preview_historical_matches(
+    tx: &mut Tx,
+    def: &RuleDefinition,
+    sample_limit: usize,
+) -> anyhow::Result<(i64, Vec<HistoricalMatchPreview>)> {
+    let like_pat = like_substring_pattern(&def.description_pattern.to_lowercase());
+    let rows = sqlx::query(
+        "SELECT t.id,
+                t.posted_on,
+                t.description,
+                t.amount_cents,
+                t.status,
+                t.feed_account_id,
+                fa.name AS feed_account_name
+         FROM imported_transactions t
+         JOIN feed_accounts fa ON fa.id = t.feed_account_id
+         WHERE t.description IS NOT NULL
+           AND LOWER(t.description) LIKE $1 ESCAPE '\\'
+           AND ($2::uuid IS NULL OR t.feed_account_id = $2)
+         ORDER BY t.posted_on DESC, t.created_at DESC, t.id DESC",
+    )
+    .bind(&like_pat)
+    .bind(def.feed_account_id)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut count: i64 = 0;
+    let mut sample: Vec<HistoricalMatchPreview> = Vec::with_capacity(sample_limit);
+    for r in rows {
+        let description: Option<String> = r.get("description");
+        let feed_account_id: Uuid = r.get("feed_account_id");
+        let amount_cents = Cents(r.get("amount_cents"));
+        let candidate = MatchCandidate {
+            description: description.as_deref(),
+            feed_account_id,
+            amount_cents,
+        };
+        if !matches_transaction(def, candidate) {
+            continue;
+        }
+        count += 1;
+        if sample.len() < sample_limit {
+            let raw_status: &str = r.get("status");
+            let status = TransactionStatus::parse(raw_status)
+                .ok_or_else(|| anyhow::anyhow!("invalid imported_transactions.status in db: {raw_status}"))?;
+            sample.push(HistoricalMatchPreview {
+                id: r.get("id"),
+                posted_on: r.get("posted_on"),
+                description,
+                amount_cents,
+                status,
+                feed_account_id,
+                feed_account_name: r.get("feed_account_name"),
+            });
+        }
+    }
+
+    Ok((count, sample))
 }

@@ -968,6 +968,16 @@ async fn autopilot_sweeps_backlog_skips_kept_elsewhere_and_unopened_and_enforces
         .await,
     );
 
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
+
     // Preview rolls back cleanly without categorizing old_row.
     let preview = TestApp::ok(
         app.preview(&Actor::System, company, "automation.autopilot", empty())
@@ -1389,6 +1399,15 @@ async fn transfer_pairs_are_claimed_before_rules_and_autopilot_confirms_unambigu
     }
 
     // Nightly: the only two rows carrying 250.00 inside the window -> confirmed.
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "settings.update",
+            json!({ "autopilot_enabled": true }),
+        )
+        .await,
+    );
     let res = TestApp::ok(app.run(&Actor::System, company, "automation.autopilot", empty()).await);
     assert_eq!(res["transfers_confirmed"], 1);
     for id in [out_txn, in_txn] {
