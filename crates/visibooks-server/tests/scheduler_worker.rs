@@ -620,13 +620,8 @@ async fn run_phase_leases_and_recovery(app: &TestApp) -> (Actor, Uuid) {
     let fx = setup_company_with_feed_and_rule(app, &owner).await;
     let company = fx.company;
     TestApp::ok(
-        app.run(
-            &owner,
-            company,
-            "settings.update",
-            json!({ "autopilot_enabled": true }),
-        )
-        .await,
+        app.run(&owner, company, "settings.update", json!({ "autopilot_enabled": true }))
+            .await,
     );
     seed_bank_txn(app, fx, "nw-lease-1", "2026-03-09", "NORTHWIND SUPPLIES LEASE", -2_500).await;
 

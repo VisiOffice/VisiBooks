@@ -1190,7 +1190,8 @@ pub(crate) async fn preview_always_rule_historical_matches(
     def: &RuleDefinition,
 ) -> Result<Value, CommandError> {
     let sample_limit = usize::try_from(PROPOSAL_PREVIEW_SAMPLE_LIMIT).unwrap_or(10);
-    let (matching_count, sample_transactions) = rules::preview_historical_matches(&mut cx.tx, def, sample_limit).await?;
+    let (matching_count, sample_transactions) =
+        rules::preview_historical_matches(&mut cx.tx, def, sample_limit).await?;
     Ok(json!({
         "matching_count": matching_count,
         "sample_limit": sample_limit,

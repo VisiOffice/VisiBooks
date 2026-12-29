@@ -1589,10 +1589,7 @@ async fn rule_categorization_records_attribution_on_reads_and_activity_feed_and_
     assert_eq!(ev_v2["payload"]["rule_id"], rule_id.to_string());
     assert_eq!(ev_v2["payload"]["rule_version"], 2);
 
-    let run_detail = TestApp::ok(
-        app.run(&owner, c, "agent_run.get", json!({ "id": auto_run_id }))
-            .await,
-    );
+    let run_detail = TestApp::ok(app.run(&owner, c, "agent_run.get", json!({ "id": auto_run_id })).await);
     assert_eq!(
         run_detail["run"]["changes"]["categorizations"][0]["attribution"],
         "categorized by rule River Cloud Software v1"

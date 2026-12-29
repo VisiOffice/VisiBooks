@@ -1608,8 +1608,13 @@ async fn agent_write_with_no_run_id_gets_implicit_daily_run_and_is_revertible() 
 
     // Verify the implicit run metadata via agent_run.get and agent_run.list.
     let run_a_detail = TestApp::ok(
-        app.run(&f.owner, f.company, "agent_run.get", json!({ "id": implicit_run_a_day1 }))
-            .await,
+        app.run(
+            &f.owner,
+            f.company,
+            "agent_run.get",
+            json!({ "id": implicit_run_a_day1 }),
+        )
+        .await,
     );
     assert_eq!(run_a_detail["run"]["kind"], "agent_implicit");
     assert_eq!(run_a_detail["run"]["actor_kind"], "agent");
@@ -1631,8 +1636,13 @@ async fn agent_write_with_no_run_id_gets_implicit_daily_run_and_is_revertible() 
     assert_ne!(implicit_run_b_day1, implicit_run_a_day1);
 
     let run_b_detail = TestApp::ok(
-        app.run(&f.owner, f.company, "agent_run.get", json!({ "id": implicit_run_b_day1 }))
-            .await,
+        app.run(
+            &f.owner,
+            f.company,
+            "agent_run.get",
+            json!({ "id": implicit_run_b_day1 }),
+        )
+        .await,
     );
     assert_eq!(run_b_detail["run"]["kind"], "agent_implicit");
     assert_eq!(run_b_detail["run"]["actor_id"], json!(key_b_id));
@@ -1666,8 +1676,10 @@ async fn agent_write_with_no_run_id_gets_implicit_daily_run_and_is_revertible() 
     assert_eq!(reverted["counts"]["entries_reversed"], 1);
     assert_eq!(reverted["counts"]["existing_entry_matches_unlinked"], 1);
     assert_eq!(
-        TestApp::ok(app.run(&f.owner, f.company, "journal.get", json!({ "id": adj_je_id })).await)["journal_entry"]
-            ["status"],
+        TestApp::ok(
+            app.run(&f.owner, f.company, "journal.get", json!({ "id": adj_je_id }))
+                .await
+        )["journal_entry"]["status"],
         "reversed"
     );
     assert_eq!(
@@ -1710,8 +1722,13 @@ async fn agent_write_with_no_run_id_gets_implicit_daily_run_and_is_revertible() 
     assert_ne!(implicit_run_a_day2, implicit_run_a_day1);
 
     let day2_detail = TestApp::ok(
-        app.run(&f.owner, f.company, "agent_run.get", json!({ "id": implicit_run_a_day2 }))
-            .await,
+        app.run(
+            &f.owner,
+            f.company,
+            "agent_run.get",
+            json!({ "id": implicit_run_a_day2 }),
+        )
+        .await,
     );
     assert_eq!(day2_detail["run"]["kind"], "agent_implicit");
     assert_eq!(day2_detail["run"]["implicit_date"], "2026-05-11");

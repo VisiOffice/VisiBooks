@@ -1127,7 +1127,12 @@ async fn idempotency_purge_is_person_only_refusing_agents_while_allowing_authori
     let control_agent = Actor::Agent {
         key_id: Uuid::now_v7(),
         company_id: c,
-        scopes: vec![Permission::Read, Permission::Prepare, Permission::Post, Permission::Control],
+        scopes: vec![
+            Permission::Read,
+            Permission::Prepare,
+            Permission::Post,
+            Permission::Control,
+        ],
         read_only: false,
     };
     assert_eq!(

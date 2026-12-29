@@ -1620,7 +1620,7 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
     let t0 = Utc.with_ymd_and_hms(2026, 4, 15, 10, 0, 0).unwrap();
     app.set_now(t0);
 
-    // Seed 10 historical categorized rows + 1 ignored row matching "HARBOR FREIGHT" in $40..$60
+    // Seed 10 historical categorized rows + 1 ignored row matching "HARBOR TOOLS" in $40..$60
     // (11 past rows already resolved, plus 2 pending rows in the proposal = 13 total matches).
     let mut expected_newest_ids = Vec::new();
     for day in 1..=10u32 {
@@ -1629,10 +1629,10 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
             c,
             conn_id,
             feed_id,
-            &format!("hf-cat-{day}"),
+            &format!("ht-cat-{day}"),
             &format!("2026-03-{day:02}"),
             -(4_000 + i64::from(day) * 100),
-            Some(&format!("HARBOR FREIGHT #{day}")),
+            Some(&format!("HARBOR TOOLS #{day}")),
             t0,
         )
         .await;
@@ -1653,10 +1653,10 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
         c,
         conn_id,
         feed_id,
-        "hf-ignored",
+        "ht-ignored",
         "2026-03-15",
         -5_500,
-        Some("HARBOR FREIGHT #IGN"),
+        Some("HARBOR TOOLS #IGN"),
         t0,
     )
     .await;
@@ -1672,10 +1672,10 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
         c,
         conn_id,
         feed_id,
-        "hf-big",
+        "ht-big",
         "2026-03-20",
         -25_000,
-        Some("HARBOR FREIGHT #BIG"),
+        Some("HARBOR TOOLS #BIG"),
         t0,
     )
     .await;
@@ -1698,10 +1698,10 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
         other_c,
         other_conn,
         other_feed,
-        "hf-other-co",
+        "ht-other-co",
         "2026-03-22",
         -5_000,
-        Some("HARBOR FREIGHT #OTHER"),
+        Some("HARBOR TOOLS #OTHER"),
         t0,
     )
     .await;
@@ -1712,10 +1712,10 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
         c,
         conn_id,
         feed_id,
-        "hf-prop-1",
+        "ht-prop-1",
         "2026-04-01",
         -4_000,
-        Some("HARBOR FREIGHT #201"),
+        Some("HARBOR TOOLS #201"),
         t0,
     )
     .await;
@@ -1724,10 +1724,10 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
         c,
         conn_id,
         feed_id,
-        "hf-prop-2",
+        "ht-prop-2",
         "2026-04-02",
         -6_000,
-        Some("HARBOR FREIGHT #202"),
+        Some("HARBOR TOOLS #202"),
         t0,
     )
     .await;
@@ -1740,8 +1740,8 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
             "proposal.create",
             json!({
                 "kind": "categorization",
-                "title": "Harbor Freight shop supplies",
-                "rationale": "Two Harbor Freight purchases for shop supplies.",
+                "title": "Harbor Tools shop supplies",
+                "rationale": "Two Harbor Tools purchases for shop supplies.",
                 "payload": {
                     "items": [
                         { "transaction_id": prop_tx1, "account_id": supplies },
@@ -1768,9 +1768,7 @@ async fn approve_always_do_this_preview_and_commit_report_past_bank_rows_matchin
     assert_eq!(preview["preview"], true);
     assert_eq!(preview["rule_match_preview"]["matching_count"], 13);
     assert_eq!(preview["rule_match_preview"]["sample_limit"], 10);
-    let preview_samples = preview["rule_match_preview"]["sample_transactions"]
-        .as_array()
-        .unwrap();
+    let preview_samples = preview["rule_match_preview"]["sample_transactions"].as_array().unwrap();
     assert_eq!(preview_samples.len(), 10);
     // Newest first: 2026-04-02 (prop_tx2), 2026-04-01 (prop_tx1), 2026-03-15 (ignored_match), 2026-03-10..04
     assert_eq!(preview_samples[0]["id"], prop_tx2.to_string());
