@@ -37,6 +37,15 @@ CREATE INDEX agent_runs_company_actor_session
 ALTER TABLE company_settings
     ALTER COLUMN autopilot_enabled SET DEFAULT false;
 
+-- `company_settings` and `events` have FORCE ROW LEVEL SECURITY, and a
+-- migration runs with `visibooks.company_id` unset, so under the
+-- (non-superuser) app role this backfill would see no rows and silently leave
+-- every existing company on autopilot. Lift FORCE for the owner just for the
+-- backfill; the whole migration runs in one transaction, so no app query ever
+-- sees the tables without it.
+ALTER TABLE company_settings NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE events NO FORCE ROW LEVEL SECURITY;
+
 UPDATE company_settings cs
 SET autopilot_enabled = false
 WHERE cs.autopilot_enabled = true
@@ -54,3 +63,6 @@ WHERE cs.autopilot_enabled = true
       ) latest
       WHERE latest.to_val = 'true'
   );
+
+ALTER TABLE events FORCE ROW LEVEL SECURITY;
+ALTER TABLE company_settings FORCE ROW LEVEL SECURITY;
