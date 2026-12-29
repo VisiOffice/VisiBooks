@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::Cents;
 use crate::ar_aging::ArAgingReport;
+use crate::balance_check::{BalanceCheckEvaluation, NEXT_STEP_BALANCE_CHECK_MISMATCH, WHY_BALANCE_CHECK_MISMATCH};
 use crate::feed_health::{
     BalanceCheckUnavailableItem, BalanceDriftItem, DisconnectedFeedItem, NEXT_STEP_BALANCE_CHECK_UNAVAILABLE,
     NEXT_STEP_BANK_BALANCE_DRIFT, NEXT_STEP_DISCONNECTED_FEED, WHY_BALANCE_CHECK_UNAVAILABLE, WHY_BANK_BALANCE_DRIFT,
@@ -128,6 +129,7 @@ pub enum ExceptionCategory {
     InvalidatedReconciliations,
     OutOfSyncAssets,
     MissingReceiptBackup,
+    BalanceCheckMismatch,
 }
 
 impl ExceptionCategory {
@@ -145,6 +147,7 @@ impl ExceptionCategory {
         ExceptionCategory::InvalidatedReconciliations,
         ExceptionCategory::OutOfSyncAssets,
         ExceptionCategory::MissingReceiptBackup,
+        ExceptionCategory::BalanceCheckMismatch,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -162,6 +165,7 @@ impl ExceptionCategory {
             ExceptionCategory::InvalidatedReconciliations => "invalidated_reconciliations",
             ExceptionCategory::OutOfSyncAssets => "out_of_sync_assets",
             ExceptionCategory::MissingReceiptBackup => "missing_receipt_backup",
+            ExceptionCategory::BalanceCheckMismatch => "balance_check_mismatch",
         }
     }
 
@@ -180,6 +184,7 @@ impl ExceptionCategory {
             "invalidated_reconciliations" => Some(ExceptionCategory::InvalidatedReconciliations),
             "out_of_sync_assets" => Some(ExceptionCategory::OutOfSyncAssets),
             "missing_receipt_backup" => Some(ExceptionCategory::MissingReceiptBackup),
+            "balance_check_mismatch" => Some(ExceptionCategory::BalanceCheckMismatch),
             _ => None,
         }
     }
@@ -439,6 +444,27 @@ impl ExceptionCategory {
                     },
                 ],
             },
+            ExceptionCategory::BalanceCheckMismatch => ExceptionGuidance {
+                why: WHY_BALANCE_CHECK_MISMATCH,
+                next_step: NEXT_STEP_BALANCE_CHECK_MISMATCH,
+                suggested_actions: &[
+                    SuggestedAction {
+                        label: "List balance checks",
+                        command: "balance_check.list",
+                        description: "Inspect recorded statement and feed balance checks",
+                    },
+                    SuggestedAction {
+                        label: "Review account activity",
+                        command: "report.account_activity",
+                        description: "Compare posted ledger lines against the bank statement",
+                    },
+                    SuggestedAction {
+                        label: "Dismiss exception",
+                        command: "exception_dismissal.create",
+                        description: "Dismiss or snooze this balance check mismatch",
+                    },
+                ],
+            },
         }
     }
 }
@@ -481,6 +507,7 @@ pub enum ExceptionResourceType {
     Invoice,
     Payment,
     VendorPayment,
+    BalanceCheck,
 }
 
 impl ExceptionResourceType {
@@ -499,6 +526,7 @@ impl ExceptionResourceType {
             ExceptionResourceType::Invoice => "invoice",
             ExceptionResourceType::Payment => "payment",
             ExceptionResourceType::VendorPayment => "vendor_payment",
+            ExceptionResourceType::BalanceCheck => "balance_check",
         }
     }
 
@@ -517,6 +545,7 @@ impl ExceptionResourceType {
             "invoice" => Some(ExceptionResourceType::Invoice),
             "payment" => Some(ExceptionResourceType::Payment),
             "vendor_payment" => Some(ExceptionResourceType::VendorPayment),
+            "balance_check" => Some(ExceptionResourceType::BalanceCheck),
             _ => None,
         }
     }
@@ -865,6 +894,8 @@ pub struct ExceptionsInputs<'a> {
     pub sightings: &'a HashMap<ExceptionKey, SightingTimestamps>,
     /// High-risk uncovered bank/card transactions from `domain::receipt_coverage`.
     pub missing_receipt_backup: &'a [MissingReceiptException],
+    /// Recorded statement/feed balance checks disagreeing with the ledger as of `check_date <= as_of`.
+    pub balance_check_mismatches: &'a [BalanceCheckEvaluation],
 }
 
 // ── Output models for `report.exceptions` ────────────────────────────────────
@@ -1166,6 +1197,25 @@ pub fn build_exceptions_report(inputs: &ExceptionsInputs<'_>) -> ExceptionsRepor
             None,
             ExceptionResourceType::ImportedTransaction,
             missing.transaction_id,
+        ));
+    }
+
+    // 14. Recorded statement / feed balance check mismatches
+    for mismatch in inputs.balance_check_mismatches {
+        if mismatch.matches || mismatch.check_date > as_of {
+            continue;
+        }
+        let age = (as_of - mismatch.check_date).num_days().max(0);
+        items.push(make_item(
+            ExceptionCategory::BalanceCheckMismatch,
+            ExceptionSeverity::Warning,
+            mismatch.title.clone(),
+            Some(mismatch.difference_abs_cents),
+            Some(mismatch.check_date),
+            Some(age),
+            None,
+            ExceptionResourceType::BalanceCheck,
+            mismatch.id,
         ));
     }
 
@@ -2611,6 +2661,7 @@ mod tests {
             active_dismissals: &dismissals,
             sightings: &sightings,
             missing_receipt_backup: &[],
+            balance_check_mismatches: &[],
         });
 
         // Pending Stripe contact excluded; Harbor Supply grouped to 1 item ($300)
@@ -2668,6 +2719,7 @@ mod tests {
             active_dismissals: &active_dismissals,
             sightings: &sightings,
             missing_receipt_backup: &[],
+            balance_check_mismatches: &[],
         });
         assert_eq!(filtered.summary.total_count, 6);
         assert!(filtered.items.iter().all(|i| i.resource_id != bill_overdue));
@@ -2744,6 +2796,7 @@ mod tests {
             active_dismissals: &empty_keys,
             sightings: &empty_map,
             missing_receipt_backup: &[],
+            balance_check_mismatches: &[],
         });
         let trends = compute_exception_trends(&[], &[], 7, today, now);
         let payload = build_weekly_health_digest("Northwind LLC", &empty_exceptions, &trends, now);
@@ -2827,6 +2880,7 @@ mod tests {
             active_dismissals: &dismissals,
             sightings: &sightings,
             missing_receipt_backup: &missing,
+            balance_check_mismatches: &[],
         });
 
         assert_eq!(report.summary.critical_count, 1);

@@ -8,10 +8,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use visibooks_domain::Cents;
+use visibooks_domain::account::NormalBalance;
+use visibooks_domain::balance_check::{BalanceCheckSource, extract_csv_closing_balance};
 use visibooks_domain::feed_csv::{
     self, BankCsvParseError, DOWNLOAD_URL_TTL_SECS, FeedCsvUploadStatus, FingerprintedRow, MAX_FEED_CSV_BYTES,
     MAX_FEED_CSV_ROWS,
 };
+use visibooks_store::accounts;
+use visibooks_store::balance_checks::{self as store_balance_checks, NewBalanceCheck, UpsertBalanceCheckOutcome};
 use visibooks_store::bank_transactions::{self, InsertOutcome, NewImportedTransaction};
 use visibooks_store::connections;
 use visibooks_store::feed_csv_uploads::{self, CreatePreviewOutcome, FeedCsvUploadRow, MarkImported, NewFeedCsvUpload};
@@ -595,6 +599,58 @@ async fn confirm(cx: &mut Cx<'_>, input: ConfirmInput) -> Result<Value, CommandE
 
     let post_import = run_post_import_hook(cx, feed_account.id, updated.id, imported_count).await;
 
+    // Issue #287 Part 2: When a CSV statement includes a running closing balance
+    // for a mapped bank/card account, record it as a balance check (never posted).
+    let mut recorded_balance_check_id: Option<Uuid> = None;
+    if let Some(account_id) = feed_account.account_id
+        && let Some((closing_date, raw_closing)) = extract_csv_closing_balance(&selected_rows)
+        && let Some(account) = accounts::get_by_id(&mut cx.tx, account_id).await?
+    {
+        let expected_cents = if account.normal_balance == NormalBalance::Credit && raw_closing.is_negative() {
+            -raw_closing
+        } else {
+            raw_closing
+        };
+        let (bc, outcome) = store_balance_checks::upsert(
+            &mut cx.tx,
+            cx.company_id,
+            NewBalanceCheck {
+                account_id,
+                check_date: closing_date,
+                expected_cents,
+                source: BalanceCheckSource::CsvUpload,
+                source_id: Some(updated.id),
+                feed_account_id: Some(feed_account.id),
+                note: Some(&updated.filename),
+                created_by: actor_person_id(cx.actor),
+            },
+            cx.now,
+        )
+        .await?;
+        recorded_balance_check_id = Some(bc.id);
+        let event_kind = match outcome {
+            UpsertBalanceCheckOutcome::Inserted => Some("balance_check.recorded"),
+            UpsertBalanceCheckOutcome::Updated => Some("balance_check.updated"),
+            UpsertBalanceCheckOutcome::Unchanged => None,
+        };
+        if let Some(kind) = event_kind {
+            cx.emit(
+                kind,
+                Some(bc.id),
+                json!({
+                    "balance_check_id": bc.id,
+                    "account_id": bc.account_id,
+                    "check_date": bc.check_date,
+                    "expected_cents": bc.expected_cents,
+                    "source": bc.source,
+                    "source_id": bc.source_id,
+                    "feed_account_id": bc.feed_account_id,
+                }),
+            )
+            .await?;
+        }
+    }
+
     Ok(json!({
         "feed_csv_upload_id": updated.id,
         "feed_csv_upload": serialize_upload(&updated),
@@ -602,6 +658,7 @@ async fn confirm(cx: &mut Cx<'_>, input: ConfirmInput) -> Result<Value, CommandE
         "duplicate_count": updated.duplicate_count,
         "error_count": updated.error_count,
         "imported_transaction_ids": created_ids,
+        "recorded_balance_check_id": recorded_balance_check_id,
         "transfer_matches": post_import.transfer_matches,
         "check_matched": post_import.check_matched,
         "loan_matched": post_import.loan_matched,

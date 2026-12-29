@@ -33,7 +33,12 @@ pub const CHECK_BLOCKED_DOCUMENTS_GET_LOOKED_AT: &str = "blocked_documents_get_l
 pub const CHECK_BASIS_MATCHES_THE_BOOKS: &str = "basis_matches_the_books";
 pub const CHECK_CONTACTS_ARE_DISTINCT: &str = "contacts_are_distinct";
 pub const CHECK_INTERCOMPANY_BALANCES_AGREE: &str = "intercompany_balances_agree";
+pub use crate::balance_check::CHECK_STATEMENT_BALANCE_CHECKS;
 pub use crate::feed_health::{CHECK_BALANCE_CHECK_UNAVAILABLE, CHECK_BANK_BALANCE_DRIFT, CHECK_DISCONNECTED_FEED};
+pub use crate::ledger_checks::{
+    CHECK_DUPLICATE_TRANSACTIONS, CHECK_LEAF_ONLY_POSTING, CHECK_ONE_CURRENCY_PER_ACCOUNT, CHECK_UNUSED_ACCOUNTS,
+    CHECK_YEAR_END_CLOSE_ZEROES_PL,
+};
 
 /// Severity of an invariant failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

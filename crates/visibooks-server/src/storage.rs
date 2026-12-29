@@ -214,7 +214,10 @@ impl DownloadSigningKey {
         let claims: DownloadClaims = serde_json::from_slice(&raw).map_err(|_| DownloadTokenError::Malformed)?;
         validate_blob_key(&claims.k).map_err(|_| DownloadTokenError::Malformed)?;
         if AllowedContentType::parse(&claims.ct).is_none()
-            && !matches!(claims.ct.as_str(), "application/zip" | "text/csv" | "application/json")
+            && !matches!(
+                claims.ct.as_str(),
+                "application/zip" | "text/csv" | "application/json" | "text/plain; charset=utf-8"
+            )
         {
             return Err(DownloadTokenError::Malformed);
         }

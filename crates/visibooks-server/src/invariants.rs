@@ -17,6 +17,7 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::account::{AccountSubType, AccountType};
+use visibooks_domain::balance_check as domain_balance_check;
 use visibooks_domain::cash_basis::{self, CashBasisAccountMeta};
 use visibooks_domain::consolidation::{
     self as domain_consolidation, IntercompanyCounterpartyInput, TaggedAccountBalance,
@@ -26,18 +27,20 @@ use visibooks_domain::invariants::{
     self as domain, AccountBalanceSnapshot, CHECK_APPLIED_PAYMENTS_REACHED_THE_LEDGER, CHECK_BALANCE_CHECK_UNAVAILABLE,
     CHECK_BALANCES_VISIBLE_IN_REPORTS, CHECK_BANK_BALANCE_DRIFT, CHECK_BASIS_MATCHES_THE_BOOKS,
     CHECK_BLOCKED_DOCUMENTS_GET_LOOKED_AT, CHECK_CLEARING_COMES_BACK_TO_ZERO, CHECK_CONTACTS_ARE_DISTINCT,
-    CHECK_DISCONNECTED_FEED, CHECK_DISPUTES_GET_SETTLED, CHECK_FEEDS_ARE_CURRENT, CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS,
-    CHECK_INTERCOMPANY_BALANCES_AGREE, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
-    CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_PENDING_ROWS_CAN_POST, CHECK_PROVIDER_AGREES_WITH_THE_ROW,
-    CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES, CHECK_VENDORS_HOLD_CREDIT, CheckOutcome,
-    InvariantReport, ReportEntity,
+    CHECK_DISCONNECTED_FEED, CHECK_DISPUTES_GET_SETTLED, CHECK_DUPLICATE_TRANSACTIONS, CHECK_FEEDS_ARE_CURRENT,
+    CHECK_FUNDED_ACCOUNTS_HAVE_FEEDS, CHECK_INTERCOMPANY_BALANCES_AGREE, CHECK_INVENTORY_TIES_TO_ITS_MOVEMENTS,
+    CHECK_LEAF_ONLY_POSTING, CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_ONE_CURRENCY_PER_ACCOUNT,
+    CHECK_PENDING_ROWS_CAN_POST, CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_STATEMENT_BALANCE_CHECKS,
+    CHECK_SUBLEDGER_MATCHES_CONTROL, CHECK_TRIAL_BALANCE_TIES, CHECK_UNUSED_ACCOUNTS, CHECK_VENDORS_HOLD_CREDIT,
+    CHECK_YEAR_END_CLOSE_ZEROES_PL, CheckOutcome, InvariantReport, ReportEntity,
 };
 use visibooks_domain::ledger::{AccountTotals, EntryType, PostedLine, Side};
+use visibooks_domain::ledger_checks as domain_ledger_checks;
 use visibooks_domain::permissions::{self, Permission};
 use visibooks_domain::settings::AccountingBasis;
 use visibooks_store::{
-    Store, Tx, access, accounts, bills, clearing, feed_health, inventory, journal, payments, reports, settings,
-    vendor_credits, vendor_payments,
+    Store, Tx, access, accounts, balance_checks, bills, clearing, feed_health, inventory, journal, ledger_checks,
+    payments, reports, settings, vendor_credits, vendor_payments,
 };
 
 use crate::Actor;
@@ -185,6 +188,30 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
     RegisteredCheck::Active {
         name: CHECK_DISCONNECTED_FEED,
         run: disconnected_feed,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_STATEMENT_BALANCE_CHECKS,
+        run: statement_balance_checks,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_LEAF_ONLY_POSTING,
+        run: leaf_only_posting,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_UNUSED_ACCOUNTS,
+        run: unused_accounts,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_DUPLICATE_TRANSACTIONS,
+        run: duplicate_transactions,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_ONE_CURRENCY_PER_ACCOUNT,
+        run: one_currency_per_account,
+    },
+    RegisteredCheck::Active {
+        name: CHECK_YEAR_END_CLOSE_ZEROES_PL,
+        run: year_end_close_zeroes_pl,
     },
 ];
 
@@ -864,6 +891,73 @@ pub fn intercompany_balances_agree<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
     })
 }
 
+/// `statement_balance_checks` (issue #287 Part 2): compares every recorded
+/// statement / CSV / feed-sync balance check against the posted ledger balance
+/// on `check_date` and warns on mismatches.
+pub fn statement_balance_checks<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let checks = balance_checks::load_for_evaluation(cx.tx, None).await?;
+        let Some(max_date) = checks.iter().map(|c| c.check_date).max() else {
+            return Ok(CheckOutcome::Passed);
+        };
+        let lines = reports::posted_lines_as_of(cx.tx, max_date, None).await?;
+        Ok(domain_balance_check::check_statement_balance_checks(&checks, &lines))
+    })
+}
+
+/// `leaf_only_posting` (issue #287 Part 3): warns when any parent account
+/// (referenced as `parent_id` by child accounts) carries direct posted lines.
+pub fn leaf_only_posting<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let rows = ledger_checks::load_parent_account_postings(cx.tx).await?;
+        Ok(domain_ledger_checks::check_leaf_only_posting(&rows))
+    })
+}
+
+/// `unused_accounts` (issue #287 Part 3): warns on active leaf accounts older
+/// than 90 days with zero posted/reversed journal lines.
+pub fn unused_accounts<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let rows = ledger_checks::load_unused_account_candidates(cx.tx).await?;
+        Ok(domain_ledger_checks::check_unused_accounts(&rows, cx.now))
+    })
+}
+
+/// `duplicate_transactions` (issue #287 Part 3): warns when two or more active
+/// posted normal entries share the exact same `entry_date` and normalized line
+/// multiset `(account_id, side, amount_cents)`.
+pub fn duplicate_transactions<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let entries = ledger_checks::load_duplicate_candidate_entries(cx.tx).await?;
+        Ok(domain_ledger_checks::check_duplicate_transactions(&entries))
+    })
+}
+
+/// `one_currency_per_account` (issue #287 Part 3): warns when any GL account
+/// has posted lines originating from more than one distinct currency.
+pub fn one_currency_per_account<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let rows = ledger_checks::load_account_currencies(cx.tx, cx.company_id).await?;
+        Ok(domain_ledger_checks::check_one_currency_per_account(&rows))
+    })
+}
+
+/// `year_end_close_zeroes_pl` (issue #287 Part 3): verifies that after each
+/// posted year-end closing entry, the post-close trial balance ties and every
+/// Revenue and Expense account nets to zero through the closed fiscal year.
+pub fn year_end_close_zeroes_pl<'a>(cx: &'a mut CheckContext<'_>) -> CheckFuture<'a> {
+    Box::pin(async move {
+        let (fy_start_month, closings, accts, lines) =
+            ledger_checks::load_year_end_close_inputs(cx.tx, cx.company_id).await?;
+        Ok(domain_ledger_checks::check_year_end_close_zeroes_pl(
+            fy_start_month,
+            &closings,
+            &accts,
+            &lines,
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -909,6 +1003,6 @@ mod tests {
                 assert!(!reason.trim().is_empty(), "skipped check {name} must state a reason");
             }
         }
-        assert_eq!(DEFAULT_CHECKS.len(), 20);
+        assert_eq!(DEFAULT_CHECKS.len(), 26);
     }
 }
