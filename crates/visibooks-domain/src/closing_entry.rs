@@ -166,6 +166,16 @@ pub enum ClosingError {
     #[error("all P&L accounts already net to zero through {close_date}")]
     NothingToClose { close_date: NaiveDate },
 
+    #[error(
+        "closing entry date {entry_date} is outside the allowed range {min_date}..={max_date} for close_date {close_date}"
+    )]
+    InvalidEntryDate {
+        close_date: NaiveDate,
+        entry_date: NaiveDate,
+        min_date: NaiveDate,
+        max_date: NaiveDate,
+    },
+
     #[error("closing entry amounts overflow supported range")]
     AmountOverflow,
 }
@@ -177,6 +187,7 @@ impl ClosingError {
             ClosingError::ZeroSplitPercent { .. } => "invalid_split_percent",
             ClosingError::SplitNotEquity { .. } => "split_not_equity",
             ClosingError::NothingToClose { .. } => "nothing_to_close",
+            ClosingError::InvalidEntryDate { .. } => "invalid_closing_entry_date",
             ClosingError::AmountOverflow => "amount_overflow",
         }
     }
@@ -269,6 +280,41 @@ pub fn fiscal_year_closing_window(close_date: NaiveDate, fiscal_year_start_month
     let (fy_start, fy_end) = fiscal_year_bounds(close_date, fiscal_year_start_month);
     let next_fy_start = fy_end.succ_opt().expect("valid next fiscal year start date");
     (fy_start, next_fy_start)
+}
+
+/// Validates that a closing entry's `entry_date` falls within the allowed range
+/// for `close_date` and its fiscal year:
+///
+/// - On `close_date` itself or `close_date + 1 day` (the default next-day close).
+/// - Strictly inside `close_date`'s fiscal-year closing window
+///   `(fy_start, next_fy_start]`, so consecutive fiscal years remain disjoint
+///   for duplicate-closing checks and a closing entry can never spill into the
+///   prior or next fiscal year's window (if `close_date == fy_start`, only
+///   `close_date + 1 day` is allowed).
+pub fn validate_closing_entry_date(
+    close_date: NaiveDate,
+    entry_date: NaiveDate,
+    fiscal_year_start_month: u32,
+) -> Result<(), ClosingError> {
+    let (fy_start, next_fy_start) = fiscal_year_closing_window(close_date, fiscal_year_start_month);
+    let min_date = if close_date == fy_start {
+        close_date.succ_opt().unwrap_or(close_date)
+    } else {
+        close_date
+    };
+    let max_date = close_date
+        .succ_opt()
+        .map(|next| next.min(next_fy_start))
+        .unwrap_or(next_fy_start);
+    if entry_date < min_date || entry_date > max_date {
+        return Err(ClosingError::InvalidEntryDate {
+            close_date,
+            entry_date,
+            min_date,
+            max_date,
+        });
+    }
+    Ok(())
 }
 
 /// Computes the canonical P&L closing snapshot through `tb.as_of`
@@ -1172,5 +1218,71 @@ mod tests {
         let snap_reclass = compute_closing_snapshot(&tb_reclass).unwrap();
         assert_eq!(snap_reclass.net_income, snap1.net_income);
         assert_ne!(snap_reclass.pl_nets_sha256, snap1.pl_nets_sha256);
+    }
+
+    #[test]
+    fn validate_closing_entry_date_bounds_calendar_and_non_calendar_fiscal_years() {
+        // Calendar FY (start month 1): close_date 2025-12-31 allows 2025-12-31 and 2026-01-01 only.
+        assert!(validate_closing_entry_date(d(2025, 12, 31), d(2025, 12, 31), 1).is_ok());
+        assert!(validate_closing_entry_date(d(2025, 12, 31), d(2026, 1, 1), 1).is_ok());
+        assert_eq!(
+            validate_closing_entry_date(d(2025, 12, 31), d(2025, 12, 30), 1)
+                .unwrap_err()
+                .code(),
+            "invalid_closing_entry_date"
+        );
+        assert_eq!(
+            validate_closing_entry_date(d(2025, 12, 31), d(2026, 1, 2), 1)
+                .unwrap_err()
+                .code(),
+            "invalid_closing_entry_date"
+        );
+
+        // Non-calendar FY starting July 1 (month 7): FY25 ends 2025-06-30, next FY starts 2025-07-01.
+        assert!(validate_closing_entry_date(d(2025, 6, 30), d(2025, 6, 30), 7).is_ok());
+        assert!(validate_closing_entry_date(d(2025, 6, 30), d(2025, 7, 1), 7).is_ok());
+        for bad in [d(2025, 6, 29), d(2025, 7, 2), d(2025, 7, 15), d(2026, 6, 30)] {
+            assert_eq!(
+                validate_closing_entry_date(d(2025, 6, 30), bad, 7).unwrap_err().code(),
+                "invalid_closing_entry_date",
+                "expected {bad} to be refused for FY ending 2025-06-30"
+            );
+        }
+
+        // First day of non-calendar FY (2025-07-01): must be dated 2025-07-02 so it stays in FY26's
+        // (2025-07-01, 2026-07-01] window instead of colliding with FY25's boundary on 2025-07-01.
+        assert_eq!(
+            validate_closing_entry_date(d(2025, 7, 1), d(2025, 7, 1), 7)
+                .unwrap_err()
+                .code(),
+            "invalid_closing_entry_date"
+        );
+        assert!(validate_closing_entry_date(d(2025, 7, 1), d(2025, 7, 2), 7).is_ok());
+        assert_eq!(
+            validate_closing_entry_date(d(2025, 7, 1), d(2025, 7, 3), 7)
+                .unwrap_err()
+                .code(),
+            "invalid_closing_entry_date"
+        );
+
+        // Mid-year close in non-calendar FY (2025-12-31): allows 2025-12-31 or 2026-01-01 only.
+        assert!(validate_closing_entry_date(d(2025, 12, 31), d(2025, 12, 31), 7).is_ok());
+        assert!(validate_closing_entry_date(d(2025, 12, 31), d(2026, 1, 1), 7).is_ok());
+        assert_eq!(
+            validate_closing_entry_date(d(2025, 12, 31), d(2026, 1, 2), 7)
+                .unwrap_err()
+                .code(),
+            "invalid_closing_entry_date"
+        );
+
+        // Leap year FY ending Feb 29 (start month 3).
+        assert!(validate_closing_entry_date(d(2024, 2, 29), d(2024, 2, 29), 3).is_ok());
+        assert!(validate_closing_entry_date(d(2024, 2, 29), d(2024, 3, 1), 3).is_ok());
+        assert_eq!(
+            validate_closing_entry_date(d(2024, 2, 29), d(2024, 3, 2), 3)
+                .unwrap_err()
+                .code(),
+            "invalid_closing_entry_date"
+        );
     }
 }

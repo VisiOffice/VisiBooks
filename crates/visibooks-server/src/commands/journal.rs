@@ -7,21 +7,24 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use visibooks_domain::Cents;
 use visibooks_domain::attachment::RecordType;
+use visibooks_domain::closing_entry;
 use visibooks_domain::ledger::{
     self, AdjustmentEligibilityInput, AdjustmentIneligibleReason, EntryKind, EntrySource, EntryStatus, EntryTotals,
     EntryType, JOURNAL_LIST_DEFAULT_LIMIT, JOURNAL_LIST_MAX_LIMIT, JournalEntry, JournalLine, JournalListCursor,
-    LedgerError, ManualEntryType, PeriodWindow, PostingContext, Side,
+    LedgerError, ManualEntryType, PeriodWindow, PostingContext, Side, TrialBalance, TrialBalanceAccount,
 };
 use visibooks_domain::permissions::{self, Permission, Role};
 use visibooks_domain::segment::{self as domain_segment, LineSegmentAssignment, SegmentCheckLine, SegmentError};
+use visibooks_store::access;
 use visibooks_store::accounts::{self, Account};
 use visibooks_store::attachments;
 use visibooks_store::csv_uploads;
 use visibooks_store::journal::{
     self, AccountSummary, JournalEntryListItem, JournalEntryRow, JournalLineRow, ListFilter, NewAdjustmentDraft,
-    NewJournalEntry, NewJournalLine, NewReversalEntry, UpdateJournalEntry,
+    NewClosingMetadata, NewJournalEntry, NewJournalLine, NewReversalEntry, UpdateJournalEntry,
 };
 use visibooks_store::periods::{self, Period, PeriodError};
+use visibooks_store::reports;
 use visibooks_store::segments::{self, LineSegmentRow};
 use visibooks_store::settings;
 
@@ -488,6 +491,8 @@ pub(crate) async fn serialize_detail(cx: &mut Cx<'_>, e: JournalEntryRow) -> Res
         "reversed_by_id": e.reversed_by_id,
         "adjusts_entry_id": e.adjusts_entry_id,
         "adjustment_reason": e.adjustment_reason,
+        "closing_close_date": e.closing_close_date,
+        "closing_pl_nets_sha256": e.closing_pl_nets_sha256,
         "adjustment_ids": adjustment_ids,
         "can_create_adjustment": can_create_adjustment,
         "adjustment_unavailable_reason": adjustment_unavailable_reason,
@@ -671,6 +676,64 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
     .await
 }
 
+/// Closing staleness metadata carried onto a closing journal entry draft so
+/// `journal.post` can recheck P&L inputs through `close_date` via the shared
+/// snapshot helper.
+pub(crate) struct ClosingDraftMetadata {
+    pub(crate) close_date: NaiveDate,
+    pub(crate) pl_nets_sha256: String,
+}
+
+/// Computes the trial balance as of `as_of` via the single shared report
+/// pipeline (`accounts::list` + `reports::posted_totals_as_of` +
+/// `ledger::trial_balance`).
+pub(crate) async fn compute_trial_balance_as_of(
+    cx: &mut Cx<'_>,
+    as_of: NaiveDate,
+) -> Result<TrialBalance, CommandError> {
+    let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
+    let tb_accounts: Vec<TrialBalanceAccount> = all_accounts
+        .into_iter()
+        .map(|a| TrialBalanceAccount {
+            id: a.id,
+            number: a.number,
+            name: a.name,
+            account_type: a.account_type,
+            normal_balance: a.normal_balance,
+            active: a.active,
+        })
+        .collect();
+    let posted_lines = reports::posted_totals_as_of(&mut cx.tx, as_of, None).await?;
+    ledger::trial_balance(&posted_lines, &tb_accounts, as_of)
+        .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))
+}
+
+/// Recomputes per-account P&L nets through `close_date` via
+/// [`closing_entry::compute_closing_snapshot`] and refuses with
+/// `closing_entry_stale` if the digest (or optional `expected_net_income`)
+/// no longer matches.
+pub(crate) async fn verify_closing_snapshot_fresh(
+    cx: &mut Cx<'_>,
+    close_date: NaiveDate,
+    expected_pl_nets_sha256: &str,
+    expected_net_income: Option<Cents>,
+) -> Result<(), CommandError> {
+    let tb = compute_trial_balance_as_of(cx, close_date).await?;
+    let current =
+        closing_entry::compute_closing_snapshot(&tb).map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+    let stale = current.pl_nets_sha256 != expected_pl_nets_sha256
+        || expected_net_income.is_some_and(|ni| ni != current.net_income);
+    if stale {
+        return Err(CommandError::refused(
+            "closing_entry_stale",
+            format!(
+                "P&L balances through {close_date} changed since this closing entry was proposed; re-propose the closing entry"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Creates a balanced draft journal entry inside the caller's transaction.
 ///
 /// When `auto_create_period` is `true` (used by `journal.create` and proposal
@@ -683,6 +746,18 @@ async fn create(cx: &mut Cx<'_>, input: CreateInput) -> Result<Value, CommandErr
 pub(crate) async fn create_entry_in_tx(
     cx: &mut Cx<'_>,
     input: CreateEntryParams,
+    auto_create_period: bool,
+) -> Result<Value, CommandError> {
+    create_closing_entry_in_tx(cx, input, None, auto_create_period).await
+}
+
+/// Same as [`create_entry_in_tx`], optionally stamping closing staleness
+/// metadata (`closing_close_date`, `closing_pl_nets_sha256`) onto a closing
+/// draft so `journal.post` rechecks it before posting.
+pub(crate) async fn create_closing_entry_in_tx(
+    cx: &mut Cx<'_>,
+    input: CreateEntryParams,
+    closing_metadata: Option<ClosingDraftMetadata>,
     auto_create_period: bool,
 ) -> Result<Value, CommandError> {
     let period = match input.period_id {
@@ -754,7 +829,11 @@ pub(crate) async fn create_entry_in_tx(
         })
         .collect();
 
-    let (mut created, line_ids) = journal::create_returning_line_ids(
+    let store_closing = closing_metadata.as_ref().map(|m| NewClosingMetadata {
+        close_date: m.close_date,
+        pl_nets_sha256: m.pl_nets_sha256.as_str(),
+    });
+    let (mut created, line_ids) = journal::create_with_closing_metadata_returning_line_ids(
         &mut cx.tx,
         cx.company_id,
         NewJournalEntry {
@@ -769,6 +848,7 @@ pub(crate) async fn create_entry_in_tx(
             created_by: actor_person_id(cx.actor),
         },
         &store_lines,
+        store_closing,
         cx.now,
     )
     .await?;
@@ -864,6 +944,22 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             "linked adjustment must remain an adjusting entry",
         ));
     }
+    if before.entry_type == EntryType::Closing {
+        if entry_type != EntryType::Closing {
+            return Err(CommandError::refused(
+                "closing_entry_type_immutable",
+                "closing entry must remain a closing entry",
+            ));
+        }
+        if let Some(close_date) = before.closing_close_date {
+            let fiscal_year_start_month = access::get_company(&mut cx.tx, cx.company_id)
+                .await?
+                .map(|c| c.fiscal_year_start_month as u32)
+                .unwrap_or(1);
+            closing_entry::validate_closing_entry_date(close_date, entry_date, fiscal_year_start_month)
+                .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+        }
+    }
 
     let (domain_lines, prepared_new_lines, lines_changed) = match &input.lines {
         Some(raw_lines) => {
@@ -902,6 +998,25 @@ async fn update(cx: &mut Cx<'_>, input: UpdateInput) -> Result<Value, CommandErr
             (d_lines, None, false)
         }
     };
+
+    // A closing draft stamped with closing metadata must keep the amounts it
+    // was approved with: `journal.post` only rechecks the P&L digest, so
+    // editing accounts, sides or amounts here would post lines that no longer
+    // close the year. Memos, contacts and segments stay editable.
+    if before.closing_close_date.is_some() && lines_changed {
+        let next_shape: Vec<(Uuid, Side, Cents)> =
+            domain_lines.iter().map(|l| (l.account_id, l.side, l.amount)).collect();
+        let existing_shape: Vec<(Uuid, Side, Cents)> = existing_lines
+            .iter()
+            .map(|l| (l.account_id, l.side, l.amount))
+            .collect();
+        if next_shape != existing_shape {
+            return Err(CommandError::refused(
+                "closing_entry_lines_immutable",
+                "closing entry accounts, sides and amounts cannot be edited; reject it and re-propose the closing entry",
+            ));
+        }
+    }
 
     let domain_entry = JournalEntry::new(entry_date, memo.clone(), domain_lines);
     let totals = if is_linked_adjustment && input.lines.is_none() && existing_lines.is_empty() {
@@ -1121,6 +1236,30 @@ pub(crate) async fn validate_and_post_draft(
         },
     )
     .map_err(ledger_err)?;
+
+    if before.entry_type == EntryType::Closing
+        && let (Some(close_date), Some(expected_sha)) =
+            (before.closing_close_date, before.closing_pl_nets_sha256.as_deref())
+    {
+        let fiscal_year_start_month = access::get_company(&mut cx.tx, cx.company_id)
+            .await?
+            .map(|c| c.fiscal_year_start_month as u32)
+            .unwrap_or(1);
+        closing_entry::validate_closing_entry_date(close_date, before.entry_date, fiscal_year_start_month)
+            .map_err(|e| CommandError::refused(e.code(), e.to_string()))?;
+        let (fy_start, next_fy_start) = closing_entry::fiscal_year_closing_window(close_date, fiscal_year_start_month);
+        journal::acquire_closing_lock(&mut cx.tx, cx.company_id, fy_start).await?;
+        if let Some((id, date)) =
+            journal::find_live_closing_entry_between_excluding(&mut cx.tx, fy_start, next_fy_start, Some(before.id))
+                .await?
+        {
+            return Err(CommandError::refused(
+                "closing_entry_exists",
+                format!("closing entry {id} dated {date} already closes this year; reverse it first"),
+            ));
+        }
+        Box::pin(verify_closing_snapshot_fresh(cx, close_date, expected_sha, None)).await?;
+    }
 
     if company_settings.segmentation_enabled || is_linked_adjustment {
         let line_ids: Vec<Uuid> = lines.iter().map(|l| l.id).collect();
