@@ -875,6 +875,7 @@ async fn merge(cx: &mut Cx<'_>, input: MergeInput) -> Result<Value, CommandError
             "merged": &merged_view,
             "moves": &move_summary.moves,
             "dropped_as_duplicate": &move_summary.dropped_as_duplicate,
+            "closed_period_moves": &move_summary.closed_period_moves,
             "fills": &fill_plan.fills,
         }),
     )
@@ -885,6 +886,7 @@ async fn merge(cx: &mut Cx<'_>, input: MergeInput) -> Result<Value, CommandError
         "merged": merged_view,
         "moves": move_summary.moves,
         "dropped_as_duplicate": move_summary.dropped_as_duplicate,
+        "closed_period_moves": move_summary.closed_period_moves,
         "fills": fill_plan.fills,
     }))
 }

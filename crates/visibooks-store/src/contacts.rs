@@ -214,6 +214,17 @@ pub enum MergeCollisionStrategy {
 /// [`CONTACT_REFERENCES`]. The schema guard test
 /// `every_contact_reference_is_handled_by_merge` fails if a migration adds a
 /// `contact_id` / `*_contact_id` column or FK to `contacts` missing here.
+///
+/// Why `journal_entries.contact_id` and `journal_lines.contact_id` are exempt
+/// from the closed-period rule that `journal.set_contact` enforces:
+/// merging duplicate contact records for the same real-world party only
+/// re-points foreign keys from the duplicate contact to the survivor — it
+/// never changes debit/credit amounts, accounts, dates, or balances, so
+/// closed-period financial statements remain unchanged. To keep the exception
+/// explicit and auditable, [`move_references`] counts how many closed-period
+/// journal entries and lines are reassigned and reports them in
+/// [`MoveSummary::closed_period_moves`] (shown in `contact.merge` preview and
+/// recorded on the `contact.merged` audit event).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContactReference {
     pub table: &'static str,
@@ -347,11 +358,20 @@ pub enum ContactMatch {
     Fuzzy,
 }
 
+/// Counts of journal entries and journal lines in closed periods reassigned
+/// during `contact.merge`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClosedPeriodMoves {
+    pub journal_entries: u64,
+    pub journal_lines: u64,
+}
+
 /// Counts of rows moved or dropped per referencing table during `contact.merge`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MoveSummary {
     pub moves: BTreeMap<&'static str, u64>,
     pub dropped_as_duplicate: BTreeMap<&'static str, u64>,
+    pub closed_period_moves: ClosedPeriodMoves,
 }
 
 /// Lists contacts in the current company ordered case-insensitively by name.
@@ -615,13 +635,43 @@ pub async fn reference_counts_for_contacts(
 
 /// Reassigns every referencing row in [`CONTACT_REFERENCES`] from `merged_id` to
 /// `survivor_id`, dropping unique-key collisions when configured.
+///
+/// Also records how many `journal_entries` and `journal_lines` in closed
+/// periods were reassigned in [`MoveSummary::closed_period_moves`].
 pub async fn move_references(
     tx: &mut Tx,
     survivor_id: Uuid,
     merged_id: Uuid,
     now: DateTime<Utc>,
 ) -> anyhow::Result<MoveSummary> {
-    let mut summary = MoveSummary::default();
+    let closed_row = sqlx::query(
+        "SELECT
+             (SELECT COUNT(*)::bigint
+              FROM journal_entries je
+              JOIN periods p ON p.id = je.period_id
+              WHERE je.contact_id = $1
+                AND p.status <> 'open') AS closed_journal_entries,
+             (SELECT COUNT(*)::bigint
+              FROM journal_lines jl
+              JOIN journal_entries je ON je.id = jl.journal_entry_id
+              JOIN periods p ON p.id = je.period_id
+              WHERE jl.contact_id = $1
+                AND p.status <> 'open') AS closed_journal_lines",
+    )
+    .bind(merged_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let closed_entries: i64 = closed_row.get("closed_journal_entries");
+    let closed_lines: i64 = closed_row.get("closed_journal_lines");
+
+    let mut summary = MoveSummary {
+        closed_period_moves: ClosedPeriodMoves {
+            journal_entries: u64::try_from(closed_entries).unwrap_or(0),
+            journal_lines: u64::try_from(closed_lines).unwrap_or(0),
+        },
+        ..MoveSummary::default()
+    };
 
     for r in CONTACT_REFERENCES {
         let mut dropped = 0u64;

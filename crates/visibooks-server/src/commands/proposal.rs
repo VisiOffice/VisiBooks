@@ -9,7 +9,7 @@ use visibooks_domain::account::AccountType;
 use visibooks_domain::business_context::{self as domain_bc, AnswerSource, BusinessContextStatus, MemoryScope};
 use visibooks_domain::categorization;
 use visibooks_domain::closing_entry::{self, ClosingError, ClosingSplit, FULL_PERCENT_THOUSANDTHS, SplitPercent};
-use visibooks_domain::ledger::{self, EntrySource, EntryType, TrialBalance, TrialBalanceAccount};
+use visibooks_domain::ledger::{EntrySource, EntryType};
 use visibooks_domain::mutation_policy;
 use visibooks_domain::playbook as domain_playbook;
 use visibooks_domain::proposal::{self, ProposalError, ProposalKind, ProposalStatus};
@@ -22,7 +22,7 @@ use visibooks_store::business_contexts::{self, NewAnsweredContext};
 use visibooks_store::events::ActorKind;
 use visibooks_store::mutation_decisions::{self, NewMutationDecision};
 use visibooks_store::proposals::{self, AgentProposalRow, NewProposal};
-use visibooks_store::{access, accounts, bank_transactions, connections, contacts, journal, periods, reports, rules};
+use visibooks_store::{access, accounts, bank_transactions, connections, contacts, journal, periods, rules};
 
 use super::bank_transaction as bank_txn_cmd;
 use super::invoice as invoice_cmd;
@@ -194,35 +194,16 @@ struct StoredClosingEntryPayload {
     lines: Vec<journal_cmd::LineInput>,
 }
 
-/// Computes the trial balance as of `as_of` via the single shared report
-/// pipeline (`accounts::list` + `reports::posted_totals_as_of` +
-/// `ledger::trial_balance`).
-async fn compute_trial_balance_as_of(cx: &mut Cx<'_>, as_of: NaiveDate) -> Result<TrialBalance, CommandError> {
-    let all_accounts = accounts::list(&mut cx.tx, None, None).await?;
-    let tb_accounts: Vec<TrialBalanceAccount> = all_accounts
-        .into_iter()
-        .map(|a| TrialBalanceAccount {
-            id: a.id,
-            number: a.number,
-            name: a.name,
-            account_type: a.account_type,
-            normal_balance: a.normal_balance,
-            active: a.active,
-        })
-        .collect();
-    let posted_lines = reports::posted_totals_as_of(&mut cx.tx, as_of, None).await?;
-    ledger::trial_balance(&posted_lines, &tb_accounts, as_of)
-        .map_err(|e| CommandError::Internal(anyhow::anyhow!("trial balance calculation failed: {e}")))
-}
-
-/// Refuses with `closing_entry_exists` when a live (draft or posted) closing
-/// entry already exists for the same fiscal year as `close_date`, regardless
-/// of whether it is dated on `close_date`, the day after, or any other date
-/// within that fiscal year's closing window.
+/// Validates that `entry_date` falls within the allowed range for `close_date`
+/// and its fiscal year, then refuses with `closing_entry_exists` when a live
+/// (draft or posted) closing entry already exists in `close_date`'s fiscal-year
+/// closing window `(fy_start, next_fy_start]`.
 ///
-/// When `lock` is `true` (approval path), acquires a transaction-scoped
-/// advisory lock on `(company_id, fy_start)` first so concurrent approvals of
-/// competing closing entries for the same fiscal year serialize cleanly.
+/// The duplicate check is bounded strictly to `close_date`'s fiscal year so it
+/// can never overlap the next fiscal year's window. When `lock` is `true`
+/// (approval path), acquires a transaction-scoped advisory lock on
+/// `(company_id, fy_start)` first so concurrent approvals of competing closing
+/// entries for the same fiscal year serialize cleanly.
 async fn refuse_if_closing_exists_for_fiscal_year(
     cx: &mut Cx<'_>,
     close_date: NaiveDate,
@@ -233,12 +214,12 @@ async fn refuse_if_closing_exists_for_fiscal_year(
         .await?
         .map(|c| c.fiscal_year_start_month as u32)
         .unwrap_or(1);
+    closing_entry::validate_closing_entry_date(close_date, entry_date, fiscal_year_start_month).map_err(closing_err)?;
     let (fy_start, next_fy_start) = closing_entry::fiscal_year_closing_window(close_date, fiscal_year_start_month);
     if lock {
         journal::acquire_closing_lock(&mut cx.tx, cx.company_id, fy_start).await?;
     }
-    let through = next_fy_start.max(entry_date);
-    if let Some((id, date)) = journal::find_live_closing_entry_between(&mut cx.tx, fy_start, through).await? {
+    if let Some((id, date)) = journal::find_live_closing_entry_between(&mut cx.tx, fy_start, next_fy_start).await? {
         return Err(CommandError::refused(
             "closing_entry_exists",
             format!("closing entry {id} dated {date} already closes this year; reverse it first"),
@@ -271,28 +252,26 @@ async fn execute_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Execut
             .unwrap_or_else(|| parsed.entry_date.pred_opt().unwrap_or(parsed.entry_date));
         refuse_if_closing_exists_for_fiscal_year(cx, fiscal_year_ref_date, parsed.entry_date, true).await?;
 
-        // Recompute per-account P&L nets through `close_date` and refuse if
-        // anything posted on or before `close_date` changed them since the
-        // proposal was created.
-        if let (Some(close_date), Some(expected_sha)) = (parsed.close_date, parsed.pl_nets_sha256.as_deref()) {
-            let tb = compute_trial_balance_as_of(cx, close_date).await?;
-            let current = closing_entry::compute_closing_snapshot(&tb).map_err(closing_err)?;
-            let stale =
-                current.pl_nets_sha256 != expected_sha || parsed.net_income.is_some_and(|ni| ni != current.net_income);
-            if stale {
-                return Err(CommandError::refused(
-                    "closing_entry_stale",
-                    format!(
-                        "P&L balances through {close_date} changed since this closing entry was proposed; re-propose the closing entry"
-                    ),
-                ));
-            }
-        }
+        // Recompute per-account P&L nets through `close_date` via the shared
+        // helper and refuse if anything posted on or before `close_date`
+        // changed them since the proposal was created.
+        let closing_metadata =
+            if let (Some(close_date), Some(expected_sha)) = (parsed.close_date, parsed.pl_nets_sha256.as_deref()) {
+                journal_cmd::verify_closing_snapshot_fresh(cx, close_date, expected_sha, parsed.net_income).await?;
+                Some(journal_cmd::ClosingDraftMetadata {
+                    close_date,
+                    pl_nets_sha256: expected_sha.to_owned(),
+                })
+            } else {
+                None
+            };
         // `proposal.approve` is `person_only: true` and requires `Permission::Post`;
-        // creating the draft via `create_entry_in_tx(..., auto_create_period = false)`
-        // keeps `journal.create` closed to `entry_type: closing` while never
-        // auto-creating a period on approval.
-        journal_cmd::create_entry_in_tx(
+        // creating the draft via `create_closing_entry_in_tx(..., auto_create_period = false)`
+        // stamps `closing_close_date` / `closing_pl_nets_sha256` onto the draft
+        // (so `journal.post` rechecks it through the same helper), keeps
+        // `journal.create` closed to `entry_type: closing`, and never
+        // auto-creates a period on approval.
+        journal_cmd::create_closing_entry_in_tx(
             cx,
             journal_cmd::CreateEntryParams {
                 entry_date: parsed.entry_date,
@@ -302,6 +281,7 @@ async fn execute_journal_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Execut
                 contact_id: parsed.contact_id,
                 lines: parsed.lines,
             },
+            closing_metadata,
             false,
         )
         .await?
@@ -489,7 +469,7 @@ async fn prepare_closing_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Prepar
 
     // Compute per-account P&L nets through `close_date` via the shared trial-balance
     // pipeline (never a separate report query).
-    let tb = compute_trial_balance_as_of(cx, input.close_date).await?;
+    let tb = journal_cmd::compute_trial_balance_as_of(cx, input.close_date).await?;
 
     let plan = closing_entry::build_closing_entry(&tb, entry_date, &resolved_splits, input.memo.as_deref())
         .map_err(closing_err)?;
@@ -536,10 +516,14 @@ async fn prepare_closing_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Prepar
         .collect();
     let preview_memo = Some(plan.memo.clone());
     let preview_entry_date = plan.entry_date;
+    let preview_closing_metadata = Some(journal_cmd::ClosingDraftMetadata {
+        close_date: plan.close_date,
+        pl_nets_sha256: plan.pl_nets_sha256.clone(),
+    });
 
     let mut preview = cx
         .in_preview_savepoint("proposal_preview", move |cx| {
-            Box::pin(journal_cmd::create_entry_in_tx(
+            Box::pin(journal_cmd::create_closing_entry_in_tx(
                 cx,
                 journal_cmd::CreateEntryParams {
                     entry_date: preview_entry_date,
@@ -549,6 +533,7 @@ async fn prepare_closing_entry(cx: &mut Cx<'_>, payload: Value) -> Result<Prepar
                     contact_id: None,
                     lines: preview_lines,
                 },
+                preview_closing_metadata,
                 true,
             ))
         })

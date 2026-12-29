@@ -2207,3 +2207,267 @@ async fn mcp_find_contacts_and_merge_contacts_verbs() {
         "not_found"
     );
 }
+
+/// Issue #282 part 3: `contact.merge` remains allowed when the merged contact
+/// is referenced by journal entries or lines in closed periods (unlike
+/// `journal.set_contact`, which refuses with `period_closed`), and explicitly
+/// reports how many closed-period entries and lines are reassigned in both its
+/// preview and its `contact.merged` audit event.
+#[tokio::test]
+async fn merge_contact_in_closed_period_allowed_and_reports_closed_period_counts() {
+    let Some(app) = TestApp::new().await else { return };
+    app.set_now(Utc.with_ymd_and_hms(2026, 3, 15, 12, 0, 0).unwrap());
+    let owner = app.person("Alice").await;
+    let c = app.company(&owner).await;
+    app.open_books(&owner, c, "2026-01-01").await;
+
+    let cash = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Checking", "number": "1010", "account_type": "asset", "sub_type": "bank" }),
+    )
+    .await;
+    let exp = create_account(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Freight Expense", "number": "6200", "account_type": "expense", "sub_type": "other_expense" }),
+    )
+    .await;
+
+    let survivor = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cascadia Freight Co", "contact_type": "vendor" }),
+    )
+    .await;
+    let survivor_id: Uuid = survivor["id"].as_str().unwrap().parse().unwrap();
+
+    let merged = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cascadia Freight Dup", "contact_type": "vendor" }),
+    )
+    .await;
+    let merged_id: Uuid = merged["id"].as_str().unwrap().parse().unwrap();
+
+    // Closed-period entry #1: entry-level contact_id + 2 lines with line-level contact_id.
+    let closed_e1 = id_of(
+        &TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "journal.create",
+                json!({
+                    "entry_date": "2026-01-10",
+                    "memo": "Jan shipment A",
+                    "contact_id": merged_id,
+                    "lines": [
+                        { "account_id": exp, "side": "debit", "amount": 6_000, "contact_id": merged_id },
+                        { "account_id": exp, "side": "debit", "amount": 4_000, "contact_id": merged_id },
+                        { "account_id": cash, "side": "credit", "amount": 10_000 },
+                    ],
+                }),
+            )
+            .await,
+        ),
+        "journal_entry",
+    );
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": closed_e1 })).await);
+
+    // Closed-period entry #2: no entry-level contact_id, 1 line with line-level contact_id.
+    let closed_e2 = id_of(
+        &TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "journal.create",
+                json!({
+                    "entry_date": "2026-01-20",
+                    "memo": "Jan shipment B",
+                    "lines": [
+                        { "account_id": exp, "side": "debit", "amount": 5_000, "contact_id": merged_id },
+                        { "account_id": cash, "side": "credit", "amount": 5_000 },
+                    ],
+                }),
+            )
+            .await,
+        ),
+        "journal_entry",
+    );
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": closed_e2 })).await);
+
+    // Close January 2026.
+    let periods = TestApp::ok(app.run(&owner, c, "period.list", empty()).await);
+    let jan_period_id: Uuid = periods["periods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["start_date"] == "2026-01-01")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    TestApp::ok(app.run(&owner, c, "period.close", json!({ "id": jan_period_id })).await);
+
+    // Direct contact reassignment in a closed period is refused by journal.set_contact.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                c,
+                "journal.set_contact",
+                json!({ "id": closed_e1, "contact_id": survivor_id }),
+            )
+            .await
+        ),
+        "period_closed"
+    );
+
+    // Open-period entry in Feb 2026: 1 entry + 1 line (must NOT inflate closed_period_moves).
+    let open_e = id_of(
+        &TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "journal.create",
+                json!({
+                    "entry_date": "2026-02-12",
+                    "memo": "Feb shipment",
+                    "contact_id": merged_id,
+                    "lines": [
+                        { "account_id": exp, "side": "debit", "amount": 8_000, "contact_id": merged_id },
+                        { "account_id": cash, "side": "credit", "amount": 8_000 },
+                    ],
+                }),
+            )
+            .await,
+        ),
+        "journal_entry",
+    );
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": open_e })).await);
+
+    let tb_before = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+
+    let merge_input = json!({
+        "survivor_contact_id": survivor_id,
+        "merged_contact_id": merged_id,
+    });
+
+    // Preview shows exact closed-period counts (1 entry, 3 lines) separately from total moves (2 entries, 4 lines).
+    let preview = TestApp::ok(app.preview(&owner, c, "contact.merge", merge_input.clone()).await);
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["moves"]["journal_entries"], 2);
+    assert_eq!(preview["moves"]["journal_lines"], 4);
+    assert_eq!(
+        preview["closed_period_moves"],
+        json!({ "journal_entries": 1, "journal_lines": 3 })
+    );
+    let token = preview["confirm_token"].as_str().unwrap().to_owned();
+
+    // Preview rolled back: closed_e1 still points to merged_id.
+    let before_commit = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": closed_e1 })).await);
+    assert_eq!(before_commit["journal_entry"]["contact_id"], merged_id.to_string());
+
+    // Commit succeeds and returns the same closed_period_moves counts.
+    let committed = TestApp::ok(
+        visibooks_server::commands::run(
+            &app.state,
+            &owner,
+            c,
+            "contact.merge",
+            merge_input,
+            visibooks_server::commands::Mode::Commit {
+                confirm_token: Some(token),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        committed["closed_period_moves"],
+        json!({ "journal_entries": 1, "journal_lines": 3 })
+    );
+
+    // Closed-period entry & lines now point to survivor_id while trial balance amounts are unchanged.
+    let after_e1 = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": closed_e1 })).await);
+    assert_eq!(after_e1["journal_entry"]["contact_id"], survivor_id.to_string());
+    let after_e2 = TestApp::ok(app.run(&owner, c, "journal.get", json!({ "id": closed_e2 })).await);
+    assert_eq!(
+        after_e2["journal_entry"]["lines"][0]["contact_id"],
+        survivor_id.to_string()
+    );
+    let tb_after = TestApp::ok(
+        app.run(&owner, c, "report.trial_balance", json!({ "as_of": "2026-01-31" }))
+            .await,
+    );
+    assert_eq!(tb_after["accounts"], tb_before["accounts"]);
+
+    // The contact.merged audit event records closed_period_moves.
+    let events = TestApp::ok(app.run(&owner, c, "event.list", empty()).await);
+    let merge_event = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "contact.merged" && e["payload"]["merged_contact_id"] == merged_id.to_string())
+        .expect("contact.merged event");
+    assert_eq!(
+        merge_event["payload"]["closed_period_moves"],
+        json!({ "journal_entries": 1, "journal_lines": 3 })
+    );
+
+    // Merging a contact only used in an open period reports zero closed_period_moves.
+    let open_dup = create_contact(
+        &app,
+        &owner,
+        c,
+        json!({ "name": "Cascadia Freight Open Dup", "contact_type": "vendor" }),
+    )
+    .await;
+    let open_dup_id: Uuid = open_dup["id"].as_str().unwrap().parse().unwrap();
+    let open_only_e = id_of(
+        &TestApp::ok(
+            app.run(
+                &owner,
+                c,
+                "journal.create",
+                json!({
+                    "entry_date": "2026-02-18",
+                    "memo": "Feb only",
+                    "contact_id": open_dup_id,
+                    "lines": [
+                        { "account_id": exp, "side": "debit", "amount": 2_000, "contact_id": open_dup_id },
+                        { "account_id": cash, "side": "credit", "amount": 2_000 },
+                    ],
+                }),
+            )
+            .await,
+        ),
+        "journal_entry",
+    );
+    TestApp::ok(app.run(&owner, c, "journal.post", json!({ "id": open_only_e })).await);
+
+    let open_merge_input = json!({
+        "survivor_contact_id": survivor_id,
+        "merged_contact_id": open_dup_id,
+    });
+    let open_preview = TestApp::ok(app.preview(&owner, c, "contact.merge", open_merge_input.clone()).await);
+    assert_eq!(
+        open_preview["closed_period_moves"],
+        json!({ "journal_entries": 0, "journal_lines": 0 })
+    );
+    let open_committed = TestApp::ok(app.confirm(&owner, c, "contact.merge", open_merge_input).await);
+    assert_eq!(
+        open_committed["closed_period_moves"],
+        json!({ "journal_entries": 0, "journal_lines": 0 })
+    );
+
+    let inv = TestApp::ok(app.run(&owner, c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv["ok"], true);
+}

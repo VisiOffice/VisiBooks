@@ -21,7 +21,8 @@ use crate::{Tx, new_id};
 
 const ENTRY_COLS: &str = "id, period_id, entry_date, memo, status, entry_type, source, kind, \
     contact_id, csv_upload_id, created_by, posted_at, reversal_of_id, reversed_by_id, \
-    adjusts_entry_id, adjustment_reason, edit_revision, created_at, updated_at";
+    adjusts_entry_id, adjustment_reason, edit_revision, created_at, updated_at, \
+    closing_close_date, closing_pl_nets_sha256";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JournalEntryRow {
@@ -44,6 +45,8 @@ pub struct JournalEntryRow {
     pub edit_revision: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub closing_close_date: Option<NaiveDate>,
+    pub closing_pl_nets_sha256: Option<String>,
 }
 
 impl JournalEntryRow {
@@ -204,6 +207,8 @@ fn entry_from_row(r: &sqlx::postgres::PgRow) -> anyhow::Result<JournalEntryRow> 
         edit_revision: r.get("edit_revision"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
+        closing_close_date: r.get("closing_close_date"),
+        closing_pl_nets_sha256: r.get("closing_pl_nets_sha256"),
     })
 }
 
@@ -1111,4 +1116,90 @@ pub async fn opening_entry_account_balances(
         );
     }
     Ok(out)
+}
+
+/// Closing staleness metadata stamped onto a closing draft at creation time so
+/// `journal.post` can recompute the P&L snapshot through `close_date` and
+/// refuse with `closing_entry_stale` if inputs changed before posting.
+pub struct NewClosingMetadata<'a> {
+    pub close_date: NaiveDate,
+    pub pl_nets_sha256: &'a str,
+}
+
+/// Same as [`create_returning_line_ids`], optionally attaching closing
+/// staleness metadata (`closing_close_date`, `closing_pl_nets_sha256`) in the
+/// initial `INSERT`.
+pub async fn create_with_closing_metadata_returning_line_ids(
+    tx: &mut Tx,
+    company_id: Uuid,
+    new: NewJournalEntry<'_>,
+    lines: &[NewJournalLine<'_>],
+    closing: Option<NewClosingMetadata<'_>>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<(JournalEntryRow, Vec<Uuid>)> {
+    let id = new_id();
+    let (closing_close_date, closing_pl_nets_sha256) = match closing {
+        Some(meta) => (Some(meta.close_date), Some(meta.pl_nets_sha256)),
+        None => (None, None),
+    };
+    sqlx::query(
+        "INSERT INTO journal_entries (
+             id, company_id, period_id, entry_date, memo,
+             status, entry_type, source, kind, contact_id, csv_upload_id, created_by,
+             closing_close_date, closing_pl_nets_sha256,
+             edit_revision, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, 'draft', $6, $7, $8, $9, $10, $11, $12, $13, 0, $14, $14)",
+    )
+    .bind(id)
+    .bind(company_id)
+    .bind(new.period_id)
+    .bind(new.entry_date)
+    .bind(new.memo)
+    .bind(new.entry_type.as_str())
+    .bind(new.source.as_str())
+    .bind(new.kind.as_str())
+    .bind(new.contact_id)
+    .bind(new.csv_upload_id)
+    .bind(new.created_by)
+    .bind(closing_close_date)
+    .bind(closing_pl_nets_sha256)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+
+    let line_ids = insert_lines(tx, company_id, id, lines, now).await?;
+
+    // Re-read after line inserts so edit_revision reflects the post-trigger value.
+    let entry = get(tx, id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("newly created journal entry {id} vanished"))?;
+    Ok((entry, line_ids))
+}
+
+/// Returns the id and date of a draft or posted (not reversed) closing entry
+/// dated in `(after, through]`, optionally excluding `exclude_id` (used when
+/// posting an existing closing draft so it does not trip on itself).
+pub async fn find_live_closing_entry_between_excluding(
+    tx: &mut Tx,
+    after: NaiveDate,
+    through: NaiveDate,
+    exclude_id: Option<Uuid>,
+) -> anyhow::Result<Option<(Uuid, NaiveDate)>> {
+    let row = sqlx::query(
+        "SELECT id, entry_date
+         FROM journal_entries
+         WHERE entry_type = 'closing'
+           AND status IN ('draft', 'posted')
+           AND entry_date > $1
+           AND entry_date <= $2
+           AND ($3::uuid IS NULL OR id <> $3)
+         ORDER BY entry_date ASC, id ASC
+         LIMIT 1",
+    )
+    .bind(after)
+    .bind(through)
+    .bind(exclude_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(row.map(|r| (r.get("id"), r.get("entry_date"))))
 }

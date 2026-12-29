@@ -68,7 +68,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "contact.merge",
-        summary: "Merge merged_contact_id into survivor_contact_id: reassign all referencing rows to the survivor, fill blank survivor fields from the merged contact, and delete the merged contact. Refuses self-merge and refuses destroying externally-sourced contacts.",
+        summary: "Merge merged_contact_id into survivor_contact_id: reassign all referencing rows to the survivor (including journal entries and lines in closed periods, reporting closed_period_moves counts in preview and audit event), fill blank survivor fields from the merged contact, and delete the merged contact. Refuses self-merge and refuses destroying externally-sourced contacts.",
         tier: RiskTier::Confirmed,
         person_only: false,
         permission: Permission::Prepare,

@@ -2734,3 +2734,643 @@ async fn closing_entry_duplicate_guard_enforces_one_per_fiscal_year_across_dates
         );
     }
 }
+
+/// Issue #282 part 1: Closing metadata (`closing_close_date`, `closing_pl_nets_sha256`)
+/// is carried onto closing journal entry drafts and rechecked by `journal.post`
+/// through the shared snapshot helper, refusing with `closing_entry_stale` if
+/// P&L inputs through `close_date` changed before posting and succeeding when
+/// inputs are unchanged.
+#[tokio::test]
+async fn closing_draft_rechecks_staleness_on_journal_post() {
+    use chrono::NaiveDate;
+    use visibooks_domain::Cents;
+    use visibooks_domain::ledger::{EntryKind, EntrySource, EntryType, Side};
+    use visibooks_store::journal::{self as store_journal, NewClosingMetadata, NewJournalEntry, NewJournalLine};
+
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Alice Owner").await;
+    let company = app.company(&owner).await;
+    app.open_books(&owner, company, "2025-12-01").await;
+    let jan_period: Uuid = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "period.create",
+            json!({ "name": "January 2026", "start_date": "2026-01-01", "end_date": "2026-01-31" }),
+        )
+        .await,
+    )["period"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+    let loan = create_account(&app, &owner, company, "2010", "Operating Line", "liability").await;
+    let revenue = create_account(&app, &owner, company, "4010", "Service Income", "revenue").await;
+    let exp_a = create_account(&app, &owner, company, "5010", "Repairs", "expense").await;
+    let exp_b = create_account(&app, &owner, company, "5020", "Supplies", "expense").await;
+    let equity = create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+    let (agent, _) = app
+        .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+        .await;
+
+    post_simple_entry(&app, &owner, company, cash, revenue, "2025-12-10", "Dec sales", 100_000).await;
+    post_simple_entry(&app, &owner, company, exp_a, cash, "2025-12-15", "Dec repairs", 30_000).await;
+
+    // 1. Propose closing entry -> payload carries close_date and pl_nets_sha256,
+    //    and preview journal_entry already carries the stamped metadata.
+    let prop = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Close FY 2025 into retained earnings.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let sha1 = prop["proposal"]["payload"]["pl_nets_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        prop["proposal"]["preview"]["journal_entry"]["closing_close_date"],
+        "2025-12-31"
+    );
+    assert_eq!(
+        prop["proposal"]["preview"]["journal_entry"]["closing_pl_nets_sha256"],
+        sha1
+    );
+
+    // Create a closing draft stamped with (close_date, pl_nets_sha256) matching the proposal.
+    let stale_draft_id = {
+        let mut tx = app.store.begin(company).await.unwrap();
+        let (entry, _) = store_journal::create_with_closing_metadata_returning_line_ids(
+            &mut tx,
+            company,
+            NewJournalEntry {
+                period_id: jan_period,
+                entry_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                memo: Some("2025 year-end close"),
+                entry_type: EntryType::Closing,
+                source: EntrySource::Manual,
+                kind: EntryKind::Normal,
+                contact_id: None,
+                csv_upload_id: None,
+                created_by: Some(person_id(&owner)),
+            },
+            &[
+                NewJournalLine {
+                    account_id: revenue,
+                    side: Side::Debit,
+                    amount: Cents(100_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 1,
+                },
+                NewJournalLine {
+                    account_id: exp_a,
+                    side: Side::Credit,
+                    amount: Cents(30_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 2,
+                },
+                NewJournalLine {
+                    account_id: equity,
+                    side: Side::Credit,
+                    amount: Cents(70_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 3,
+                },
+            ],
+            Some(NewClosingMetadata {
+                close_date: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                pl_nets_sha256: &sha1,
+            }),
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        entry.id
+    };
+
+    // Closing draft cannot have its entry_type changed or its digest tampered with via SQL.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                company,
+                "journal.update",
+                json!({ "id": stale_draft_id, "entry_type": "standard" }),
+            )
+            .await
+        ),
+        "closing_entry_type_immutable"
+    );
+    // Its accounts, sides and amounts cannot be edited either: the post-time
+    // recheck only compares the P&L digest, not the lines.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                company,
+                "journal.update",
+                json!({
+                    "id": stale_draft_id,
+                    "lines": [
+                        { "account_id": revenue, "side": "debit", "amount": 90_000 },
+                        { "account_id": exp_a, "side": "credit", "amount": 30_000 },
+                        { "account_id": equity, "side": "credit", "amount": 60_000 }
+                    ]
+                }),
+            )
+            .await
+        ),
+        "closing_entry_lines_immutable"
+    );
+    {
+        let mut tx = app.store.begin(company).await.unwrap();
+        let err = sqlx::query(
+            "UPDATE journal_entries SET closing_pl_nets_sha256 = NULL, closing_close_date = NULL WHERE id = $1",
+        )
+        .bind(stale_draft_id)
+        .execute(&mut *tx)
+        .await
+        .expect_err("closing metadata on draft must be immutable");
+        assert!(err.to_string().contains("closing entry metadata is immutable"));
+        tx.rollback().await.ok();
+    }
+
+    // Post an unrelated income entry on or before close_date -> posting the closing draft MUST be refused.
+    post_simple_entry(
+        &app,
+        &owner,
+        company,
+        cash,
+        revenue,
+        "2025-12-28",
+        "Late Dec consulting",
+        25_000,
+    )
+    .await;
+    assert_eq!(
+        code(
+            app.run(&owner, company, "journal.post", json!({ "id": stale_draft_id }))
+                .await
+        ),
+        "closing_entry_stale"
+    );
+    let still_draft = TestApp::ok(
+        app.run(&owner, company, "journal.get", json!({ "id": stale_draft_id }))
+            .await,
+    );
+    assert_eq!(still_draft["journal_entry"]["status"], "draft");
+
+    // Delete the stale closing draft so we can re-propose with the new P&L balances.
+    TestApp::ok(
+        app.run(&owner, company, "journal.delete", json!({ "id": stale_draft_id }))
+            .await,
+    );
+
+    // 2. Re-propose after late income, stamp a fresh closing draft, then post a net-income-neutral
+    //    expense reclassification on or before close_date -> journal.post MUST refuse with closing_entry_stale.
+    let prop2 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Re-proposed FY 2025 close after late Dec consulting.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let sha2 = prop2["proposal"]["payload"]["pl_nets_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(sha2, sha1);
+
+    let reclass_draft_id = {
+        let mut tx = app.store.begin(company).await.unwrap();
+        let (entry, _) = store_journal::create_with_closing_metadata_returning_line_ids(
+            &mut tx,
+            company,
+            NewJournalEntry {
+                period_id: jan_period,
+                entry_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                memo: Some("2025 year-end close v2"),
+                entry_type: EntryType::Closing,
+                source: EntrySource::Manual,
+                kind: EntryKind::Normal,
+                contact_id: None,
+                csv_upload_id: None,
+                created_by: Some(person_id(&owner)),
+            },
+            &[
+                NewJournalLine {
+                    account_id: revenue,
+                    side: Side::Debit,
+                    amount: Cents(125_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 1,
+                },
+                NewJournalLine {
+                    account_id: exp_a,
+                    side: Side::Credit,
+                    amount: Cents(30_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 2,
+                },
+                NewJournalLine {
+                    account_id: equity,
+                    side: Side::Credit,
+                    amount: Cents(95_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 3,
+                },
+            ],
+            Some(NewClosingMetadata {
+                close_date: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                pl_nets_sha256: &sha2,
+            }),
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        entry.id
+    };
+
+    post_simple_entry(
+        &app,
+        &owner,
+        company,
+        exp_b,
+        exp_a,
+        "2025-12-29",
+        "Reclass repairs to supplies",
+        10_000,
+    )
+    .await;
+    assert_eq!(
+        code(
+            app.run(&owner, company, "journal.post", json!({ "id": reclass_draft_id }))
+                .await
+        ),
+        "closing_entry_stale"
+    );
+    TestApp::ok(
+        app.run(&owner, company, "journal.delete", json!({ "id": reclass_draft_id }))
+            .await,
+    );
+
+    // 3. Fresh closing draft with unchanged P&L inputs through close_date: posting a balance-sheet-only
+    //    entry on 2025-12-30 and new-year revenue on 2026-01-10 leaves inputs unchanged, so journal.post succeeds!
+    let prop3 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Re-proposed FY 2025 close after reclassification.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let sha3 = prop3["proposal"]["payload"]["pl_nets_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fresh_draft_id = {
+        let mut tx = app.store.begin(company).await.unwrap();
+        let (entry, _) = store_journal::create_with_closing_metadata_returning_line_ids(
+            &mut tx,
+            company,
+            NewJournalEntry {
+                period_id: jan_period,
+                entry_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+                memo: Some("2025 year-end close v3"),
+                entry_type: EntryType::Closing,
+                source: EntrySource::Manual,
+                kind: EntryKind::Normal,
+                contact_id: None,
+                csv_upload_id: None,
+                created_by: Some(person_id(&owner)),
+            },
+            &[
+                NewJournalLine {
+                    account_id: revenue,
+                    side: Side::Debit,
+                    amount: Cents(125_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 1,
+                },
+                NewJournalLine {
+                    account_id: exp_a,
+                    side: Side::Credit,
+                    amount: Cents(20_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 2,
+                },
+                NewJournalLine {
+                    account_id: exp_b,
+                    side: Side::Credit,
+                    amount: Cents(10_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 3,
+                },
+                NewJournalLine {
+                    account_id: equity,
+                    side: Side::Credit,
+                    amount: Cents(95_000),
+                    memo: None,
+                    contact_id: None,
+                    position: 4,
+                },
+            ],
+            Some(NewClosingMetadata {
+                close_date: NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(),
+                pl_nets_sha256: &sha3,
+            }),
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        entry.id
+    };
+
+    post_simple_entry(&app, &owner, company, cash, loan, "2025-12-30", "Line draw", 40_000).await;
+    post_simple_entry(
+        &app,
+        &owner,
+        company,
+        cash,
+        revenue,
+        "2026-01-10",
+        "Jan 2026 sale",
+        15_000,
+    )
+    .await;
+
+    let posted = TestApp::ok(
+        app.run(&owner, company, "journal.post", json!({ "id": fresh_draft_id }))
+            .await,
+    );
+    assert_eq!(posted["journal_entry"]["status"], "posted");
+    assert_eq!(posted["journal_entry"]["closing_close_date"], "2025-12-31");
+    assert_eq!(posted["journal_entry"]["closing_pl_nets_sha256"], sha3);
+
+    // 4. Reversing and re-closing via proposal.approve also stamps closing metadata onto the posted entry.
+    TestApp::ok(
+        app.confirm(&owner, company, "journal.reverse", json!({ "id": fresh_draft_id }))
+            .await,
+    );
+    let prop4 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Approve full proposal flow and verify closing metadata.",
+                "payload": {
+                    "close_date": "2025-12-31",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let prop4_id: Uuid = prop4["proposal"]["id"].as_str().unwrap().parse().unwrap();
+    let approved = TestApp::ok(
+        app.run(&owner, company, "proposal.approve", json!({ "id": prop4_id }))
+            .await,
+    );
+    assert_eq!(approved["proposal"]["status"], "approved");
+    let approved_je_id: Uuid = approved["proposal"]["result"]["journal_entry_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let approved_je = TestApp::ok(
+        app.run(&owner, company, "journal.get", json!({ "id": approved_je_id }))
+            .await,
+    );
+    assert_eq!(approved_je["journal_entry"]["closing_close_date"], "2025-12-31");
+    assert_eq!(approved_je["journal_entry"]["closing_pl_nets_sha256"], sha3);
+}
+
+/// Issue #282 part 2: Duplicate-closing check is strictly bounded to the fiscal
+/// year of `close_date` (never extended past `next_fy_start` into the next
+/// fiscal year), and closing entries dated outside `[close_date, close_date + 1]`
+/// (or outside `(fy_start, next_fy_start]`) are refused with
+/// `invalid_closing_entry_date`. Tested with a non-calendar fiscal year (July 1 - June 30).
+#[tokio::test]
+async fn closing_entry_window_bounded_to_fiscal_year_and_date_range_non_calendar() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let owner = app.person("Alice Owner").await;
+    let company = {
+        let mut tx = app.store.begin_unscoped().await.unwrap();
+        let c = visibooks_store::access::create_company_with_options(
+            &mut tx,
+            "Cascadia Timber FY7 LLC",
+            "USD",
+            7,
+            person_id(&owner),
+            app.now(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        c.id
+    };
+    app.open_books(&owner, company, "2025-06-01").await;
+    for (name, start, end) in [
+        ("July 2025", "2025-07-01", "2025-07-31"),
+        ("August 2025", "2025-08-01", "2025-08-31"),
+        ("June 2026", "2026-06-01", "2026-06-30"),
+        ("July 2026", "2026-07-01", "2026-07-31"),
+    ] {
+        TestApp::ok(
+            app.run(
+                &owner,
+                company,
+                "period.create",
+                json!({ "name": name, "start_date": start, "end_date": end }),
+            )
+            .await,
+        );
+    }
+
+    let cash = create_account(&app, &owner, company, "1010", "Checking", "asset").await;
+    let revenue = create_account(&app, &owner, company, "4010", "Sales", "revenue").await;
+    create_account(&app, &owner, company, "3240", "Retained Earnings", "equity").await;
+    let (agent, _) = app
+        .agent(company, &owner, &[Permission::Read, Permission::Prepare])
+        .await;
+
+    post_simple_entry(&app, &owner, company, cash, revenue, "2025-06-15", "FY25 sale", 40_000).await;
+    post_simple_entry(&app, &owner, company, cash, revenue, "2026-06-15", "FY26 sale", 60_000).await;
+
+    // 1. Out-of-range entry_date values for FY25 (close_date 2025-06-30; valid range 2025-06-30..=2025-07-01)
+    //    are refused with invalid_closing_entry_date.
+    for bad_entry_date in ["2025-06-29", "2025-07-02", "2025-08-15", "2026-06-30"] {
+        assert_eq!(
+            code(
+                app.run(
+                    &agent,
+                    company,
+                    "proposal.create",
+                    json!({
+                        "kind": "closing_entry",
+                        "rationale": "Attempting out-of-range closing entry date.",
+                        "payload": {
+                            "close_date": "2025-06-30",
+                            "entry_date": bad_entry_date,
+                            "splits": [{ "account_number": "3240", "percent": "100" }],
+                        }
+                    }),
+                )
+                .await
+            ),
+            "invalid_closing_entry_date",
+            "expected entry_date {bad_entry_date} to be refused"
+        );
+    }
+
+    // 2. Close FY26 (2025-07-01..=2026-06-30) FIRST on 2026-07-01.
+    let fy26 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Close FY26 on July 1, 2026.",
+                "payload": {
+                    "close_date": "2026-06-30",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "proposal.approve",
+            json!({ "id": fy26["proposal"]["id"] }),
+        )
+        .await,
+    );
+
+    // Proposing FY25 with entry_date past next_fy_start (2025-07-02 or 2026-07-01) is refused
+    // with invalid_closing_entry_date (never colliding with FY26's closing entry).
+    for past_next_fy in ["2025-07-02", "2026-07-01"] {
+        assert_eq!(
+            code(
+                app.run(
+                    &agent,
+                    company,
+                    "proposal.create",
+                    json!({
+                        "kind": "closing_entry",
+                        "rationale": "Attempting FY25 close dated past FY26 start.",
+                        "payload": {
+                            "close_date": "2025-06-30",
+                            "entry_date": past_next_fy,
+                            "splits": [{ "account_number": "3240", "percent": "100" }],
+                        }
+                    }),
+                )
+                .await
+            ),
+            "invalid_closing_entry_date"
+        );
+    }
+
+    // 3. Valid FY25 close (close_date 2025-06-30, entry_date 2025-07-01) is NOT blocked by FY26's close
+    //    because the duplicate check is strictly bounded to FY25's window (2024-07-01, 2025-07-01].
+    let fy25 = TestApp::ok(
+        app.run(
+            &agent,
+            company,
+            "proposal.create",
+            json!({
+                "kind": "closing_entry",
+                "rationale": "Close FY25 on July 1, 2025.",
+                "payload": {
+                    "close_date": "2025-06-30",
+                    "entry_date": "2025-07-01",
+                    "splits": [{ "account_number": "3240", "percent": "100" }],
+                }
+            }),
+        )
+        .await,
+    );
+    let fy25_approved = TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "proposal.approve",
+            json!({ "id": fy25["proposal"]["id"] }),
+        )
+        .await,
+    );
+    assert_eq!(fy25_approved["proposal"]["status"], "approved");
+
+    // 4. Attempting to close FY25 again on 2025-06-30 IS blocked with closing_entry_exists.
+    assert_eq!(
+        code(
+            app.run(
+                &agent,
+                company,
+                "proposal.create",
+                json!({
+                    "kind": "closing_entry",
+                    "rationale": "Duplicate FY25 close on June 30.",
+                    "payload": {
+                        "close_date": "2025-06-30",
+                        "entry_date": "2025-06-30",
+                        "splits": [{ "account_number": "3240", "percent": "100" }],
+                    }
+                }),
+            )
+            .await
+        ),
+        "closing_entry_exists"
+    );
+}
