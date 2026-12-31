@@ -555,6 +555,34 @@ pub fn check_subledger_matches_control(input: &ControlTieOutInput) -> Result<Che
     }))
 }
 
+/// Reason recorded on [`SkippedCheck`] when an optional invariant check is off
+/// for the company.
+pub const SKIP_REASON_DISABLED_FOR_COMPANY: &str = "disabled_for_company";
+
+/// Optional invariant checks that are off by default per company and must be
+/// opted into via `company_settings.enabled_optional_checks`.
+pub const OPTIONAL_CHECKS: &[&str] = &[CHECK_UNUSED_ACCOUNTS];
+
+/// Validates and normalizes `company_settings.enabled_optional_checks`.
+///
+/// Every entry must match a check in [`OPTIONAL_CHECKS`]. Returns a sorted,
+/// deduplicated list so storage and event diffs are canonical.
+pub fn validate_enabled_optional_checks(checks: &[String]) -> Result<Vec<String>, String> {
+    let mut normalized = std::collections::BTreeSet::new();
+    for raw in checks {
+        let name = raw.as_str();
+        if !OPTIONAL_CHECKS.contains(&name) {
+            return Err(format!(
+                "unknown optional check {:?}; available optional checks: {}",
+                raw,
+                OPTIONAL_CHECKS.join(", ")
+            ));
+        }
+        normalized.insert(name.to_owned());
+    }
+    Ok(normalized.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,32 +1298,4 @@ mod tests {
         let round_trip: SkippedCheck = serde_json::from_value(v).unwrap();
         assert_eq!(round_trip, disabled);
     }
-}
-
-/// Reason recorded on [`SkippedCheck`] when an optional invariant check is off
-/// for the company.
-pub const SKIP_REASON_DISABLED_FOR_COMPANY: &str = "disabled_for_company";
-
-/// Optional invariant checks that are off by default per company and must be
-/// opted into via `company_settings.enabled_optional_checks`.
-pub const OPTIONAL_CHECKS: &[&str] = &[CHECK_UNUSED_ACCOUNTS];
-
-/// Validates and normalizes `company_settings.enabled_optional_checks`.
-///
-/// Every entry must match a check in [`OPTIONAL_CHECKS`]. Returns a sorted,
-/// deduplicated list so storage and event diffs are canonical.
-pub fn validate_enabled_optional_checks(checks: &[String]) -> Result<Vec<String>, String> {
-    let mut normalized = std::collections::BTreeSet::new();
-    for raw in checks {
-        let name = raw.as_str();
-        if !OPTIONAL_CHECKS.contains(&name) {
-            return Err(format!(
-                "unknown optional check {:?}; available optional checks: {}",
-                raw,
-                OPTIONAL_CHECKS.join(", ")
-            ));
-        }
-        normalized.insert(name.to_owned());
-    }
-    Ok(normalized.into_iter().collect())
 }
