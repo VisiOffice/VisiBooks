@@ -50,6 +50,15 @@ copy the Rails design.
 One file per change, named `<YYYYMMDDHHMMSS>_<issue>_<what>.sql` with a timestamp later than every existing
 migration (use the current UTC time). Never edit a migration that is on `main`; add a new one.
 
+- **Backfills against forced-RLS tables.** Migrations run as the non-bypass app role with no `visibooks.company_id`
+  set, so a bare `UPDATE`, `INSERT`, or `DELETE` against any table with `FORCE ROW LEVEL SECURITY` silently matches
+  zero rows. Any data-changing statement in a migration that writes or reads a forced-RLS table must run through
+  `SELECT visibooks_without_forced_rls('<table>', $$ ... $$)` (or
+  `SELECT visibooks_without_forced_rls_tables(ARRAY['<t1>', '<t2>']::regclass[], $$ ... $$)` when the statement
+  touches multiple forced-RLS tables). Never write raw `NO FORCE ROW LEVEL SECURITY` in a new migration; the lint
+  test `migrations_guard_backfills_against_forced_rls` enforces this. Test every migration backfill across two
+  companies with `MigrationTestDb::before(<version>)`.
+
 ## Tests
 
 - `docker compose up -d --wait` starts Postgres on 127.0.0.1:5447. Load `.env.example` into the environment

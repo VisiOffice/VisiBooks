@@ -225,6 +225,26 @@ impl Store {
         Ok(())
     }
 
+    /// Runs pending VisiBooks database migrations up to and including `target_version`.
+    pub async fn migrate_to(&self, target_version: i64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            MIGRATOR.version_exists(target_version),
+            "unknown migration version {target_version}"
+        );
+        MIGRATOR.run_to(target_version, &self.pool).await?;
+        Ok(())
+    }
+
+    /// Runs all VisiBooks database migrations strictly before `target_version`.
+    pub async fn migrate_before(&self, target_version: i64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            MIGRATOR.version_exists(target_version),
+            "unknown migration version {target_version}"
+        );
+        MIGRATOR.run_to(target_version - 1, &self.pool).await?;
+        Ok(())
+    }
+
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
