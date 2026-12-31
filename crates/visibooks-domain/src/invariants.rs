@@ -76,12 +76,15 @@ pub struct CheckError {
     pub error: String,
 }
 
-/// A registered check whose underlying feature has not landed yet.
+/// A registered check that did not run (either its backing feature has not
+/// landed yet, runtime preconditions were not met, or it is an optional check
+/// disabled for this company).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedCheck {
     pub check: String,
     pub reason: String,
-    pub issue: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u32>,
 }
 
 /// Outcome of running a single invariant check.
@@ -91,8 +94,9 @@ pub enum CheckOutcome {
     Passed,
     /// Check found one or more invariant violations.
     Failed(Vec<CheckFailure>),
-    /// Check is registered but its backing feature is not yet available.
-    Skipped { reason: String, issue: u32 },
+    /// Check did not run (backing feature not yet available, runtime
+    /// precondition unmet, or optional check disabled for this company).
+    Skipped { reason: String, issue: Option<u32> },
     /// Check raised an unexpected error and was isolated from the other checks.
     Errored(String),
 }
@@ -871,7 +875,7 @@ mod tests {
                     CHECK_CONTACTS_ARE_DISTINCT.to_owned(),
                     CheckOutcome::Skipped {
                         reason: "not yet implemented".to_owned(),
-                        issue: 67,
+                        issue: Some(67),
                     },
                 ),
             ],
@@ -882,7 +886,7 @@ mod tests {
         assert_eq!(r_warn.warning_count, 1);
         assert_eq!(r_warn.passed, vec![CHECK_TRIAL_BALANCE_TIES]);
         assert_eq!(r_warn.skipped.len(), 1);
-        assert_eq!(r_warn.skipped[0].issue, 67);
+        assert_eq!(r_warn.skipped[0].issue, Some(67));
         assert!(r_warn.errored.is_empty());
 
         // Critical + warning + errored -> ok = false, clean = false.
@@ -1015,7 +1019,7 @@ mod tests {
                     format!("skip_{i}"),
                     CheckOutcome::Skipped {
                         reason: "r".to_owned(),
-                        issue: 15,
+                        issue: Some(15),
                     },
                 ));
             }
@@ -1228,4 +1232,70 @@ mod tests {
                 .contains("$600.00 applied without a ledger entry")
         );
     }
+
+    #[test]
+    fn validate_enabled_optional_checks_accepts_known_dedups_and_rejects_unknown() {
+        assert_eq!(validate_enabled_optional_checks(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            validate_enabled_optional_checks(&[CHECK_UNUSED_ACCOUNTS.to_owned()]).unwrap(),
+            vec![CHECK_UNUSED_ACCOUNTS.to_owned()]
+        );
+        assert_eq!(
+            validate_enabled_optional_checks(&[CHECK_UNUSED_ACCOUNTS.to_owned(), CHECK_UNUSED_ACCOUNTS.to_owned()])
+                .unwrap(),
+            vec![CHECK_UNUSED_ACCOUNTS.to_owned()]
+        );
+
+        for bad in ["not_a_check", CHECK_TRIAL_BALANCE_TIES, "", " unused_accounts "] {
+            let err = validate_enabled_optional_checks(&[bad.to_owned()]).unwrap_err();
+            assert!(err.contains("unknown optional check"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn skipped_check_omits_issue_when_none() {
+        let disabled = SkippedCheck {
+            check: CHECK_UNUSED_ACCOUNTS.to_owned(),
+            reason: SKIP_REASON_DISABLED_FOR_COMPANY.to_owned(),
+            issue: None,
+        };
+        let v = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "check": CHECK_UNUSED_ACCOUNTS,
+                "reason": SKIP_REASON_DISABLED_FOR_COMPANY,
+            })
+        );
+        let round_trip: SkippedCheck = serde_json::from_value(v).unwrap();
+        assert_eq!(round_trip, disabled);
+    }
+}
+
+/// Reason recorded on [`SkippedCheck`] when an optional invariant check is off
+/// for the company.
+pub const SKIP_REASON_DISABLED_FOR_COMPANY: &str = "disabled_for_company";
+
+/// Optional invariant checks that are off by default per company and must be
+/// opted into via `company_settings.enabled_optional_checks`.
+pub const OPTIONAL_CHECKS: &[&str] = &[CHECK_UNUSED_ACCOUNTS];
+
+/// Validates and normalizes `company_settings.enabled_optional_checks`.
+///
+/// Every entry must match a check in [`OPTIONAL_CHECKS`]. Returns a sorted,
+/// deduplicated list so storage and event diffs are canonical.
+pub fn validate_enabled_optional_checks(checks: &[String]) -> Result<Vec<String>, String> {
+    let mut normalized = std::collections::BTreeSet::new();
+    for raw in checks {
+        let name = raw.as_str();
+        if !OPTIONAL_CHECKS.contains(&name) {
+            return Err(format!(
+                "unknown optional check {:?}; available optional checks: {}",
+                raw,
+                OPTIONAL_CHECKS.join(", ")
+            ));
+        }
+        normalized.insert(name.to_owned());
+    }
+    Ok(normalized.into_iter().collect())
 }

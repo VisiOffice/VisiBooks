@@ -82,8 +82,11 @@ pub type CheckFn = for<'a> fn(&'a mut CheckContext<'_>) -> CheckFuture<'a>;
 /// One check registered with the invariant runner.
 #[derive(Clone, Copy)]
 pub enum RegisteredCheck {
-    /// Active check whose backing tables and rules exist.
+    /// Active check whose backing tables and rules exist; runs for every company.
     Active { name: &'static str, run: CheckFn },
+    /// Optional check whose backing tables and rules exist, off by default per
+    /// company unless opted into via `company_settings.enabled_optional_checks`.
+    Optional { name: &'static str, run: CheckFn },
     /// Check from the VisiBooks catalog whose backing feature has not landed yet.
     NotYetAvailable {
         name: &'static str,
@@ -95,8 +98,14 @@ pub enum RegisteredCheck {
 impl RegisteredCheck {
     pub const fn name(&self) -> &'static str {
         match self {
-            RegisteredCheck::Active { name, .. } | RegisteredCheck::NotYetAvailable { name, .. } => name,
+            RegisteredCheck::Active { name, .. }
+            | RegisteredCheck::Optional { name, .. }
+            | RegisteredCheck::NotYetAvailable { name, .. } => name,
         }
+    }
+
+    pub const fn is_optional(&self) -> bool {
+        matches!(self, RegisteredCheck::Optional { .. })
     }
 }
 
@@ -197,7 +206,7 @@ pub const DEFAULT_CHECKS: &[RegisteredCheck] = &[
         name: CHECK_LEAF_ONLY_POSTING,
         run: leaf_only_posting,
     },
-    RegisteredCheck::Active {
+    RegisteredCheck::Optional {
         name: CHECK_UNUSED_ACCOUNTS,
         run: unused_accounts,
     },
@@ -259,6 +268,15 @@ pub async fn run_checks_with_reader(
     checks: &[RegisteredCheck],
     cross_company: Option<&CrossCompanyReader>,
 ) -> Result<InvariantReport, sqlx::Error> {
+    let enabled_optional: std::collections::HashSet<String> = if checks.iter().any(RegisteredCheck::is_optional) {
+        settings::enabled_optional_checks(tx, company_id)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
     let mut outcomes = Vec::with_capacity(checks.len());
 
     for check in checks {
@@ -268,13 +286,27 @@ pub async fn run_checks_with_reader(
                     name.to_owned(),
                     CheckOutcome::Skipped {
                         reason: reason.to_owned(),
-                        issue,
+                        issue: Some(issue),
                     },
                 ));
             }
             RegisteredCheck::Active { name, run } => {
                 let outcome = run_isolated(tx, company_id, now, cross_company, run).await?;
                 outcomes.push((name.to_owned(), outcome));
+            }
+            RegisteredCheck::Optional { name, run } => {
+                if enabled_optional.contains(name) {
+                    let outcome = run_isolated(tx, company_id, now, cross_company, run).await?;
+                    outcomes.push((name.to_owned(), outcome));
+                } else {
+                    outcomes.push((
+                        name.to_owned(),
+                        CheckOutcome::Skipped {
+                            reason: domain::SKIP_REASON_DISABLED_FOR_COMPANY.to_owned(),
+                            issue: None,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -768,7 +800,7 @@ pub fn intercompany_balances_agree<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
         let Some(reader) = cx.cross_company else {
             return Ok(CheckOutcome::Skipped {
                 reason: "cross-company reader is unavailable to compare intercompany balances".to_owned(),
-                issue: 109,
+                issue: Some(109),
             });
         };
 
@@ -883,7 +915,7 @@ pub fn intercompany_balances_agree<'a>(cx: &'a mut CheckContext<'_>) -> CheckFut
                     reason: format!(
                         "cannot verify intercompany balances against {unreadable_count} counterparty {noun} without read access"
                     ),
-                    issue: 109,
+                    issue: Some(109),
                 })
             }
             other => Ok(other),
@@ -1004,5 +1036,16 @@ mod tests {
             }
         }
         assert_eq!(DEFAULT_CHECKS.len(), 26);
+
+        let registry_optional: Vec<&str> = DEFAULT_CHECKS
+            .iter()
+            .filter(|c| c.is_optional())
+            .map(RegisteredCheck::name)
+            .collect();
+        assert_eq!(
+            registry_optional.as_slice(),
+            domain::OPTIONAL_CHECKS,
+            "DEFAULT_CHECKS optional entries must match domain::OPTIONAL_CHECKS"
+        );
     }
 }

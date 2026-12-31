@@ -17,6 +17,7 @@ use visibooks_domain::invariants::{
     CHECK_NOTHING_IS_ISSUED_FROM_AN_EMPTY_SHELF, CHECK_ONE_CURRENCY_PER_ACCOUNT, CHECK_PENDING_ROWS_CAN_POST,
     CHECK_PROVIDER_AGREES_WITH_THE_ROW, CHECK_STATEMENT_BALANCE_CHECKS, CHECK_SUBLEDGER_MATCHES_CONTROL,
     CHECK_TRIAL_BALANCE_TIES, CHECK_UNUSED_ACCOUNTS, CHECK_VENDORS_HOLD_CREDIT, CHECK_YEAR_END_CLOSE_ZEROES_PL,
+    SKIP_REASON_DISABLED_FOR_COMPANY,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_server::commands::{self, CommandError, Mode};
@@ -173,7 +174,6 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
             CHECK_DISCONNECTED_FEED,
             CHECK_STATEMENT_BALANCE_CHECKS,
             CHECK_LEAF_ONLY_POSTING,
-            CHECK_UNUSED_ACCOUNTS,
             CHECK_DUPLICATE_TRANSACTIONS,
             CHECK_ONE_CURRENCY_PER_ACCOUNT,
             CHECK_YEAR_END_CLOSE_ZEROES_PL,
@@ -181,13 +181,21 @@ async fn passes_clean_ledger_reports_skipped_checks_and_uses_clock() {
     );
     assert_eq!(r["meta"]["generated_at"], json!(t1));
 
-    // All remaining catalog checks are explicitly reported in `skipped` with their issue number.
+    // Remaining catalog checks (not-yet-available + optional checks disabled for the company)
+    // are explicitly reported in `skipped`.
     let skipped = r["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 3);
+    assert_eq!(skipped.len(), 4);
     for item in skipped {
-        assert!(!item["check"].as_str().unwrap().is_empty());
-        assert!(!item["reason"].as_str().unwrap().is_empty());
-        assert!(item["issue"].as_u64().unwrap() > 0);
+        let check = item["check"].as_str().unwrap();
+        let reason = item["reason"].as_str().unwrap();
+        assert!(!check.is_empty());
+        assert!(!reason.is_empty());
+        if check == CHECK_UNUSED_ACCOUNTS {
+            assert_eq!(reason, SKIP_REASON_DISABLED_FOR_COMPANY);
+            assert!(item.get("issue").is_none());
+        } else {
+            assert!(item["issue"].as_u64().unwrap() > 0);
+        }
     }
 
     // Read command must not append any events.
