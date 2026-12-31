@@ -242,3 +242,114 @@ pub fn code(r: Result<Value, CommandError>) -> &'static str {
 pub fn empty() -> Value {
     json!({})
 }
+
+static MIGRATION_DB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Backfill test harness: creates an isolated database through the non-bypass
+/// app role (`TEST_DATABASE_URL`), migrates step by step via `sqlx`'s
+/// `MIGRATOR` up to just before `target_version`, lets the test seed rows for
+/// multiple companies through the app role with `visibooks.company_id` set,
+/// and then runs the remaining migrations.
+pub struct MigrationTestDb {
+    pub store: Store,
+    admin_url: String,
+    db_name: String,
+}
+
+impl MigrationTestDb {
+    /// Creates a fresh database and migrates it up to just before
+    /// `target_version` (using `sqlx::migrate::Migrator::run_to`). Returns
+    /// `None` (with a `skipping:` line) when `TEST_DATABASE_URL` is unset.
+    pub async fn before(target_version: i64) -> Option<Self> {
+        let Some(base) = std::env::var("TEST_DATABASE_URL").ok() else {
+            println!("skipping: TEST_DATABASE_URL is not set");
+            return None;
+        };
+        let (prefix, _) = base.rsplit_once('/').expect("TEST_DATABASE_URL ends in /<db>");
+        let seq = MIGRATION_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let db_name = format!(
+            "vbt_mig_{}_{}_{}",
+            std::process::id(),
+            seq,
+            Utc::now().timestamp_millis()
+        );
+        let db_url = format!("{prefix}/{db_name}");
+
+        let admin = sqlx::PgPool::connect(&base).await.expect("connect TEST_DATABASE_URL");
+        let role_row = sqlx::query("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&admin)
+            .await
+            .expect("inspect current_user role");
+        assert!(
+            !sqlx::Row::get::<bool, _>(&role_row, "rolsuper"),
+            "backfill harness must connect as a non-superuser app role"
+        );
+        assert!(
+            !sqlx::Row::get::<bool, _>(&role_row, "rolbypassrls"),
+            "backfill harness must connect as a NOBYPASSRLS app role"
+        );
+
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+            .execute(&admin)
+            .await
+            .expect("create migration test database");
+        admin.close().await;
+
+        let store = Store::connect_without_migrations(&db_url)
+            .await
+            .expect("connect migration test database");
+        store
+            .migrate_before(target_version)
+            .await
+            .expect("migrate database up to before target_version");
+
+        Some(Self {
+            store,
+            admin_url: base,
+            db_name,
+        })
+    }
+
+    /// Runs pending migrations up to and including `target_version`.
+    pub async fn run_to(&self, target_version: i64) -> anyhow::Result<()> {
+        self.store.migrate_to(target_version).await
+    }
+
+    /// Runs all remaining pending migrations through the latest version.
+    pub async fn run_remaining(&self) -> anyhow::Result<()> {
+        self.store.migrate().await
+    }
+
+    /// Inserts a minimal `companies` row directly (valid from the foundation
+    /// migration onward) so tests can seed company-scoped tables under RLS.
+    pub async fn seed_company(&self, name: &str, now: DateTime<Utc>) -> Uuid {
+        let id = visibooks_store::new_id();
+        let mut tx = self.store.begin_unscoped().await.unwrap();
+        sqlx::query("INSERT INTO companies (id, name, created_at) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(name)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .expect("seed company");
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// Opens a transaction as the app role with `visibooks.company_id` set so
+    /// RLS policies scope all seeded reads and writes to `company_id`.
+    pub async fn begin_company(&self, company_id: Uuid) -> visibooks_store::Tx {
+        self.store.begin(company_id).await.unwrap()
+    }
+
+    /// Drops this test's isolated database.
+    pub async fn cleanup(self) {
+        self.store.pool().close().await;
+        if let Ok(admin) = sqlx::PgPool::connect(&self.admin_url).await {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE IF EXISTS {}", self.db_name)))
+                .execute(&admin)
+                .await;
+            admin.close().await;
+        }
+    }
+}
