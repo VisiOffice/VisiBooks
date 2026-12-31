@@ -124,6 +124,7 @@ struct UpdateSettings {
     receipt_coverage_exclusion_patterns: Option<Option<Vec<String>>>,
     recurring_auto_post_enabled: Option<bool>,
     autopilot_enabled: Option<bool>,
+    enabled_optional_checks: Option<Vec<String>>,
 }
 
 async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value, CommandError> {
@@ -398,6 +399,20 @@ async fn update_settings(cx: &mut Cx<'_>, input: UpdateSettings) -> Result<Value
             json!({ "from": before.autopilot_enabled, "to": v }),
         );
         next.autopilot_enabled = v;
+    }
+    if let Some(v) = input.enabled_optional_checks {
+        let normalized = visibooks_domain::invariants::validate_enabled_optional_checks(&v)
+            .map_err(|msg| CommandError::refused("unknown_optional_check", msg))?;
+        if normalized != before.enabled_optional_checks {
+            changes.insert(
+                "enabled_optional_checks".into(),
+                json!({
+                    "from": before.enabled_optional_checks,
+                    "to": normalized,
+                }),
+            );
+            next.enabled_optional_checks = normalized;
+        }
     }
 
     if changes.is_empty() {

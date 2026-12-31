@@ -50,6 +50,7 @@ pub struct CompanySettings {
     pub receipt_coverage_exclusion_patterns: Option<Vec<String>>,
     pub recurring_auto_post_enabled: bool,
     pub autopilot_enabled: bool,
+    pub enabled_optional_checks: Vec<String>,
 }
 
 impl Default for CompanySettings {
@@ -85,6 +86,7 @@ impl Default for CompanySettings {
             receipt_coverage_exclusion_patterns: None,
             recurring_auto_post_enabled: true,
             autopilot_enabled: false,
+            enabled_optional_checks: Vec::new(),
         }
     }
 }
@@ -112,6 +114,7 @@ pub struct SettingsValues {
     pub receipt_coverage_exclusion_patterns: Option<Vec<String>>,
     pub recurring_auto_post_enabled: bool,
     pub autopilot_enabled: bool,
+    pub enabled_optional_checks: Vec<String>,
 }
 
 impl From<&CompanySettings> for SettingsValues {
@@ -137,6 +140,7 @@ impl From<&CompanySettings> for SettingsValues {
             receipt_coverage_exclusion_patterns: s.receipt_coverage_exclusion_patterns.clone(),
             recurring_auto_post_enabled: s.recurring_auto_post_enabled,
             autopilot_enabled: s.autopilot_enabled,
+            enabled_optional_checks: s.enabled_optional_checks.clone(),
         }
     }
 }
@@ -211,6 +215,7 @@ fn row_to_settings(r: &sqlx::postgres::PgRow) -> anyhow::Result<CompanySettings>
         receipt_coverage_exclusion_patterns: r.get("receipt_coverage_exclusion_patterns"),
         recurring_auto_post_enabled: r.get("recurring_auto_post_enabled"),
         autopilot_enabled: r.get("autopilot_enabled"),
+        enabled_optional_checks: r.get("enabled_optional_checks"),
     })
 }
 
@@ -245,7 +250,8 @@ const SELECT_SETTINGS_SQL: &str = "
            cs.payvy_inbound_address,
            cs.receipt_coverage_exclusion_patterns,
            cs.recurring_auto_post_enabled,
-           cs.autopilot_enabled
+           cs.autopilot_enabled,
+           cs.enabled_optional_checks
     FROM company_settings cs
     LEFT JOIN people p ON p.id = cs.agents_paused_by
     WHERE cs.company_id = $1
@@ -305,10 +311,11 @@ pub async fn upsert_settings(
              receipt_coverage_exclusion_patterns,
              recurring_auto_post_enabled,
              autopilot_enabled,
+             enabled_optional_checks,
              created_at,
              updated_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23)
          ON CONFLICT (company_id) DO UPDATE
          SET default_basis = EXCLUDED.default_basis,
              books_kept_elsewhere = EXCLUDED.books_kept_elsewhere,
@@ -330,6 +337,7 @@ pub async fn upsert_settings(
              receipt_coverage_exclusion_patterns = EXCLUDED.receipt_coverage_exclusion_patterns,
              recurring_auto_post_enabled = EXCLUDED.recurring_auto_post_enabled,
              autopilot_enabled = EXCLUDED.autopilot_enabled,
+             enabled_optional_checks = EXCLUDED.enabled_optional_checks,
              updated_at = EXCLUDED.updated_at",
     )
     .bind(company_id)
@@ -353,6 +361,7 @@ pub async fn upsert_settings(
     .bind(&values.receipt_coverage_exclusion_patterns)
     .bind(values.recurring_auto_post_enabled)
     .bind(values.autopilot_enabled)
+    .bind(&values.enabled_optional_checks)
     .bind(now)
     .execute(&mut **tx)
     .await?;
@@ -900,4 +909,14 @@ pub async fn revoke_inbox_token(
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Returns the optional invariant check names enabled for `company_id` (empty when unset).
+pub async fn enabled_optional_checks(tx: &mut Tx, company_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    let checks: Option<Vec<String>> =
+        sqlx::query_scalar("SELECT enabled_optional_checks FROM company_settings WHERE company_id = $1")
+            .bind(company_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(checks.unwrap_or_default())
 }

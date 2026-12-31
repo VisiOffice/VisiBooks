@@ -25,7 +25,8 @@ use visibooks_domain::Cents;
 use visibooks_domain::beancount::parse_and_validate_beancount;
 use visibooks_domain::invariants::{
     CHECK_DUPLICATE_TRANSACTIONS, CHECK_LEAF_ONLY_POSTING, CHECK_ONE_CURRENCY_PER_ACCOUNT,
-    CHECK_STATEMENT_BALANCE_CHECKS, CHECK_UNUSED_ACCOUNTS, CHECK_YEAR_END_CLOSE_ZEROES_PL,
+    CHECK_STATEMENT_BALANCE_CHECKS, CHECK_TRIAL_BALANCE_TIES, CHECK_UNUSED_ACCOUNTS, CHECK_YEAR_END_CLOSE_ZEROES_PL,
+    SKIP_REASON_DISABLED_FOR_COMPANY,
 };
 use visibooks_domain::permissions::{Permission, Role};
 use visibooks_store::balance_checks as store_balance_checks;
@@ -960,7 +961,35 @@ async fn part3_beancount_validator_checks_warn_without_blocking_close() {
     .await;
 
     // 5. unused_accounts: advance clock 95 days so `dormant` (and `child_exp`) are > 90 days old with 0 lines.
+    //    `unused_accounts` is optional and off by default, so before opting in it is skipped with `disabled_for_company`.
     app.set_now(t0 + Duration::days(95));
+
+    let inv_default = TestApp::ok(app.run(&owner, company, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_default["ok"], true);
+    assert_eq!(inv_default["critical_count"], 0);
+    assert!(
+        find_failure(&inv_default, CHECK_UNUSED_ACCOUNTS).is_none(),
+        "unused_accounts must be off by default"
+    );
+    let skipped_unused = inv_default["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["check"] == CHECK_UNUSED_ACCOUNTS)
+        .expect("unused_accounts should appear in skipped when disabled");
+    assert_eq!(skipped_unused["reason"], SKIP_REASON_DISABLED_FOR_COMPANY);
+    assert!(skipped_unused.get("issue").is_none());
+
+    // Opt in to `unused_accounts` for this company -> warning now fires alongside the other 4 Part 3 checks.
+    TestApp::ok(
+        app.run(
+            &owner,
+            company,
+            "settings.update",
+            json!({ "enabled_optional_checks": [CHECK_UNUSED_ACCOUNTS] }),
+        )
+        .await,
+    );
 
     let inv = TestApp::ok(app.run(&owner, company, "ledger.check_invariants", empty()).await);
     // All 5 Part 3 checks are warnings -> `ok` stays true (never critical / never blocks period.close).
@@ -1082,5 +1111,350 @@ async fn balance_check_permissions_and_input_validation() {
             .await
         ),
         "no_change"
+    );
+}
+
+// ── Issue #292: Optional invariant checks (unused_accounts off by default) ───
+
+#[tokio::test]
+async fn unused_accounts_optional_check_off_by_default_opt_in_and_guardrails() {
+    let Some(app) = TestApp::new().await else {
+        return;
+    };
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).unwrap();
+    app.set_now(t0);
+
+    let owner = app.person("Owner").await;
+    let viewer = app.person("Viewer").await;
+    let accountant = app.person("Accountant").await;
+    let company_a = app.company(&owner).await;
+    let company_b = app.company(&owner).await;
+    app.grant(company_a, &viewer, Role::Viewer).await;
+    app.grant(company_a, &accountant, Role::Accountant).await;
+    app.open_books(&owner, company_a, "2026-01-01").await;
+    app.open_books(&owner, company_b, "2026-01-01").await;
+
+    let (agent, _key) = app
+        .agent(
+            company_a,
+            &owner,
+            &[Permission::Read, Permission::Prepare, Permission::Post],
+        )
+        .await;
+
+    // Seed default-style unused accounts in both companies (including an unused expense account).
+    let dormant_a = create_account(
+        &app,
+        &owner,
+        company_a,
+        json!({ "number": "5080", "name": "Unused Marketing", "account_type": "expense", "sub_type": "marketing" }),
+    )
+    .await;
+    let _dormant_b = create_account(
+        &app,
+        &owner,
+        company_b,
+        json!({ "number": "5080", "name": "Unused Marketing", "account_type": "expense", "sub_type": "marketing" }),
+    )
+    .await;
+
+    let mar_a = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                company_a,
+                "period.create",
+                json!({ "name": "March 2026", "start_date": "2026-03-01", "end_date": "2026-03-31" }),
+            )
+            .await,
+        )["period"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let mar_b = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                company_b,
+                "period.create",
+                json!({ "name": "March 2026", "start_date": "2026-03-01", "end_date": "2026-03-31" }),
+            )
+            .await,
+        )["period"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Advance 95 days so the unused leaf accounts exceed the 90-day threshold.
+    app.set_now(t0 + Duration::days(95));
+
+    // 1. Off by default: `settings.get` reports empty list; `ledger.check_invariants` skips
+    //    `unused_accounts` with `disabled_for_company`; `report.close_readiness` scores 100.
+    let initial_settings = TestApp::ok(app.run(&owner, company_a, "settings.get", empty()).await);
+    assert_eq!(initial_settings["settings"]["enabled_optional_checks"], json!([]));
+
+    let inv_off = TestApp::ok(app.run(&owner, company_a, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_off["ok"], true);
+    assert_eq!(inv_off["clean"], true);
+    assert_eq!(inv_off["warning_count"], 0);
+    assert!(find_failure(&inv_off, CHECK_UNUSED_ACCOUNTS).is_none());
+    assert!(
+        !inv_off["passed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CHECK_UNUSED_ACCOUNTS))
+    );
+    let skipped = inv_off["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["check"] == CHECK_UNUSED_ACCOUNTS)
+        .expect("unused_accounts must be reported under skipped when disabled");
+    assert_eq!(skipped["reason"], SKIP_REASON_DISABLED_FOR_COMPANY);
+    assert!(skipped.get("issue").is_none());
+
+    let cr_off = TestApp::ok(
+        app.run(
+            &owner,
+            company_a,
+            "report.close_readiness",
+            json!({ "period_id": mar_a }),
+        )
+        .await,
+    );
+    assert_eq!(cr_off["books_ok"], true);
+    assert_eq!(cr_off["ready"], true);
+    assert_eq!(cr_off["readiness_score"], 100);
+    assert_eq!(cr_off["warnings"], json!([]));
+    assert!(
+        !cr_off["summary"]["invariants_passed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CHECK_UNUSED_ACCOUNTS))
+    );
+
+    // 2. Agent keys and non-admin people are refused from enabling optional checks.
+    assert_eq!(
+        code(
+            app.run(
+                &agent,
+                company_a,
+                "settings.update",
+                json!({ "enabled_optional_checks": [CHECK_UNUSED_ACCOUNTS] }),
+            )
+            .await
+        ),
+        "person_only"
+    );
+    for non_admin in [&viewer, &accountant] {
+        assert_eq!(
+            code(
+                app.run(
+                    non_admin,
+                    company_a,
+                    "settings.update",
+                    json!({ "enabled_optional_checks": [CHECK_UNUSED_ACCOUNTS] }),
+                )
+                .await
+            ),
+            "forbidden"
+        );
+    }
+
+    // 3. Unknown or non-optional check names are refused without writing events.
+    let events_before_bad = TestApp::ok(app.run(&owner, company_a, "event.list", empty()).await)["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    for bad_name in ["not_a_real_check", CHECK_TRIAL_BALANCE_TIES, "", " unused_accounts "] {
+        assert_eq!(
+            code(
+                app.run(
+                    &owner,
+                    company_a,
+                    "settings.update",
+                    json!({ "enabled_optional_checks": [bad_name] }),
+                )
+                .await
+            ),
+            "unknown_optional_check",
+            "expected unknown_optional_check for {bad_name:?}"
+        );
+    }
+    let events_after_bad = TestApp::ok(app.run(&owner, company_a, "event.list", empty()).await)["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(events_before_bad, events_after_bad);
+
+    // 4. Enabling `unused_accounts` for company A writes a `settings.updated` event,
+    //    brings back the warning in both `ledger.check_invariants` and `report.close_readiness`,
+    //    and drops the readiness score from 100 to 95.
+    let enabled = TestApp::ok(
+        app.run(
+            &owner,
+            company_a,
+            "settings.update",
+            json!({ "enabled_optional_checks": [CHECK_UNUSED_ACCOUNTS, CHECK_UNUSED_ACCOUNTS] }),
+        )
+        .await,
+    );
+    assert_eq!(
+        enabled["settings"]["enabled_optional_checks"],
+        json!([CHECK_UNUSED_ACCOUNTS])
+    );
+    assert_eq!(enabled["event_ids"].as_array().unwrap().len(), 1);
+
+    let evs = TestApp::ok(app.run(&owner, company_a, "event.list", empty()).await);
+    assert_eq!(evs["events"][0]["kind"], "settings.updated");
+    assert_eq!(
+        evs["events"][0]["payload"]["changes"]["enabled_optional_checks"],
+        json!({ "from": [], "to": [CHECK_UNUSED_ACCOUNTS] })
+    );
+
+    // Re-applying the same setting is a no_change.
+    assert_eq!(
+        code(
+            app.run(
+                &owner,
+                company_a,
+                "settings.update",
+                json!({ "enabled_optional_checks": [CHECK_UNUSED_ACCOUNTS] }),
+            )
+            .await
+        ),
+        "no_change"
+    );
+
+    let inv_on = TestApp::ok(app.run(&owner, company_a, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_on["ok"], true);
+    assert_eq!(inv_on["clean"], false);
+    assert_eq!(inv_on["warning_count"], 1);
+    let unused_f = find_failure(&inv_on, CHECK_UNUSED_ACCOUNTS).expect("expected unused_accounts warning");
+    assert_eq!(unused_f["severity"], "warning");
+    assert!(
+        unused_f["evidence"]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["account_id"] == dormant_a.to_string())
+    );
+    assert!(
+        !inv_on["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["check"] == CHECK_UNUSED_ACCOUNTS)
+    );
+
+    let cr_on = TestApp::ok(
+        app.run(
+            &owner,
+            company_a,
+            "report.close_readiness",
+            json!({ "period_id": mar_a }),
+        )
+        .await,
+    );
+    assert_eq!(cr_on["books_ok"], true);
+    assert_eq!(cr_on["ready"], true);
+    assert_eq!(cr_on["readiness_score"], 95);
+    assert_eq!(cr_on["summary"]["invariant_warnings"], 1);
+    assert!(
+        cr_on["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["category"] == format!("invariant_{CHECK_UNUSED_ACCOUNTS}"))
+    );
+
+    // 5. Company B is isolated and still has `unused_accounts` off -> score stays 100.
+    let cr_b = TestApp::ok(
+        app.run(
+            &owner,
+            company_b,
+            "report.close_readiness",
+            json!({ "period_id": mar_b }),
+        )
+        .await,
+    );
+    assert_eq!(cr_b["readiness_score"], 100);
+    assert_eq!(cr_b["warnings"], json!([]));
+
+    // 6. Disabling `unused_accounts` again restores score 100 and skips it again.
+    let disabled = TestApp::ok(
+        app.run(
+            &owner,
+            company_a,
+            "settings.update",
+            json!({ "enabled_optional_checks": [] }),
+        )
+        .await,
+    );
+    assert_eq!(disabled["settings"]["enabled_optional_checks"], json!([]));
+
+    let cr_restored = TestApp::ok(
+        app.run(
+            &owner,
+            company_a,
+            "report.close_readiness",
+            json!({ "period_id": mar_a }),
+        )
+        .await,
+    );
+    assert_eq!(cr_restored["readiness_score"], 100);
+    assert_eq!(cr_restored["warnings"], json!([]));
+
+    // 7. When enabled on a company with NO unused accounts > 90 days, it passes and appears in `invariants_passed`.
+    let company_c = app.company(&owner).await;
+    app.open_books(&owner, company_c, "2026-01-01").await;
+    let mar_c = Uuid::parse_str(
+        TestApp::ok(
+            app.run(
+                &owner,
+                company_c,
+                "period.create",
+                json!({ "name": "March 2026", "start_date": "2026-03-01", "end_date": "2026-03-31" }),
+            )
+            .await,
+        )["period"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    TestApp::ok(
+        app.run(
+            &owner,
+            company_c,
+            "settings.update",
+            json!({ "enabled_optional_checks": [CHECK_UNUSED_ACCOUNTS] }),
+        )
+        .await,
+    );
+    let inv_c = TestApp::ok(app.run(&owner, company_c, "ledger.check_invariants", empty()).await);
+    assert_eq!(inv_c["clean"], true);
+    assert!(
+        inv_c["passed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CHECK_UNUSED_ACCOUNTS))
+    );
+    let cr_c = TestApp::ok(
+        app.run(
+            &owner,
+            company_c,
+            "report.close_readiness",
+            json!({ "period_id": mar_c }),
+        )
+        .await,
+    );
+    assert_eq!(cr_c["readiness_score"], 100);
+    assert!(
+        cr_c["summary"]["invariants_passed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CHECK_UNUSED_ACCOUNTS))
     );
 }
